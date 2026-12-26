@@ -41,7 +41,7 @@ index=json.loads(Path('msys.json').read_text())
 (licenses/'MSYS2.json').write_text(json.dumps({k:index[k] for k in sorted(used)},indent=2))
 system = set("""
 advapi32.dll bcrypt.dll bcryptprimitives.dll comctl32.dll combase.dll crypt32.dll dnsapi.dll dwrite.dll
-gdi32.dll imm32.dll iphlpapi.dll kernel32.dll msimg32.dll ntdll.dll ole32.dll oleaut32.dll
+gdi32.dll imm32.dll iphlpapi.dll kernel32.dll msimg32.dll msvcrt.dll ntdll.dll ole32.dll oleaut32.dll
 rpcrt4.dll secur32.dll setupapi.dll shell32.dll shlwapi.dll user32.dll usp10.dll version.dll
 winhttp.dll winmm.dll wldap32.dll ws2_32.dll
 """.split())
