@@ -42,7 +42,7 @@ def stage(src, dest):
         return
     sources[dest] = src
     require(src.is_file(), f"Missing compiler component {src}")
-    arches = output("/usr/bin/lipo", "-archs", src).split()
+    arches = output("/usr/bin/lipo", src, "-archs").split()
     require(arch in arches, f"Missing {arch} in {src}")
     if len(arches) == 1:
         shutil.copyfile(src, dest)

@@ -62,9 +62,9 @@ stage_codec() {
     else
         fail "Cannot find $library in $codec_prefix. Install $codec or set its YASIP prefix."
     fi
-    /usr/bin/lipo -verify_arch "$native_arch" "$original" || fail "$library needs a $native_arch slice"
+    /usr/bin/lipo "$original" -verify_arch "$native_arch" || fail "$library needs a $native_arch slice"
     bundled="$staging/$library"
-    if [ "$(/usr/bin/lipo -archs "$original")" = "$native_arch" ]; then
+    if [ "$(/usr/bin/lipo "$original" -archs)" = "$native_arch" ]; then
         cp -L "$original" "$bundled"
     else
         /usr/bin/lipo "$original" -thin "$native_arch" -output "$bundled"
@@ -96,7 +96,7 @@ bundle="$app/Contents"
 "$compiler" build src/cli.te --prod -o "$staging/yasip-cli"
 for program in Aperture yasip-cli; do
     /usr/bin/strip -S "$staging/$program"
-    if [ "$(/usr/bin/lipo -archs "$staging/$program")" != "$native_arch" ]; then
+    if [ "$(/usr/bin/lipo "$staging/$program" -archs)" != "$native_arch" ]; then
         fail "$program must contain one $native_arch slice"
     fi
 done
