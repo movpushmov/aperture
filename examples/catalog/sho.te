@@ -1,0 +1,3 @@
+// Input planes H-alpha, O III, S II. Output S II, H-alpha, O III.
+export native fn process_sample(value: f32, mean: f32, peak: f32, mapped: f32, amount: f32): f32 =>
+    mapped * amount;

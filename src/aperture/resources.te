@@ -1,0 +1,15 @@
+import {fileName, join, parent} from "std/path";
+import {executablePath} from "std/platform";
+
+// The standalone CLI uses the sibling app. A relocated/renamed application
+// always uses its own resources, including when invoked as a graph worker.
+export fn appContents(): Result<string, string> {
+    const binary = parent(executablePath()?)? ?? "";
+    const contents = parent(binary)? ?? "";
+    if (fileName(binary)? ?? "") == "MacOS" && (fileName(contents)? ?? "") == "Contents" {
+        return Ok(contents);
+    }
+    return join(binary, "Aperture.app/Contents");
+}
+
+export fn configureRuntime(): Result<null, string> => Ok(null);

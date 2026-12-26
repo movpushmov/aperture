@@ -1,0 +1,405 @@
+import {sort, sortBy} from "std/collections";
+import {absFloat, isFinite} from "std/math";
+import {Similarity, projectX, projectY, scaleSquared} from "./geometry";
+import {Image, rowsTopDown, validateImage} from "./image";
+import {finiteSample, sortedMedian} from "./processing";
+
+export struct Registration {
+    mapping: Similarity = new Similarity {};
+    matched: int = 0;
+    meanSquareError: float = 0.0;
+}
+
+struct Star {
+    x: float;
+    y: float;
+    peak: float;
+}
+
+const maximumStars = 48;
+const triangleStars = 24;
+const shapeTolerance = 0.009;
+const matchRadius = 1.35;
+
+fn square(value: float): float => value * value;
+
+fn insertStar(stars: &mut Star[], x: float, y: float, peak: float) {
+    let position = stars.length;
+    if position >= maximumStars {
+        if peak <= stars[position - 1].peak { return; }
+        position -= 1;
+    } else {
+        stars.push(new Star {x: x, y: y, peak: peak});
+    }
+    while position > 0 && stars[position - 1].peak < peak {
+        stars[position].x = stars[position - 1].x;
+        stars[position].y = stars[position - 1].y;
+        stars[position].peak = stars[position - 1].peak;
+        position -= 1;
+    }
+    stars[position].x = x;
+    stars[position].y = y;
+    stars[position].peak = peak;
+}
+
+fn addCentroid(stars: &mut Star[], image: &Image, x: int, y: int, peak: float) {
+    // Estimate local sky on the patch perimeter. Restrict measurements to full
+    // patches so that the derived center has symmetric sampling.
+    let sky = 0.0;
+    let count = 0;
+    let dy = -3;
+    while dy <= 3 {
+        let dx = -3;
+        while dx <= 3 {
+            if dx == -3 || dx == 3 || dy == -3 || dy == 3 {
+                const sample = float(image.samples[(y + dy) * image.width + x + dx]);
+                if isFinite(sample) { sky += sample; count += 1; }
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    if count < 16 { return; }
+    sky /= float(count);
+    let flux = 0.0;
+    let shiftX = 0.0;
+    let shiftY = 0.0;
+    dy = -2;
+    while dy <= 2 {
+        let dx = -2;
+        while dx <= 2 {
+            const signal = float(image.samples[(y + dy) * image.width + x + dx]) - sky;
+            if isFinite(signal) && signal > 0.0 {
+                flux += signal;
+                shiftX += signal * float(dx);
+                shiftY += signal * float(dy);
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    if flux <= 0.0 { return; }
+    const shiftColumn = shiftX / flux;
+    const shiftRow = shiftY / flux;
+    if absFloat(shiftColumn) > 1.0 || absFloat(shiftRow) > 1.0 { return; }
+    insertStar(stars, float(x) + shiftColumn, float(y) + shiftRow, peak - sky);
+}
+
+fn findStars(image: &Image): Result<Star[], string> {
+    const width = image.width;
+    let sky = finiteSample(image.samples, 0, width * image.height);
+    if sky.length < 16 { return Err("Not enough background samples to register a frame"); }
+    sort(sky);
+    const background = sortedMedian(sky);
+    const noise = sky[(sky.length - 1) * 84 / 100] - background;
+    const threshold = background + 5.0 * noise;
+    const adjacentThreshold = background + 2.0 * noise;
+    let stars: Star[] = [];
+    stars.reserve(maximumStars);
+    let y = 3;
+    while y + 3 < image.height {
+        let x = 3;
+        while x + 3 < width {
+            const at = y * width + x;
+            const peak = float(image.samples[at]);
+            if isFinite(peak) && peak > threshold {
+                let bright = 0;
+                let maximum = true;
+                let dy = -1;
+                while dy <= 1 {
+                    let dx = -1;
+                    while dx <= 1 {
+                        if dx != 0 || dy != 0 {
+                            const neighbor = float(image.samples[at + dy * width + dx]);
+                            if neighbor >= peak { maximum = false; }
+                            if isFinite(neighbor) && neighbor > adjacentThreshold { bright += 1; }
+                        }
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                if maximum && bright >= 3 { addCentroid(stars, image, x, y, peak); }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return Ok(stars);
+}
+
+struct Triangle {
+    first: int;
+    second: int;
+    third: int;
+    shortRatio: float;
+    middleRatio: float;
+    counterclockwise: bool;
+}
+
+fn distance(first: &Star, second: &Star): float =>
+    square(first.x - second.x) + square(first.y - second.y);
+
+fn triangle(stars: &Star[], i: int, j: int, k: int): Triangle | null {
+    // Canonicalize by the lengths of the opposite sides. The first two
+    // vertices then form the longest baseline used to solve the transform.
+    const opposite = [distance(stars[j], stars[k]), distance(stars[i], stars[k]), distance(stars[i], stars[j])];
+    let least = 0;
+    let most = 0;
+    let index = 1;
+    while index < 3 {
+        if opposite[index] < opposite[least] { least = index; }
+        if opposite[index] > opposite[most] { most = index; }
+        index += 1;
+    }
+    if least == most || opposite[least] < 16.0 || opposite[most] < 64.0 { return null; }
+    const middle = 3 - least - most;
+    const shortRatio = opposite[least] / opposite[most];
+    const middleRatio = opposite[middle] / opposite[most];
+    if middleRatio - shortRatio < 0.018 || 1.0 - middleRatio < 0.018 { return null; }
+    const vertices = [i, j, k];
+    const first = vertices[least];
+    const second = vertices[middle];
+    const third = vertices[most];
+    const a = &stars[first];
+    const b = &stars[second];
+    const c = &stars[third];
+    const determinant = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if absFloat(determinant) < 0.075 * opposite[most] { return null; }
+    return new Triangle {first: first, second: second, third: third, shortRatio: shortRatio,
+        middleRatio: middleRatio, counterclockwise: determinant > 0.0};
+}
+
+fn triangles(stars: &Star[]): Triangle[] {
+    const count = stars.length < triangleStars ? stars.length : triangleStars;
+    let result: Triangle[] = [];
+    let i = 0;
+    while i + 2 < count {
+        let j = i + 1;
+        while j + 1 < count {
+            let k = j + 1;
+            while k < count {
+                match triangle(stars, i, j, k) {
+                    value: Triangle => { result.pushMove(value); },
+                    null => {},
+                };
+                k += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return result;
+}
+
+fn byShortSide(first: &Triangle, second: &Triangle): int {
+    if first.shortRatio < second.shortRatio { return -1; }
+    if first.shortRatio > second.shortRatio { return 1; }
+    return 0;
+}
+
+fn lowerBound(entries: &Triangle[], ratio: float): int {
+    let start = 0;
+    let end = entries.length;
+    while start < end {
+        const middle = start + (end - start) / 2;
+        if entries[middle].shortRatio < ratio { start = middle + 1; }
+        else { end = middle; }
+    }
+    return start;
+}
+
+fn similarity(first: &Star, second: &Star, targetFirst: &Star, targetSecond: &Star): Similarity {
+    const dx = second.x - first.x;
+    const dy = second.y - first.y;
+    const ex = targetSecond.x - targetFirst.x;
+    const ey = targetSecond.y - targetFirst.y;
+    const norm = square(dx) + square(dy);
+    const real = (dx * ex + dy * ey) / norm;
+    const imaginary = (dx * ey - dy * ex) / norm;
+    return new Similarity {real: real, imaginary: imaginary,
+        offsetX: targetFirst.x - real * first.x + imaginary * first.y,
+        offsetY: targetFirst.y - imaginary * first.x - real * first.y};
+}
+
+fn errorSquared(mapping: &Similarity, reference: &Star, moving: &Star): float =>
+    square(projectX(mapping, reference.x, reference.y) - moving.x)
+        + square(projectY(mapping, reference.x, reference.y) - moving.y);
+
+struct Pair {
+    reference: int;
+    moving: int;
+}
+
+fn matchStars(reference: &Star[], moving: &Star[], mapping: &Similarity, radius: float): Pair[] {
+    let pairs: Pair[] = [];
+    let taken: bool[] = [];
+    let n = 0;
+    while n < moving.length { taken.push(false); n += 1; }
+    let i = 0;
+    while i < reference.length {
+        const x = projectX(mapping, reference[i].x, reference[i].y);
+        const y = projectY(mapping, reference[i].x, reference[i].y);
+        let nearest = -1;
+        let bestDistance = square(radius);
+        let j = 0;
+        while j < moving.length {
+            if !taken[j] {
+                const separation = square(x - moving[j].x) + square(y - moving[j].y);
+                if separation < bestDistance { nearest = j; bestDistance = separation; }
+            }
+            j += 1;
+        }
+        if nearest >= 0 {
+            pairs.push(new Pair {reference: i, moving: nearest});
+            taken[nearest] = true;
+        }
+        i += 1;
+    }
+    return pairs;
+}
+
+fn fit(reference: &Star[], moving: &Star[], pairs: &Pair[]): Registration {
+    let x = 0.0;
+    let y = 0.0;
+    let u = 0.0;
+    let v = 0.0;
+    let i = 0;
+    while i < pairs.length {
+        const left = &reference[pairs[i].reference];
+        const right = &moving[pairs[i].moving];
+        x += left.x;
+        y += left.y;
+        u += right.x;
+        v += right.y;
+        i += 1;
+    }
+    const count = float(pairs.length);
+    x /= count;
+    y /= count;
+    u /= count;
+    v /= count;
+    let dot = 0.0;
+    let cross = 0.0;
+    let norm = 0.0;
+    i = 0;
+    while i < pairs.length {
+        const left = &reference[pairs[i].reference];
+        const right = &moving[pairs[i].moving];
+        const dx = left.x - x;
+        const dy = left.y - y;
+        const du = right.x - u;
+        const dv = right.y - v;
+        dot += dx * du + dy * dv;
+        cross += dx * dv - dy * du;
+        norm += square(dx) + square(dy);
+        i += 1;
+    }
+    const real = dot / norm;
+    const imaginary = cross / norm;
+    const mapping = new Similarity {real: real, imaginary: imaginary,
+        offsetX: u - real * x + imaginary * y, offsetY: v - imaginary * x - real * y};
+    let error = 0.0;
+    i = 0;
+    while i < pairs.length {
+        error += errorSquared(mapping, reference[pairs[i].reference], moving[pairs[i].moving]);
+        i += 1;
+    }
+    return new Registration {mapping: mapping, matched: pairs.length, meanSquareError: error / count};
+}
+
+fn refine(reference: &Star[], moving: &Star[], candidate: &Similarity, minimum: int): Registration {
+    const pairs = matchStars(reference, moving, candidate, matchRadius);
+    if pairs.length < minimum { return new Registration {}; }
+    const coarse = fit(reference, moving, pairs);
+    const inliers = matchStars(reference, moving, coarse.mapping, 0.8);
+    if inliers.length < minimum { return new Registration {}; }
+    return fit(reference, moving, inliers);
+}
+
+fn closeMapping(first: &Similarity, second: &Similarity, extent: float, tolerance: float): bool =>
+    square(first.offsetX - second.offsetX) + square(first.offsetY - second.offsetY)
+        + square(extent) * (square(first.real - second.real) + square(first.imaginary - second.imaginary))
+        < square(tolerance);
+
+fn better(first: &Registration, second: &Registration): bool =>
+    first.matched > second.matched || (first.matched == second.matched && first.meanSquareError < second.meanSquareError);
+
+export struct RegistrationReference {
+    private stars: Star[];
+    private patterns: Triangle[];
+    private width: int;
+    private height: int;
+    private channels: int;
+    private topDown: bool;
+}
+
+export fn prepareReference(image: &Image): Result<RegistrationReference, string> {
+    validateImage(image)?;
+    const stars = findStars(image)?;
+    if stars.length < 4 { return Err("Reference frame requires at least four usable stars"); }
+    const patterns = triangles(stars);
+    if patterns.length == 0 { return Err("Reference stars must form a usable triangle"); }
+    return Ok(new RegistrationReference {stars: stars, patterns: patterns, width: image.width,
+        height: image.height, channels: image.channels, topDown: rowsTopDown(image)});
+}
+
+export fn registerAgainst(reference: &RegistrationReference, moving: &Image): Result<Registration, string> {
+    validateImage(moving)?;
+    if reference.width != moving.width || reference.height != moving.height || reference.channels != moving.channels
+        || reference.topDown != rowsTopDown(moving) {
+        return Err("Registration requires matching image shape and FITS row order");
+    }
+    const left = &reference.stars;
+    const right = findStars(moving)?;
+    const smaller = left.length < right.length ? left.length : right.length;
+    if smaller < 4 { return Err("Registration requires at least four usable stars per frame"); }
+    const minimum = smaller / 3 > 4 ? smaller / 3 : 4;
+    const extentPixels = reference.width > reference.height ? reference.width : reference.height;
+    const extent = float(extentPixels);
+    const leftTriangles = &reference.patterns;
+    let rightTriangles = triangles(right);
+    sortBy(rightTriangles, byShortSide);
+    let best = new Registration {};
+    let alternate = new Registration {};
+    let i = 0;
+    while i < leftTriangles.length {
+        const source = &leftTriangles[i];
+        let j = lowerBound(rightTriangles, source.shortRatio - shapeTolerance);
+        while j < rightTriangles.length && rightTriangles[j].shortRatio <= source.shortRatio + shapeTolerance {
+            const target = &rightTriangles[j];
+            if source.counterclockwise == target.counterclockwise &&
+                absFloat(source.middleRatio - target.middleRatio) <= shapeTolerance {
+                const candidate = similarity(left[source.first], left[source.second], right[target.first], right[target.second]);
+                const scale = scaleSquared(candidate);
+                if scale >= 0.25 && scale <= 4.0 &&
+                    errorSquared(candidate, left[source.third], right[target.third]) < square(matchRadius) &&
+                    !(best.matched >= minimum && closeMapping(candidate, best.mapping, extent, 0.3)) {
+                    const found = refine(left, right, candidate, minimum);
+                    if found.matched >= minimum {
+                        const same = best.matched >= minimum && closeMapping(found.mapping, best.mapping, extent, 1.5);
+                        if better(found, best) {
+                            if !same { alternate = best; }
+                            best = found;
+                        } else if !same && better(found, alternate) {
+                            alternate = found;
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    if best.matched < minimum {
+        return Err("No star pattern provided enough consistent correspondences");
+    }
+    if alternate.matched == best.matched && alternate.meanSquareError <= best.meanSquareError + 0.08 {
+        return Err("Star matching produced competing transformations with equal support");
+    }
+    return Ok(best);
+}
+
+export fn register(reference: &Image, moving: &Image): Result<Registration, string> {
+    const prepared = prepareReference(reference)?;
+    return registerAgainst(prepared, moving);
+}

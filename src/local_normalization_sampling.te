@@ -1,0 +1,160 @@
+import {absFloat, ceil, floor, isFinite, max, min} from "std/math";
+import {BayerPattern, bayerColor, storedBayerPattern} from "./debayer";
+import {Similarity, projectX, projectY, scaleSquared} from "./geometry";
+import {Image} from "./image";
+import {MatchedNormalizationSample, maximumNormalizationSamplesPerNode} from "./local_normalization_fit";
+
+const boundarySlack = 2.0e-7;
+
+export struct ReferenceMapping {real: float; imaginary: float; offsetX: float; offsetY: float;}
+
+export fn referenceMapping(mapping: &Similarity): ReferenceMapping {
+    const squared = scaleSquared(mapping);
+    return new ReferenceMapping {real: mapping.real / squared, imaginary: -mapping.imaginary / squared,
+        offsetX: mapping.offsetX, offsetY: mapping.offsetY};
+}
+
+export fn referenceX(map: &ReferenceMapping, x: int, y: int): float =>
+    map.real * (float(x) - map.offsetX) - map.imaginary * (float(y) - map.offsetY);
+
+export fn referenceY(map: &ReferenceMapping, x: int, y: int): float =>
+    map.imaginary * (float(x) - map.offsetX) + map.real * (float(y) - map.offsetY);
+
+export struct NormalizationSampling {
+    inverse: ReferenceMapping;
+    cfa: bool;
+    referencePhases: int[4];
+}
+
+export struct NormalizationPatch {x: float; y: float; radiusX: float; radiusY: float;}
+
+struct Bounds {left: int; top: int; right: int; bottom: int;}
+
+fn phaseKind(pattern: BayerPattern, phase: int): int {
+    const x = phase & 1;
+    const y = phase / 2;
+    const color = bayerColor(pattern, x, y);
+    if color != 1 { return color; }
+    // Distinguish the green on the red row from the green on the blue row.
+    return bayerColor(pattern, x ^ 1, y) == 0 ? 1 : 3;
+}
+
+export fn normalizationSampling(reference: &Image, target: &Image, mapping: &Similarity, cfa: bool,
+    pattern: BayerPattern | null): Result<NormalizationSampling, string> {
+    let phases: int[4] = [0, 1, 2, 3];
+    if cfa {
+        const referencePattern = match pattern { value: BayerPattern => value, null => storedBayerPattern(reference)?, };
+        const targetPattern = match pattern { value: BayerPattern => value, null => storedBayerPattern(target)?, };
+        for (let phase = 0; phase < 4; phase += 1) {
+            const kind = phaseKind(targetPattern, phase);
+            for (let site = 0; site < 4; site += 1) {
+                if phaseKind(referencePattern, site) == kind { phases[phase] = site; break; }
+            }
+        }
+    }
+    return Ok(new NormalizationSampling {inverse: referenceMapping(mapping), cfa: cfa, referencePhases: phases});
+}
+
+fn boundStart(value: float, extent: int): int => int(ceil(max(0.0, min(float(extent), value - boundarySlack))));
+fn boundEnd(value: float, extent: int): int => int(floor(max(-1.0, min(float(extent - 1), value + boundarySlack)))) + 1;
+
+fn detectorBounds(target: &Image, mapping: &Similarity, patch: &NormalizationPatch): Bounds {
+    const left = patch.x - patch.radiusX;
+    const right = patch.x + patch.radiusX;
+    const top = patch.y - patch.radiusY;
+    const bottom = patch.y + patch.radiusY;
+    const x0 = projectX(mapping, left, top);
+    const x1 = projectX(mapping, right, top);
+    const x2 = projectX(mapping, right, bottom);
+    const x3 = projectX(mapping, left, bottom);
+    const y0 = projectY(mapping, left, top);
+    const y1 = projectY(mapping, right, top);
+    const y2 = projectY(mapping, right, bottom);
+    const y3 = projectY(mapping, left, bottom);
+    return new Bounds {left: boundStart(min(min(x0, x1), min(x2, x3)), target.width),
+        right: boundEnd(max(max(x0, x1), max(x2, x3)), target.width),
+        top: boundStart(min(min(y0, y1), min(y2, y3)), target.height),
+        bottom: boundEnd(max(max(y0, y1), max(y2, y3)), target.height)};
+}
+
+fn blendRow(reference: &Image, start: int, right: int, fraction: float): float | null {
+    const a = float(reference.samples[start]);
+    if !isFinite(a) { return null; }
+    if fraction == 0.0 { return a; }
+    const b = float(reference.samples[right]);
+    if !isFinite(b) { return null; }
+    return a + (b - a) * fraction;
+}
+
+fn readReference(image: &Image, x: float, y: float, phase: int, cfa: bool): float | null {
+    const stride = cfa ? 2 : 1;
+    const originX = cfa ? phase & 1 : 0;
+    const originY = cfa ? phase / 2 : 0;
+    const width = (image.width - originX + stride - 1) / stride;
+    const height = (image.height - originY + stride - 1) / stride;
+    if width <= 0 || height <= 0 { return null; }
+    const latticeX = (x - float(originX)) / float(stride);
+    const latticeY = (y - float(originY)) / float(stride);
+    if latticeX < -boundarySlack || latticeY < -boundarySlack || latticeX > float(width - 1) + boundarySlack
+        || latticeY > float(height - 1) + boundarySlack { return null; }
+    const px = max(0.0, min(float(width - 1), latticeX));
+    const py = max(0.0, min(float(height - 1), latticeY));
+    const left = int(floor(px));
+    const top = int(floor(py));
+    const fx = px - float(left);
+    const fy = py - float(top);
+    const offset = cfa ? 0 : phase * image.width * image.height;
+    const row = offset + (originY + top * stride) * image.width + originX + left * stride;
+    const above = blendRow(image, row, row + stride, fx);
+    if above == null || fy == 0.0 { return above; }
+    const next = row + stride * image.width;
+    const below = blendRow(image, next, next + stride, fx);
+    if below == null { return null; }
+    return above + (below - above) * fy;
+}
+
+export fn matchedNormalizationSamples(reference: &Image, target: &Image, mapping: &Similarity, sampling: &NormalizationSampling,
+    patch: &NormalizationPatch, plane: int): MatchedNormalizationSample[] {
+    const detector = detectorBounds(target, mapping, patch);
+    const stride = sampling.cfa ? 2 : 1;
+    const xParity = plane & 1;
+    const yParity = plane / 2;
+    const left = detector.left + (sampling.cfa && (detector.left & 1) != xParity ? 1 : 0);
+    const top = detector.top + (sampling.cfa && (detector.top & 1) != yParity ? 1 : 0);
+    const width = (detector.right - left + stride - 1) / stride;
+    const height = (detector.bottom - top + stride - 1) / stride;
+    let matches: MatchedNormalizationSample[] = [];
+    if width <= 0 || height <= 0 { return matches; }
+    const count = width * height;
+    const bins = min(count, maximumNormalizationSamplesPerNode);
+    const referencePhase = sampling.cfa ? sampling.referencePhases[plane] : plane;
+    const targetPlane = sampling.cfa ? 0 : plane * target.width * target.height;
+    matches.reserve(bins);
+    for (let bin = 0; bin < bins; bin += 1) {
+        const first = int(i64(bin) * i64(count) / i64(bins));
+        const last = int(i64(bin + 1) * i64(count) / i64(bins));
+        const span = last - first;
+        const attempts = min(4, span);
+        const phase = (bin * 104729 + plane * 3907) % span;
+        // One match per spatial bin limits leverage from a localized clump.
+        for (let trial = 0; trial < attempts; trial += 1) {
+            const index = first + (phase + trial * span / attempts) % span;
+            const x = left + (index % width) * stride;
+            const y = top + (index / width) * stride;
+            const value = float(target.samples[targetPlane + y * target.width + x]);
+            if !isFinite(value) { continue; }
+            const rx = referenceX(sampling.inverse, x, y);
+            const ry = referenceY(sampling.inverse, x, y);
+            if !isFinite(rx) || !isFinite(ry) { continue; }
+            const offsetX = (rx - patch.x) / patch.radiusX;
+            const offsetY = (ry - patch.y) / patch.radiusY;
+            if absFloat(offsetX) > 1.0 + boundarySlack || absFloat(offsetY) > 1.0 + boundarySlack { continue; }
+            const corresponding = readReference(reference, rx, ry, referencePhase, sampling.cfa);
+            if corresponding == null { continue; }
+            matches.pushMove(new MatchedNormalizationSample {x: offsetX, y: offsetY, target: value,
+                reference: corresponding});
+            break;
+        }
+    }
+    return matches;
+}

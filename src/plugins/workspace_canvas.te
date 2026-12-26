@@ -1,0 +1,287 @@
+import {decodeHex} from "std/encoding";
+import {Json} from "std/json";
+import {isFinite, max, min} from "std/math";
+import {clone, read, share, write} from "std/memory";
+import {slice, toString} from "std/text";
+import {Canvas, Custom, Event, EventKind, Modifier, Node, UiRect, line, path, rect, strokeRect, text, withClip} from "std/ui";
+import {checkedObject, checkedText, jsonValue, numberField, stringField} from "./bundle";
+
+export struct CanvasPoint { x: float; y: float; }
+export struct CanvasLine { from: CanvasPoint; to: CanvasPoint; color: u32; stroke: float; }
+export struct CanvasBox {
+    origin: CanvasPoint;
+    width: float;
+    height: float;
+    fill: u32 | null;
+    outline: u32 | null;
+    stroke: float;
+}
+export struct CanvasPolyline { points: CanvasPoint[]; color: u32; stroke: float; }
+export struct CanvasText { origin: CanvasPoint; width: float; value: string; size: float; color: u32; }
+export enum CanvasCommand { Line(CanvasLine), Rect(CanvasBox), Ellipse(CanvasBox), Polyline(CanvasPolyline), Text(CanvasText) }
+export struct CanvasDrawing { commands: CanvasCommand[] = []; }
+
+export fn canvasColor(value: &string): Result<u32, string> {
+    if (value.length != 7 && value.length != 9) || slice(value, 0, 1) != "#" {
+        return Err("Canvas colors must be #RRGGBB or #AARRGGBB");
+    }
+    const bytes = decodeHex(slice(value, 1, value.length))?;
+    let color: u32 = bytes.length == 3 ? u32(255) : u32(0);
+    for (let i = 0; i < bytes.length; i += 1) { color = (color << 8) | u32(bytes[i]); }
+    return Ok(color);
+}
+
+fn colorField(value: &Json, name: &string): Result<u32, string> => canvasColor(stringField(value, name)?);
+
+fn unitValue(value: float): Result<float, string> {
+    return isFinite(value) && value >= 0.0 && value <= 1.0 ? Ok(value) : Err("Canvas coordinates must be in [0,1]");
+}
+
+fn dimension(value: &Json, name: &string): Result<float, string> {
+    const size = unitValue(numberField(value, name)?)?;
+    return size > 0.0 ? Ok(size) : Err("Canvas drawing dimensions must be positive");
+}
+
+fn boundedOption(value: &Json, name: &string, fallback: float, low: float, high: float): Result<float, string> {
+    if !value.has(name) { return Ok(fallback); }
+    const number = numberField(value, name)?;
+    if !isFinite(number) || number < low || number > high { return Err("Canvas " + name + " is out of range"); }
+    return Ok(number);
+}
+
+fn strokeWidth(value: &Json): Result<float, string> => boundedOption(value, "stroke", 1.0, 0.25, 32.0);
+
+fn pointFields(value: &Json, xName: &string, yName: &string): Result<CanvasPoint, string> {
+    return Ok(new CanvasPoint {x: unitValue(numberField(value, xName)?)?, y: unitValue(numberField(value, yName)?)?});
+}
+
+fn boxFields(value: &Json): Result<CanvasBox, string> {
+    checkedObject(value, ["op", "x", "y", "width", "height", "fill", "outline", "stroke"])?;
+    const fill: u32 | null = value.has("fill") ? colorField(value, "fill")? : null;
+    const outline: u32 | null = value.has("outline") ? colorField(value, "outline")? : null;
+    if fill == null && outline == null { return Err("A canvas shape requires a fill or outline color"); }
+    if value.has("stroke") && outline == null { return Err("A canvas stroke requires an outline color"); }
+    return Ok(new CanvasBox {origin: pointFields(value, "x", "y")?, width: dimension(value, "width")?,
+        height: dimension(value, "height")?, fill: fill, outline: outline, stroke: strokeWidth(value)?});
+}
+
+fn polylinePoints(value: &Json, total: &mut int): Result<CanvasPoint[], string> {
+    const field = jsonValue(value.get("points"))?;
+    match &field {
+        Json.Array(pairs) => {
+            if pairs.length < 2 || pairs.length > 256 || total + pairs.length > 2048 {
+                return Err("A canvas polyline requires 2..256 points and the drawing permits at most 2048 points");
+            }
+            let points: CanvasPoint[] = [];
+            points.reserve(pairs.length);
+            for (let i = 0; i < pairs.length; i += 1) {
+                match &pairs[i] {
+                    Json.Array(pair) => {
+                        if pair.length != 2 { return Err("Each canvas polyline point must be [x,y]"); }
+                        points.push(new CanvasPoint {x: unitValue(jsonValue(pair[0].asFloat())?)?,
+                            y: unitValue(jsonValue(pair[1].asFloat())?)?});
+                    },
+                    _ => { return Err("Each canvas polyline point must be [x,y]"); },
+                }
+            }
+            total += points.length;
+            return Ok(points);
+        },
+        _ => { return Err("Canvas polyline points must be an array"); },
+    }
+}
+
+fn readCommand(value: &Json, vertices: &mut int): Result<CanvasCommand, string> {
+    const op = stringField(value, "op")?;
+    match op {
+        "line" => {
+            checkedObject(value, ["op", "x1", "y1", "x2", "y2", "color", "stroke"])?;
+            return Ok(CanvasCommand.Line(new CanvasLine {from: pointFields(value, "x1", "y1")?,
+                to: pointFields(value, "x2", "y2")?, color: colorField(value, "color")?, stroke: strokeWidth(value)?}));
+        },
+        "rect" => { return Ok(CanvasCommand.Rect(boxFields(value)?)); },
+        "ellipse" => { return Ok(CanvasCommand.Ellipse(boxFields(value)?)); },
+        "polyline" => {
+            checkedObject(value, ["op", "points", "color", "stroke"])?;
+            return Ok(CanvasCommand.Polyline(new CanvasPolyline {points: polylinePoints(value, vertices)?,
+                color: colorField(value, "color")?, stroke: strokeWidth(value)?}));
+        },
+        "text" => {
+            checkedObject(value, ["op", "x", "y", "width", "text", "size", "color"])?;
+            const caption = stringField(value, "text")?;
+            checkedText(caption, "canvas text", 512)?;
+            return Ok(CanvasCommand.Text(new CanvasText {origin: pointFields(value, "x", "y")?,
+                width: dimension(value, "width")?, value: caption, size: boundedOption(value, "size", 14.0, 6.0, 96.0)?,
+                color: colorField(value, "color")?}));
+        },
+        _ => { return Err("Unknown canvas drawing operation"); },
+    }
+}
+
+export fn parseCanvasDrawing(commands: &Json): Result<CanvasDrawing, string> {
+    match &commands {
+        Json.Array(items) => {
+            if items.length > 256 { return Err("A workspace canvas permits at most 256 drawing commands"); }
+            let drawing = new CanvasDrawing {};
+            drawing.commands.reserve(items.length);
+            let vertices = 0;
+            for (let i = 0; i < items.length; i += 1) { drawing.commands.pushMove(readCommand(items[i], vertices)?); }
+            return Ok(drawing);
+        },
+        _ => { return Err("Canvas drawing commands must be an array"); },
+    }
+}
+
+fn drawLine(canvas: &Canvas, a: &CanvasPoint, b: &CanvasPoint, stroke: float, color: u32): bool {
+    return line(canvas.x + a.x * canvas.width, canvas.y + a.y * canvas.height,
+        canvas.x + b.x * canvas.width, canvas.y + b.y * canvas.height, stroke, color);
+}
+
+// A backend without vector paths can draw the same ellipse with bounded
+// horizontal bands and chord segments. Rational circle coordinates avoid
+// trigonometric dependencies and preserve the four extrema.
+fn ellipsePrimitives(x: float, y: float, width: float, height: float, shape: &CanvasBox): bool {
+    const rx = width * 0.5;
+    const ry = height * 0.5;
+    const cx = x + rx;
+    const cy = y + ry;
+    const steps = 32;
+    let previousX = rx;
+    let previousY = 0.0;
+    // Complete the whole fill before outlining so overlapping stroke pixels stay visible.
+    for (let pass = 0; pass < 2; pass += 1) {
+        if (pass == 0 && shape.fill == null) || (pass == 1 && shape.outline == null) { continue; }
+        previousX = rx;
+        previousY = 0.0;
+        for (let i = 1; i <= steps; i += 1) {
+            const t = float(i) / float(steps);
+            const denominator = 1.0 + t * t;
+            const nextX = rx * (1.0 - t * t) / denominator;
+            const nextY = ry * 2.0 * t / denominator;
+            if pass == 0 {
+                const span = previousX + nextX;
+                const left = cx - span * 0.5;
+                const band = nextY - previousY;
+                const color = shape.fill ?? u32(0);
+                if !rect(left, cy - nextY, span, band, 0.0, color) || !rect(left, cy + previousY, span, band, 0.0, color) {
+                    return false;
+                }
+            } else {
+                const color = shape.outline ?? u32(0);
+                if !line(cx + previousX, cy + previousY, cx + nextX, cy + nextY, shape.stroke, color) ||
+                    !line(cx - previousX, cy + previousY, cx - nextX, cy + nextY, shape.stroke, color) ||
+                    !line(cx + previousX, cy - previousY, cx + nextX, cy - nextY, shape.stroke, color) ||
+                    !line(cx - previousX, cy - previousY, cx - nextX, cy - nextY, shape.stroke, color) { return false; }
+            }
+            previousX = nextX;
+            previousY = nextY;
+        }
+    }
+    return true;
+}
+
+fn drawBox(canvas: &Canvas, shape: &CanvasBox, ellipse: bool): bool {
+    const x = canvas.x + shape.origin.x * canvas.width;
+    const y = canvas.y + shape.origin.y * canvas.height;
+    const width = shape.width * canvas.width;
+    const height = shape.height * canvas.height;
+    if ellipse {
+        const radiusY = toString(height * 0.5);
+        const arc = " A " + toString(width * 0.5) + " " + radiusY + " 0 0 1 ";
+        const outline = "M 0 " + radiusY + arc + toString(width) + " " + radiusY + arc + "0 " + radiusY + " Z";
+        if path(outline, x, y, 1.0, shape.fill ?? u32(0), shape.outline ?? u32(0), shape.stroke) { return true; }
+        return ellipsePrimitives(x, y, width, height, shape);
+    }
+    if shape.fill != null && !rect(x, y, width, height, 0.0, shape.fill ?? u32(0)) { return false; }
+    return shape.outline == null || strokeRect(x, y, width, height, 0.0, shape.stroke, shape.outline ?? u32(0));
+}
+
+fn drawCommand(canvas: &Canvas, command: &CanvasCommand): bool {
+    return match &command {
+        CanvasCommand.Line(item) => drawLine(canvas, item.from, item.to, item.stroke, item.color),
+        CanvasCommand.Rect(item) => drawBox(canvas, item, false),
+        CanvasCommand.Ellipse(item) => drawBox(canvas, item, true),
+        CanvasCommand.Polyline(item) => {
+            for (let i = 1; i < item.points.length; i += 1) {
+                if !drawLine(canvas, item.points[i - 1], item.points[i], item.stroke, item.color) { return false; }
+            }
+            return true;
+        },
+        CanvasCommand.Text(item) => text(item.value, canvas.x + item.origin.x * canvas.width,
+            canvas.y + item.origin.y * canvas.height, item.width * canvas.width, item.size, item.color),
+    };
+}
+
+fn visibleBounds(canvas: &Canvas): UiRect {
+    let left = canvas.x;
+    let top = canvas.y;
+    let right = left + canvas.width;
+    let bottom = top + canvas.height;
+    match &canvas.clip {
+        clip: UiRect => {
+            left = max(left, clip.x);
+            top = max(top, clip.y);
+            right = min(right, clip.x + clip.width);
+            bottom = min(bottom, clip.y + clip.height);
+        },
+        null => {},
+    }
+    return new UiRect {x: left, y: top, width: max(0.0, right - left), height: max(0.0, bottom - top)};
+}
+
+fn drawCanvas(canvas: &Canvas, drawing: &CanvasDrawing): Result<null, string> {
+    if drawing.commands.length == 0 { return Ok(null); }
+    const bounds = visibleBounds(canvas);
+    if !(bounds.width > 0.0 && bounds.height > 0.0) { return Ok(null); }
+    return withClip(bounds.x, bounds.y, bounds.width, bounds.height, ():Result<null, string> => {
+        for (let i = 0; i < drawing.commands.length; i += 1) {
+            if !drawCommand(canvas, drawing.commands[i]) { return Err("Could not render the workspace canvas"); }
+        }
+        return Ok(null);
+    });
+}
+
+fn inside(canvas: &Canvas, event: &Event): bool {
+    const bounds = visibleBounds(canvas);
+    return bounds.width > 0.0 && bounds.height > 0.0 && event.x >= bounds.x && event.x <= bounds.x + bounds.width &&
+        event.y >= bounds.y && event.y <= bounds.y + bounds.height;
+}
+
+fn canvasTap(click: fn(float, float, int):void): fn(&Event, &Canvas):bool {
+    const pressed = share(false);
+    return (event, canvas) => {
+        if event.kind == EventKind.PointerDown && event.code == 0 {
+            const hit = inside(canvas, event);
+            write(pressed, active => { active = hit; });
+            return hit;
+        }
+        if event.kind == EventKind.PointerCancel || (event.kind == EventKind.Focus && event.code == 0) {
+            write(pressed, active => { active = false; });
+            return false;
+        }
+        if event.kind != EventKind.PointerUp || event.code != 0 { return false; }
+        const armed = write(pressed, active => { const prior = active; active = false; return prior; });
+        if !armed || !inside(canvas, event) { return false; }
+        click((event.x - canvas.x) / canvas.width, (event.y - canvas.y) / canvas.height,
+            event.flags & (Modifier.Shift | Modifier.Control | Modifier.Alt | Modifier.Meta));
+        return true;
+    };
+}
+
+export fn layoutWorkspaceCanvas(key: u64, label: &string, width: float | null, height: float, flex: float,
+    drawing: &CanvasDrawing, click: (fn(float, float, int):void) | null): Node {
+    const retained = share(clone<CanvasDrawing>(drawing));
+    const draw: fn(&Canvas):Result<null, string> = canvas => read(retained, model => drawCanvas(canvas, model));
+    let node = new Custom {key: key, label: label, width: width, height: height, flex: flex, drawResult: draw};
+    match click {
+        action: fn(float, float, int):void => { node.capturePointer = true; node.handle = canvasTap(action); },
+        null => {},
+    }
+    return Node.Custom(node);
+}
+
+export fn workspaceCanvas(key: u64, label: &string, width: float, height: float, drawing: &CanvasDrawing): Node =>
+    layoutWorkspaceCanvas(key, label, width, height, 0.0, drawing, null);
+
+export fn workspaceCanvas(key: u64, label: &string, width: float, height: float, drawing: &CanvasDrawing,
+    click: fn(float, float, int):void): Node => layoutWorkspaceCanvas(key, label, width, height, 0.0, drawing, click);

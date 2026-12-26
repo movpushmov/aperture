@@ -1,0 +1,10 @@
+import {tr} from "../localization";
+import {parent} from "std/path";
+import {executablePath} from "std/platform";
+
+export fn appContents(): Result<string, string> {
+    const root = parent(executablePath()?)? ?? "";
+    if root == "" { return Err(tr("Не удалось найти папку приложения")); }
+    return Ok(root);
+}
+export fn configureRuntime(): Result<null, string> => Ok(null);

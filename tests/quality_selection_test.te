@@ -1,0 +1,114 @@
+import {FLOAT_MAX} from "std/math";
+import {expect} from "std/testing";
+import {toString} from "std/text";
+import {FrameMetrics} from "../src/frame_analysis";
+import {QualityFrame, QualityReport, QualitySource} from "../src/quality_report_types";
+import {QualityThresholds, autoQualityReference, qualityRejectionReason, selectQuality, setQualityAccepted,
+    setQualityReference, validateQualityThresholds} from "../src/quality_selection";
+
+fn frame(index: int, metrics: FrameMetrics | null): QualityFrame {
+    return new QualityFrame {source: new QualitySource {path: "/sample/exposure-" + toString(index) + ".fits",
+        index: index, format: "FITS", byteCount: 5760, sha256: "", width: 32, height: 24, channels: 1,
+        topDown: true}, metrics: metrics};
+}
+
+fn report(): QualityReport {
+    let failure = frame(3, null);
+    failure.error = "FITS файл усечён";
+    return new QualityReport {frames: [
+        frame(8, new FrameMetrics {stars: 12, fwhm: 3.0, eccentricity: 0.37, noise: 2.0, background: -1.0,
+            gradient: 0.014, snr: 18.0}),
+        frame(2, new FrameMetrics {stars: 14, fwhm: 2.0, eccentricity: 0.26, noise: 1.0, background: -2.0,
+            gradient: 0.004, snr: 28.0}),
+        frame(5, new FrameMetrics {stars: 1, noise: 1.0e-300, background: -3.0, gradient: 0.0}),
+        failure,
+        frame(7, new FrameMetrics {stars: 7, fwhm: 9.0, eccentricity: 0.7, background: 11.0, gradient: 0.20}),
+    ]};
+}
+
+test "Default selection preserves every measured frame and recommends a star-rich reference" {
+    const input = report();
+    const selected = selectQuality(input, new QualityThresholds {})?;
+    expect(selected.frames[0].accepted).toBe(true);
+    expect(selected.frames[1].accepted).toBe(true);
+    expect(selected.frames[2].accepted).toBe(true);
+    expect(selected.frames[3].accepted).toBe(false);
+    expect(selected.frames[4].accepted).toBe(true);
+    expect(selected.reference).toBe(1);
+    expect(selected.frames[1].source.index).toBe(2);
+    expect(selected.frames[0].weight).toBe(0.25);
+    expect(selected.frames[1].weight).toBe(1.5);
+    expect(selected.frames[2].weight).toBe(4.0);
+    expect(selected.frames[3].weight).toBe(1.0);
+    expect(selected.frames[4].weight).toBe(0.5);
+    expect(input.frames[3].accepted).toBe(true);
+    expect(input.reference).toBe(-1);
+    const uniform = selectQuality(input, new QualityThresholds {weighted: false})?;
+    expect(uniform.reference).toBe(selected.reference);
+    for (let i = 0; i < uniform.frames.length; i += 1) { expect(uniform.frames[i].weight).toBe(1.0); }
+}
+
+test "Explicit thresholds report missing measurements and reapplying restores eligible rows" {
+    let input = report();
+    input.reference = 0;
+    const limits = new QualityThresholds {maxFwhm: 2.5, maxEccentricity: 0.4, maxNoise: 1.1,
+        maxBackground: -1.5, maxGradient: 0.005, minSnr: 25.0};
+    const selected = selectQuality(input, limits)?;
+    expect(selected.reference).toBe(1);
+    expect(qualityRejectionReason(selected.frames[0], limits)).toBe("FWHM выше порога");
+    expect(qualityRejectionReason(selected.frames[2], limits)).toBe("FWHM не измерен");
+    expect(qualityRejectionReason(selected.frames[3], limits)).toBe("FITS файл усечён");
+    const recovered = selectQuality(selected, new QualityThresholds {})?;
+    expect(recovered.frames[0].accepted && recovered.frames[1].accepted && recovered.frames[2].accepted).toBe(true);
+    expect(recovered.frames[3].accepted).toBe(false);
+    expect(recovered.reference).toBe(1);
+    expect(recovered.frames[0].error).toBe("");
+    expect(validateQualityThresholds(new QualityThresholds {minStars: -1})).toBeErr();
+    expect(validateQualityThresholds(new QualityThresholds {maxEccentricity: 1.1})).toBeErr();
+    expect(validateQualityThresholds(new QualityThresholds {maxNoise: -0.1})).toBeErr();
+    expect(validateQualityThresholds(new QualityThresholds {maxBackground: -0.1})).toBeOk();
+}
+
+test "Manual choices never accept unmeasured assets and reference follows the live selection" {
+    const input = selectQuality(report(), new QualityThresholds {})?;
+    const manual = setQualityReference(input, 0)?;
+    expect(manual.reference).toBe(0);
+    expect(autoQualityReference(manual)).toBe(1);
+    const removed = setQualityAccepted(manual, 0, false, false)?;
+    expect(removed.reference).toBe(1);
+    expect(removed.frames[0].accepted).toBe(false);
+    expect(setQualityReference(removed, 0)).toBeErr();
+    expect(setQualityReference(removed, 9)).toBeErr();
+    expect(setQualityAccepted(removed, 3, true, true)).toBeErr();
+    const none = selectQuality(input, new QualityThresholds {minStars: 500})?;
+    expect(none.reference).toBe(-1);
+    for (let i = 0; i < none.frames.length; i += 1) { expect(none.frames[i].accepted).toBe(false); }
+}
+
+test "Manual changes can preserve the exact weights from a saved report until apply" {
+    let input = setQualityReference(selectQuality(report(), new QualityThresholds {})?, 0)?;
+    input.frames[0].weight = 2.75;
+    input.frames[1].weight = 7.25;
+    const removed = setQualityAccepted(input, 0, false, null)?;
+    expect(removed.reference).toBe(1);
+    expect(removed.frames[0].weight).toBe(2.75);
+    expect(removed.frames[1].weight).toBe(7.25);
+    const restored = setQualityAccepted(removed, 0, true, null)?;
+    expect(restored.frames[0].accepted).toBe(true);
+    expect(restored.frames[0].weight).toBe(2.75);
+    expect(restored.frames[1].weight).toBe(7.25);
+}
+
+test "Equal metrics tie in input order and extreme numeric scales still give bounded positive weights" {
+    const input = new QualityReport {frames: [
+        frame(7, new FrameMetrics {stars: 6, fwhm: 2.0, noise: FLOAT_MAX}),
+        frame(0, new FrameMetrics {stars: 6, fwhm: 2.0, noise: FLOAT_MAX}),
+    ]};
+    const selected = selectQuality(input, new QualityThresholds {})?;
+    expect(selected.reference).toBe(0);
+    expect(selected.frames[0].weight).toBe(1.0);
+    expect(selected.frames[1].weight).toBe(1.0);
+    const blank = selectQuality(new QualityReport {frames: [frame(0, new FrameMetrics {noise: 0.0})]}, new QualityThresholds {})?;
+    expect(blank.frames[0].accepted).toBe(true);
+    expect(blank.frames[0].weight).toBe(1.0);
+}

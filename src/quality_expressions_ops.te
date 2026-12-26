@@ -1,0 +1,175 @@
+import {PI, E, absFloat, ceil, floor, isFinite, isNaN, max, min, trunc} from "std/math";
+import {float64FromBits} from "./image";
+import {PMOp} from "./pixelmath_ops";
+import {pmScalar, pmSqrt} from "./pixelmath_eval";
+import {qualityInfinity, qualityNaN} from "./quality_expressions_values";
+
+@cfg(os == "windows") {
+    import native fn qualityRemainder(a: float, b: float): float from "ucrtbase" as "fmod";
+} else {
+    import native fn qualityRemainder(a: float, b: float): float from "m" as "fmod";
+}
+
+export enum QEOp {Number, Boolean, Read, Pos, Neg, Not, BitNot, Add, Sub, Mul, Div, Rem, Power,
+    Less, LessEqual, Greater, GreaterEqual, Equal, Unequal, StrictEqual, StrictUnequal, BitAnd, BitOr,
+    BitXor, ShiftLeft, ShiftRight, ShiftUnsigned, Or, And, JumpFalse, Jump, Call}
+
+export enum QFunction {NativeMath, Abs, Min, Max, Hypot, Round, Floor, Ceil, Trunc, Sign, Pow,
+    IsFinite, IsNaN, NumberFinite, NumberNaN}
+
+export struct QCall {kind:QFunction=QFunction.NativeMath; native:PMOp=PMOp.Sqrt; least:int=1; most:int=1;}
+export struct QEInstruction {op:QEOp; pos:int; arg:int=0; value:float=0.0; call:QCall=new QCall {};}
+export struct QEProgram {code:QEInstruction[];}
+export struct QEStack {values:float[]; boolean:bool[];}
+
+export fn newQEStack(size:int):QEStack {
+    let values:float[]=[];
+    let flags:bool[]=[];
+    values.reserve(size);
+    flags.reserve(size);
+    for (let i=0;i<size;i+=1) { values.push(0.0); flags.push(false); }
+    return new QEStack {values:values,boolean:flags};
+}
+
+fn nativeCall(operation:PMOp, n:int=1):QCall => new QCall {native:operation,least:n,most:n};
+fn special(kind:QFunction, least:int=1, most:int=1):QCall => new QCall {kind:kind,least:least,most:most};
+
+export fn qualityCall(name:&string):QCall|null => match name {
+    "isFinite" => special(QFunction.IsFinite), "isNaN" => special(QFunction.IsNaN),
+    "Number.isFinite" => special(QFunction.NumberFinite), "Number.isNaN" => special(QFunction.NumberNaN),
+    "Math.abs" => special(QFunction.Abs), "Math.min" => special(QFunction.Min,0,32),
+    "Math.max" => special(QFunction.Max,0,32), "Math.hypot" => special(QFunction.Hypot,0,32),
+    "Math.round" => special(QFunction.Round), "Math.floor" => special(QFunction.Floor),
+    "Math.ceil" => special(QFunction.Ceil), "Math.trunc" => special(QFunction.Trunc),
+    "Math.sign" => special(QFunction.Sign), "Math.pow" => special(QFunction.Pow,2,2),
+    "Math.sqrt" => nativeCall(PMOp.Sqrt), "Math.exp" => nativeCall(PMOp.Exp), "Math.log" => nativeCall(PMOp.Ln),
+    "Math.log2" => nativeCall(PMOp.Log2), "Math.log10" => nativeCall(PMOp.Log10),
+    "Math.sin" => nativeCall(PMOp.Sin), "Math.cos" => nativeCall(PMOp.Cos), "Math.tan" => nativeCall(PMOp.Tan),
+    "Math.asin" => nativeCall(PMOp.Asin), "Math.acos" => nativeCall(PMOp.Acos), "Math.atan" => nativeCall(PMOp.Atan),
+    "Math.atan2" => nativeCall(PMOp.Atan,2), "Math.sinh" => nativeCall(PMOp.Sinh), "Math.cosh" => nativeCall(PMOp.Cosh),
+    "Math.tanh" => nativeCall(PMOp.Tanh), "Math.asinh" => nativeCall(PMOp.Asinh), "Math.acosh" => nativeCall(PMOp.Acosh),
+    "Math.atanh" => nativeCall(PMOp.Atanh), _ => null,
+};
+
+export fn qualityConstant(name:&string):float|null => match name {
+    "Math.PI" => PI, "Math.E" => E, "Math.LN2" => 0.6931471805599453, "Math.LN10" => 2.302585092994046,
+    "Math.LOG2E" => 1.4426950408889634, "Math.LOG10E" => 0.4342944819032518,
+    "Math.SQRT1_2" => 0.7071067811865476, "Math.SQRT2" => 1.4142135623730951,
+    "Number.EPSILON" => 2.220446049250313e-16, "NaN" => qualityNaN(), "Infinity" => qualityInfinity(), _ => null,
+};
+
+export struct QBinary {op:QEOp; level:int;}
+fn binary(op:QEOp, level:int):QBinary => new QBinary {op:op,level:level};
+export fn qualityBinary(token:&string):QBinary|null => match token {
+    "||" => binary(QEOp.Or,1), "&&" => binary(QEOp.And,2),
+    "|" => binary(QEOp.BitOr,3), "^" => binary(QEOp.BitXor,4), "&" => binary(QEOp.BitAnd,5),
+    "==" => binary(QEOp.Equal,6), "!=" => binary(QEOp.Unequal,6),
+    "===" => binary(QEOp.StrictEqual,6), "!==" => binary(QEOp.StrictUnequal,6),
+    "<" => binary(QEOp.Less,7), "<=" => binary(QEOp.LessEqual,7),
+    ">" => binary(QEOp.Greater,7), ">=" => binary(QEOp.GreaterEqual,7),
+    "<<" => binary(QEOp.ShiftLeft,8), ">>" => binary(QEOp.ShiftRight,8), ">>>" => binary(QEOp.ShiftUnsigned,8),
+    "+" => binary(QEOp.Add,9), "-" => binary(QEOp.Sub,9), "*" => binary(QEOp.Mul,10),
+    "/" => binary(QEOp.Div,10), "%" => binary(QEOp.Rem,10), "**" => binary(QEOp.Power,11), _ => null,
+};
+
+export fn qualityTruth(x:float):bool => x!=0.0 && !isNaN(x);
+fn truthNumber(value:bool):float => value ? 1.0 : 0.0;
+
+fn unsigned32(value:float):i64 {
+    if value==0.0 || !isFinite(value) { return i64(0); }
+    const reduced=unsafe qualityRemainder(trunc(value),4294967296.0);
+    const positive:float=reduced<0.0 ? reduced+4294967296.0 : reduced;
+    return i64(positive);
+}
+
+fn signed32(x:i64):i64 {
+    const word=x & i64(4294967295);
+    return word>=i64(2147483648) ? word-i64(4294967296) : word;
+}
+
+fn power(stack:&mut float[], base:int):float {
+    const a=stack[base];
+    const b=stack[base+1];
+    if b==0.0 { return 1.0; }
+    if absFloat(a)==1.0 && !isFinite(b) { return qualityNaN(); }
+    return pmScalar(PMOp.Power,stack,base,2,qualityNaN());
+}
+
+export fn qeUnary(s:&mut QEStack, i:int, op:QEOp) {
+    const a=s.values[i];
+    s.boolean[i]=op==QEOp.Not;
+    if op==QEOp.Neg { s.values[i]=-a; }
+    else if op==QEOp.Not { s.values[i]=truthNumber(!qualityTruth(a)); }
+    else if op==QEOp.BitNot { s.values[i]=float(signed32(~unsigned32(a))); }
+}
+
+export fn qeBinary(s:&mut QEStack, i:int, op:QEOp) {
+    const a=s.values[i];
+    const b=s.values[i+1];
+    const matching=s.boolean[i]==s.boolean[i+1];
+    const boolean=op==QEOp.Less || op==QEOp.LessEqual || op==QEOp.Greater || op==QEOp.GreaterEqual ||
+        op==QEOp.Equal || op==QEOp.Unequal || op==QEOp.StrictEqual || op==QEOp.StrictUnequal;
+    const result:float=match op {
+        QEOp.Add => a+b, QEOp.Sub => a-b, QEOp.Mul => a*b, QEOp.Div => a/b,
+        QEOp.Rem => unsafe qualityRemainder(a,b), QEOp.Power => power(s.values,i),
+        QEOp.Less => truthNumber(a<b), QEOp.LessEqual => truthNumber(a<=b),
+        QEOp.Greater => truthNumber(a>b), QEOp.GreaterEqual => truthNumber(a>=b),
+        QEOp.Equal => truthNumber(a==b), QEOp.Unequal => truthNumber(a!=b),
+        QEOp.StrictEqual => truthNumber(matching && a==b), QEOp.StrictUnequal => truthNumber(!matching || a!=b),
+        QEOp.BitAnd => float(signed32(unsigned32(a)&unsigned32(b))),
+        QEOp.BitOr => float(signed32(unsigned32(a)|unsigned32(b))),
+        QEOp.BitXor => float(signed32(unsigned32(a)^unsigned32(b))),
+        QEOp.ShiftLeft => float(signed32(unsigned32(a) << (unsigned32(b)&i64(31)))),
+        QEOp.ShiftRight => float(signed32(unsigned32(a)) >> (unsigned32(b)&i64(31))),
+        QEOp.ShiftUnsigned => float(unsigned32(a) >> (unsigned32(b)&i64(31))), _ => qualityNaN(),
+    };
+    s.values[i]=result;
+    s.boolean[i]=boolean;
+}
+
+fn jsRound(a:float):float {
+    if !isFinite(a) || a==0.0 { return a; }
+    const lower=floor(a);
+    const value=a-lower<0.5 ? lower : lower+1.0;
+    return a<0.0 && value==0.0 ? float64FromBits(u64(0x8000000000000000)) : value;
+}
+
+fn hypotenuse(values:&float[], at:int, n:int):float {
+    let largest=0.0;
+    let nan=false;
+    for(let j=at;j<at+n;j+=1) {
+        const x=absFloat(values[j]);
+        if isNaN(x) { nan=true; } else if !isFinite(x) { return qualityInfinity(); } else { largest=max(largest,x); }
+    }
+    if nan { return qualityNaN(); }
+    if largest==0.0 { return 0.0; }
+    let squares=0.0;
+    for(let j=at;j<at+n;j+=1) { const ratio=values[j]/largest; squares+=ratio*ratio; }
+    return largest*pmSqrt(squares);
+}
+
+export fn qeFunction(s:&mut QEStack, i:int, n:int, call:&QCall) {
+    const a=s.values[i];
+    const wasBoolean=s.boolean[i];
+    const k=call.kind;
+    let value=0.0;
+    if k==QFunction.Min || k==QFunction.Max {
+        value=k==QFunction.Min ? qualityInfinity() : -qualityInfinity();
+        for(let j=i;j<i+n;j+=1) { value=k==QFunction.Min ? min(value,s.values[j]) : max(value,s.values[j]); }
+    } else if k==QFunction.Hypot { value=hypotenuse(s.values,i,n); }
+    else {
+        value=match k {
+            QFunction.NativeMath => pmScalar(call.native,s.values,i,n,qualityNaN()),
+            QFunction.Pow => power(s.values,i), QFunction.Abs => absFloat(a), QFunction.Round => jsRound(a),
+            QFunction.Floor => a==0.0 ? a : floor(a),
+            QFunction.Ceil => a<0.0 && a> -1.0 ? float64FromBits(u64(0x8000000000000000)) : (a==0.0 ? a : ceil(a)),
+            QFunction.Trunc => a<0.0 && a> -1.0 ? float64FromBits(u64(0x8000000000000000)) : (a==0.0 ? a : trunc(a)),
+            QFunction.Sign => a==0.0 || isNaN(a) ? a : (a<0.0 ? -1.0 : 1.0),
+            QFunction.IsFinite => truthNumber(isFinite(a)), QFunction.IsNaN => truthNumber(isNaN(a)),
+            QFunction.NumberFinite => truthNumber(!wasBoolean && isFinite(a)),
+            QFunction.NumberNaN => truthNumber(!wasBoolean && isNaN(a)), _ => qualityNaN(),
+        };
+    }
+    s.values[i]=value;
+    s.boolean[i]=k==QFunction.IsFinite || k==QFunction.IsNaN || k==QFunction.NumberFinite || k==QFunction.NumberNaN;
+}

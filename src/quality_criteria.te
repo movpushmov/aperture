@@ -1,0 +1,26 @@
+import {clone} from "std/memory";
+import {trim} from "std/text";
+import {applyQualityExpressions} from "./quality_expressions";
+import {validateQualityReport} from "./quality_report_json";
+import {QualityReport, QualityThresholds} from "./quality_report_types";
+import {selectQuality} from "./quality_selection";
+
+export struct QualityCriteria {
+    thresholds: QualityThresholds = new QualityThresholds {};
+    approval: string = "";
+    weighting: string = "";
+}
+
+export fn savedQualityCriteria(report: &QualityReport): QualityCriteria =>
+    new QualityCriteria {thresholds: clone(report.thresholds) ?? new QualityThresholds {},
+        approval: report.approval, weighting: report.weighting};
+
+export fn applyQualityCriteria(report: &QualityReport, criteria: &QualityCriteria): Result<QualityReport, string> {
+    let selected = selectQuality(report, criteria.thresholds)?;
+    selected.thresholds = clone(criteria.thresholds);
+    selected.approval = trim(criteria.approval);
+    selected.weighting = trim(criteria.weighting);
+    const result = applyQualityExpressions(selected, selected.approval, selected.weighting)?;
+    validateQualityReport(result)?;
+    return Ok(result);
+}

@@ -1,0 +1,42 @@
+import {tr} from "./localization";
+import {toString} from "std/text";
+import {Image, rowsTopDown, validateImage} from "./image";
+import {PreviewRect, validatePreviewRect} from "./image_view_state";
+import {SampleLocation, SignalStatistics, signalChannel, signalStatistics} from "./measurement_summary";
+
+export fn pixelReadoutText(image: &Image, x: int, y: int): Result<string, string> {
+    validateImage(image)?;
+    validatePreviewRect(new PreviewRect {x:x, y:y, width:1, height:1}, image.width, image.height)?;
+    const row = rowsTopDown(image) ? y : image.height - y - 1;
+    let value = "X " + toString(x) + "   Y " + toString(y);
+    for (let c = 0; c < image.channels; c += 1) {
+        const sample = image.samples[(c * image.height + row) * image.width + x];
+        value += "   " + signalChannel(image.channels, c) + " " + toString(float(sample));
+    }
+    return Ok(value);
+}
+
+fn shown(number: float | null): string => match number { value: float => toString(value), null => "—", };
+
+fn position(value: &(SampleLocation | null)): string => match &value {
+    point: SampleLocation => " (" + toString(point.x) + ", " + toString(point.y) + ")", null => "",
+};
+
+export fn measurementLines(channels: &SignalStatistics[]): string[] {
+    let lines: string[] = [];
+    for (let i = 0; i < channels.length; i += 1) {
+        const c = &channels[i];
+        lines.push(c.channel + tr("  ·  отсчётов ") + toString(c.count) + " / " + toString(c.total) + tr("  ·  конечных ") + toString(c.finite));
+        if c.count == 0 { continue; }
+        lines.push(tr("Минимум  ") + shown(c.minimum) + position(c.minimumAt) + tr("     Максимум  ") + shown(c.maximum) + position(c.maximumAt));
+        lines.push(tr("Среднее  ") + shown(c.mean) + tr("     Медиана  ") + shown(c.median));
+        lines.push(tr("Стандартное отклонение  ") + shown(c.stdDev) + tr("     Дисперсия  ") + shown(c.variance));
+        lines.push("MAD  " + shown(c.mad) + tr("     Среднее отклонение от медианы  ") + shown(c.avgDev));
+        lines.push("Q1  " + shown(c.q1) + "     Q3  " + shown(c.q3));
+        lines.push("RMS  " + shown(c.rms) + tr("     Сумма  ") + shown(c.sum));
+    }
+    return lines;
+}
+
+export fn measureRegionLines(image: &Image, rect: &PreviewRect): Result<string[], string> =>
+    Ok(measurementLines(signalStatistics(image, rect, null, null)?));

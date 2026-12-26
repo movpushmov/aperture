@@ -1,0 +1,113 @@
+import {isFinite} from "std/math";
+import {clone, share} from "std/memory";
+import {slice, toString} from "std/text";
+import {BayerPattern, bayerColor, parseBayerPattern, storedBayerPattern} from "./debayer";
+import {cardKey} from "./fits";
+import {Image} from "./image";
+import {LiveImage} from "./image_views";
+import {NormalizationModel} from "./local_normalization";
+import {NormalizationPlan, validateNormalizationPlan} from "./normalization_plan_json";
+import {loadRegisteredFrameFrom} from "./registration_plan";
+import {registrationWcsCards} from "./registration_plan_render";
+import {PixelTransform, transformedCards} from "./wcs_geometry";
+
+struct MapHeader {cards: string[]; unit: string;}
+
+fn mapWcs(image: &Image, model: &NormalizationModel): Result<string[], string> {
+    const input = new Image {width: image.width, height: image.height, channels: image.channels, samples: [],
+        cards: registrationWcsCards(image.cards)?};
+    // Every grid axis begins at zero and ends at the last reference pixel center.
+    const transform = new PixelTransform {
+        scaleX: model.columns == 1 ? 1.0 : float(model.referenceWidth - 1) / float(model.columns - 1),
+        scaleY: model.rows == 1 ? 1.0 : float(model.referenceHeight - 1) / float(model.rows - 1)};
+    return transformedCards(input, model.columns, model.rows, transform, true);
+}
+
+fn mapHeader(plan: &NormalizationPlan, model: &NormalizationModel): Result<MapHeader, string> {
+    const reference = loadRegisteredFrameFrom(plan.registration, 0)?;
+    let unit = "";
+    for (let i = 0; i < reference.image.cards.length; i += 1) {
+        const card = reference.image.cards[i];
+        if cardKey(card) == "BUNIT" { unit = card; break; }
+    }
+    const order = model.topDown ? "ROWORDER= 'TOP-DOWN'" : "ROWORDER= 'BOTTOM-UP'";
+    let cards: string[] = [order];
+    match mapWcs(reference.image, model) {
+        Ok(wcs) => {
+            for (let i = 0; i < wcs.length; i += 1) {
+                if cardKey(wcs[i]) != "ROWORDER" { cards.push(wcs[i]); }
+            }
+        },
+        Err(error) => { cards.push(slice("HISTORY WCS omitted from coefficient map: " + error, 0, 80)); },
+    };
+    return Ok(new MapHeader {cards: cards, unit: unit});
+}
+
+fn mapPattern(plan: &NormalizationPlan, index: int): Result<BayerPattern | null, string> {
+    const target = loadRegisteredFrameFrom(plan.registration, index)?;
+    return match plan.cfa {
+        value: string => Ok(value == "auto" ? storedBayerPattern(target.image)? : parseBayerPattern(value)?),
+        null => Ok(null),
+    };
+}
+
+fn planeColors(color: int): string => match color { 0 => "R", 1 => "G", _ => "B", };
+
+fn mapFrames(frames: &mut LiveImage[], model: &NormalizationModel, header: &MapHeader, pattern: &BayerPattern | null,
+    site: int): Result<null, string> {
+    const plane = model.columns * model.rows;
+    const raw = model.planes == 4;
+    const start = raw ? site * plane : 0;
+    const count = raw ? plane : model.gains.length;
+    let gain: f32[] = [];
+    let offset: f32[] = [];
+    gain.reserve(count);
+    offset.reserve(count);
+    for (let i = start; i < start + count; i += 1) {
+        const g = f32(model.gains[i]);
+        const b = f32(model.offsets[i]);
+        if !isFinite(g) || !isFinite(b) { return Err("Normalization coefficient exceeds the Float32 map range"); }
+        gain.push(g);
+        offset.push(b);
+    }
+    let cards = clone(header.cards);
+    cards.push("HISTORY YASIP local normalization coefficient nodes on the reference grid");
+    cards.push("HISTORY YASIP stored gain and offset act on a sample as gain * input + offset");
+    let suffix = "";
+    match pattern {
+        value: BayerPattern => {
+            const x = site % 2;
+            const y = site / 2;
+            const color = planeColors(bayerColor(value, x, y));
+            suffix = "_" + color + "_" + toString(x) + toString(y);
+            cards.push("CFACOLOR= '" + color + "'");
+            cards.push("CFAX    = " + toString(x) + " / Source mosaic stored column parity");
+            cards.push("CFAY    = " + toString(y) + " / Source mosaic stored row parity");
+        }, null => {},
+    };
+    let gainCards = clone(cards);
+    gainCards.push("BUNIT   = '1'");
+    gainCards.push("MAPTYPE = 'GAIN'");
+    if header.unit != "" { cards.push(header.unit); }
+    cards.push("MAPTYPE = 'OFFSET'");
+    const channels = raw ? 1 : model.channels;
+    frames.pushMove(new LiveImage {id: "Gain" + suffix, image: share(new Image {width: model.columns, height: model.rows,
+        channels: channels, samples: gain, cards: gainCards})});
+    frames.pushMove(new LiveImage {id: "Offset" + suffix, image: share(new Image {width: model.columns, height: model.rows,
+        channels: channels, samples: offset, cards: cards})});
+    return Ok(null);
+}
+
+export fn normalizationMapFrames(plan: &NormalizationPlan, index: int): Result<LiveImage[], string> {
+    validateNormalizationPlan(plan)?;
+    if index <= 0 || index >= plan.registration.frames.length {
+        return Err("Choose a moving frame, since the reference uses an identity correction");
+    }
+    const model = &plan.models[index - 1];
+    const pattern = mapPattern(plan, index)?;
+    const header = mapHeader(plan, model)?;
+    let maps: LiveImage[] = [];
+    const count = model.planes == 4 ? 4 : 1;
+    for (let site = 0; site < count; site += 1) { mapFrames(maps, model, header, pattern, site)?; }
+    return Ok(maps);
+}

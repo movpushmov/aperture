@@ -1,0 +1,106 @@
+import {sort} from "std/collections";
+import {absFloat, floor, isFinite} from "std/math";
+import {pmSqrt} from "./pixelmath_eval";
+import {Image, rowsTopDown, validateImage} from "./image";
+import {PreviewRect, validatePreviewRect} from "./image_view_state";
+
+export struct SampleLocation { x: int; y: int; }
+export struct SignalStatistics {
+    channel: string;
+    total: int;
+    finite: int = 0;
+    count: int = 0;
+    minimum: float | null = null;
+    maximum: float | null = null;
+    minimumAt: SampleLocation | null = null;
+    maximumAt: SampleLocation | null = null;
+    mean: float | null = null;
+    sum: float | null = null;
+    variance: float | null = null;
+    stdDev: float | null = null;
+    rms: float | null = null;
+    median: float | null = null;
+    q1: float | null = null;
+    q3: float | null = null;
+    mad: float | null = null;
+    avgDev: float | null = null;
+}
+
+struct Accumulator { value: float = 0.0; correction: float = 0.0; }
+fn add(total: &mut Accumulator, number: float) {
+    const next = total.value + number;
+    total.correction += absFloat(total.value) >= absFloat(number) ? (total.value - next) + number : (number - next) + total.value;
+    total.value = next;
+}
+fn result(total: &Accumulator): float => total.value + total.correction;
+
+export fn signalChannel(channels: int, c: int): string => channels == 1 ? "K" : c == 0 ? "R" : c == 1 ? "G" : "B";
+
+// Linear interpolation of order statistics with rank p*(n-1).
+fn quantile(values: &float[], fraction: float): float {
+    const rank = fraction * float(values.length - 1);
+    const first = int(floor(rank));
+    if first + 1 == values.length { return values[first]; }
+    return values[first] + (rank - float(first)) * (values[first + 1] - values[first]);
+}
+
+fn summarizePlane(image: &Image, rect: &PreviewRect, c: int, top: bool, low: float | null, high: float | null): SignalStatistics {
+    let stats = new SignalStatistics {channel:signalChannel(image.channels, c), total:rect.width * rect.height};
+    let values: float[] = [];
+    let sum = new Accumulator {};
+    let squares = new Accumulator {};
+    for (let y = rect.y; y < rect.y + rect.height; y += 1) {
+        const base = (c * image.height + (top ? y : image.height - 1 - y)) * image.width;
+        for (let x = rect.x; x < rect.x + rect.width; x += 1) {
+            const value = float(image.samples[base + x]);
+            if !isFinite(value) { continue; }
+            stats.finite += 1;
+            if (low != null && value < low) || (high != null && value > high) { continue; }
+            if stats.minimum == null || value < (stats.minimum ?? 0.0) {
+                stats.minimum = value; stats.minimumAt = new SampleLocation {x:x, y:y};
+            }
+            if stats.maximum == null || value > (stats.maximum ?? 0.0) {
+                stats.maximum = value; stats.maximumAt = new SampleLocation {x:x, y:y};
+            }
+            values.push(value);
+            add(sum, value); add(squares, value * value);
+        }
+    }
+    stats.count = values.length;
+    if values.length == 0 { return stats; }
+    const count = float(values.length);
+    const mean = result(sum) / count;
+    stats.sum = result(sum); stats.mean = mean;
+    stats.rms = pmSqrt(result(squares) / count);
+    sort(values);
+    const median = quantile(values, 0.5);
+    stats.median = median; stats.q1 = quantile(values, 0.25); stats.q3 = quantile(values, 0.75);
+    let variance = new Accumulator {};
+    let dev = new Accumulator {};
+    for (let i = 0; i < values.length; i += 1) {
+        const delta = values[i] - mean;
+        add(variance, delta * delta);
+        values[i] = absFloat(values[i] - median);
+        add(dev, values[i]);
+    }
+    if values.length > 1 {
+        const sampleVariance = result(variance) / float(values.length - 1);
+        stats.variance = sampleVariance; stats.stdDev = pmSqrt(sampleVariance);
+    }
+    stats.avgDev = result(dev) / count;
+    sort(values);
+    stats.mad = quantile(values, 0.5);
+    return stats;
+}
+
+export fn signalStatistics(image: &Image, rect: &PreviewRect, low: float | null, high: float | null): Result<SignalStatistics[], string> {
+    validateImage(image)?;
+    validatePreviewRect(rect, image.width, image.height)?;
+    if (low != null && !isFinite(low)) || (high != null && !isFinite(high)) || (low != null && high != null && low > high) {
+        return Err("Expected finite, ordered statistics limits");
+    }
+    let channels: SignalStatistics[] = [];
+    const top = rowsTopDown(image);
+    for (let c = 0; c < image.channels; c += 1) { channels.pushMove(summarizePlane(image, rect, c, top, low, high)); }
+    return Ok(channels);
+}

@@ -1,0 +1,90 @@
+import {absFloat} from "std/math";
+import {clone, read, share, write} from "std/memory";
+import {expect} from "std/testing";
+import {Event, EventKind, Modifier, Node, UiRect, UiRenderBackend, UiRenderDrawing, UiRenderInput,
+    UiRenderer, WindowSize, prepareUiRenderer, withUiRenderInput} from "std/ui";
+import {Image} from "../src/image";
+import {ImageNavigation, PreviewRect} from "../src/image_view_state";
+import {DisplayRange} from "../src/tone";
+import {ViewportAction, ViewportFrame, ViewportPointer, closeViewportSurface, newViewportPointer, newViewportSurface,
+    trackViewportPointer, viewportNode} from "../src/viewport";
+import {viewportGeometry} from "../src/viewport_geometry";
+
+fn uiEvent(kind: int, key: u64, x: float, y: float, flags: int = 0): Event =>
+    new Event {kind: kind, code: 0, key: key, x: x, y: y, width: 100.0, height: 80.0,
+        scale: 1.0, seconds: 0.0, text: "", flags: flags, selectionAnchor: 0, selectionFocus: 0};
+
+fn route(renderer: &UiRenderer, pointer: &ViewportPointer, event: &Event): Result<int, string> {
+    trackViewportPointer(pointer, event);
+    return renderer.dispatch(event);
+}
+
+fn withoutImage(node: Node): Node {
+    return match node {
+        Node.Custom(custom) => {
+            let attached = clone(custom);
+            attached.drawResult = null;
+            return Node.Custom(attached);
+        },
+        _ => panic("Viewport must supply a native Custom node"),
+    };
+}
+
+test "Native renderer routes pointer capture and wheel deltas around the raw cursor position" {
+    const actions = share<ViewportAction[]>([]);
+    const surface = newViewportSurface();
+    defer { const _ = closeViewportSurface(surface); }
+    const pointer = newViewportPointer();
+    const initial = new ImageNavigation {zoom: 1.0};
+    const region = new PreviewRect {x: 5, y: 8, width: 160, height: 120};
+    const image = share(new Image {width: 200, height: 200, channels: 1, samples: []});
+    const frame = new ViewportFrame {source: image, midtone: 0.5, range: new DisplayRange {black: 0.0, white: 1.0},
+        pointer: clone(pointer)};
+    const renderer = prepareUiRenderer(new WindowSize {width: 100.0, height: 80.0}, _ =>
+        withoutImage(viewportNode(surface, u64(97), "Science image", 100.0, 80.0, frame, region, initial,
+            action => write(actions, list => { list.push(clone(action)); }))), () => true)?;
+    defer { const _ = renderer.close(); }
+    const basic = share(new UiRenderBackend {clear: _ => true,
+        rect: (_x, _y, _w, _h, _r, _c) => true, text: (_v, _x, _y, _w, _s, _c) => true,
+        measureText: (_v, _w, _s, _c) => 12.0, semanticText: (_k, _v, _x, _y, _w, _h) => true,
+        buttonRegion: (_k, _v, _x, _y, _w, _h) => true, buttonFocused: _ => false});
+    const drawing = share(new UiRenderDrawing {
+        styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true,
+        measureStyled: (_v, _w, _s, _style, _n) => 12.0,
+        pushClip: (_x, _y, _w, _h) => true, popClip: () => true});
+    const input = share(new UiRenderInput {
+        region: (_key, _label, _value, _x, _y, _w, _h, _cx, _cy, _ch) => true,
+        layout: (_key, _x, _y, _w, _size, _color) => true,
+        caret: (_value, _w, _size, _color, _start, _end, _trailing) => new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0},
+        selection: (_value, _x, _y, _w, _size, _color, _sel, _start, _end) => true,
+        accessible: (_key, _value, _bounds, _anchor, _focus) => true});
+    withUiRenderInput(basic, drawing, input, () => renderer.dispatch(uiEvent(EventKind.Draw, u64(0), 0.0, 0.0)))?;
+    expect(renderer.pointerCaptureAt(23.0, 17.0)).toBe(u64(97));
+    route(renderer, pointer, uiEvent(EventKind.PointerMove, u64(0), 23.0, 17.0))?;
+    route(renderer, pointer, uiEvent(EventKind.Scroll, u64(0), 0.0, 32.0))?;
+    route(renderer, pointer, uiEvent(EventKind.Scroll, u64(0), 0.0, 32.0))?;
+    route(renderer, pointer, uiEvent(EventKind.PointerDown, u64(97), 23.0, 17.0, Modifier.Shift))?;
+    route(renderer, pointer, uiEvent(EventKind.PointerMove, u64(97), 103.0, 93.0))?;
+    route(renderer, pointer, uiEvent(EventKind.PointerUp, u64(97), 103.0, 93.0))?;
+
+    const received = read(actions, items => clone(items));
+    expect(received.length).toBe(3);
+    const bounds = new UiRect {x: 0.0, y: 0.0, width: 100.0, height: 80.0};
+    const before = viewportGeometry(region, initial, bounds)?;
+    match &received[1] {
+        ViewportAction.Navigate(next) => {
+            expect(next.zoom).toBe(1.5625);
+            const after = viewportGeometry(region, next, bounds)?;
+            expect(absFloat((23.0 - after.imageX) / after.scale - (23.0 - before.imageX)) < 1.0e-10).toBe(true);
+            expect(absFloat((17.0 - after.imageY) / after.scale - (17.0 - before.imageY)) < 1.0e-10).toBe(true);
+        },
+        _ => { return Err("Expected wheel navigation in the mounted viewport"); },
+    };
+    match &received[2] {
+        ViewportAction.Select(rectangle) => {
+            expect(rectangle.x).toBe(58); expect(rectangle.y).toBe(45);
+            expect(rectangle.width > 40 && rectangle.height > 30).toBe(true);
+        },
+        _ => { return Err("Expected selection committed by captured release outside the viewport"); },
+    };
+}

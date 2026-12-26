@@ -1,0 +1,33 @@
+import {tr} from "./localization";
+import {Pointer, free, fromAddress, utf16} from "std/ffi";
+import {WindowPatch, WindowChrome} from "./plugins/workspace";
+
+import native fn patchWindow(title: Pointer, changed: int, visible: int, resize: int, chrome: int, buttons: int,
+    movable: int, width: int, height: int, x: float, y: float): int from "aperture_desktop.dll" as "ap_patch";
+import native fn undoWindow(): int from "aperture_desktop.dll" as "ap_restore";
+import native fn reduceMotion(): int from "aperture_desktop.dll" as "ap_reduced";
+
+export struct WindowRestore { active: bool = false; }
+export fn reducedWindowMotion(): Result<bool, string> => Ok(unsafe reduceMotion() != 0);
+fn flag(value: bool | null): int => value == null ? -1 : (value ? 1 : 0);
+
+export fn restoreWindow(restore: &mut WindowRestore): Result<null, string> {
+    if restore.active && unsafe undoWindow() == 0 { return Err(tr("Не удалось восстановить окно")); }
+    restore.active = false;
+    return Ok(null);
+}
+
+export fn applyWindowPatch(patch: &WindowPatch, restore: &mut WindowRestore): Result<null, string> {
+    if patch.isEmpty() { return Ok(null); }
+    if patch.reset { restoreWindow(restore)?; }
+    const title = utf16(patch.title ?? "")?.address();
+    defer { unsafe free(unsafe fromAddress(title)); }
+    const style = patch.chrome;
+    const chrome = style == null ? -1 : (style == WindowChrome.Unified ? 1 : 0);
+    const ok = unsafe patchWindow(unsafe fromAddress(title), patch.title == null ? 0 : 1, flag(patch.titleVisible),
+        flag(patch.resizable), chrome, flag(patch.controlsVisible), flag(patch.movableByBackground),
+        patch.dimensions?.width ?? 0, patch.dimensions?.height ?? 0, patch.position?.x ?? -1.0, patch.position?.y ?? -1.0);
+    if ok == 0 { const rollback = unsafe undoWindow(); return Err(tr("Не удалось изменить окно")); }
+    restore.active = true;
+    return Ok(null);
+}

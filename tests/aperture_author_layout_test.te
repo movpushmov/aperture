@@ -1,0 +1,38 @@
+import {expect} from "std/testing";
+import {chainLayout, chainSlot, chainGap, chainCenter, chainOffset, chainHit} from "../src/aperture/author_layout";
+
+test "Constructor cards, insertion points and hit tests share the same geometry at every zoom" {
+    const widths = [410.0, 764.8, 867.6, 1032.0];
+    const factors = [0.0, 0.8, 1.0, 1.25, 1.9];
+    for (let w = 0; w < widths.length; w += 1) {
+        for (let z = 0; z < factors.length; z += 1) {
+            for (let n = 0; n <= 32; n += 1) {
+                const g = chainLayout(widths[w], 720.0, n, factors[z]);
+                if z == 0 { expect(g.width < widths[w] + 0.001).toBe(true); }
+                expect(chainSlot(g, 0.0)).toBe(0);
+                expect(chainSlot(g, g.width)).toBe(n);
+                for (let i = 0; i <= n; i += 1) {
+                    const x = chainGap(g, i);
+                    expect(chainSlot(g, x)).toBe(i);
+                    expect(chainHit(g, x, 0.0)).toBe(-1);
+                    if i < n {
+                        expect(chainHit(g, chainCenter(g, i), chainOffset(g, i))).toBe(i);
+                        expect(chainHit(g, chainCenter(g, i), -360.0)).toBe(-1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Constructor follows the design proportions and centres the input and output" {
+    const g = chainLayout(848.0, 834.0, 2, 1.0);
+    expect(g.left).toBe(124.0);
+    expect(g.right).toBe(724.0);
+    expect(chainCenter(g, 0)).toBe(291.0);
+    expect(chainCenter(g, 1)).toBe(555.0);
+    expect(chainOffset(g, 0)).toBe(-59.0);
+    const extended = chainLayout(848.0, 834.0, 3, 1.0);
+    expect(chainCenter(extended, 2)).toBe(636.0);
+    expect(chainOffset(extended, 1)).toBe(73.0);
+}

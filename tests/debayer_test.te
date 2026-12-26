@@ -1,0 +1,192 @@
+import {isFinite} from "std/math";
+import {expect} from "std/testing";
+import {BayerPattern, DebayerMethod, debayerImage, debayerImageWithMethod, parseBayerPattern, storedBayerPattern} from "../src/debayer";
+import {cardKey, decodeFits, encodeFits} from "../src/fits";
+import {Image, missingSample} from "../src/image";
+
+fn sample(image: &Image, channel: int, x: int, y: int): float =>
+    float(image.samples[(channel * image.height + y) * image.width + x]);
+
+fn expectConstantRgb(image: &Image, r: float, g: float, b: float) {
+    const plane = image.width * image.height;
+    expect(image.channels).toBe(3);
+    expect(image.samples.length).toBe(plane * 3);
+    for (let index = 0; index < plane; index += 1) {
+        expect(float(image.samples[index])).toBe(r);
+        expect(float(image.samples[index + plane])).toBe(g);
+        expect(float(image.samples[index + 2 * plane])).toBe(b);
+    }
+}
+
+test "Debayer reconstructs planar float samples for all four Bayer patterns" {
+    const r: f32 = -0.125;
+    const g: f32 = 0.3125;
+    const b: f32 = 9.5;
+    const rggb = new Image {width: 2, height: 2, channels: 1, samples: [r, g, g, b]};
+    const bggr = new Image {width: 2, height: 2, channels: 1, samples: [b, g, g, r]};
+    const grbg = new Image {width: 2, height: 2, channels: 1, samples: [g, r, b, g]};
+    const gbrg = new Image {width: 2, height: 2, channels: 1, samples: [g, b, r, g]};
+    expectConstantRgb(debayerImage(rggb, parseBayerPattern(" rggb ")?)?, -0.125, 0.3125, 9.5);
+    expectConstantRgb(debayerImage(bggr, BayerPattern.Bggr)?, -0.125, 0.3125, 9.5);
+    expectConstantRgb(debayerImage(grbg, BayerPattern.Grbg)?, -0.125, 0.3125, 9.5);
+    expectConstantRgb(debayerImage(gbrg, BayerPattern.Gbrg)?, -0.125, 0.3125, 9.5);
+}
+
+test "Bilinear Debayer uses channel-specific axial and diagonal neighbors" {
+    const image = new Image {width: 4, height: 4, channels: 1, samples: [
+        f32(10.0), f32(20.0), f32(30.0), f32(40.0),
+        f32(50.0), f32(60.0), f32(70.0), f32(80.0),
+        f32(90.0), f32(100.0), f32(110.0), f32(120.0),
+        f32(130.0), f32(140.0), f32(150.0), f32(160.0),
+    ]};
+    const rgb = debayerImage(image, BayerPattern.Rggb)?;
+    expect(sample(rgb, 0, 0, 0)).toBe(10.0);
+    expect(sample(rgb, 1, 0, 0)).toBe(35.0);
+    expect(sample(rgb, 2, 0, 0)).toBe(60.0);
+    expect(sample(rgb, 0, 1, 0)).toBe(20.0);
+    expect(sample(rgb, 2, 1, 0)).toBe(60.0);
+    expect(sample(rgb, 0, 0, 1)).toBe(50.0);
+    expect(sample(rgb, 2, 0, 1)).toBe(60.0);
+    expect(sample(rgb, 0, 1, 1)).toBe(60.0);
+    expect(sample(rgb, 1, 1, 1)).toBe(60.0);
+    expect(sample(rgb, 2, 1, 1)).toBe(60.0);
+    expect(sample(rgb, 0, 3, 3)).toBe(110.0);
+    expect(sample(rgb, 1, 3, 3)).toBe(135.0);
+}
+
+test "Debayer honors FITS phase offsets and bottom-up height parity" {
+    const even = new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(0.5), f32(0.25), f32(0.75), f32(0.5)],
+        cards: ["BAYERPAT= 'RGGB    ' / from sensor", "ROWORDER= 'BOTTOM-UP'",
+            "XBAYROFF=                   +3", "YBAYROFF=                   -1"]};
+    expect(storedBayerPattern(even)? == BayerPattern.Grbg).toBe(true);
+    expectConstantRgb(debayerImage(even, null)?, 0.25, 0.5, 0.75);
+
+    const odd = new Image {width: 2, height: 3, channels: 1,
+        samples: [f32(0.75), f32(0.5), f32(0.5), f32(0.25), f32(0.75), f32(0.5)],
+        cards: ["BAYERPAT= 'RGGB'", "ROWORDER= 'BOTTOM-UP'", "XBAYROFF= 1", "YBAYROFF= 1"]};
+    expect(storedBayerPattern(odd)? == BayerPattern.Bggr).toBe(true);
+    expectConstantRgb(debayerImage(odd, null)?, 0.25, 0.5, 0.75);
+
+    const top = new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(0.5), f32(0.75), f32(0.25), f32(0.5)],
+        cards: ["BAYERPAT= 'rggb'", "ROWORDER= 'top-down'", "YBAYROFF= 1"]};
+    expect(storedBayerPattern(top)? == BayerPattern.Gbrg).toBe(true);
+    expectConstantRgb(debayerImage(top, null)?, 0.25, 0.5, 0.75);
+}
+
+test "Debayer excludes missing neighbors and preserves missing measured samples" {
+    const absent = missingSample();
+    const image = new Image {width: 3, height: 3, channels: 1, samples: [
+        f32(2.0), absent, f32(3.0),
+        f32(5.0), absent, f32(7.0),
+        f32(9.0), f32(10.0), f32(11.0),
+    ]};
+    const rgb = debayerImage(image, BayerPattern.Rggb)?;
+    expect(sample(rgb, 1, 0, 0)).toBe(5.0);
+    expect(isFinite(sample(rgb, 2, 0, 0))).toBe(false);
+    expect(sample(rgb, 0, 1, 0)).toBe(2.5);
+    expect(isFinite(sample(rgb, 1, 1, 0))).toBe(false);
+    expect(sample(rgb, 0, 1, 1)).toBe(6.25);
+    expect(isFinite(sample(rgb, 2, 1, 1))).toBe(false);
+}
+
+test "Debayer keeps coordinates and removes CFA metadata in FITS output" {
+    const mosaic = new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(0.25), f32(0.5), f32(0.5), f32(0.75)],
+        cards: ["BAYERPAT= 'RGGB'", "ROWORDER= 'TOP-DOWN'", "XBAYROFF= 0",
+            "BAYOFFY = 1", "COLORTYP= 'BGGR'", "CRPIX1  =                  1.5",
+            "CTYPE1  = 'RA---TAN'", "EXPTIME =                 120.0", "HISTORY Original frame"]};
+    const rgb = debayerImage(mosaic, null)?;
+    const reopened = decodeFits(encodeFits(rgb)?)?;
+    expect(reopened.width).toBe(2);
+    expect(reopened.height).toBe(2);
+    expectConstantRgb(reopened, 0.25, 0.5, 0.75);
+    expect(reopened.cards.length).toBe(6);
+    expect(cardKey(reopened.cards[0])).toBe("ROWORDER");
+    expect(cardKey(reopened.cards[1])).toBe("CRPIX1");
+    expect(cardKey(reopened.cards[2])).toBe("CTYPE1");
+    expect(cardKey(reopened.cards[3])).toBe("EXPTIME");
+    expect(cardKey(reopened.cards[4])).toBe("HISTORY");
+    expect(cardKey(reopened.cards[5])).toBe("HISTORY");
+}
+
+test "Explicit storage pattern repairs missing or inconsistent Bayer metadata" {
+    const old = new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(0.25), f32(0.5), f32(0.5), f32(0.75)]};
+    expect(debayerImage(old, null)).toBeErr();
+    expectConstantRgb(debayerImage(old, BayerPattern.Rggb)?, 0.25, 0.5, 0.75);
+
+    const malformed = new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(0.25), f32(0.5), f32(0.5), f32(0.75)],
+        cards: ["BAYERPAT= 'RGGB'", "XBAYROFF= 0.5", "ROWORDER= 'BOTTOM-UP'"]};
+    expect(debayerImage(malformed, null)).toBeErr();
+    expectConstantRgb(debayerImage(malformed, BayerPattern.Rggb)?, 0.25, 0.5, 0.75);
+
+    const legacy = new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(0.25), f32(0.5), f32(0.5), f32(0.75)],
+        cards: ["BAYERPAT= 'RGGB'"]};
+    expectConstantRgb(debayerImage(legacy, null)?, 0.25, 0.5, 0.75);
+
+    const thin = new Image {width: 1, height: 2, channels: 1, samples: [f32(0.25), f32(0.5)]};
+    expect(debayerImage(thin, BayerPattern.Rggb)).toBeErr();
+}
+
+fn referenceNeighborhood(): Image {
+    return new Image {width: 5, height: 5, channels: 1, samples: [
+        f32(91.0), f32(100.0), f32(-8.0), f32(31.0), f32(46.0),
+        f32(13.0), f32(36.0), f32(88.0), f32(97.0), f32(37.0),
+        f32(23.0), f32(3.0), f32(32.0), f32(17.0), f32(48.0),
+        f32(68.0), f32(23.0), f32(87.0), f32(91.0), f32(100.0),
+        f32(87.0), f32(1.0), f32(67.0), f32(0.0), f32(-18.0),
+    ]};
+}
+
+test "VNG agrees with independently evaluated chromatic and green gradient stencils" {
+    const image = referenceNeighborhood();
+    const chromatic = debayerImageWithMethod(image, BayerPattern.Rggb, DebayerMethod.Vng)?;
+    // The stencil admits N, E, S and W (threshold 196). The directional
+    // R, G, B sums are 129, 195, 247 for a measured red sample of 32.
+    expect(sample(chromatic, 0, 2, 2)).toBe(32.0);
+    expect(sample(chromatic, 1, 2, 2)).toBe(48.5);
+    expect(sample(chromatic, 2, 2, 2)).toBe(61.5);
+
+    const green = debayerImageWithMethod(image, BayerPattern.Grbg, DebayerMethod.Vng)?;
+    // A green center gives threshold 190.5 and admits every direction but
+    // NW. The directional R, G, B sums are 97.5, 340, 550.5.
+    expect(sample(green, 0, 2, 2)).toBe(float(f32(-2.642857142857143)));
+    expect(sample(green, 1, 2, 2)).toBe(32.0);
+    expect(sample(green, 2, 2, 2)).toBe(float(f32(62.07142857142857)));
+}
+
+test "VNG follows a luminance edge and keeps measured red and blue samples" {
+    let cfa: f32[] = [];
+    for (let y = 0; y < 7; y += 1) {
+        for (let x = 0; x < 7; x += 1) {
+            const base = x % 2 != y % 2 ? 3 : (y % 2 == 0 ? 2 : 5);
+            cfa.push(f32(float(base + (x >= 3 ? 100 : 0))));
+        }
+    }
+    const image = new Image {width: 7, height: 7, channels: 1, samples: cfa};
+    const bilinear = debayerImage(image, BayerPattern.Rggb)?;
+    const adaptive = debayerImageWithMethod(image, BayerPattern.Rggb, DebayerMethod.Vng)?;
+    expect(sample(bilinear, 1, 2, 2)).toBe(28.0);
+    expect(sample(adaptive, 0, 2, 2)).toBe(2.0);
+    expect(sample(adaptive, 1, 2, 2)).toBe(3.0);
+    expect(sample(bilinear, 1, 3, 3)).toBe(78.0);
+    expect(sample(adaptive, 1, 3, 3)).toBe(103.0);
+    expect(sample(adaptive, 2, 3, 3)).toBe(105.0);
+    expect(adaptive.cards[0]).toBe("HISTORY Debayer VNG storage CFA RGGB");
+}
+
+test "VNG falls back to masked bilinear interpolation around gaps and edges" {
+    let image = referenceNeighborhood();
+    image.samples[0] = missingSample();
+    const bilinear = debayerImage(image, BayerPattern.Rggb)?;
+    const adaptive = debayerImageWithMethod(image, BayerPattern.Rggb, DebayerMethod.Vng)?;
+    for (let index = 0; index < adaptive.samples.length; index += 1) {
+        const expected = bilinear.samples[index];
+        if isFinite(expected) { expect(adaptive.samples[index]).toBe(expected); }
+        else { expect(isFinite(adaptive.samples[index])).toBe(false); }
+    }
+}

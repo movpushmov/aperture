@@ -1,0 +1,331 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {splice} from "std/collections";
+import {hash, HashSeed} from "std/hash";
+import {Map} from "std/maps";
+import {max, min} from "std/math";
+import {clone} from "std/memory";
+import {fileName} from "std/path";
+import {toString} from "std/text";
+import {Column, Dialog, Node, Row, Scroll, WindowSize} from "std/ui";
+import {BatchInput} from "./batch_catalog_types";
+import {BatchPanelAction, BatchPanelDiagnostic, BatchPanelForm, BatchPanelGroup, BatchPanelPhase, BatchPanelResult,
+    BatchPanelState, BatchPanelTab, batchPanelPageSize, readBatchPanelOutput} from "./batch_panel_form";
+import {batchPanelSettings} from "./batch_panel_settings";
+import {BatchChoice, batchAccent, batchButton, batchCard, batchCardColor, batchChoices, batchFault, batchInk, batchInput,
+    batchMuted, batchPanelColor, batchRow, batchSwitch, batchText} from "./batch_panel_widgets";
+
+export {BatchPanelAction, BatchPanelDiagnostic, BatchPanelForm, BatchPanelGroup, BatchPanelPhase, BatchPanelResult,
+    BatchPanelState, BatchPanelTab, appendBatchPanelPaths, newBatchPanelForm, readBatchPanelIndex, readBatchPanelOptions,
+    readBatchPanelOutput, restoreBatchPanel} from "./batch_panel_form";
+
+const roles: BatchChoice[] = [new BatchChoice {value: "auto", label: "Авто"}, new BatchChoice {value: "bias", label: "Bias"},
+    new BatchChoice {value: "dark", label: "Dark"}, new BatchChoice {value: "darkflat", label: "Dark Flat"},
+    new BatchChoice {value: "flat", label: "Flat"}, new BatchChoice {value: "light", label: "Light"}];
+
+fn isBusy(phase: BatchPanelPhase): bool =>
+    phase == BatchPanelPhase.Analyzing || phase == BatchPanelPhase.Running || phase == BatchPanelPhase.Restoring;
+
+fn phaseTitle(phase: BatchPanelPhase): string => match phase {
+    BatchPanelPhase.Idle => "", BatchPanelPhase.Analyzing => tr("Проверка серии…"), BatchPanelPhase.Running => tr("Обработка серии…"),
+    BatchPanelPhase.Restoring => tr("Восстановление запуска…"), BatchPanelPhase.Stopped => tr("Обработка остановлена"),
+    BatchPanelPhase.Complete => tr("Обработка завершена"), BatchPanelPhase.Failed => tr("Ошибка обработки серии"),
+};
+
+fn statusRows(state: &BatchPanelState, width: float): Node[] {
+    let rows: Node[] = [];
+    const status = state.status == "" ? phaseTitle(state.phase) : state.status;
+    if status != "" { rows.pushMove(batchText(status, 13.0, batchMuted, 2)); }
+    if state.total > 0 {
+        const completed = min(state.total, max(0, state.completed));
+        const done = width * float(completed) / float(state.total);
+        rows.pushMove(batchText(tr("Выполнено ") + toString(completed) + tr(" из ") + toString(state.total), 12.0, batchMuted));
+        if done > 0.0 {
+            rows.pushMove((new Row {width: width, height: 5.0, radius: 2.5, background: batchCardColor,
+                children: [(new Column {width: done, height: 5.0, radius: 2.5, background: batchAccent}).render()]}).render());
+        }
+    }
+    if state.error != "" { rows.pushMove(batchText(state.error, 13.0, batchFault, 3)); }
+    return rows;
+}
+
+fn outputRow(form: &BatchPanelForm, width: float, dispatch: fn(BatchPanelAction):void): Node {
+    const buttonWidth = min(176.0, width * 0.47);
+    const editorWidth = width - buttonWidth - 6.0;
+    const input = batchInput(120011, tr("Папка результата"), form.params.fields.output, editorWidth, tr("Путь к папке"));
+    return batchRow([input, batchButton(120010, tr("Папка результата…"), buttonWidth, false, () => dispatch(BatchPanelAction.ChooseOutput))]);
+}
+
+fn roleLabel(role: &string): string {
+    for (let i = 0; i < roles.length; i += 1) { if roles[i].value == role { return tr(roles[i].label); } }
+    return role;
+}
+
+fn baseName(path: &string): string => match fileName(path) { Ok(name) => name ?? path, Err(_) => path };
+
+fn sourceControls(form: &BatchPanelForm, width: float, choose: fn(BatchPanelAction):void): Node {
+    const fields = form.params.fields;
+    const selection = clone(form.kind);
+    const multiple = clone(form.allImages);
+    const inner = width - 20.0;
+    const wide = inner >= 525.0;
+    const columnCount = wide ? 4.0 : 2.0;
+    const fieldWidth = (inner - (columnCount - 1.0) * 6.0) / columnCount;
+    let rows: Node[] = [batchButton(120013, tr("Выбрать кадры…"), min(177.0, inner), true, () => choose(BatchPanelAction.ChooseFiles)),
+        batchChoices(120020, tr("Тип кадров"), roles, selection.value, inner, 6, role => { selection.value = role; })];
+    const night = batchInput(120030, tr("Ночь наблюдения"), fields.night, fieldWidth, tr("Из заголовка"));
+    const index = batchInput(120031, tr("Физический индекс"), fields.index, fieldWidth, tr("Авто, с 0"));
+    const target = batchInput(120033, tr("Объект"), fields.target, fieldWidth, tr("Из заголовка"));
+    const filter = batchInput(120034, tr("Фильтр"), fields.filter, fieldWidth, tr("Из заголовка"));
+    if wide { rows.pushMove(batchRow([night, index, target, filter])); }
+    else { rows.pushMove(batchRow([night, index])); rows.pushMove(batchRow([target, filter])); }
+    rows.pushMove(batchSwitch(120032, tr("Все изображения в файлах"), inner, multiple.value, checked => { multiple.value = checked; }));
+    return batchCard(width, rows);
+}
+
+fn inputLabel(input: &BatchInput, allImages: bool): string {
+    const index = input.index;
+    const range = index == null ? ((input.allImages ?? allImages) ? tr("Все изображения") : tr("Первое изображение")) : tr("Индекс ") + toString(index);
+    const session = input.session == "" ? "" : tr(" · Ночь ") + input.session;
+    const target = input.target == "" ? "" : " · " + input.target;
+    const filter = input.filter == "" ? "" : tr(" · Фильтр ") + input.filter;
+    return roleLabel(input.role) + " · " + range + session + target + filter;
+}
+
+fn itemKey(name: &string, namespace: u64, used: &mut Map<u64,bool>): u64 {
+    const seed = new HashSeed {k0: u64(29350748), k1: u64(98166372)};
+    let key = namespace + (hash(name, seed) & u64(0x00ffffffffffffff));
+    while used.has(key) { key += u64(1); }
+    used.set(key, true);
+    return key;
+}
+
+struct BatchPage {number: int; last: int; start: int; end: int;}
+
+fn currentPage(items: int, requested: int): BatchPage {
+    const last = max(0, (items - 1) / batchPanelPageSize);
+    const number = min(last, max(0, requested));
+    const start = number * batchPanelPageSize;
+    return new BatchPage {number: number, last: last, start: start, end: min(items, start + batchPanelPageSize)};
+}
+
+fn pageButtons(form: &BatchPanelForm, range: &BatchPage, width: float): Node {
+    const position = clone(form.page);
+    const page = range.number;
+    const cell = min(83.0, width * 0.29);
+    let entries: Node[] = [];
+    if page > 0 { entries.pushMove(batchButton(120040, tr("Назад"), cell, false, () => { position.value = page - 1; })); }
+    entries.pushMove(batchText(toString(page + 1) + " / " + toString(range.last + 1), 12.0, batchMuted));
+    if page < range.last { entries.pushMove(batchButton(120041, tr("Далее"), cell, false, () => { position.value = page + 1; })); }
+    return batchRow(entries);
+}
+
+fn stagedInput(input: &BatchInput, allImages: bool, width: float, key: u64, remove: fn():void): Node {
+    const removeWidth = min(93.0, width * 0.38);
+    const fileRows = (new Column {width: width - removeWidth - 26.0, gap: 3.0, children: [
+        batchText(baseName(input.path), 14.0, batchInk, 2), batchText(inputLabel(input, allImages), 12.0, batchMuted, 2),
+        batchText(input.path, 11.0, batchMuted, 2),
+    ]}).render();
+    return batchCard(width, [batchRow([fileRows, batchButton(key, tr("Убрать"), removeWidth, false, remove)])]);
+}
+
+fn inputRows(form: &BatchPanelForm, busy: bool, width: float, onAction: fn(BatchPanelAction):void): Node[] {
+    const inputs = form.inputs.value;
+    const page = currentPage(inputs.length, form.page.value);
+    const allImages = form.allImages.value;
+    const target = clone(form.inputs);
+    let used = Map<u64,bool>.make();
+    let rows: Node[] = [];
+    if !busy { rows.pushMove(sourceControls(form, width, onAction)); }
+    if inputs.length > 0 { rows.pushMove(batchText(tr("Входных записей · ") + toString(inputs.length), 13.0, batchMuted)); }
+    for (let i = page.start; i < page.end; i += 1) {
+        const input = &inputs[i];
+        const path = input.path;
+        const index = input.index;
+        const physical = index ?? -1;
+        if busy { rows.pushMove(batchText(baseName(path) + " · " + inputLabel(input, allImages), 13.0, batchMuted, 2)); }
+        else {
+            const key = itemKey(path + "\u0000" + (index == null ? "" : toString(index)), u64(0x1100000000000000), used);
+            rows.pushMove(stagedInput(input, allImages, width, key, () => {
+                reportFailure(target.update(entries => {
+                    for (let ordinal = 0; ordinal < entries.length; ordinal += 1) {
+                        if entries[ordinal].path == path && (entries[ordinal].index ?? -1) == physical { splice(entries, ordinal, 1); return; }
+                    }
+                }));
+            }));
+        }
+    }
+    if page.last > 0 { rows.pushMove(pageButtons(form, page, width)); }
+    return rows;
+}
+
+fn groupTitle(target: &string, filter: &string, fallback: &string): string {
+    const name = target == "" ? (fallback == "" ? tr("Объект не указан") : fallback) : target;
+    return filter == "" ? name : name + " · " + filter;
+}
+
+fn groupCard(group: &BatchPanelGroup, width: float): Node {
+    const title = groupTitle(group.target, group.filter, group.id);
+    const count = "Light · " + toString(group.lights) + (group.complete ? tr(" · Готова к обработке") : tr(" · Требует проверки"));
+    let content: Node[] = [batchText(title, 15.0, batchInk, 2), batchText(count, 12.0, group.complete ? batchAccent : batchFault, 2)];
+    if group.nights.length > 0 {
+        let nights = "";
+        for (let i = 0; i < group.nights.length; i += 1) { nights += (i == 0 ? "" : ", ") + group.nights[i]; }
+        content.pushMove(batchText(tr("Ночи · ") + nights, 12.0, batchMuted, 3));
+    }
+    if group.exposures.length > 0 {
+        let exposures = "";
+        for (let i = 0; i < group.exposures.length; i += 1) { exposures += (i == 0 ? "" : ", ") + toString(group.exposures[i]); }
+        content.pushMove(batchText(tr("Экспозиции, с · ") + exposures, 12.0, batchMuted, 3));
+    }
+    return batchCard(width, content);
+}
+
+fn diagnosticCard(item: &BatchPanelDiagnostic, width: float): Node {
+    let rows: Node[] = [batchText(item.message, 13.0, item.blocking ? batchFault : batchMuted, 4)];
+    if item.source != "" { rows.pushMove(batchText(item.source, 12.0, batchMuted, 2)); }
+    return batchCard(width, rows);
+}
+
+fn groupRows(form: &BatchPanelForm, state: &BatchPanelState, width: float): Node[] {
+    const count = state.groups.length;
+    const issues = state.diagnostics.length;
+    const page = currentPage(count + issues, form.page.value);
+    let rows: Node[] = [];
+    if count + issues == 0 { return [batchText(tr("Проверьте серию, чтобы увидеть группы и диагностику"), 13.0, batchMuted, 2)]; }
+    rows.pushMove(batchText(tr("Групп · ") + toString(count) + tr("   Замечаний · ") + toString(issues), 13.0, batchMuted));
+    for (let i = page.start; i < page.end; i += 1) {
+        if i < issues { rows.pushMove(diagnosticCard(state.diagnostics[i], width)); }
+        else { rows.pushMove(groupCard(state.groups[i - issues], width)); }
+    }
+    if page.last > 0 { rows.pushMove(pageButtons(form, page, width)); }
+    return rows;
+}
+
+fn resultCard(result: &BatchPanelResult, width: float, key: u64, open: fn(BatchPanelAction):void): Node {
+    const path = result.path;
+    const title = groupTitle(result.target, result.filter, result.group == "" ? baseName(path) : result.group);
+    const origin = result.reused ? tr("Из сохранённого запуска") : tr("Готовый стек");
+    return batchCard(width, [batchText(title, 15.0, batchInk, 2), batchText(origin, 12.0, batchAccent),
+        batchText(path, 12.0, batchMuted, 2),
+        batchButton(key, tr("Открыть результат"), min(width - 20.0, 180.0), true, () => open(BatchPanelAction.OpenResult(path))),
+    ]);
+}
+
+fn resultRows(form: &BatchPanelForm, state: &BatchPanelState, width: float, onAction: fn(BatchPanelAction):void): Node[] {
+    const count = state.results.length;
+    if count == 0 { return [batchText(tr("Готовые результаты серии появятся здесь"), 13.0, batchMuted)]; }
+    const page = currentPage(count, form.page.value);
+    let used = Map<u64,bool>.make();
+    let rows: Node[] = [];
+    for (let i = page.start; i < page.end; i += 1) {
+        const result = &state.results[i];
+        const key = itemKey(result.path, u64(0x1200000000000000), used);
+        rows.pushMove(resultCard(result, width, key, clone(onAction)));
+    }
+    if page.last > 0 { rows.pushMove(pageButtons(form, page, width)); }
+    return rows;
+}
+
+fn selectTab(form: &BatchPanelForm, tab: BatchPanelTab) {
+    form.page.value = 0;
+    form.tab.value = tab;
+}
+
+fn visibleTab(form: &BatchPanelForm, state: &BatchPanelState, wide: bool): BatchPanelTab {
+    const tab = form.tab.value;
+    if tab != BatchPanelTab.Auto && (!wide || tab != BatchPanelTab.Settings) && (!isBusy(state.phase) || tab != BatchPanelTab.Settings) { return tab; }
+    if state.results.length > 0 { return BatchPanelTab.Results; }
+    if state.groups.length > 0 || state.diagnostics.length > 0 { return BatchPanelTab.Groups; }
+    return BatchPanelTab.Inputs;
+}
+
+fn seriesBody(form: &BatchPanelForm, state: &BatchPanelState, wide: bool, width: float, height: float,
+    onAction: fn(BatchPanelAction):void): Node {
+    const target = clone(form);
+    const selected = visibleTab(form, state, wide);
+    const busy = isBusy(state.phase);
+    const columns = wide || busy ? 3.0 : 4.0;
+    const cell = min(140.0, (width - (columns - 1.0) * 6.0) / columns);
+    let tabs: Node[] = [batchButton(120050, tr("Файлы"), cell, selected == BatchPanelTab.Inputs, () => selectTab(target, BatchPanelTab.Inputs)),
+        batchButton(120051, tr("Группы"), cell, selected == BatchPanelTab.Groups, () => selectTab(target, BatchPanelTab.Groups)),
+        batchButton(120052, tr("Результаты"), cell, selected == BatchPanelTab.Results, () => selectTab(target, BatchPanelTab.Results))];
+    if !wide && !busy { tabs.pushMove(batchButton(120053, tr("Параметры"), cell, selected == BatchPanelTab.Settings,
+        () => selectTab(target, BatchPanelTab.Settings))); }
+    const data: Node[] = match selected {
+        BatchPanelTab.Groups => groupRows(form, state, width),
+        BatchPanelTab.Results => resultRows(form, state, width, onAction),
+        BatchPanelTab.Settings => [batchPanelSettings(form, width)],
+        _ => inputRows(form, busy, width, onAction),
+    };
+    const key = match selected { BatchPanelTab.Groups => u64(120061), BatchPanelTab.Results => u64(120062),
+        BatchPanelTab.Settings => u64(120063), _ => u64(120060) };
+    return (new Column {width: width, gap: 7.0, children: [batchRow(tabs),
+        (new Scroll {key: key, width: width, height: height - 39.0, gap: 6.0, children: data}).render()]}).render();
+}
+
+fn dispatchTask(form: &BatchPanelForm, action: BatchPanelAction, dispatch: &fn(BatchPanelAction):void) {
+    selectTab(form, BatchPanelTab.Auto);
+    dispatch(action);
+}
+
+fn footer(form: &BatchPanelForm, state: &BatchPanelState, width: float, onAction: fn(BatchPanelAction):void): Node[] {
+    const busy = isBusy(state.phase);
+    const count = width >= 610.0 ? 4 : width >= 370.0 ? 3 : 2;
+    const buttonWidth = min(169.0, (width - float(count - 1) * 6.0) / float(count));
+    const dispatch = clone(onAction);
+    const target = clone(form);
+    let commands: Node[] = [];
+    if busy { commands.pushMove(batchButton(120004, tr("Остановить"), buttonWidth, true, () => dispatch(BatchPanelAction.Stop))); }
+    else {
+        const hasInputs = form.inputs.value.length > 0;
+        if hasInputs {
+            commands.pushMove(batchButton(120002, tr("Проверить серию"), buttonWidth, false,
+                () => dispatchTask(target, BatchPanelAction.Analyze, dispatch)));
+            if readBatchPanelOutput(form) != "" { commands.pushMove(batchButton(120003, tr("Запустить"), buttonWidth, true,
+                () => dispatchTask(target, BatchPanelAction.Start, dispatch))); }
+        }
+        commands.pushMove(batchButton(120005, tr("Открыть план…"), buttonWidth, false,
+            () => dispatchTask(target, BatchPanelAction.Restore, dispatch)));
+    }
+    commands.pushMove(batchButton(120001, tr("Закрыть"), buttonWidth, false, () => dispatch(BatchPanelAction.Close)));
+    let rows: Node[] = [];
+    for (let i = 0; i < commands.length; i += count) {
+        let row: Node[] = [];
+        for (let j = i; j < commands.length && j < i + count; j += 1) { row.push(clone(commands[j])); }
+        rows.pushMove(batchRow(row));
+    }
+    return rows;
+}
+
+export fn batchPanel(form: &BatchPanelForm, state: &BatchPanelState, size: &WindowSize,
+    onAction: fn(BatchPanelAction):void): Node {
+    const width = min(1160.0, max(246.0, size.width - 24.0));
+    const inside = width - 28.0;
+    const height = min(714.0, max(280.0, size.height - 44.0));
+    const busy = isBusy(state.phase);
+    const wide = inside >= 865.0 && !busy;
+    const close = clone(onAction);
+    const commands = footer(form, state, inside, clone(onAction));
+    const statuses = statusRows(state, inside);
+    const statusHeight = statuses.length == 0 ? 0.0 : 64.0 + (state.error == "" ? 0.0 : 32.0);
+    const bodyHeight = max(118.0, height - 125.0 - statusHeight - float(commands.length) * 39.0);
+    const seriesWidth = wide ? inside * 0.60 : inside;
+    const series = seriesBody(form, state, wide, seriesWidth, bodyHeight, clone(onAction));
+    let body: Node[] = [batchText(tr("Пакетная обработка"), 22.0, batchInk)];
+    if !busy { body.pushMove(outputRow(form, inside, clone(onAction))); }
+    else {
+        const output = readBatchPanelOutput(form);
+        if output != "" { body.pushMove(batchText(output, 12.0, batchMuted, 2)); }
+    }
+    body.pushAll(statuses);
+    if wide {
+        const settingsWidth = inside - seriesWidth - 10.0;
+        const settings = (new Scroll {key: 120064, width: settingsWidth, height: bodyHeight, gap: 7.0,
+            children: [batchPanelSettings(form, settingsWidth)]}).render();
+        body.pushMove((new Row {width: inside, gap: 10.0, children: [series, settings]}).render());
+    } else { body.pushMove(series); }
+    body.pushAll(commands);
+    return (new Dialog {key: 120070, open: true, width: width, padding: 14.0, gap: 7.0, radius: 10.0,
+        background: batchPanelColor, children: body, onDismiss: () => close(BatchPanelAction.Close)}).render();
+}

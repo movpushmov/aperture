@@ -1,0 +1,78 @@
+import {tr} from "../localization";
+import {min, max, round} from "std/math";
+import {clone} from "std/memory";
+import {Canvas, Custom, Node, Slider, UiRect, line, rect, strokeRect} from "std/ui";
+import {accent, amber, fault, ink, muted, outline, paper, field} from "./appearance";
+import {action, bar, caption, checkOption, spacer} from "./widgets";
+import {GhsSettings, ghsMap, ghsValue} from "./ghs";
+import {ToneEditor, currentGhs, setGhs, ghsValues} from "./tone-state";
+import {numbers, distribution, trace} from "./tone-panel";
+
+fn transferPlot(canvas: &Canvas, settings: &GhsSettings, bins: &int[]) {
+    const map = match ghsMap(settings) { Ok(m) => m, Err(_) => { return; } };
+    const box = new UiRect {x: canvas.x + 9.0, y: canvas.y + 9.0, width: canvas.width - 18.0, height: canvas.height - 18.0};
+    rect(canvas.x, canvas.y, canvas.width, canvas.height, 9.0, paper);
+    distribution(box, bins, 0xff324457);
+    line(box.x, box.y + box.height, box.x + box.width, box.y, 1.0, outline);
+    for (let i = 1; i <= 3; i += 1) {
+        const t = float(i) * 0.25;
+        line(box.x + box.width * t, box.y, box.x + box.width * t, box.y + box.height, 1.0, outline);
+        line(box.x, box.y + box.height * t, box.x + box.width, box.y + box.height * t, 1.0, outline);
+    }
+    strokeRect(box.x, box.y, box.width, box.height, 1.0, 1.0, outline);
+    const markers = [settings.symmetry, settings.low, settings.high];
+    for (let i = 0; i < markers.length; i += 1) {
+        const x = box.x + markers[i] * box.width;
+        line(x, box.y, x, box.y + box.height, 1.0, i == 0 ? amber : muted);
+    }
+    trace(box, accent, value => ghsValue(map, value));
+}
+
+fn change(editor: &ToneEditor, index: int, number: float) {
+    let s = currentGhs(editor);
+    const v = round(number * 1000000.0) / 1000000.0;
+    if index == 0 { s.strength = v; }
+    if index == 1 { s.intensity = v; }
+    if index == 2 { s.symmetry = max(s.low, min(s.high, v)); }
+    if index == 3 { s.low = min(s.symmetry, v); }
+    if index == 4 { s.high = max(s.symmetry, v); }
+    setGhs(editor, s);
+}
+
+export fn ghsPanel(editor: &ToneEditor, width: float, bins: int[]): Node[] {
+    const target = clone(editor);
+    const s = currentGhs(editor);
+    const channels = ["rgb", "r", "g", "b", "lum"];
+    const labels = ["RGB/K", "R", "G", "B", tr("Ярк.")];
+    let buttons: Node[] = [];
+    for (let i = 0; i < channels.length; i += 1) {
+        const key = channels[i];
+        buttons.pushMove(action(u64(695000 + i), labels[i], (width - 24.0) / 5.0, () => {
+            let current = currentGhs(target);
+            current.channel = key;
+            setGhs(target, current);
+        }, false, key == s.channel));
+    }
+    let rows = [bar([caption("GHS", 15.0, ink, true), spacer(), action(695005, tr("Сбросить"), 92.0,
+        () => setGhs(target, new GhsSettings {strength: 0.0}))]), bar(buttons),
+        (new Custom {key: 695006, label: tr("Кривая GHS"), width: width, height: min(185.0, width * 0.57),
+            draw: canvas => transferPlot(canvas, s, bins)}).render()];
+    const values = ghsValues(s);
+    const lows = [0.0, -5.0, 0.0, 0.0, 0.0];
+    const highs = [20.0, 15.0, 1.0, 1.0, 1.0];
+    const names = [tr("Сила ln(D+1)"), tr("Локальная сила b"), tr("Симметрия SP"), tr("Тени LP"), tr("Света HP")];
+    for (let i = 0; i < values.length; i += 1) {
+        const index = i;
+        const edit = numbers(editor, 122.0, [names[i]], i);
+        rows.pushMove(bar([edit, (new Slider {key: u64(695010 + i), label: names[i], min: lows[i], max: highs[i],
+            step: i < 2 ? 0.01 : 0.0001, value: values[i], width: width - 128.0, accent: accent, track: field,
+            onChange: value => change(target, index, value)}).render()]));
+    }
+    rows.pushMove(checkOption(695020, tr("Обратное преобразование"), width, s.inverse, () => {
+        let current = currentGhs(target);
+        current.inverse = !current.inverse;
+        setGhs(target, current);
+    }));
+    if editor.issue.value != "" { rows.pushMove(caption(editor.issue.value, 12.0, fault, false, 3)); }
+    return rows;
+}

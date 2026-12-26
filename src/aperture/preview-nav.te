@@ -1,0 +1,60 @@
+import {absFloat, isFinite, max, min} from "std/math";
+import {Event, EventKind, Canvas, Modifier} from "std/ui";
+import {ViewportPoint} from "../viewport_geometry";
+
+// Store normalized image coordinates so A/B panes track one another even
+// when resized. A factor of one always means "fit", independent of DPI.
+export struct PreviewNav {
+    factor: float = 1.0;
+    x: float = 0.5;
+    y: float = 0.5;
+    dragging: bool = false;
+    lastX: float = 0.0;
+    lastY: float = 0.0;
+}
+
+export fn previewBounds(canvas: &Canvas, ratio: float, nav: &PreviewNav): Canvas {
+    const w = min(canvas.width, canvas.height * ratio) * nav.factor;
+    const h = w / ratio;
+    return new Canvas {x: canvas.x + canvas.width * 0.5 - w * nav.x,
+        y: canvas.y + canvas.height * 0.5 - h * nav.y, width: w, height: h, focused: false};
+}
+
+fn clampCenter(center: float, extent: float, frame: float): float {
+    const margin = min(0.5, 0.5 * frame / extent);
+    return max(margin, min(1.0 - margin, center));
+}
+
+export fn navigatePreview(nav: &mut PreviewNav, canvas: &Canvas, ratio: float, event: &Event,
+    pointer: &(ViewportPoint | null), pan: bool = true): bool {
+    if canvas.width <= 0.0 || canvas.height <= 0.0 || ratio <= 0.0 { return false; }
+    const prior = previewBounds(canvas, ratio, nav);
+    if event.kind == EventKind.Scroll {
+        if (event.flags & (Modifier.Control | Modifier.Meta)) == 0 || event.y == 0.0 || !isFinite(event.y) { return false; }
+        const x = (pointer?.x ?? (canvas.x + canvas.width * 0.5)) - canvas.x - canvas.width * 0.5;
+        const y = (pointer?.y ?? (canvas.y + canvas.height * 0.5)) - canvas.y - canvas.height * 0.5;
+        const magnitude = 1.0 + min(512.0, absFloat(event.y)) / 128.0;
+        const next = max(1.0, min(32.0, nav.factor * (event.y > 0.0 ? magnitude : 1.0 / magnitude)));
+        nav.x += x * (1.0 - nav.factor / next) / prior.width;
+        nav.y += y * (1.0 - nav.factor / next) / prior.height;
+        nav.factor = next;
+    } else if pan && event.kind == EventKind.PointerDown && event.code == 0 && nav.factor > 1.0 {
+        nav.dragging = true;
+        nav.lastX = event.x;
+        nav.lastY = event.y;
+    } else if nav.dragging && (event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel) {
+        nav.dragging = false;
+    } else if pan && nav.dragging && event.kind == EventKind.PointerMove {
+        nav.x -= (event.x - nav.lastX) / prior.width;
+        nav.y -= (event.y - nav.lastY) / prior.height;
+        nav.lastX = event.x;
+        nav.lastY = event.y;
+    } else { return false; }
+    const now = previewBounds(canvas, ratio, nav);
+    nav.x = clampCenter(nav.x, now.width, canvas.width);
+    nav.y = clampCenter(nav.y, now.height, canvas.height);
+    return true;
+}
+
+export fn stfShortcut(event: &Event, shortcut: int): bool =>
+    event.kind == EventKind.KeyDown && event.code == 65 && (event.flags & 31) == shortcut;

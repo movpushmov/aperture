@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.png binary
+*.qoi binary
+*.xisf binary
+*.wasm binary
+*.anode binary
+*.apack binary
+*.aplugin binary
+*.yasip-plugin binary
+*.aproj binary

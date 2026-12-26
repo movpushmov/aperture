@@ -1,0 +1,66 @@
+import {isFinite} from "std/math";
+import {BatchGroupingOptions} from "./batch_catalog_types";
+import {parseBayerPattern} from "./debayer";
+import {DrizzleOptions, validateDrizzleOptions} from "./drizzle";
+import {normalizationSpacing, parseNormalizationMode} from "./normalization_parameters";
+import {readDebayerMethod} from "./processes";
+import {parseRejectionMethod} from "./stack_rejection";
+import {toString} from "std/text";
+
+export struct BatchOptions {
+    grouping: BatchGroupingOptions;
+    align: bool = true;
+    sharedReference: bool = true;
+    cfa: string = "auto";
+    debayerMethod: string = "bilinear";
+    drizzleScale: int = 0;
+    drizzleDrop: float = 0.9;
+    cfaDrizzle: bool = false;
+    coverage: bool = false;
+    cosmetic: bool = false;
+    normalization: string = "off";
+    spacing: int = 128;
+    rejection: string = "off";
+    rejectLow: float | null = null;
+    rejectHigh: float | null = null;
+    minStars: int = 0;
+    maxFwhm: float | null = null;
+    qualityWeights: bool = true;
+}
+
+export fn newBatchOptions(): BatchOptions => new BatchOptions {grouping: new BatchGroupingOptions {}};
+
+fn supportedCalibrationMode(mode: &string): bool => mode == "required" || mode == "optional" || mode == "off";
+
+export fn validateBatchOptions(options: &BatchOptions): Result<null, string> {
+    const matchers = &options.grouping;
+    if !supportedCalibrationMode(matchers.bias) || !supportedCalibrationMode(matchers.dark) || !supportedCalibrationMode(matchers.flat) {
+        return Err("Calibration modes are off, optional, or required");
+    }
+    if !isFinite(matchers.exposureTolerance) || matchers.exposureTolerance < 0.0 ||
+       !isFinite(matchers.temperatureTolerance) || matchers.temperatureTolerance < 0.0 {
+        return Err("Exposure and temperature tolerances must be finite and nonnegative");
+    }
+    if options.cfa != "auto" && options.cfa != "none" { parseBayerPattern(options.cfa)?; }
+    readDebayerMethod(options.debayerMethod)?;
+    if options.minStars < 0 || options.minStars > 128 || !isFinite(options.maxFwhm ?? 1.0) || (options.maxFwhm ?? 1.0) <= 0.0 {
+        return Err("Use a star count from 0 to 128 and a positive FWHM limit");
+    }
+    if options.normalization != "off" {
+        parseNormalizationMode(options.normalization)?;
+        normalizationSpacing(toString(options.spacing))?;
+    }
+    if options.rejection != "off" { parseRejectionMethod(options.rejection)?; }
+    if (options.rejectLow != null || options.rejectHigh != null) && options.rejection == "off" {
+        return Err("Rejection limits require a rejection method");
+    }
+    if !isFinite(options.rejectLow ?? 0.0) || !isFinite(options.rejectHigh ?? 0.0) {
+        return Err("Rejection limits must be finite");
+    }
+    if options.drizzleScale != 0 {
+        validateDrizzleOptions(new DrizzleOptions {scale: options.drizzleScale, drop: options.drizzleDrop})?;
+        if options.rejection != "off" { return Err("Choose either Drizzle or pixel rejection"); }
+    } else if options.cfaDrizzle || options.coverage { return Err("CFA Drizzle and coverage require a Drizzle scale"); }
+    if options.cfaDrizzle && options.cfa == "none" { return Err("CFA Drizzle requires a Bayer pattern"); }
+    return Ok(null);
+}

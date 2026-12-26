@@ -1,0 +1,34 @@
+import {expect} from "std/testing";
+import {GraphEdge, GraphNode, NodeSettings, ProcessingGraph} from "../src/aperture/graph";
+import {CanvasIndex, updateCanvasIndex} from "../src/aperture/canvas-index";
+
+test "Canvas indices track rewiring, undo and selection without depending on node positions" {
+    let graph = new ProcessingGraph {
+        title: "Test",
+        nodes: [
+            new GraphNode {id: 12, title: "A", kind: "source", settings: new NodeSettings {}},
+            new GraphNode {id: 51, title: "B", kind: "source", settings: new NodeSettings {}},
+            new GraphNode {id: 70, title: "C", kind: "stretch", settings: new NodeSettings {}}
+        ],
+        edges: [new GraphEdge {from: 12, to: 70}]
+    };
+    let index = new CanvasIndex {};
+    updateCanvasIndex(index, graph, 70);
+    expect(index.sources[0]).toBe(0);
+    expect(index.used[0] && !index.used[1] && index.used[2]).toBe(true);
+    graph.nodes[0].x = 342.0;
+    graph.edges[0].from = 51;
+    updateCanvasIndex(index, graph, 70);
+    expect(index.sources[0]).toBe(1);
+    expect(!index.used[0] && index.used[1] && index.used[2]).toBe(true);
+    graph.nodes[0].id = 51;
+    graph.nodes[1].id = 12;
+    updateCanvasIndex(index, graph, 70);
+    expect(index.sources[0]).toBe(0);
+    updateCanvasIndex(index, graph, 0);
+    expect(index.used[0] || index.used[1] || index.used[2]).toBe(false);
+    graph.edges[0].to = 1234;
+    updateCanvasIndex(index, graph, 70);
+    expect(index.targets[0]).toBe(-1);
+    expect(index.used[0]).toBe(false);
+}

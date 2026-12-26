@@ -1,0 +1,302 @@
+import {FLOAT32_MAX, floor, isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {BayerPattern} from "./debayer";
+import {cardKey} from "./fits";
+import {Similarity, scaleSquared} from "./geometry";
+import {Image, maximumSamples, rowsTopDown, sampleCount, validateImage} from "./image";
+import {LocalNormalizationFit, NormalizationMode, fitNormalizationPatch, maximumNormalizationSamplesPerNode}
+    from "./local_normalization_fit";
+import {NormalizationPatch, matchedNormalizationSamples, normalizationSampling, referenceMapping, referenceX, referenceY}
+    from "./local_normalization_sampling";
+import {StackFrame} from "./processing";
+
+export {NormalizationMode, minimumNormalizationSamples, maximumNormalizationSamplesPerNode} from "./local_normalization_fit";
+export const maximumNormalizationNodes = 65536;
+
+export struct NormalizationOptions {
+    mode: NormalizationMode = NormalizationMode.Affine;
+    spacing: int = 128;
+    cfa: bool = false;
+    pattern: BayerPattern | null = null;
+}
+
+export struct NormalizationModel {
+    referenceWidth: int;
+    referenceHeight: int;
+    width: int;
+    height: int;
+    channels: int;
+    topDown: bool;
+    mapping: Similarity;
+    columns: int;
+    rows: int;
+    planes: int;
+    gains: float[];
+    offsets: float[];
+    support: int[];
+}
+
+export struct NormalizationCoefficients {gain: float; offset: float;}
+
+struct InterpolationCell {left: int; right: int; top: int; bottom: int; fx: float; fy: float;}
+
+fn validateMapping(mapping: &Similarity, width: int, height: int): Result<null, string> {
+    const scale = scaleSquared(mapping);
+    if !isFinite(scale) || scale < 0.25 || scale > 4.0 || !isFinite(mapping.offsetX) || !isFinite(mapping.offsetY) {
+        return Err("A normalization mapping requires finite offsets and a scale between 0.5 and 2");
+    }
+    const inverse = referenceMapping(mapping);
+    const lastX = width - 1;
+    const lastY = height - 1;
+    if !isFinite(referenceX(inverse, 0, 0)) || !isFinite(referenceX(inverse, 0, lastY))
+        || !isFinite(referenceX(inverse, lastX, 0)) || !isFinite(referenceX(inverse, lastX, lastY))
+        || !isFinite(referenceY(inverse, 0, 0)) || !isFinite(referenceY(inverse, 0, lastY))
+        || !isFinite(referenceY(inverse, lastX, 0)) || !isFinite(referenceY(inverse, lastX, lastY)) {
+        return Err("The inverse normalization mapping exceeds the coordinate range");
+    }
+    return Ok(null);
+}
+
+fn nodeCount(columns: int, rows: int, planes: int): Result<int, string> {
+    if columns < 1 || rows < 1 || planes < 1 || columns > maximumNormalizationNodes || rows > maximumNormalizationNodes {
+        return Err("Invalid local normalization grid dimensions");
+    }
+    const count = i64(columns) * i64(rows) * i64(planes);
+    if count > i64(maximumNormalizationNodes) { return Err("Local normalization grid exceeds its node budget"); }
+    return Ok(int(count));
+}
+
+fn validGridExtent(pixels: int, nodes: int): bool =>
+    pixels == 1 ? nodes == 1 : pixels > 1 && nodes >= 2 && nodes <= pixels;
+
+fn gridLength(model: &NormalizationModel): Result<int, string> {
+    if !validGridExtent(model.referenceWidth, model.columns) || !validGridExtent(model.referenceHeight, model.rows) {
+        return Err("The normalization grid must cover both ends of the reference image");
+    }
+    if (model.channels != 1 && model.channels != 3)
+        || (model.planes != model.channels && !(model.channels == 1 && model.planes == 4)) {
+        return Err("Invalid local normalization plane count");
+    }
+    const count = nodeCount(model.columns, model.rows, model.planes)?;
+    if model.gains.length != count || model.offsets.length != count || model.support.length != count {
+        return Err("Local normalization arrays do not match the grid dimensions");
+    }
+    return Ok(count);
+}
+
+export fn validateNormalizationModel(model: &NormalizationModel): Result<null, string> {
+    sampleCount(model.referenceWidth, model.referenceHeight, model.channels)?;
+    sampleCount(model.width, model.height, model.channels)?;
+    const nodes = gridLength(model)?;
+    validateMapping(model.mapping, model.width, model.height)?;
+    for (let i = 0; i < nodes; i += 1) {
+        if !isFinite(model.gains[i]) || model.gains[i] <= 0.0 || !isFinite(model.offsets[i]) {
+            return Err("Local normalization requires finite offsets and finite positive gains");
+        }
+        if model.support[i] < 0 || model.support[i] > maximumNormalizationSamplesPerNode {
+            return Err("Invalid local normalization support at node " + toString(i));
+        }
+    }
+    return Ok(null);
+}
+
+fn gridExtent(pixels: int, spacing: int): int => pixels == 1 ? 1 : (pixels - 2) / spacing + 2;
+
+fn nodeCoordinate(index: int, count: int, extent: int): float =>
+    count == 1 ? 0.0 : float(index) * float(extent - 1) / float(count - 1);
+
+fn carriesMosaic(image: &Image): bool {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(image.cards[i]) == "BAYERPAT" { return true; }
+    }
+    return false;
+}
+
+fn addNeighbor(model: &mut NormalizationModel, solved: &mut bool[], queue: &mut int[], source: int,
+    destination: int, base: int): void {
+    if solved[destination] { return; }
+    solved[destination] = true;
+    model.gains[base + destination] = model.gains[base + source];
+    model.offsets[base + destination] = model.offsets[base + source];
+    queue.push(destination);
+}
+
+fn extendLocalFits(model: &mut NormalizationModel, plane: int): void {
+    const columns = model.columns;
+    const rows = model.rows;
+    const stride = columns * rows;
+    const base = plane * stride;
+    let queue: int[] = [];
+    let solved: bool[] = [];
+    for (let node = 0; node < stride; node += 1) {
+        const supported = model.support[base + node] > 0;
+        solved.push(supported);
+        if supported { queue.push(node); }
+    }
+    // A multi-source walk extends the nearest measured node in grid distance.
+    // Ties follow row-major order and the filled cells retain zero support.
+    let at = 0;
+    while at < queue.length {
+        const node = queue[at];
+        at += 1;
+        const x = node % columns;
+        const y = node / columns;
+        if x > 0 { addNeighbor(model, solved, queue, node, node - 1, base); }
+        if x < columns - 1 { addNeighbor(model, solved, queue, node, node + 1, base); }
+        if y > 0 { addNeighbor(model, solved, queue, node, node - columns, base); }
+        if y < rows - 1 { addNeighbor(model, solved, queue, node, node + columns, base); }
+    }
+}
+
+export fn estimateNormalization(reference: &Image, image: &Image, mapping: &Similarity,
+    options: &NormalizationOptions): Result<NormalizationModel, string> {
+    validateImage(reference)?;
+    validateImage(image)?;
+    if options.spacing < 8 || options.spacing > maximumSamples {
+        return Err("Local normalization spacing must be between 8 and 100000000 pixels");
+    }
+    if !options.cfa && options.pattern != null { return Err("A Bayer pattern requires CFA normalization"); }
+    if reference.channels != image.channels || (options.cfa && image.channels != 1) {
+        return Err("Normalization frames require matching channel counts or two raw CFA mosaics");
+    }
+    if !options.cfa && image.channels == 1 && (carriesMosaic(reference) || carriesMosaic(image)) {
+        return Err("Choose CFA normalization for raw Bayer mosaics");
+    }
+    validateMapping(mapping, image.width, image.height)?;
+    const columns = gridExtent(reference.width, options.spacing);
+    const rows = gridExtent(reference.height, options.spacing);
+    const planes = options.cfa ? 4 : image.channels;
+    const count = nodeCount(columns, rows, planes)?;
+    const sampling = normalizationSampling(reference, image, mapping, options.cfa, options.pattern)?;
+    let model = new NormalizationModel {referenceWidth: reference.width, referenceHeight: reference.height,
+        width: image.width, height: image.height, channels: image.channels, topDown: rowsTopDown(image),
+        mapping: clone(mapping), columns: columns, rows: rows, planes: planes, gains: [], offsets: [], support: []};
+    model.gains.reserve(count); model.offsets.reserve(count); model.support.reserve(count);
+    const radius = float(options.spacing);
+    for (let plane = 0; plane < planes; plane += 1) {
+        let local = 0;
+        for (let row = 0; row < rows; row += 1) {
+            const y = nodeCoordinate(row, rows, reference.height);
+            for (let column = 0; column < columns; column += 1) {
+                const x = nodeCoordinate(column, columns, reference.width);
+                const patch = new NormalizationPatch {x: x, y: y, radiusX: radius, radiusY: radius};
+                const samples = matchedNormalizationSamples(reference, image, mapping, sampling, patch, plane);
+                match fitNormalizationPatch(samples, options.mode) {
+                    fit: LocalNormalizationFit => {
+                        model.gains.push(fit.gain); model.offsets.push(fit.offset); model.support.push(fit.support);
+                        local += 1;
+                    },
+                    null => { model.gains.push(1.0); model.offsets.push(0.0); model.support.push(0); },
+                };
+            }
+        }
+        if local > 0 { extendLocalFits(model, plane); continue; }
+
+        const x = float(reference.width - 1) * 0.5;
+        const y = float(reference.height - 1) * 0.5;
+        const whole = new NormalizationPatch {x: x, y: y, radiusX: max(1.0, x), radiusY: max(1.0, y)};
+        const samples = matchedNormalizationSamples(reference, image, mapping, sampling, whole, plane);
+        match fitNormalizationPatch(samples, options.mode) {
+            fit: LocalNormalizationFit => {
+                for (let i = plane * rows * columns; i < (plane + 1) * rows * columns; i += 1) {
+                    model.gains[i] = fit.gain; model.offsets[i] = fit.offset;
+                }
+            },
+            null => { return Err("Insufficient finite overlapping samples for normalization plane " + toString(plane + 1)); },
+        };
+    }
+    return Ok(model);
+}
+
+export fn estimateNormalization(reference: &Image, frame: &StackFrame, options: &NormalizationOptions): Result<NormalizationModel, string> =>
+    estimateNormalization(reference, frame.image, frame.mapping, options);
+
+fn gridCoordinate(value: float, extent: int, nodes: int): float =>
+    nodes == 1 ? 0.0 : max(0.0, min(float(extent - 1), value)) * float(nodes - 1) / float(extent - 1);
+
+fn locate(model: &NormalizationModel, referenceX: float, referenceY: float): InterpolationCell {
+    const x = gridCoordinate(referenceX, model.referenceWidth, model.columns);
+    const y = gridCoordinate(referenceY, model.referenceHeight, model.rows);
+    const left = int(floor(x));
+    const top = int(floor(y));
+    return new InterpolationCell {left: left, right: min(model.columns - 1, left + 1), top: top,
+        bottom: min(model.rows - 1, top + 1), fx: x - float(left), fy: y - float(top)};
+}
+
+fn blend(a: float, b: float, fraction: float): float {
+    if a == b || fraction == 0.0 { return a; }
+    return a * (1.0 - fraction) + b * fraction;
+}
+
+fn interpolate(values: &float[], model: &NormalizationModel, plane: int, cell: &InterpolationCell): float {
+    const offset = plane * model.columns * model.rows;
+    const top = offset + cell.top * model.columns;
+    const upper = blend(values[top + cell.left], values[top + cell.right], cell.fx);
+    if cell.fy == 0.0 { return upper; }
+    const bottom = offset + cell.bottom * model.columns;
+    const lower = blend(values[bottom + cell.left], values[bottom + cell.right], cell.fx);
+    return blend(upper, lower, cell.fy);
+}
+
+fn coefficients(model: &NormalizationModel, plane: int, cell: &InterpolationCell): NormalizationCoefficients =>
+    new NormalizationCoefficients {gain: interpolate(model.gains, model, plane, cell),
+        offset: interpolate(model.offsets, model, plane, cell)};
+
+export fn normalizationAt(model: &NormalizationModel, plane: int, referenceX: float,
+    referenceY: float): Result<NormalizationCoefficients, string> {
+    gridLength(model)?;
+    if plane < 0 || plane >= model.planes || !isFinite(referenceX) || !isFinite(referenceY) {
+        return Err("Invalid local normalization sampling coordinates or plane");
+    }
+    const sample = coefficients(model, plane, locate(model, referenceX, referenceY));
+    if !isFinite(sample.gain) || sample.gain <= 0.0 || !isFinite(sample.offset) {
+        return Err("Invalid local normalization coefficients");
+    }
+    return Ok(sample);
+}
+
+fn validateTarget(image: &Image, model: &NormalizationModel): Result<null, string> {
+    validateNormalizationModel(model)?;
+    validateImage(image)?;
+    if image.width != model.width || image.height != model.height || image.channels != model.channels
+        || rowsTopDown(image) != model.topDown { return Err("Target shape or FITS row order differs from the normalization model"); }
+    return Ok(null);
+}
+
+fn applyOwned(image: Image, model: &NormalizationModel): Result<Image, string> {
+    let output = image;
+    const inverse = referenceMapping(model.mapping);
+    const area = output.width * output.height;
+    const limit = float(FLOAT32_MAX);
+    for (let y = 0; y < output.height; y += 1) {
+        for (let x = 0; x < output.width; x += 1) {
+            const cell = locate(model, referenceX(inverse, x, y), referenceY(inverse, x, y));
+            for (let channel = 0; channel < output.channels; channel += 1) {
+                const at = channel * area + y * output.width + x;
+                const raw = float(output.samples[at]);
+                if !isFinite(raw) { continue; }
+                const plane = model.planes == 4 ? (y & 1) * 2 + (x & 1) : channel;
+                const adjustment = coefficients(model, plane, cell);
+                if adjustment.gain == 1.0 && adjustment.offset == 0.0 { continue; }
+                const value = adjustment.gain * raw + adjustment.offset;
+                if !isFinite(value) || value < -limit || value > limit {
+                    return Err("Local normalization exceeds Float32 range at target pixel " + toString(x) + "," + toString(y));
+                }
+                output.samples[at] = f32(value);
+            }
+        }
+    }
+    output.cards.push("HISTORY YASIP local photometric normalization");
+    return Ok(output);
+}
+
+export fn normalizeImageOwned(image: Image, model: &NormalizationModel): Result<Image, string> {
+    validateTarget(image, model)?;
+    return applyOwned(image, model);
+}
+
+export fn normalizeImage(image: &Image, model: &NormalizationModel): Result<Image, string> {
+    validateTarget(image, model)?;
+    return applyOwned(clone(image), model);
+}

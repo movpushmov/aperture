@@ -1,0 +1,141 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {FileKind, FileMetadata, appendBytes, canonicalize, metadata, readFileRange} from "std/fs";
+import {TempEntry, TempOptions, createDirectory, createFile} from "std/fs/temp";
+import {min} from "std/math";
+import {clone, read, share} from "std/memory";
+import {Image, float32Bits, float32FromBits, sampleCount, validateImage} from "./image";
+import {RecipeStep} from "./recipe";
+
+export struct Checkpoint {
+    file: TempEntry;
+    width: int;
+    height: int;
+    channels: int;
+    cards: Shared<string[]>;
+    label: string;
+    steps: RecipeStep[];
+    plugin: bool;
+}
+
+export struct EditHistory {
+    directory: TempEntry | null = null;
+    entries: Checkpoint[] = [];
+    cursor: int = 0;
+}
+
+export const checkpointBlockSamples = 65536;
+
+export fn checkpointPixelBytes(image: &Image, start: int, length: int): u8[] {
+    let bytes: u8[] = [];
+    bytes.reserve(length * 4);
+    for (let i = start; i < start + length; i += 1) {
+        const bits = float32Bits(image.samples[i]);
+        bytes.push(u8(bits & 255));
+        bytes.push(u8((bits >> 8) & 255));
+        bytes.push(u8((bits >> 16) & 255));
+        bytes.push(u8(bits >> 24));
+    }
+    return bytes;
+}
+
+export fn appendCheckpointPixels(samples: &mut f32[], bytes: &u8[]) {
+    for (let i = 0; i < bytes.length; i += 4) {
+        const bits = u32(bytes[i]) | (u32(bytes[i + 1]) << 8) | (u32(bytes[i + 2]) << 16) | (u32(bytes[i + 3]) << 24);
+        samples.push(float32FromBits(bits));
+    }
+}
+
+fn writePixels(path: &string, image: &Image, count: int): Result<null, string> {
+    let start = 0;
+    while start < count {
+        const length = min(checkpointBlockSamples, count - start);
+        appendBytes(path, checkpointPixelBytes(image, start, length))?;
+        start += length;
+    }
+    return Ok(null);
+}
+
+fn checkpoint(root: &TempEntry, image: &Image, label: &string, steps: &RecipeStep[], plugin: bool): Result<Checkpoint, string> {
+    const count = validateImage(image)?;
+    const entry = createFile(new TempOptions {directory: canonicalize(root.path())?, prefix: "revision-", suffix: ".f32"})?;
+    match writePixels(entry.path(), image, count) {
+        Ok(_) => {},
+        Err(reason) => { reportFailure(entry.cleanup()); return Err(reason); },
+    };
+    return Ok(new Checkpoint {file: entry, width: image.width, height: image.height, channels: image.channels,
+        cards: share(clone(image.cards)), label: label, steps: clone(steps), plugin: plugin});
+}
+
+fn firstCheckpoints(root: &TempEntry, before: &Shared<Image>, after: &Shared<Image>, label: &string,
+    steps: &RecipeStep[], plugin: bool): Result<Checkpoint[], string> {
+    const original = read(before, image => checkpoint(root, image, tr("Исходное изображение"), [], false))?;
+    const result = read(after, image => checkpoint(root, image, label, steps, plugin))?;
+    return Ok([original, result]);
+}
+
+// Publish both files before releasing a redo branch. A failed edit leaves the cursor and branch intact.
+export fn recordEdit(history: &mut EditHistory, before: &Shared<Image>, after: &Shared<Image>, label: &string,
+    steps: &RecipeStep[], plugin: bool): Result<null, string> {
+    if history.directory == null {
+        const root = createDirectory(new TempOptions {prefix: "yasip-history-"})?;
+        match firstCheckpoints(root, before, after, label, steps, plugin) {
+            Ok(entries) => { history.entries = entries; },
+            Err(reason) => { reportFailure(root.cleanup()); return Err(reason); },
+        };
+        history.directory = root;
+        history.cursor = 1;
+        return Ok(null);
+    }
+    const root = match &history.directory { entry: TempEntry => clone(entry), null => { return Err("No history directory"); } };
+    const result = read(after, image => checkpoint(root, image, label, steps, plugin))?;
+    if history.cursor + 1 == history.entries.length {
+        history.entries.pushMove(result);
+        history.cursor += 1;
+        return Ok(null);
+    }
+    let retained: Checkpoint[] = [];
+    retained.reserve(history.cursor + 2);
+    for (let i = 0; i < history.entries.length; i += 1) {
+        if i <= history.cursor { retained.pushMove(clone(history.entries[i])); }
+        else { reportFailure(history.entries[i].file.cleanup()); }
+    }
+    retained.pushMove(result);
+    history.entries = retained;
+    history.cursor += 1;
+    return Ok(null);
+}
+
+export fn restoreCheckpoint(history: &EditHistory, index: int): Result<Image, string> {
+    if index < 0 || index >= history.entries.length { return Err("Unknown image revision"); }
+    const revision = &history.entries[index];
+    const count = sampleCount(revision.width, revision.height, revision.channels)?;
+    const path = revision.file.path();
+    const file = match metadata(path)? {
+        info: FileMetadata => info, null => { return Err("This image checkpoint is missing"); },
+    };
+    if file.kind != FileKind.File || file.size != i64(count) * 4 { return Err("Incomplete image checkpoint"); }
+    let samples: f32[] = [];
+    samples.reserve(count);
+    let start = 0;
+    while start < count {
+        const length = min(checkpointBlockSamples, count - start) * 4;
+        const bytes = readFileRange(path, start * 4, length)?;
+        if bytes.length != length { return Err("Incomplete image checkpoint block"); }
+        appendCheckpointPixels(samples, bytes);
+        start += length / 4;
+    }
+    return Ok(new Image {width: revision.width, height: revision.height, channels: revision.channels,
+        cards: read(revision.cards, cards => clone(cards)), samples: samples});
+}
+
+export fn appliedSteps(history: &EditHistory): RecipeStep[] {
+    let steps: RecipeStep[] = [];
+    for (let i = 1; i <= history.cursor; i += 1) { steps.pushAll(history.entries[i].steps); }
+    return steps;
+}
+
+export fn closeHistory(history: &EditHistory) {
+    for (let i = 0; i < history.entries.length; i += 1) { reportFailure(history.entries[i].file.cleanup()); }
+    match &history.directory { root: TempEntry => { reportFailure(root.cleanup()); }, null => {} };
+}

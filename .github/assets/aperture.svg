@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" fill="none">
+  <title>Aperture</title>
+  <rect width="96" height="96" rx="24" fill="#151a23"/>
+  <g stroke="#9cc2ff" stroke-width="5" stroke-linecap="round">
+    <circle cx="48" cy="48" r="34"/>
+    <path d="M34 48 53.3 14.6M41 35.875h38.6M55 35.875 74.3 69.3M62 48 42.7 81.4M55 60.125H16.4M41 60.125 21.7 26.7"/>
+  </g>
+</svg>

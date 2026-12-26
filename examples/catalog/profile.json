@@ -1,0 +1,14 @@
+{
+  "api": 1,
+  "kind": "image.tile",
+  "id": "aperture.profile",
+  "name": "Профиль звёзд",
+  "version": "1.3.0",
+  "parameter": {
+    "label": "Порог",
+    "min": 0,
+    "max": 1,
+    "default": 0.01
+  },
+  "halo": 1
+}

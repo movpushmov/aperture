@@ -1,0 +1,187 @@
+// End-to-end window test. Count CPU time between presented frames, including
+// the SDL renderer and event loop, in addition to command submission latency.
+import {print, eprint} from "std/io";
+import {Pointer, nullPointer, fromAddress} from "std/ffi";
+import {loadU64} from "std/raw";
+import {toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {store} from "std/reactivity";
+import {Button, Event, EventKind, Node, Row, Scroll, WindowControl, WindowSize,
+    prepareUiRenderer, requestRedraw, window} from "std/ui";
+import {configureRuntime} from "../src/aperture/resources";
+import {graphCanvas} from "../src/aperture/canvas";
+import {newGraphWorkspace, stopGraphWorkspace, activeGraph, publishGraph} from "../src/aperture/session";
+import {GraphEdge, GraphNode, ProcessingGraph, NodeSettings} from "../src/aperture/graph";
+import {newViewportPointer, trackViewportPointer} from "../src/viewport_geometry";
+
+import native fn process(): Pointer from "kernel32.dll" as "GetCurrentProcess";
+import native fn cpu(p: Pointer, creation: &mut u64, finish: &mut u64, kernel: &mut u64, user: &mut u64): int
+    from "kernel32.dll" as "GetProcessTimes";
+
+import native fn layerCount(builds: int): u64 from "teyra_ui_native.dll" as "ap_ui_layer_counter";
+import native fn windows(count: &mut int): Pointer from "SDL3.dll" as "SDL_GetWindows";
+import native fn release(p: Pointer): void from "SDL3.dll" as "SDL_free";
+import native fn sdlRenderer(w: Pointer): Pointer from "SDL3.dll" as "SDL_GetRenderer";
+import native fn pixels(r: Pointer, region: Pointer): Pointer from "SDL3.dll" as "SDL_RenderReadPixels";
+import native fn destroy(surface: Pointer): void from "SDL3.dll" as "SDL_DestroySurface";
+import native fn pixel(surface: Pointer, x: int, y: int, red: &mut u8, green: &mut u8, blue: &mut u8, alpha: &mut u8): bool from "SDL3.dll" as "SDL_ReadSurfacePixel";
+unsafe fn verifyCard(scale: float, present: bool): bool {
+    let count = 0;
+    const list = windows(count).address();
+    if list == 0 { return false; }
+    defer release(fromAddress(list));
+    if count != 1 { return false; }
+    const gpu = sdlRenderer(fromAddress(loadU64(fromAddress(list))));
+    if gpu.isNull() { eprint("SDL GPU renderer required"); return false; }
+    const frame = pixels(gpu, nullPointer()).address();
+    if frame == 0 { return false; }
+    defer destroy(fromAddress(frame));
+    // At unit scale this pixel is inside an operation card, away from its
+    // label and ports. This readback is outside every measured interval.
+    let r: u8 = 0;
+    let g: u8 = 0;
+    let b: u8 = 0;
+    let a: u8 = 0;
+    if !pixel(fromAddress(frame), int(228.0 * scale), int(64.0 * scale), r, g, b, a) { return false; }
+    return (r > b && r > g) == present;
+}
+
+fn cpuTime(): u64 {
+    let started = u64(0);
+    let end = u64(0);
+    let kernel = u64(0);
+    let user = u64(0);
+    if unsafe cpu(unsafe process(), started, end, kernel, user) == 0 { return 0; }
+    return (kernel + user) * 100;
+}
+
+fn input(kind: int, x: float, y: float, clock: float): Event =>
+    new Event {kind: kind, code: 0, key: 0, x: x, y: y, width: 1370.0, height: 640.0,
+        scale: 1.0, seconds: clock, text: "", flags: 0, selectionAnchor: 0, selectionFocus: 0};
+
+fn run(): Result<null, string> {
+    configureRuntime()?;
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    let nodes: GraphNode[] = [];
+    let edges: GraphEdge[] = [];
+    for (let i = 0; i < 19; i += 1) {
+        nodes.pushMove(new GraphNode {id: i + 1, title: "Operation " + toString(i + 1),
+            x: f64(i % 7) * 215.0, y: f64(i / 7) * 160.0, kind: i == 0 ? "source" : i % 2 == 1 ? "stretch" : "image",
+            settings: new NodeSettings {}});
+        if i > 0 { edges.push(new GraphEdge {from: i, to: i + 1}); }
+    }
+    publishGraph(session, new ProcessingGraph {title: "Graph", nodes: nodes, edges: edges, selected: 7}, false, true);
+    session.reducedMotion.value = true;
+    const pointer = newViewportPointer();
+    const scrolls = store(0);
+    const step = store(0);
+    const builds = store(u64(0));
+    const hits = store(u64(0));
+    const meter = store(u64(0));
+    const clock = store(u64(0));
+    const renderer = prepareUiRenderer(new WindowSize {width: 1370.0, height: 640.0}, size => {
+        let rows: Node[] = [];
+        for (let i = 0; i < 100; i += 1) {
+            rows.pushMove((new Button {key: u64(i + 1200), value: "History " + toString(i),
+                height: 36.0, width: 280.0, onClick: () => {}}).render());
+        }
+        const list = (new Scroll {key: 1100, width: 300.0, height: 640.0, gap: 4.0, padding: 0.0,
+            children: rows, onScroll: _ => { scrolls.value = scrolls.peek() + 1; }}).render();
+        return (new Row {width: 1370.0, height: 640.0, gap: 0.0, padding: 0.0, children: [
+            graphCanvas(session, pointer, 1050.0, 640.0), list
+        ]}).render();
+    }, () => requestRedraw())?;
+    defer { match renderer.close() { Ok(_) => {}, Err(_) => {}, }; }
+    return window("Aperture scroll check", 1370, 640, event => {
+        if event.kind == EventKind.Frame { return WindowControl.Redraw; }
+        if event.kind != EventKind.Draw { return WindowControl.None; }
+        const frame = step.get();
+        const index = frame % 75;
+        const scene = frame / 75;
+        if index == 0 && frame != 0 {
+            // 60 slow frames can exceed the signed 32-bit nanosecond range.
+            const elapsed = monotonicNanos() - clock.peek();
+            const used = cpuTime() - meter.peek();
+            print("CPU_NS " + toString(int(used / 1000)) + "000 " + toString(int(elapsed / 1000)) + "000");
+            if frame == 375 {
+                print("SCROLLS " + toString(scrolls.peek()));
+                if scrolls.peek() < 50 { return -1; }
+                if unsafe layerCount(0) < 100 { eprint("Missing scene reuse"); return -1; }
+                session.reducedMotion.value = true;
+                session.nav.value.zoom = 1.0;
+                session.nav.value.centerX = 557.0;
+                session.nav.value.centerY = 312.0;
+            }
+        }
+        // Skip the one-time entrance animation, then use normal camera motion.
+        if frame == 75 {
+            session.reducedMotion.value = false;
+            hits.value = unsafe layerCount(0);
+        }
+        if frame == 225 && unsafe layerCount(0) - hits.peek() < 40 {
+            eprint("Insufficient reuse during zoom"); return -1;
+        }
+        if index == 15 {
+            meter.value = cpuTime();
+            clock.value = monotonicNanos();
+        }
+        if index == 1 && frame < 375 {
+            const move = input(EventKind.PointerMove, scene >= 1 && scene <= 3 ? 485.0 : 1160.0, 320.0, event.seconds);
+            trackViewportPointer(pointer, move);
+            match renderer.dispatch(move) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; }, };
+        }
+        const start = monotonicNanos();
+        if index > 1 && scene < 4 {
+            // SDL sends 32 logical units per wheel notch on Windows.
+            // Also sweep almost the full zoom range, well beyond any retained
+            // scales. Reverse after 19 notches (1.2133^19 is about 39).
+            const direction = scene == 3 ? ((index + 23) % 38 < 19 ? 1.0 : -1.0) :
+                scene == 2 ? ((index - 2) % 10 < 5 ? 1.0 : -1.0) : (index % 24 < 12 ? -1.0 : 1.0);
+            const wheel = input(EventKind.Scroll, 0.0, direction * (scene == 1 ? 4.0 : 32.0), event.seconds);
+            match renderer.dispatch(wheel) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; }, };
+        }
+        match renderer.dispatch(event) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; }, };
+        if index >= 15 { print("SUBMIT_NS " + toString(int(monotonicNanos() - start))); }
+        if scene >= 1 && scene <= 3 && index == 45 && session.nav.peek().zoom == 0.0 {
+            eprint("Wheel missed graph"); return -1;
+        }
+        if frame == 375 {
+            builds.value = unsafe layerCount(1);
+            step.value = frame + 1;
+            // No pending animation. Only the renderer's settle deadline should
+            // trigger a sharp frame after the last change to the camera.
+            return WindowControl.CancelFrame;
+        }
+        if frame == 376 {
+            // Expose events can still arrive before the settle deadline.
+            if unsafe layerCount(1) <= builds.peek() { return WindowControl.CancelFrame; }
+            hits.value = unsafe layerCount(0);
+        }
+        if frame == 377 {
+            if unsafe layerCount(0) <= hits.peek() || !unsafe verifyCard(event.scale, true) {
+                eprint("Reused frame lost a card"); return -1;
+            }
+            builds.value = unsafe layerCount(1);
+            let graph = activeGraph(session);
+            graph.nodes[1].x += 3500.0;
+            publishGraph(session, graph, false);
+        }
+        if frame == 378 {
+            if unsafe layerCount(1) <= builds.peek() || !unsafe verifyCard(event.scale, false) {
+                eprint("Stale scene after graph change"); return -1;
+            }
+            print("LAYERS " + toString(int(unsafe layerCount(0))) + " " + toString(int(unsafe layerCount(1))));
+            return WindowControl.Close;
+        }
+        step.value = frame + 1;
+        return WindowControl.RequestFrame;
+    });
+}
+
+fn main(): int {
+    match run() {
+        Ok(_) => { print("APERTURE_SCROLL_OK"); return 0; },
+        Err(error) => { eprint(error); return 1; },
+    }
+}

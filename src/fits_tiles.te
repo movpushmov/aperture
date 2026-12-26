@@ -1,0 +1,443 @@
+import {decompressBounded, GzipLimits} from "std/compress/gzip";
+import {Map} from "std/maps";
+import {isFinite} from "std/math";
+import {codeUnitAt, padEnd, padStart, slice, startsWith, toString, toUpperCase, trim} from "std/text";
+import {float32FromBits, float64FromBits, sampleCount} from "./image";
+import {decimalDigit, fitsCardKey, number, quotedValue} from "./fits_tiles_cards";
+import {checkHTile, checkPlioTile, checkRiceTile, tileUInt} from "./fits_tiles_bitstream";
+import {decodeFitsTilesNative} from "./fits_tiles_native";
+
+const blockSize = 2880;
+const tileByteLimit = 67108864;
+const tileSampleLimit = 16777216;
+const rowCountLimit = 2000000;
+const imageDataByteLimit = 805306368;
+
+struct TileColumn {
+    name: string;
+    format: string;
+    offset: int;
+    width: int;
+    unit: int;
+    code: string;
+    repeat: int;
+    variable: int;
+}
+
+export struct FitsTiles {
+    width: int;
+    height: int;
+    channels: int;
+    bitpix: int;
+    sampleBytes: int;
+    count: int;
+    axes: int[];
+    tile: int[];
+    grid: int[];
+    rows: int;
+    rowWidth: int;
+    tableBytes: int;
+    heap: int;
+    dataBytes: int;
+    compression: string;
+    quantized: bool;
+    identityFloat32: bool;
+    riceBytes: int;
+    riceBlock: int;
+    columns: TileColumn[];
+    nativeHeader: string;
+}
+
+fn indexed(key: &string, prefix: &string): bool {
+    if !startsWith(key, prefix) || key.length <= prefix.length || slice(key, prefix.length, prefix.length + 1) == "0" {
+        return false;
+    }
+    for (let i = prefix.length; i < key.length; i += 1) {
+        if !decimalDigit(key, i) { return false; }
+    }
+    return true;
+}
+
+export fn tileStorageCard(key: &string): bool =>
+    key == "TFIELDS" || key == "THEAP" || key == "ZIMAGE" || key == "ZCMPTYPE" || key == "ZBITPIX"
+    || key == "ZNAXIS" || key == "ZQUANTIZ" || key == "ZDITHER0" || key == "ZBLANK"
+    || key == "ZSCALE" || key == "ZZERO" || key == "ZMASKCMP" || key == "ZSIMPLE"
+    || key == "ZTENSION" || key == "ZEXTEND" || key == "ZBLOCKED" || key == "ZPCOUNT"
+    || key == "ZGCOUNT" || key == "ZHECKSUM" || key == "ZDATASUM"
+    || indexed(key, "ZNAXIS") || indexed(key, "ZTILE") || indexed(key, "ZNAME") || indexed(key, "ZVAL")
+    || indexed(key, "TTYPE") || indexed(key, "TFORM") || indexed(key, "TDIM") || indexed(key, "TUNIT")
+    || indexed(key, "TSCAL") || indexed(key, "TZERO") || indexed(key, "TNULL") || indexed(key, "TDISP")
+    || indexed(key, "TBCOL") || indexed(key, "TLMIN") || indexed(key, "TLMAX")
+    || indexed(key, "TDMIN") || indexed(key, "TDMAX");
+
+fn columnFormat(text: &string, offset: int, rowWidth: int, name: &string): Result<TileColumn, string> {
+    let end = 0;
+    let repeat = 0;
+    while decimalDigit(text, end) {
+        if repeat > imageDataByteLimit / 10 { return Err("FITS TFORM repeat exceeds the bound"); }
+        const digit = match codeUnitAt(text, end) {Ok(unit) => int(unit) - 48, Err(_) => 0};
+        repeat = repeat * 10 + digit;
+        end += 1;
+    }
+    if end == 0 { repeat = 1; }
+    const marker = slice(text, end, end + 1);
+    const variable = marker == "P" ? 8 : marker == "Q" ? 16 : 0;
+    const start = end + (variable > 0 ? 1 : 0);
+    const code = slice(text, start, start + 1);
+    const unit = match code {
+        "A" => 1, "L" => 1, "B" => 1, "X" => 1, "I" => 2, "J" => 4, "E" => 4,
+        "K" => 8, "D" => 8, "C" => 8, "M" => 16, _ => 0,
+    };
+    if unit == 0 || repeat < 0 || (variable > 0 && repeat > 1) { return Err("Invalid FITS tile table TFORM"); }
+    const suffix = slice(text, start + 1, text.length);
+    if suffix != "" {
+        if variable == 0 || !startsWith(suffix, "(") || slice(suffix, suffix.length - 1, suffix.length) != ")"
+            || suffix.length < 3 { return Err("Invalid FITS variable-length TFORM suffix"); }
+        for (let i = 1; i < suffix.length - 1; i += 1) {
+            if !decimalDigit(suffix, i) { return Err("Invalid FITS variable-length TFORM bound"); }
+        }
+    }
+    const width = variable > 0 ? i64(variable * repeat) : code == "X" ? (i64(repeat) + i64(7)) / i64(8) : i64(repeat) * i64(unit);
+    if width > i64(rowWidth - offset) { return Err("FITS tile column exceeds the table row width"); }
+    return Ok(new TileColumn {name: name, code: code, offset: offset, width: int(width), unit: unit,
+        format: toString(repeat) + (variable == 0 ? "" : marker) + code, repeat: repeat, variable: variable});
+}
+
+fn card(key: &string, value: &string): string => padEnd(padEnd(key, 8) + "= " + padStart(value, 20), 80);
+fn stringCard(key: &string, value: &string): string => padEnd(padEnd(key, 8) + "= '" + value + "'", 80);
+fn headerEnd(header: &string): string => padEnd(header + padEnd("END", 80),
+    ((header.length + 80 + blockSize - 1) / blockSize) * blockSize);
+
+fn integer(cards: &Map<string, string>, key: &string, fallback: i64): Result<i64, string> {
+    const value = cards.get(key);
+    return value == null ? Ok(fallback) : number<i64>(value, key);
+}
+
+fn getString(cards: &Map<string, string>, key: &string, fallback: &string): Result<string, string> {
+    const value = cards.get(key);
+    return value == null ? Ok(fallback) : quotedValue(value, key);
+}
+
+fn copyFinite(cards: &Map<string, string>, key: &string): Result<string, string> {
+    const value = cards.get(key);
+    if value == null { return Ok(""); }
+    if !isFinite(number<float>(value, key, true)?) { return Err("Invalid FITS tile scaling " + key); }
+    return Ok(value);
+}
+
+fn copyInteger(cards: &Map<string, string>, key: &string, low: i64, high: i64): Result<string, string> {
+    const value = cards.get(key);
+    if value == null { return Ok(""); }
+    const parsed = number<i64>(value, key)?;
+    if parsed < low || parsed > high { return Err("Invalid FITS tile integer " + key); }
+    return Ok(value);
+}
+
+fn sampleBytes(bitpix: int): int {
+    if bitpix == 8 { return 1; }
+    if bitpix == 16 { return 2; }
+    if bitpix == 32 || bitpix == -32 { return 4; }
+    if bitpix == -64 { return 8; }
+    return 0;
+}
+
+fn supportedMethod(value: &string): bool => value == "RICE_1" || value == "RICE_ONE" || value == "GZIP_1"
+    || value == "GZIP_2" || value == "HCOMPRESS_1" || value == "PLIO_1";
+
+export fn isSupportedTileCandidate(cards: &string[]): bool {
+    let knownMethod = false;
+    let rank = -1;
+    let bitpix = 0;
+    let planes = 0;
+    for (let i = 0; i < cards.length; i += 1) {
+        const key = fitsCardKey(cards[i]);
+        match key {
+            "ZCMPTYPE" => {
+                match quotedValue(cards[i], key) {
+                    Ok(value) => { if supportedMethod(value) { knownMethod = true; } },
+                    Err(_) => {},
+                };
+            },
+            "ZNAXIS" => { match number<int>(cards[i], key) {Ok(value) => {rank = value;}, Err(_) => {}}; },
+            "ZBITPIX" => { match number<int>(cards[i], key) {Ok(value) => {bitpix = value;}, Err(_) => {}}; },
+            "ZNAXIS3" => { match number<int>(cards[i], key) {Ok(value) => {planes = value;}, Err(_) => {}}; },
+            _ => {},
+        };
+    }
+    return knownMethod && bitpix != 64
+        && (rank < 0 || rank == 2 || rank == 3) && (rank != 3 || planes <= 0 || planes == 1 || planes == 3);
+}
+
+fn knownColumn(name: &string): bool => name == "COMPRESSED_DATA" || name == "GZIP_COMPRESSED_DATA"
+    || name == "UNCOMPRESSED_DATA" || name == "ZSCALE" || name == "ZZERO" || name == "ZBLANK";
+
+fn validateColumn(column: &TileColumn, algorithm: &string, bitpix: int): Result<null, string> {
+    const name = column.name;
+    if name == "NULL_PIXEL_MASK" { return Err("FITS compressed null-pixel mask columns are unsupported"); }
+    if !knownColumn(name) { return Ok(null); }
+    if column.repeat != 1 { return Err("Invalid repeat count in FITS " + name + " column"); }
+    if name == "ZSCALE" || name == "ZZERO" {
+        if column.variable != 0 || (column.code != "E" && column.code != "D") { return Err("Invalid FITS tile scaling column"); }
+    } else if name == "ZBLANK" {
+        if column.variable != 0 || (column.code != "J" && column.code != "I") { return Err("Invalid FITS tile null column"); }
+    } else {
+        let expected = "B";
+        if name == "COMPRESSED_DATA" && algorithm == "PLIO_1" { expected = "I"; }
+        if name == "UNCOMPRESSED_DATA" {
+            expected = match bitpix {16 => "I", 32 => "J", -32 => "E", -64 => "D", _ => "B"};
+        }
+        if column.variable == 0 || column.code != expected { return Err("Invalid FITS tile payload column " + name); }
+    }
+    return Ok(null);
+}
+
+export fn prepareFitsTiles(cards: &string[], rowWidth: int, rows: int, dataBytes: int): Result<FitsTiles, string> {
+    if rows < 1 || rows > rowCountLimit || rowWidth < 1 || dataBytes > imageDataByteLimit {
+        return Err("Invalid or oversized FITS tile table");
+    }
+    let keyed = Map<string, string>.make();
+    for (let i = 0; i < cards.length; i += 1) {
+        const key = fitsCardKey(cards[i]);
+        if tileStorageCard(key) || key == "BSCALE" || key == "BZERO" || key == "BLANK" {
+            if keyed.has(key) { return Err("Duplicate FITS tile keyword " + key); }
+            keyed.set(key, cards[i]);
+        }
+    }
+    if keyed.has("ZMASKCMP") { return Err("FITS compressed null-pixel masks are unsupported"); }
+    const method = getString(keyed, "ZCMPTYPE", "")?;
+    const algorithm = method == "RICE_ONE" ? "RICE_1" : method;
+    if !supportedMethod(method) {
+        return Err("Unsupported or missing FITS ZCMPTYPE " + method);
+    }
+    const rawBitpix = integer(keyed, "ZBITPIX", i64(0))?;
+    if rawBitpix < i64(-64) || rawBitpix > i64(64) { return Err("Invalid FITS ZBITPIX"); }
+    const bitpix = int(rawBitpix);
+    const stride = sampleBytes(bitpix);
+    if stride == 0 { return Err("Unsupported FITS tile ZBITPIX " + toString(bitpix)); }
+    const dimensions = integer(keyed, "ZNAXIS", i64(0))?;
+    if dimensions != i64(2) && dimensions != i64(3) { return Err("Unsupported FITS tiled image shape"); }
+    let axes: int[] = [];
+    let tile: int[] = [];
+    let grid: int[] = [];
+    let expectedRows = i64(1);
+    let maximumTile = i64(1);
+    let native = card("ZIMAGE", "T") + stringCard("ZCMPTYPE", algorithm) + card("ZBITPIX", toString(bitpix))
+        + card("ZNAXIS", toString(dimensions));
+    for (let i = 1; i <= int(dimensions); i += 1) {
+        const name = "ZNAXIS" + toString(i);
+        const tileName = "ZTILE" + toString(i);
+        const axis = integer(keyed, name, i64(0))?;
+        const extent = integer(keyed, tileName, i == 1 ? axis : i64(1))?;
+        if axis < i64(1) || axis > i64(100000000) || extent < i64(1) || extent > i64(tileSampleLimit)
+            || (i == 3 && axis != i64(1) && axis != i64(3)) {
+            return Err("Invalid FITS " + name + " or " + tileName);
+        }
+        const slots = (axis - i64(1)) / extent + i64(1);
+        expectedRows *= slots;
+        maximumTile *= extent;
+        if expectedRows > i64(rows) || maximumTile > i64(tileSampleLimit) { return Err("FITS tile grid exceeds its size bound"); }
+        axes.push(int(axis));
+        tile.push(int(extent));
+        grid.push(int(slots));
+        native += card(name, toString(axis)) + card(tileName, toString(extent));
+    }
+    if expectedRows != i64(rows) { return Err("FITS tile count does not match the table rows"); }
+    const channels = dimensions == i64(3) ? axes[2] : 1;
+    const count = sampleCount(axes[0], axes[1], channels)?;
+    const tableBytes = rowWidth * rows;
+    const heap = integer(keyed, "THEAP", i64(tableBytes))?;
+    if heap < i64(tableBytes) || heap > i64(dataBytes) { return Err("Invalid FITS tile heap offset"); }
+    const fields = integer(keyed, "TFIELDS", i64(0))?;
+    if fields < i64(1) || fields > i64(999) { return Err("Missing or invalid FITS tile TFIELDS"); }
+    let columns: TileColumn[] = [];
+    let found = Map<string, bool>.make();
+    let offset = 0;
+    let nativeFields = "";
+    for (let i = 1; i <= int(fields); i += 1) {
+        const suffix = toString(i);
+        const name = toUpperCase(trim(getString(keyed, "TTYPE" + suffix, "")?));
+        const column = columnFormat(getString(keyed, "TFORM" + suffix, "")?, offset, rowWidth, name)?;
+        validateColumn(column, algorithm, bitpix)?;
+        if knownColumn(name) {
+            if found.has(name) || keyed.has("TSCAL" + suffix) || keyed.has("TZERO" + suffix)
+                || keyed.has("TNULL" + suffix) || keyed.has("TDIM" + suffix) {
+                return Err("Ambiguous FITS tile column " + name);
+            }
+            found.set(name, true);
+            nativeFields += stringCard("TTYPE" + suffix, name);
+        }
+        nativeFields += stringCard("TFORM" + suffix, column.format);
+        offset += column.width;
+        if knownColumn(name) || (column.variable > 0 && column.repeat > 0) { columns.push(column); }
+    }
+    if offset != rowWidth || !found.has("COMPRESSED_DATA")
+        || (found.has("UNCOMPRESSED_DATA") && found.has("GZIP_COMPRESSED_DATA")) {
+        return Err("Invalid FITS tile table columns or row width");
+    }
+    const quantization = getString(keyed, "ZQUANTIZ", "")?;
+    if quantization != "" && quantization != "NONE" && quantization != "NO_DITHER"
+        && quantization != "SUBTRACTIVE_DITHER_1" && quantization != "SUBTRACTIVE_DITHER_2" {
+        return Err("Unsupported FITS ZQUANTIZ " + quantization);
+    }
+    const hasScale = found.has("ZSCALE") || keyed.has("ZSCALE");
+    const hasZero = found.has("ZZERO") || keyed.has("ZZERO");
+    const quantized = bitpix < 0 && hasScale && hasZero && quantization != "NONE";
+    if bitpix < 0 && (hasScale != hasZero || (!quantized && !startsWith(algorithm, "GZIP_"))
+        || (!quantized && quantization != "" && quantization != "NONE")) {
+        return Err("Invalid FITS float tile scaling or lossless compression method");
+    }
+    if quantization != "" { native += stringCard("ZQUANTIZ", quantization); }
+    if startsWith(quantization, "SUBTRACTIVE_DITHER_") {
+        const seed = integer(keyed, "ZDITHER0", i64(0))?;
+        if seed < i64(1) || seed > i64(10000) { return Err("Invalid FITS ZDITHER0"); }
+        native += card("ZDITHER0", toString(seed));
+    }
+
+    let riceBytes = 4;
+    let riceBlock = 32;
+    if algorithm == "RICE_1" {
+        let block = integer(keyed, "ZVAL1", i64(0))?;
+        const old = getString(keyed, "ZNAME2", "")? == "NOISEBIT";
+        let unit = old ? i64(4) : integer(keyed, "ZVAL2", i64(4))?;
+        if block < i64(16) && unit > i64(8) {
+            const previous = block;
+            block = unit;
+            unit = previous;
+        }
+        if block < i64(1) || block > i64(1024) || (unit != i64(1) && unit != i64(2) && unit != i64(4)) {
+            return Err("Invalid FITS Rice block size or byte width");
+        }
+        riceBytes = int(unit);
+        riceBlock = int(block);
+        native += stringCard("ZNAME1", "BLOCKSIZE") + card("ZVAL1", toString(block))
+            + stringCard("ZNAME2", "BYTEPIX") + card("ZVAL2", toString(unit));
+    } else if algorithm == "HCOMPRESS_1" {
+        if !keyed.has("ZVAL1") || (tile.length == 3 && tile[2] != 1 && axes[2] != 1) {
+            return Err("Invalid FITS HCOMPRESS parameters");
+        }
+        native += stringCard("ZNAME1", "SCALE") + copyFinite(keyed, "ZVAL1")?;
+        const smooth = integer(keyed, "ZVAL2", i64(0))?;
+        if smooth != i64(0) && smooth != i64(1) { return Err("Invalid FITS HCOMPRESS smoothing flag"); }
+        native += stringCard("ZNAME2", "SMOOTH") + card("ZVAL2", toString(smooth));
+    }
+    native += copyFinite(keyed, "BSCALE")? + copyFinite(keyed, "BZERO")?
+        + copyFinite(keyed, "ZSCALE")? + copyFinite(keyed, "ZZERO")?
+        + copyInteger(keyed, "BLANK", i64(-2147483648), i64(2147483647))?
+        + copyInteger(keyed, "ZBLANK", i64(-2147483648), i64(2147483647))?;
+    const scale = keyed.get("BSCALE");
+    const zero = keyed.get("BZERO");
+    const identityFloat32 = bitpix == -32 && !quantized
+        && (scale == null || number<float>(scale, "BSCALE", true)? == 1.0)
+        && (zero == null || number<float>(zero, "BZERO", true)? == 0.0);
+
+    const primary = headerEnd(card("SIMPLE", "T") + card("BITPIX", "8") + card("NAXIS", "0") + card("EXTEND", "T"));
+    const table = stringCard("XTENSION", "BINTABLE") + card("BITPIX", "8") + card("NAXIS", "2")
+        + card("NAXIS1", toString(rowWidth)) + card("NAXIS2", toString(rows)) + card("PCOUNT", toString(dataBytes - tableBytes))
+        + card("GCOUNT", "1") + card("TFIELDS", toString(fields)) + nativeFields + card("THEAP", toString(heap)) + native;
+    return Ok(new FitsTiles {width: axes[0], height: axes[1], channels: channels, bitpix: bitpix, sampleBytes: stride,
+        count: count, axes: axes, tile: tile, grid: grid, rows: rows, rowWidth: rowWidth, tableBytes: tableBytes,
+        heap: int(heap), dataBytes: dataBytes, compression: algorithm, quantized: quantized, identityFloat32: identityFloat32,
+        riceBytes: riceBytes, riceBlock: riceBlock,
+        columns: columns, nativeHeader: primary + headerEnd(table)});
+}
+
+struct TilePayload {offset: int; bytes: int; cells: int;}
+struct TileShape {width: int; height: int; pixels: int;}
+
+fn payload(bytes: &u8[], rowStart: int, column: &TileColumn, available: int): Result<TilePayload, string> {
+    const integerWidth = column.variable / 2;
+    const cells = tileUInt(bytes, rowStart + column.offset, integerWidth);
+    const start = tileUInt(bytes, rowStart + column.offset + integerWidth, integerWidth);
+    const bitArray = column.code == "X";
+    if start > u64(available) || cells > u64(available) * u64(bitArray ? 8 : 1) {
+        return Err("FITS tile descriptor is outside the heap");
+    }
+    const remaining = available - int(start);
+    const size = bitArray ? (cells + u64(7)) / u64(8) : cells * u64(column.unit);
+    if size > u64(remaining) || cells > u64(2147483647) { return Err("FITS tile descriptor exceeds the heap"); }
+    return Ok(new TilePayload {offset: int(start), bytes: int(size), cells: int(cells)});
+}
+
+fn shape(layout: &FitsTiles, row: int): TileShape {
+    let tileIndex = row;
+    let result = new TileShape {width: 0, height: 0, pixels: 1};
+    for (let axis = 0; axis < layout.axes.length; axis += 1) {
+        const coordinate = tileIndex % layout.grid[axis];
+        tileIndex /= layout.grid[axis];
+        const remaining = layout.axes[axis] - coordinate * layout.tile[axis];
+        const length = remaining < layout.tile[axis] ? remaining : layout.tile[axis];
+        if axis == 0 { result.width = length; }
+        if axis == 1 { result.height = length; }
+        result.pixels *= length;
+    }
+    return result;
+}
+
+fn gzipTile(bytes: &u8[], start: int, length: int, samples: int, width: int, integer: bool = false): Result<null, string> {
+    const expected = samples * (integer ? 4 : width);
+    const member = bytes.slice(start, start + length);
+    const inflated = match decompressBounded(member, new GzipLimits {maxInputBytes: tileByteLimit,
+        maxOutputBytes: expected, maxExpansionRatio: 1048576}) {
+        Ok(value) => value,
+        Err(error) => { return Err("Invalid FITS GZIP tile: " + error); },
+    };
+    if inflated.length != expected && !(integer && (inflated.length == samples || inflated.length == samples * 2)) {
+        return Err("FITS GZIP tile has an incorrect decoded length");
+    }
+    return Ok(null);
+}
+
+fn checkStream(bytes: &u8[], dataOffset: int, layout: &FitsTiles, tile: &TileShape,
+    name: &string, item: &TilePayload): Result<null, string> {
+    const offset = dataOffset + layout.heap + item.offset;
+    if name == "GZIP_COMPRESSED_DATA" { return gzipTile(bytes, offset, item.bytes, tile.pixels, layout.sampleBytes); }
+    if name == "UNCOMPRESSED_DATA" { return Ok(null); }
+    if layout.compression == "RICE_1" {
+        return checkRiceTile(bytes, offset, item.bytes, tile.pixels, layout.riceBytes, layout.riceBlock);
+    }
+    if layout.compression == "HCOMPRESS_1" {
+        return checkHTile(bytes, offset, item.bytes, tile.width, tile.height, layout.bitpix <= 16 && layout.bitpix > 0 ? 31 : 63);
+    }
+    if layout.compression == "PLIO_1" { return checkPlioTile(bytes, offset, item.bytes, tile.pixels); }
+    return gzipTile(bytes, offset, item.bytes, tile.pixels, layout.sampleBytes, layout.bitpix > 0 || layout.quantized);
+}
+
+export fn verifyFitsTileRows(bytes: &u8[], start: int, layout: &FitsTiles, streams: bool): Result<null, string> {
+    const required = streams ? layout.dataBytes : layout.tableBytes;
+    if start < 0 || required > bytes.length - start { return Err("Truncated FITS tile table or heap"); }
+    for (let row = 0; row < layout.rows; row += 1) {
+        const at = start + row * layout.rowWidth;
+        const dimensions = shape(layout, row);
+        let sources = 0;
+        let quantizedData = false;
+        let zeroScale = false;
+        for (let col = 0; col < layout.columns.length; col += 1) {
+            const column = &layout.columns[col];
+            if column.name == "ZSCALE" || column.name == "ZZERO" {
+                const bits = tileUInt(bytes, at + column.offset, column.unit);
+                const value = column.code == "E" ? float(float32FromBits(u32(bits))) : float64FromBits(bits);
+                if !isFinite(value) { return Err("Nonfinite FITS tile scaling"); }
+                if column.name == "ZSCALE" && value == 0.0 { zeroScale = true; }
+            }
+            if column.variable == 0 || column.repeat == 0 { continue; }
+            const item = payload(bytes, at, column, layout.dataBytes - layout.heap)?;
+            if !knownColumn(column.name) || item.cells == 0 { continue; }
+            if item.bytes > tileByteLimit { return Err("Compressed FITS tile exceeds its byte limit"); }
+            if column.name == "UNCOMPRESSED_DATA" && item.cells != dimensions.pixels {
+                return Err("Invalid length of uncompressed FITS fallback tile");
+            }
+            if column.name == "COMPRESSED_DATA" { quantizedData = layout.quantized; }
+            sources += 1;
+            if streams { checkStream(bytes, start, layout, dimensions, column.name, item)?; }
+        }
+        if sources != 1 { return Err("FITS tile row must contain exactly one data source"); }
+        if quantizedData && zeroScale { return Err("Zero FITS quantization scale for a compressed tile"); }
+    }
+    return Ok(null);
+}
+
+export fn decodeFitsTiles(bytes: &u8[], dataOffset: int, end: int, layout: &FitsTiles): Result<f32[], string> {
+    verifyFitsTileRows(bytes, dataOffset, layout, true)?;
+    return decodeFitsTilesNative(layout.nativeHeader, bytes, dataOffset, end, layout.count,
+        layout.identityFloat32, layout.bitpix > 0 || layout.quantized);
+}

@@ -1,0 +1,311 @@
+import {isFinite} from "std/math";
+import {clone, read, replace, share} from "std/memory";
+import {toString} from "std/text";
+import {Similarity} from "./geometry";
+import {Image, sameSampling} from "./image";
+import {astroSource} from "./formats";
+import {BayerPattern, DebayerMethod, bayerPatternName, debayerImageWithMethod} from "./debayer";
+import {CosmeticOptions, applyCosmetic} from "./cosmetic";
+import {DrizzleOptions, DrizzleResult, integrateDrizzle, validateDrizzleOptions} from "./drizzle";
+import {DebayerSettings} from "./processes";
+import {Combine, StackFrame, StackOptions, StackProduct, calibrate, calibrateBayer, integrate, maximumStackSamples, validateStackOptions} from "./processing";
+import {clearStackWeight, fitsKeywordWeight, normalizeFitsWeightKeyword, xisfImageWeight} from "./xisf_image_weight";
+import {RegistrationReference, prepareReference, registerAgainst} from "./registration";
+import {NormalizationOptions, estimateNormalization, normalizeImageOwned} from "./local_normalization";
+import {normalizationModeName} from "./normalization_parameters";
+
+export struct CalibrationFrames {
+    bias: Image;
+    dark: Image;
+    flat: Image;
+    darkScale: float = 1.0;
+}
+
+export fn loadFrame(path: &string): Result<Image, string> {
+    return loadFrameAt(path, null);
+}
+
+export fn loadFrameAt(path: &string, index: int | null): Result<Image, string> {
+    const result = match astroSource(path) {
+        Ok(source) => source.load(index),
+        Err(error) => Err(error),
+    };
+    return match result {
+        Ok(image) => Ok(image),
+        Err(error) => Err(path + ": " + error),
+    };
+}
+
+export fn loadCalibration(
+    bias: &string, dark: &string, flat: &string, darkScale: float
+): Result<CalibrationFrames, string> {
+    return Ok(new CalibrationFrames {
+        bias: loadFrame(bias)?, dark: loadFrame(dark)?, flat: loadFrame(flat)?, darkScale: darkScale,
+    });
+}
+
+export fn calibrateFrame(image: &Image, masters: &CalibrationFrames): Result<Image, string> =>
+    calibrate(image, masters.bias, masters.dark, masters.flat, masters.darkScale);
+
+export fn calibrateBayerFrame(image: &Image, masters: &CalibrationFrames): Result<Image, string> =>
+    calibrateBayer(image, masters.bias, masters.dark, masters.flat, masters.darkScale);
+
+export struct FileStackRequest {
+    start: int = 0;
+    reference: int = 0;
+    align: bool = false;
+    options: StackOptions = new StackOptions {};
+    weights: float[] = [];
+    xisfWeights: bool = false;
+    weightKeyword: string = "";
+    allImages: bool = false;
+    indices: int[] = [];
+    debayer: DebayerSettings | null = null;
+    drizzle: DrizzleOptions | null = null;
+    cosmetic: CosmeticOptions | null = null;
+    normalization: NormalizationOptions | null = null;
+}
+
+export struct StackMasterPaths { bias: string; dark: string; flat: string; darkScale: float = 1.0; }
+export struct StackJob { paths: string[]; request: FileStackRequest; masters: StackMasterPaths | null = null; }
+
+export fn needsCfaCalibration(request: &FileStackRequest): bool {
+    if request.debayer != null { return true; }
+    return match &request.drizzle { options: DrizzleOptions => options.cfa, null => false, };
+}
+
+export fn validateFileStackRequest(request: &FileStackRequest, count: int): Result<null, string> {
+    if count < 2 { return Err("Supply at least two input image files"); }
+    if request.reference < 0 || request.reference >= count { return Err("Reference index is outside the input series"); }
+    if request.weights.length > 0 && request.weights.length != count { return Err("Supply one weight per input frame"); }
+    if request.xisfWeights && request.weightKeyword != "" { return Err("Choose one source of image weights"); }
+    if (request.xisfWeights || request.weightKeyword != "") &&
+        (request.weights.length > 0 || request.options.method != Combine.WeightedMean) {
+        return Err("Metadata weights require weighted mean or Drizzle and supply their own weights");
+    }
+    if request.weightKeyword != "" && normalizeFitsWeightKeyword(request.weightKeyword)? != request.weightKeyword {
+        return Err("Use a canonical FITS weight keyword");
+    }
+    if request.indices.length > 0 && request.indices.length != count { return Err("Supply one image index per input frame"); }
+    match &request.drizzle {
+        options: DrizzleOptions => {
+            validateDrizzleOptions(options)?;
+            if request.options.sigma != null || request.options.rejection != null || request.options.method != Combine.WeightedMean ||
+                request.options.product != StackProduct.Integrated {
+                return Err("Drizzle uses area-weighted integration. Disable alternate combination and rejection options for Drizzle.");
+            }
+            if options.cfa && request.debayer != null { return Err("Direct CFA Drizzle uses raw Bayer samples. Disable debayering."); }
+        },
+        null => { validateStackOptions(request.options, count)?; },
+    };
+    return Ok(null);
+}
+
+fn prepareStackInput(input: Image, request: &FileStackRequest, calibration: (fn(&Image): Result<Image, string>) | null):
+    Result<Image, string> {
+    let image = input;
+    match &calibration {
+        transform: fn(&Image): Result<Image, string> => { image = transform(image)?; }, null => {},
+    };
+    match &request.cosmetic {
+        options: CosmeticOptions => {
+            let settings = clone(options);
+            if settings.cfa == "auto" {
+                const explicit: BayerPattern | null = match &request.debayer {
+                    mosaic: DebayerSettings => mosaic.pattern,
+                    null => match &request.drizzle { drizzle: DrizzleOptions => drizzle.pattern, null => null, },
+                };
+                match explicit { value: BayerPattern => { settings.cfa = bayerPatternName(value); }, null => {}, };
+            }
+            image = applyCosmetic(image, settings, [], "")?;
+        }, null => {},
+    };
+    match &request.debayer {
+        settings: DebayerSettings => { image = debayerImageWithMethod(image, settings.pattern, settings.method)?; }, null => {},
+    };
+    return Ok(image);
+}
+
+fn registrationGuide(image: &Image, drizzle: DrizzleOptions | null): Result<Image | null, string> {
+    return match &drizzle {
+        options: DrizzleOptions => options.cfa ? Ok(debayerImageWithMethod(image, options.pattern, DebayerMethod.Bilinear)?) : Ok(null),
+        null => Ok(null),
+    };
+}
+
+fn prepareStackInputs(
+    paths: &string[], request: &FileStackRequest, calibration: (fn(&Image): Result<Image, string>) | null,
+    load: (fn(int): Result<Image, string>) | null
+): Result<StackFrame[], string> {
+    const start = request.start;
+    if start < 0 || start > paths.length - 2 { return Err("Supply at least two input image files"); }
+    const count = paths.length - start;
+    validateFileStackRequest(request, count)?;
+    let frames: StackFrame[] = [];
+    let reference: RegistrationReference | null = null;
+    let samples: i64 = 0;
+    for (let position = 0; position < count; position += 1) {
+        const index = position == 0 ? request.reference : position <= request.reference ? position - 1 : position;
+        const path = paths[start + index];
+        const input = match &load {
+            readFrame: fn(int): Result<Image, string> => readFrame(index),
+            null => loadFrameAt(path, request.indices.length == 0 ? null : request.indices[index]),
+        };
+        const label = "Frame " + toString(index + 1) + " (" + path + "): ";
+        const raw = match input { Ok(value) => value, Err(error) => { return Err(label + error); }, };
+        let weight = request.weights.length == 0 ? 1.0 : request.weights[index];
+        if request.xisfWeights || request.weightKeyword != "" {
+            const field = request.xisfWeights ? "PCL:ImageWeight" : request.weightKeyword;
+            const measuredWeight = request.xisfWeights ? xisfImageWeight(raw) : fitsKeywordWeight(raw, field);
+            match measuredWeight {
+                Ok(value) => {
+                    if value == null || !isFinite(value) || value <= 0.0 || value > 1000000.0 {
+                        return Err(label + "expected a positive " + field + " of at most 1000000");
+                    }
+                    weight = value;
+                },
+                Err(error) => { return Err(label + error); },
+            };
+        };
+        const image = match prepareStackInput(raw, request, clone(calibration)) {
+            Ok(value) => value, Err(error) => { return Err(label + error); },
+        };
+        samples += i64(image.samples.length);
+        if samples > i64(maximumStackSamples) { return Err("Stack exceeds the in-memory sample budget"); }
+        let mapping = new Similarity {};
+        if request.align {
+            const debayered = match registrationGuide(image, clone(request.drizzle)) {
+                Ok(value) => value, Err(error) => { return Err(path + ": " + error); },
+            };
+            if position == 0 {
+                const prepared = match &debayered { rgb: Image => prepareReference(rgb), null => prepareReference(image), };
+                match prepared {
+                    Ok(value) => { reference = value; },
+                    Err(error) => { return Err("Reference frame (" + path + "): " + error); },
+                };
+            } else {
+                match &reference {
+                    prepared: RegistrationReference => {
+                        const fitted = match &debayered {
+                            rgb: Image => registerAgainst(prepared, rgb), null => registerAgainst(prepared, image),
+                        };
+                        match fitted {
+                            Ok(value) => { mapping = clone(value.mapping); },
+                            Err(error) => { return Err("Frame " + toString(index + 1) + " (" + path + "): " + error); },
+                        };
+                    },
+                    null => { return Err("Registration requires a prepared reference"); },
+                };
+            };
+        } else if position > 0 && !sameSampling(frames[0].image, image) {
+            return Err("Without registration, all frames must share the reference shape and FITS row order: " + path);
+        }
+        frames.pushMove(new StackFrame {image: image, mapping: mapping, weight: weight});
+    }
+    return Ok(frames);
+}
+
+export fn prepareStackFrames(paths: &string[], request: &FileStackRequest,
+    calibration: (fn(&Image): Result<Image, string>) | null): Result<StackFrame[], string> =>
+    prepareStackInputs(paths, request, calibration, null);
+
+export fn integrateFileStack(paths: &string[], request: &FileStackRequest,
+    calibration: (fn(&Image): Result<Image, string>) | null): Result<DrizzleResult, string> {
+    const frames = prepareStackFrames(paths, request, calibration)?;
+    return integratePreparedStack(frames, request, false);
+}
+
+fn normalizeStack(frames: &mut StackFrame[], config: &NormalizationOptions, drizzle: DrizzleOptions | null): Result<null, string> {
+    let settings = clone(config);
+    match &drizzle {
+        mode: DrizzleOptions => {
+            if mode.cfa { settings.cfa = true; settings.pattern = mode.pattern; }
+        }, null => {},
+    };
+    for (let i = 1; i < frames.length; i += 1) {
+        const model = match estimateNormalization(frames[0].image, frames[i], settings) {
+            Ok(value) => value, Err(reason) => { return Err("Local normalization, frame " + toString(i + 1) + ": " + reason); },
+        };
+        const image = replace(frames[i].image, new Image {width: 0, height: 0, channels: 0, samples: []});
+        frames[i].image = normalizeImageOwned(image, model)?;
+    }
+    return Ok(null);
+}
+
+export fn integratePreparedStack(inputs: StackFrame[], request: &FileStackRequest, normalizedPlan: bool): Result<DrizzleResult, string> {
+    let frames = inputs;
+    validateFileStackRequest(request, frames.length)?;
+    let history = normalizedPlan ? "HISTORY YASIP: local normalization from a saved plan" : "";
+    match &request.normalization {
+        settings: NormalizationOptions => {
+            if normalizedPlan { return Err("The loaded plan already contains a local normalization"); }
+            normalizeStack(frames, settings, clone(request.drizzle))?;
+            history = "HISTORY YASIP: local normalization, " + normalizationModeName(settings.mode) +
+                ", grid " + toString(settings.spacing) + " pixels";
+        }, null => {},
+    };
+    let result = (match &request.drizzle {
+        options: DrizzleOptions => integrateDrizzle(frames, options),
+        null => Ok(new DrizzleResult {image: integrate(frames, request.options)?}),
+    })?;
+    clearStackWeight(result.image);
+    match &mut result.coverage {
+        coverage: Image => { clearStackWeight(coverage); }, null => {},
+    };
+    if request.xisfWeights { result.image.cards.push("HISTORY YASIP: weighted by PCL:ImageWeight"); }
+    if request.weightKeyword != "" { result.image.cards.push("HISTORY YASIP: weighted by " + request.weightKeyword); }
+    if history != "" { result.image.cards.push(history); }
+    return Ok(result);
+}
+
+export fn integrateFiles(paths: &string[], request: &FileStackRequest,
+    calibration: (fn(&Image): Result<Image, string>) | null): Result<Image, string> {
+    let result = integrateFileStack(paths, request, calibration)?;
+    const samples = replace(result.image.samples, []);
+    return Ok(new Image {width: result.image.width, height: result.image.height, channels: result.image.channels,
+        cards: clone(result.image.cards), samples: samples});
+}
+
+fn expandStackJob(job: &StackJob): Result<StackJob, string> {
+    if job.request.indices.length > 0 || job.request.start < 0 || job.request.start >= job.paths.length {
+        return Err("Select input files to expand their images");
+    }
+    let paths: string[] = [];
+    let indices: int[] = [];
+    let samples: i64 = 0;
+    for (let i = job.request.start; i < job.paths.length; i += 1) {
+        const source = astroSource(job.paths[i])?;
+        const images = source.imagesForSet()?;
+        if images.length == 0 { return Err("The source contains no images: " + source.path); }
+        for (let j = 0; j < images.length; j += 1) {
+            const image = &images[j];
+            samples += i64(image.width) * i64(image.height) * i64(image.channels);
+            if samples > i64(maximumStackSamples) { return Err("Stack exceeds the in-memory sample budget"); }
+            paths.push(source.path);
+            indices.push(image.index);
+        }
+    }
+    let request = clone(job.request);
+    request.start = 0;
+    request.allImages = false;
+    request.indices = indices;
+    return Ok(new StackJob {paths: paths, request: request, masters: clone(job.masters)});
+}
+
+export fn executeStackSource(input: &StackJob, load: (fn(int): Result<Image, string>) | null): Result<DrizzleResult, string> {
+    if input.request.allImages && load != null { return Err("The supplied source already defines its image order"); }
+    const job = input.request.allImages ? expandStackJob(input)? : clone(input);
+    validateFileStackRequest(job.request, job.paths.length - job.request.start)?;
+    const cfa = needsCfaCalibration(job.request);
+    const calibration: (fn(&Image): Result<Image, string>) | null = match &job.masters {
+        paths: StackMasterPaths => {
+            const masters = share(loadCalibration(paths.bias, paths.dark, paths.flat, paths.darkScale)?);
+            (image: &Image): Result<Image, string> => read(masters, data =>
+                cfa ? calibrateBayerFrame(image, data) : calibrateFrame(image, data))
+        },
+        null => null,
+    };
+    return integratePreparedStack(prepareStackInputs(job.paths, job.request, calibration, load)?, job.request, false);
+}
+
+export fn executeStackJob(job: &StackJob): Result<DrizzleResult, string> => executeStackSource(job, null);

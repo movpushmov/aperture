@@ -1,0 +1,76 @@
+import {decompress} from "std/compress/gzip";
+import {canonicalize, readBytes, readFileRange, writeBytes} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {clone, share} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {fromUtf8, indexOf} from "std/text";
+import {fitsChecksum} from "../src/fits_checksum_core";
+import {FitsTileOptions, saveTiledFits, saveTiledFitsSet} from "../src/fits_gzip_write";
+import {Image, float32FromBits} from "../src/image";
+import {LiveImage} from "../src/image_views";
+
+fn word(bytes: &u8[], at: int): int =>
+    (int(bytes[at]) << 24) | (int(bytes[at+1]) << 16) | (int(bytes[at+2]) << 8) | int(bytes[at+3]);
+
+fn logicalCardOrder(path: &string, keys: &string[]): Result<null,string> {
+    const header = fromUtf8(readFileRange(path,2880,2880)?)?;
+    let previous = -1;
+    for (let i = 0; i < keys.length; i += 1) {
+        const position = indexOf(header,keys[i],0);
+        expect(position > previous && position % 80 == 0).toBe(true);
+        previous = position;
+    }
+    return Ok(null);
+}
+
+test "a lossless FITS tile descriptor selects gzip bytes independent of other tiles and physical padding" {
+    const dir = createDirectory(new TempOptions {prefix:"yasip-gzip-wire-"})?;
+    defer { const _ = dir.cleanup(); }
+    const path = join(canonicalize(dir.path())?,"tiles.fits.fz")?;
+    const source = new Image {width:3,height:2,channels:1, samples:[float32FromBits(u32(0x80000000)),
+        float32FromBits(u32(0x7fa12345)),1.0,2.0,-1.0,3.0], cards:["CRPIX1  =                  1.5"]};
+    saveTiledFits(path,source,AtomicWriteMode.CreateNew,new FitsTileOptions {width:2,height:2})?;
+    logicalCardOrder(path,["ZSIMPLE ","ZBITPIX ","ZNAXIS  ","ZNAXIS1 ","ZNAXIS2 ","ZQUANTIZ"])?;
+    const data = readBytes(path)?;
+    expect(fitsChecksum(data)?).toBe(u32(0xffffffff));
+    const header = 5760;
+    const heap = header+16;
+    const count = word(data,header);
+    expect(word(data,header+4)).toBe(0);
+    const second = word(data,header+12);
+    expect(second >= count && second % 4 == 0).toBe(true);
+    const payload = decompress(readFileRange(path,heap,count)?)?;
+    const raw: u8[] = [128,127,64,191, 0,161,0,128, 0,35,0,0, 0,69,0,0];
+    expect(payload.length).toBe(raw.length);
+    for (let i=0; i<raw.length; i+=1) { expect(payload[i]).toBe(raw[i]); }
+    const edge = decompress(readFileRange(path,heap+second,word(data,header+8))?)?;
+    expect(edge.length).toBe(8); expect(edge[0]).toBe(u8(63)); expect(edge[1]).toBe(u8(64));
+}
+
+test "a named compressed RGB extension restores mandatory image cards in FITS order" {
+    const dir = createDirectory(new TempOptions {prefix:"yasip-gzip-structure-"})?;
+    defer { const _ = dir.cleanup(); }
+    const path = join(canonicalize(dir.path())?,"set.fits.fz")?;
+    const image = new Image {width:1,height:1,channels:3,samples:[0.0,0.5,1.0]};
+    const frames = [new LiveImage {id:"Field",image:share(image)}];
+    saveTiledFitsSet(path,frames,AtomicWriteMode.CreateNew,new FitsTileOptions {})?;
+    logicalCardOrder(path,["ZTENSION","ZBITPIX ","ZNAXIS  ","ZNAXIS1 ","ZNAXIS2 ","ZNAXIS3 ","ZPCOUNT ","ZGCOUNT ","EXTNAME ","ZQUANTIZ"])?;
+}
+
+test "failed or refused tile exports preserve a destination and validate dimensions before processing" {
+    const dir = createDirectory(new TempOptions {prefix:"yasip-gzip-atomic-"})?;
+    defer { const _ = dir.cleanup(); }
+    const path = join(canonicalize(dir.path())?,"saved.fz")?;
+    const original: u8[]=[8,12,99];
+    writeBytes(path,original)?;
+    const good = new Image {width:2,height:1,channels:1,samples:[0.0,1.0]};
+    const bad = new Image {width:3,height:1,channels:1,samples:[1.0]};
+    const frames = [new LiveImage {id:"R",image:share(clone(good))},new LiveImage {id:"G",image:share(bad)}];
+    expect(saveTiledFitsSet(path,frames,AtomicWriteMode.Replace,new FitsTileOptions {})).toBeErr();
+    expect(saveTiledFits(path,good,AtomicWriteMode.CreateNew,new FitsTileOptions {shuffled:false})).toBeErr();
+    expect(saveTiledFits(path,good,AtomicWriteMode.Replace,new FitsTileOptions {width:0})).toBeErr();
+    const bytes=readBytes(path)?;
+    expect(bytes.length).toBe(3); expect(bytes[2]).toBe(u8(99));
+}

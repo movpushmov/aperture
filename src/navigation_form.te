@@ -1,0 +1,53 @@
+import {tr} from "./localization";
+import { Store, store } from "std/reactivity";
+import { parse } from "std/schema";
+import { toString } from "std/text";
+import { Future } from "std/tasks";
+import { ProcessField, processParameter } from "./process_field";
+import { PreviewRect, ViewState, previewIndex } from "./image_view_state";
+
+export struct NavigationForm {
+    owner: string;
+    name: ProcessField;
+    x: ProcessField;
+    y: ProcessField;
+    width: ProcessField;
+    height: ProcessField;
+    report: Store<string[]>;
+    error: Store<string>;
+    measurement: Store<Future<null> | null>;
+}
+
+export fn nextPreviewId(state: &ViewState): string {
+    let index = 1;
+    while previewIndex(state, "Preview_" + toString(index)) >= 0 {
+        index += 1;
+    }
+
+    return "Preview_" + toString(index);
+}
+
+export fn navigationForm(owner: &string, name: &string, rect: &PreviewRect): NavigationForm =>
+    new NavigationForm {
+        owner: owner,
+        name: processParameter(tr("Имя области"), name),
+        x: processParameter("X", toString(rect.x)),
+        y: processParameter("Y", toString(rect.y)),
+        width: processParameter(tr("Ширина"), toString(rect.width)),
+        height: processParameter(tr("Высота"), toString(rect.height)),
+        report: store<string[]>([]),
+        error: store(""),
+        measurement: store<Future<null> | null>(null)
+    };
+
+fn integer(field: &ProcessField): Result<int, string> => match parse<int>(field.input.value) {
+    Ok(value) => Ok(value),
+    Err(_) => Err(tr("Введите целое число в поле «") + field.name + "»"),
+};
+
+export fn NavigationForm.rectangle(self: &Self): Result<PreviewRect, string> => Ok(new PreviewRect {
+    x: integer(self.x)?,
+    y: integer(self.y)?,
+    width: integer(self.width)?,
+    height: integer(self.height)?
+});

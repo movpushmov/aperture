@@ -1,0 +1,238 @@
+import {tr} from "../localization";
+import {insert, splice} from "std/collections";
+import {Field, field} from "std/forms";
+import {isFinite, max, min, round} from "std/math";
+import {clone} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {trim, replaceAll} from "std/text";
+import {parseBatchJson} from "../batch_manifest";
+import {CurvePoint} from "../intensity";
+import {NodeSettings} from "./graph";
+import {ToneLayer, flatChannel, layerIndex, originalLayer, toneChannels, validTone} from "./tone-map";
+import {numberText} from "./values";
+
+export struct ToneEditor {
+    settings: Store<NodeSettings>;
+    kind: Store<string>;
+    channel: Store<string>;
+    point: Store<int>;
+    inputs: Field<string>[];
+    issue: Store<string>;
+    dragging: Store<int>;
+    before: Store<NodeSettings>;
+}
+
+export fn toneEditor(settings: &Store<NodeSettings>): ToneEditor =>
+    new ToneEditor {settings: clone(settings), kind: store(""), channel: store(""), point: store(0),
+        inputs: [field(""), field(""), field(""), field(""), field("")], issue: store(""),
+        dragging: store(-1), before: store(new NodeSettings {})};
+
+fn allLayers(editor: &ToneEditor): ToneLayer[] {
+    const settings = editor.settings.value;
+    const layers = clone(settings.tones);
+    if layers != null { return layers; }
+    return [originalLayer(editor.kind.value, settings.value)];
+}
+
+export fn currentLayer(editor: &ToneEditor): ToneLayer {
+    const layers = allLayers(editor);
+    const at = layerIndex(layers, editor.channel.value);
+    if at < 0 { return flatChannel(editor.kind.value, editor.channel.value); }
+    return clone(layers[at]);
+}
+
+fn values(layer: &ToneLayer, point: int): float[] {
+    if layer.points.length == 0 { return [layer.shadows, layer.midtones, layer.highlights, layer.low, layer.high]; }
+    const i = max(0, min(point, layer.points.length - 1));
+    return [layer.points[i].x, layer.points[i].y];
+}
+
+fn showValues(editor: &ToneEditor, layer: &ToneLayer) {
+    const numbers = values(layer, editor.point.value);
+    for (let i = 0; i < numbers.length; i += 1) {
+        const input = &editor.inputs[i];
+        const text = numberText(numbers[i]);
+        if input.value != text { input.value = text; }
+    }
+    editor.issue.value = "";
+}
+
+export fn selectTone(editor: &ToneEditor, channel: &string) {
+    editor.channel.value = clone(channel);
+    editor.dragging.value = -1;
+    editor.point.value = 0;
+    showValues(editor, currentLayer(editor));
+}
+
+import {GhsSettings, validGhs} from "./ghs";
+
+export fn currentGhs(editor: &ToneEditor): GhsSettings => clone(editor.settings.value.ghs) ?? new GhsSettings {};
+export fn ghsValues(s: &GhsSettings): float[] => [s.strength, s.intensity, s.symmetry, s.low, s.high];
+
+fn showGhs(editor: &ToneEditor, s: &GhsSettings) {
+    const fields = ghsValues(s);
+    for (let i = 0; i < fields.length; i += 1) { editor.inputs[i].value = numberText(fields[i]); }
+    editor.issue.value = "";
+}
+
+export fn setGhs(editor: &ToneEditor, s: &GhsSettings) {
+    editor.settings.value.ghs = clone(s);
+    showGhs(editor, s);
+}
+
+fn readGhs(editor: &ToneEditor): Result<null,string> {
+    let settings = currentGhs(editor);
+    let nums = ghsValues(settings);
+    let changed = false;
+    for (let i = 0; i < nums.length; i += 1) {
+        const spelling = replaceAll(trim(editor.inputs[i].value), ",", ".");
+        const value = match parseBatchJson<float>(spelling) {
+            Ok(v) => v, Err(_) => { return Err(tr("Укажите число")); },
+        };
+        if value != nums[i] { changed = true; nums[i] = value; }
+    }
+    settings.strength = nums[0];
+    settings.intensity = nums[1];
+    settings.symmetry = nums[2];
+    settings.low = nums[3];
+    settings.high = nums[4];
+    if !validGhs(settings) { return Err(tr("GHS требует D′ от 0 до 20, b от −5 до 15 и 0 ≤ LP ≤ SP ≤ HP ≤ 1")); }
+    if changed { setGhs(editor, settings); }
+    else if editor.issue.value != "" { editor.issue.value = ""; }
+    return Ok(null);
+}
+
+export fn resetToneEditor(editor: &ToneEditor, kind: &string) {
+    editor.kind.value = clone(kind);
+    editor.before.value = new NodeSettings {};
+    editor.issue.value = "";
+    if kind == "ghs" { editor.channel.value = ""; showGhs(editor, currentGhs(editor)); return; }
+    const channels = toneChannels(kind);
+    if channels.length == 0 { editor.channel.value = ""; return; }
+    selectTone(editor, channels[0]);
+}
+
+export fn saveLayer(editor: &ToneEditor, layer: &ToneLayer, point: int) {
+    let layers = allLayers(editor);
+    const index = layerIndex(layers, layer.channel);
+    if index < 0 { layers.pushMove(clone(layer)); }
+    else { layers[index] = clone(layer); }
+    if !validTone(editor.kind.value, layers) {
+        editor.issue.value = tr("Проверьте диапазон и порядок значений");
+        return;
+    }
+    editor.settings.value.tones = layers;
+    editor.point.value = point;
+    showValues(editor, layer);
+}
+
+export fn resetLayers(editor: &ToneEditor, all: bool) {
+    let layers: ToneLayer[] = all ? [] : allLayers(editor);
+    const index = layerIndex(layers, editor.channel.value);
+    if index >= 0 { splice(layers, index, 1); }
+    editor.settings.value.tones = layers;
+    editor.point.value = 0;
+    showValues(editor, currentLayer(editor));
+}
+
+export fn readToneNumbers(editor: &ToneEditor): Result<null, string> {
+    if editor.kind.value == "ghs" { return readGhs(editor); }
+    if editor.channel.value == "" { return Ok(null); }
+    let layer = currentLayer(editor);
+    const point = editor.point.value;
+    const original = values(layer, point);
+    let numbers: float[] = [];
+    let changed = false;
+    for (let i = 0; i < original.length; i += 1) {
+        const spelling = replaceAll(trim(editor.inputs[i].value), ",", ".");
+        const value = match parseBatchJson<float>(spelling) {
+            Ok(v) => v, Err(_) => { return Err(tr("Укажите число")); },
+        };
+        if !isFinite(value) { return Err(tr("Укажите конечное число")); }
+        if value != original[i] { changed = true; }
+        numbers.push(value);
+    }
+    if !changed { editor.issue.value = ""; return Ok(null); }
+    if original.length == 5 {
+        layer.shadows = numbers[0];
+        layer.midtones = numbers[1];
+        layer.highlights = numbers[2];
+        layer.low = numbers[3];
+        layer.high = numbers[4];
+    } else {
+        layer.points[point] = new CurvePoint {x: numbers[0], y: numbers[1]};
+    }
+    saveLayer(editor, layer, point);
+    if editor.issue.value != "" { return Err(editor.issue.value); }
+    return Ok(null);
+}
+
+export fn removePoint(editor: &ToneEditor, point: int) {
+    let layer = currentLayer(editor);
+    if point <= 0 || point >= layer.points.length - 1 { return; }
+    splice(layer.points, point, 1);
+    saveLayer(editor, layer, point - 1);
+}
+
+export fn moveSelection(editor: &ToneEditor, delta: int) {
+    const layer = currentLayer(editor);
+    const count = layer.points.length;
+    if count == 0 { return; }
+    editor.point.value = (editor.point.value + count + delta) % count;
+    showValues(editor, layer);
+}
+
+fn precise(x: float): float => round(max(0.0, min(1.0, x)) * 1000000.0) / 1000000.0;
+
+export fn startCurveDrag(editor: &ToneEditor, x: float, y: float, hit: int) {
+    editor.before.value = editor.settings.value;
+    let layer = currentLayer(editor);
+    if layer.points.length == 0 {
+        editor.dragging.value = hit;
+        return;
+    }
+    let i = hit;
+    if i < 0 {
+        const px = precise(x);
+        i = 0;
+        while i < layer.points.length && layer.points[i].x < px { i += 1; }
+        if i >= layer.points.length { return; }
+        if layer.points[i].x != px && i > 0 {
+            if layer.points.length >= 128 { editor.issue.value = tr("До 128 точек в одном канале"); return; }
+            insert(layer.points, i, new CurvePoint {x: px, y: precise(y)});
+            saveLayer(editor, layer, i);
+        }
+    }
+    editor.point.value = i;
+    editor.dragging.value = i;
+    showValues(editor, layer);
+}
+
+export fn dragTone(editor: &ToneEditor, x: float, y: float) {
+    const i = editor.dragging.value;
+    if i < 0 { return; }
+    let layer = currentLayer(editor);
+    if layer.points.length == 0 {
+        if i == 0 { layer.shadows = min(precise(x), layer.highlights - 0.000001); }
+        if i == 1 { layer.midtones = max(0.000001, min(0.999999, precise((x - layer.shadows) / (layer.highlights - layer.shadows)))); }
+        if i == 2 { layer.highlights = max(precise(x), layer.shadows + 0.000001); }
+        saveLayer(editor, layer, 0);
+    } else if i < layer.points.length {
+        if i > 0 && i + 1 < layer.points.length {
+            layer.points[i].x = max(layer.points[i - 1].x + 0.000001, min(layer.points[i + 1].x - 0.000001, precise(x)));
+        }
+        layer.points[i].y = precise(y);
+        saveLayer(editor, layer, i);
+    }
+}
+
+export fn endToneDrag(editor: &ToneEditor, cancelled: bool) {
+    if editor.dragging.value < 0 { return; }
+    editor.dragging.value = -1;
+    if cancelled {
+        editor.settings.value = editor.before.value;
+        editor.point.value = 0;
+        showValues(editor, currentLayer(editor));
+    }
+    editor.before.value = new NodeSettings {};
+}

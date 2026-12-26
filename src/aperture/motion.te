@@ -1,0 +1,56 @@
+import {absFloat, floor, max, min} from "std/math";
+import {Node, UiMotion, UiMotionEffect, UiMotionPose} from "std/ui";
+
+export const railFadeMillis = 160.0;
+export const nodeSelectMillis = 300.0;
+
+export struct RailMotion {
+    previous: string = "";
+    current: string = "";
+    previousAmount: float = 0.0;
+    currentAmount: float = 0.0;
+    start: u64 = 0;
+}
+
+export fn elapsedMillis(start: u64, now: u64): float => now > start ? float(now - start) / 1000000.0 : 0.0;
+
+export fn smoothStep(value: float): float {
+    const t = max(0.0, min(1.0, value));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+export fn hoverAmount(motion: &RailMotion, kind: &string, now: u64): float {
+    if kind == "" { return 0.0; }
+    const amount = smoothStep(elapsedMillis(motion.start, now) / railFadeMillis);
+    if kind == motion.current { return motion.currentAmount + (1.0 - motion.currentAmount) * amount; }
+    if kind == motion.previous { return motion.previousAmount * (1.0 - amount); }
+    return 0.0;
+}
+
+export fn retargetRail(motion: &RailMotion, kind: &string, now: u64): RailMotion {
+    const previous = motion.current != "" ? motion.current : motion.previous;
+    return new RailMotion {previous: previous == kind ? "" : previous, current: kind,
+        previousAmount: hoverAmount(motion, previous, now), currentAmount: hoverAmount(motion, kind, now), start: now};
+}
+
+export fn translucent(color: u32, opacity: float): u32 =>
+    (color & u32(0x00ffffff)) | (u32(max(0.0, min(1.0, opacity)) * 255.0 + 0.5) << 24);
+
+export fn demoReveal(elapsed: float): float {
+    const cycle = 4600.0;
+    const phase = elapsed - floor(elapsed / cycle) * cycle;
+    if phase < 2400.0 { return smoothStep((phase - 450.0) / 1500.0); }
+    return 1.0 - smoothStep((phase - 2750.0) / 1500.0);
+}
+
+export fn processingWave(elapsed: float): float {
+    const cycles = elapsed / 1350.0;
+    return smoothStep(1.0 - absFloat(1.0 - 2.0 * (cycles - floor(cycles))));
+}
+
+export fn panelMotion(id: &string, revision: &string, child: Node, immediateExit: bool = false): Node =>
+    (new UiMotion {id: id, revision: revision, initial: true,
+        enter: new UiMotionEffect {duration: 190, pose: new UiMotionPose {y: 7.0, opacity: 0.35}},
+        change: new UiMotionEffect {duration: 180, pose: new UiMotionPose {y: 5.0, opacity: 0.55}},
+        exit: new UiMotionEffect {duration: immediateExit ? 0 : 125, pose: new UiMotionPose {y: 3.0, opacity: 0.0}},
+        children: [child]}).render();

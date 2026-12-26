@@ -1,0 +1,291 @@
+import {tr} from "./localization";
+import {insert, splice} from "std/collections";
+import {max, min} from "std/math";
+import {clone, read, share, write} from "std/memory";
+import {slice, toString} from "std/text";
+import {Canvas, Custom, Event, EventKind, Modifier, Node, UiRect, line, rect, strokeRect, text} from "std/ui";
+import {CurveInterpolation, CurvePoint, CurveSettings, HistogramSettings, IntensityChannel, IntensityHistogram,
+    curveInterpolation, curvePoints, curveValue, histogramValue, makeCurve, parseCurve, parseHistogram} from "./intensity";
+import {ProcessId} from "./processes";
+
+struct PlotBars { counts: int[]; peak: int; }
+
+fn plotBars(histogram: &IntensityHistogram, width: float): PlotBars {
+    const count = histogram.bins.length;
+    const columns = min(count, max(1, int(min(width, 1024.0))));
+    let counts: int[] = [];
+    counts.reserve(columns);
+    for (let i = 0; i < columns; i += 1) { counts.push(0); }
+    let peak = 0;
+    for (let i = 0; i < count; i += 1) {
+        const column = int(i64(i) * i64(columns) / i64(count));
+        counts[column] += histogram.bins[i];
+        if counts[column] > peak { peak = counts[column]; }
+    }
+    return new PlotBars {counts: counts, peak: peak};
+}
+
+struct PlotEditor {
+    histogram: HistogramSettings | null = null;
+    curve: CurveSettings | null = null;
+    channel: IntensityChannel = IntensityChannel.RGBK;
+    method: CurveInterpolation = CurveInterpolation.Akima;
+    points: CurvePoint[] = [];
+    original: CurvePoint[] = [];
+    active: int = -1;
+    offsetX: float = 0.0;
+    offsetY: float = 0.0;
+    pointerX: float = 0.0;
+    pointerY: float = 0.0;
+}
+
+fn plotEditor(process: ProcessId, arguments: &string[]): PlotEditor {
+    if process == ProcessId.Histogram {
+        match parseHistogram(arguments, 0) {
+            Ok(settings) => { return new PlotEditor {channel: settings.channel, histogram: settings}; },
+            Err(_) => {},
+        }
+    } else if process == ProcessId.Curves {
+        match parseCurve(arguments, 0) {
+            Ok(curve) => { return new PlotEditor {channel: curve.channel, method: curveInterpolation(curve),
+                points: curvePoints(curve), curve: curve}; },
+            Err(_) => {},
+        }
+    }
+    return new PlotEditor {};
+}
+
+fn graphBounds(canvas: &Canvas): UiRect => new UiRect {x: canvas.x + 21.0, y: canvas.y + 8.0,
+    width: max(1.0, canvas.width - 32.0), height: max(1.0, canvas.height - 52.0)};
+
+fn xPixel(box: &UiRect, value: float): float => box.x + box.width * value;
+fn yPixel(box: &UiRect, value: float): float => box.y + box.height * (1.0 - value);
+
+fn curveColor(channel: IntensityChannel): u32 => match channel {
+    IntensityChannel.Red => u32(0xffffa09a), IntensityChannel.Green => u32(0xff9bdbae),
+    IntensityChannel.Blue => u32(0xff9dbfff), IntensityChannel.RGBK => u32(0xfff0deaf),
+};
+
+fn drawAxes(canvas: &Canvas, box: &UiRect, bars: &PlotBars) {
+    rect(canvas.x, canvas.y, canvas.width, canvas.height, 6.0, 0xff141d25);
+    rect(box.x, box.y, box.width, box.height, 1.0, 0xff10181f);
+    const last = bars.counts.length;
+    if bars.peak > 0 {
+        const barWidth = box.width / float(last);
+        for (let i = 0; i < last; i += 1) {
+            if bars.counts[i] == 0 { continue; }
+            const height = max(1.0, box.height * float(bars.counts[i]) / float(bars.peak));
+            rect(box.x + float(i) * barWidth, box.y + box.height - height, barWidth, height, 0.0, 0xff3d657a);
+        }
+    }
+    for (let i = 1; i <= 3; i += 1) {
+        const tick = float(i) * 0.25;
+        const x = xPixel(box, tick);
+        const y = yPixel(box, tick);
+        line(x, box.y, x, box.y + box.height, 0.75, 0xff30404c);
+        line(box.x, y, box.x + box.width, y, 0.75, 0xff30404c);
+    }
+    strokeRect(box.x, box.y, box.width, box.height, 0.0, 1.0, 0xff4b5c69);
+    const muted: u32 = 0xffacbac4;
+    text("1", canvas.x + 6.0, box.y - 4.0, 13.0, 10.0, muted);
+    text("0", canvas.x + 6.0, box.y + box.height - 9.0, 13.0, 10.0, muted);
+    text("0", box.x, box.y + box.height + 2.0, 15.0, 10.0, muted);
+    text(tr("Вход"), box.x + 0.5 * box.width - 13.0, box.y + box.height + 2.0, 28.0, 10.0, muted);
+    text("1", box.x + box.width - 5.0, box.y + box.height + 2.0, 15.0, 10.0, muted);
+}
+
+fn drawTransfer(box: &UiRect, channel: IntensityChannel, valueAt: &fn(float):float) {
+    const steps = max(16, min(384, int(box.width)));
+    let previous = yPixel(box, valueAt(0.0));
+    for (let i = 1; i <= steps; i += 1) {
+        const x = float(i) / float(steps);
+        const y = yPixel(box, valueAt(x));
+        line(xPixel(box, float(i - 1) / float(steps)), previous, xPixel(box, x), y, 1.8, curveColor(channel));
+        previous = y;
+    }
+}
+
+fn drawPlot(canvas: &Canvas, bars: &PlotBars, editor: &PlotEditor) {
+    const box = graphBounds(canvas);
+    drawAxes(canvas, box, bars);
+    let hint = tr("Проверьте параметры преобразования");
+    match &editor.histogram {
+        settings: HistogramSettings => {
+            drawTransfer(box, editor.channel, x => histogramValue(settings, x));
+            hint = tr("Высота столбца показывает число отсчётов");
+        },
+        null => {},
+    }
+    match &editor.curve {
+        settings: CurveSettings => {
+            drawTransfer(box, editor.channel, x => curveValue(settings, x));
+            for (let i = 0; i < editor.points.length; i += 1) {
+                const x = xPixel(box, editor.points[i].x);
+                const y = yPixel(box, editor.points[i].y);
+                const radius = i == editor.active ? 4.5 : 3.5;
+                rect(x - radius, y - radius, radius * 2.0, radius * 2.0, radius, curveColor(editor.channel));
+                strokeRect(x - radius, y - radius, radius * 2.0, radius * 2.0, radius, 1.0, 0xff17212a);
+            }
+            hint = tr("Щелчок добавляет точку, Alt-щелчок удаляет");
+        },
+        null => {},
+    }
+    text(hint, box.x, canvas.y + canvas.height - 17.0, box.width, 10.0, 0xffacbac4);
+}
+
+fn nearestPoint(points: &CurvePoint[], box: &UiRect, x: float, y: float): int {
+    let selected = -1;
+    let nearest = 64.0;
+    for (let i = 0; i < points.length; i += 1) {
+        const dx = xPixel(box, points[i].x) - x;
+        const dy = yPixel(box, points[i].y) - y;
+        const distance = dx * dx + dy * dy;
+        if distance <= nearest { selected = i; nearest = distance; }
+    }
+    return selected;
+}
+
+fn editPrecision(value: float): float => float(int(max(0.0, min(1.0, value)) * 1000000.0 + 0.5)) / 1000000.0;
+
+fn coordinateText(value: float): string {
+    if value == 0.0 { return "0"; }
+    if value == 1.0 { return "1"; }
+    const micros = int(value * 1000000.0 + 0.5);
+    if float(micros) / 1000000.0 != value { return toString(value); }
+    const digits = toString(micros + 1000000);
+    let end = digits.length;
+    while end > 1 && slice(digits, end - 1, end) == "0" { end -= 1; }
+    return "0." + slice(digits, 1, end);
+}
+
+fn pointList(points: &CurvePoint[]): string {
+    let result = "";
+    for (let i = 0; i < points.length; i += 1) {
+        if i > 0 { result += ","; }
+        result += coordinateText(points[i].x) + ":" + coordinateText(points[i].y);
+    }
+    return result;
+}
+
+fn pointsChanged(current: &CurvePoint[], original: &CurvePoint[]): bool {
+    if current.length != original.length { return true; }
+    for (let i = 0; i < current.length; i += 1) {
+        if current[i].x != original[i].x || current[i].y != original[i].y { return true; }
+    }
+    return false;
+}
+
+fn replacePoints(editor: &mut PlotEditor, points: &CurvePoint[]): bool {
+    match makeCurve(editor.channel, editor.method, points) {
+        Ok(curve) => { editor.curve = curve; editor.points = clone<CurvePoint[]>(points); return true; },
+        Err(_) => {},
+    }
+    return false;
+}
+
+fn movePoint(editor: &mut PlotEditor, box: &UiRect, mouseX: float, mouseY: float) {
+    if editor.active < 0 || (editor.pointerX == mouseX && editor.pointerY == mouseY) { return; }
+    const i = editor.active;
+    let x = editor.points[i].x;
+    if i > 0 && i + 1 < editor.points.length {
+        const previous = editor.points[i - 1].x;
+        const next = editor.points[i + 1].x;
+        const gap = min(0.000001, (next - previous) * 0.25);
+        const candidate = editPrecision((mouseX - box.x) / box.width + editor.offsetX);
+        const valid = max(previous + gap, min(next - gap, candidate));
+        if valid > previous && valid < next { x = valid; }
+    }
+    const y = editPrecision(1.0 - (mouseY - box.y) / box.height + editor.offsetY);
+    let points = clone(editor.points);
+    points[i] = new CurvePoint {x: x, y: y};
+    replacePoints(editor, points);
+    editor.pointerX = mouseX;
+    editor.pointerY = mouseY;
+}
+
+struct GraphAction { redraw: bool = false; committed: string | null = null; }
+
+fn editPlot(editor: &mut PlotEditor, event: &Event, canvas: &Canvas): GraphAction {
+    if editor.points.length < 2 { return new GraphAction {}; }
+    const box = graphBounds(canvas);
+    if event.kind == EventKind.PointerDown {
+        if event.x < box.x - 5.0 || event.x > box.x + box.width + 5.0 ||
+            event.y < box.y - 5.0 || event.y > box.y + box.height + 5.0 { return new GraphAction {}; }
+        const hit = nearestPoint(editor.points, box, event.x, event.y);
+        const remove = event.code == 1 || (event.code == 0 && (event.flags & Modifier.Alt) != 0);
+        if remove {
+            if hit <= 0 || hit + 1 >= editor.points.length { return new GraphAction {}; }
+            let points = clone(editor.points);
+            splice(points, hit, 1);
+            if replacePoints(editor, points) {
+                editor.active = -1;
+                editor.original = [];
+                return new GraphAction {redraw: true, committed: pointList(points)};
+            }
+            return new GraphAction {};
+        }
+        if event.code != 0 { return new GraphAction {}; }
+        editor.original = clone(editor.points);
+        editor.pointerX = event.x;
+        editor.pointerY = event.y;
+        const x = (event.x - box.x) / box.width;
+        const y = 1.0 - (event.y - box.y) / box.height;
+        if hit >= 0 {
+            editor.active = hit;
+            editor.offsetX = editor.points[hit].x - x;
+            editor.offsetY = editor.points[hit].y - y;
+        } else {
+            const point = new CurvePoint {x: editPrecision(x), y: editPrecision(y)};
+            let i = 0;
+            while i < editor.points.length && editor.points[i].x < point.x { i += 1; }
+            let points = clone(editor.points);
+            if i < points.length && points[i].x == point.x { points[i] = point; }
+            else { insert(points, i, point); }
+            if !replacePoints(editor, points) { editor.original = []; return new GraphAction {}; }
+            editor.active = i;
+            editor.offsetX = 0.0;
+            editor.offsetY = 0.0;
+        }
+        return new GraphAction {redraw: true};
+    }
+    if editor.active < 0 { return new GraphAction {}; }
+    if event.kind == EventKind.PointerMove {
+        movePoint(editor, box, event.x, event.y);
+        return new GraphAction {redraw: true};
+    }
+    if event.kind == EventKind.PointerUp && event.code == 0 {
+        movePoint(editor, box, event.x, event.y);
+        const changed = pointsChanged(editor.points, editor.original);
+        editor.active = -1;
+        editor.original = [];
+        return new GraphAction {redraw: true, committed: changed ? pointList(editor.points) : null};
+    }
+    if event.kind == EventKind.PointerCancel || (event.kind == EventKind.Focus && event.code == 0) {
+        const original = clone(editor.original);
+        replacePoints(editor, original);
+        editor.active = -1;
+        editor.original = [];
+        return new GraphAction {redraw: true};
+    }
+    return new GraphAction {};
+}
+
+export fn intensityPlot(histogram: &IntensityHistogram, process: ProcessId, arguments: &string[], width: float,
+    changePoints: fn(string):void): Node {
+    const bars = share(plotBars(histogram, width - 32.0));
+    const editor = share(plotEditor(process, arguments));
+    const draw: fn(&Canvas):void = canvas => {
+        read(bars, counts => { read(editor, model => { drawPlot(canvas, counts, model); }); });
+    };
+    const handle: fn(&Event, &Canvas):bool = (event, canvas) => {
+        const action = write(editor, model => editPlot(model, event, canvas));
+        match action.committed {
+            spelling: string => { changePoints(spelling); },
+            null => {},
+        }
+        return action.redraw;
+    };
+    return Node.Custom(new Custom {key: 144, height: 168.0, width: width, flex: 0.0, draw: draw, handle: handle,
+        capturePointer: process == ProcessId.Curves,
+        label: process == ProcessId.Curves ? tr("Гистограмма и редактор тоновой кривой") : tr("Гистограмма и передаточная функция")});
+}

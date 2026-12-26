@@ -1,0 +1,272 @@
+import {isFinite, isNaN} from "std/math";
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {indexOf, toString} from "std/text";
+import {CosmeticOptions, CosmeticProduct, applyCosmetic, cosmeticViewIds, parseCosmetic} from "../src/cosmetic";
+import {cardKey, decodeFits, encodeFits} from "../src/fits";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+import {NamedImage} from "../src/image_views";
+
+fn image(w: int, h: int, channels: int, value: float): Image {
+    let data: f32[] = [];
+    for (let i = 0; i < w * h * channels; i += 1) { data.push(f32(value)); }
+    return new Image {width: w, height: h, channels: channels, samples: data, cards: ["ROWORDER= 'TOP-DOWN'"]};
+}
+
+fn index(im: &Image, c: int, x: int, y: int): int => (c * im.height + y) * im.width + x;
+
+fn samePixels(a: &Image, b: &Image) {
+    expect(a.samples.length).toBe(b.samples.length);
+    for (let i = 0; i < a.samples.length; i += 1) {
+        if float32Bits(a.samples[i]) != float32Bits(b.samples[i]) {
+            panic("Mismatch at " + toString(i) + ": " + toString(float(a.samples[i])) + " vs " + toString(float(b.samples[i])));
+        }
+    }
+}
+
+fn hasKey(im: &Image, wanted: &string): bool {
+    for (let i = 0; i < im.cards.length; i += 1) { if cardKey(im.cards[i]) == wanted { return true; } }
+    return false;
+}
+
+fn history(im: &Image, text: &string): bool {
+    for (let i = 0; i < im.cards.length; i += 1) {
+        if cardKey(im.cards[i]) == "HISTORY" && indexOf(im.cards[i], text, 0) >= 0 { return true; }
+    }
+    return false;
+}
+
+fn star(d: int): float {
+    if d == 0 { return 18.0; }
+    if d == 1 { return 11.0; }
+    if d == 2 { return 7.0; }
+    if d == 4 { return 4.0; }
+    if d == 5 { return 2.0; }
+    if d == 8 { return 0.75; }
+    if d == 9 { return 0.5; }
+    return 0.0;
+}
+
+test "Cosmetic corrects isolated hot and cold pixels on signed data without touching a resolved stellar profile" {
+    let reference = image(21, 17, 1, -7.0);
+    for (let y = 0; y < reference.height; y += 1) {
+        for (let x = 0; x < reference.width; x += 1) {
+            const dx = x - 10;
+            const dy = y - 8;
+            reference.samples[y * reference.width + x] = f32(-7.0 + star(dx * dx + dy * dy));
+        }
+    }
+    let input: Image = clone(reference);
+    input.cards.push("BUNIT   = 'adu'");
+    input.cards.push("CRVAL1  =                 42.0");
+    const hot = index(input,0,3,3);
+    const cold = index(input,0,17,13);
+    input.samples[hot] = f32(123.5);
+    input.samples[cold] = f32(-200.0);
+    for (let radius = 1; radius <= 3; radius += 1) {
+        const output = applyCosmetic(input, new CosmeticOptions {radius: radius}, [])?;
+        samePixels(output, reference);
+        for (let i = 0; i < input.cards.length; i += 1) { expect(output.cards[i]).toBe(input.cards[i]); }
+        expect(history(output, "repaired=2 without_donor=0")).toBe(true);
+    }
+    const onlyCold = applyCosmetic(input, new CosmeticOptions {hotSigma: 0.0}, [])?;
+    expect(float(onlyCold.samples[hot])).toBe(123.5);
+    expect(float(onlyCold.samples[cold])).toBe(-7.0);
+    const map = applyCosmetic(input, new CosmeticOptions {product: CosmeticProduct.Map}, [])?;
+    for (let i = 0; i < map.samples.length; i += 1) { expect(float(map.samples[i])).toBe(i == hot || i == cold ? 1.0 : 0.0); }
+}
+
+test "Bayer correction keeps both green phases separate and handles stored bottom-up offsets and explicit Bayer" {
+    let reference = image(19, 17, 1, 0.0);
+    reference.cards = ["ROWORDER= 'BOTTOM-UP'", "BAYERPAT= 'RGGB'", "XBAYROFF= 1", "YBAYROFF= 1",
+        "BUNIT   = 'electron'", "FILTER  = 'L'", "CRPIX1  =                  8.0"];
+    const levels = [-10.0, 1.125, 5.75, 74.0];
+    for (let y = 0; y < reference.height; y += 1) {
+        for (let x = 0; x < reference.width; x += 1) {
+            const dx = x - 10;
+            const dy = y - 8;
+            reference.samples[y * reference.width + x] = f32(levels[(x % 2) + 2 * (y % 2)] + star(dx*dx + dy*dy));
+        }
+    }
+    let input: Image = clone(reference);
+    input.samples[index(input,0,2,2)] = f32(200.0);
+    input.samples[index(input,0,15,11)] = f32(-900.0);
+    const repaired = applyCosmetic(input, parseCosmetic([], 0)?, [])?;
+    samePixels(repaired, reference);
+    expect(hasKey(repaired,"BAYERPAT")).toBe(true);
+    const explicit = applyCosmetic(input, new CosmeticOptions {cfa: "BGGR"}, [])?;
+    samePixels(explicit, reference);
+    const marked = applyCosmetic(input, new CosmeticOptions {product: CosmeticProduct.Map}, [])?;
+    const saved = decodeFits(encodeFits(marked)?)?;
+    expect(hasKey(saved,"BAYERPAT")).toBe(false);
+    expect(hasKey(saved,"XBAYROFF")).toBe(false);
+    expect(hasKey(saved,"FILTER")).toBe(false);
+    expect(hasKey(saved,"BUNIT")).toBe(true);
+    expect(hasKey(saved,"CRPIX1")).toBe(true);
+    expect(hasKey(saved,"ROWORDER")).toBe(true);
+    expect(float(saved.samples[index(saved,0,2,2)])).toBe(1.0);
+    expect(float(saved.samples[index(saved,0,10,8)])).toBe(0.0);
+}
+
+test "Cosmetic uses only original unmarked donors for masked clusters and aligns opposite row order" {
+    let expected = image(15, 13, 3, 0.0);
+    for (let c = 0; c < 3; c += 1) {
+        for (let y = 0; y < expected.height; y += 1) {
+            for (let x = 0; x < expected.width; x += 1) {
+                expected.samples[index(expected,c,x,y)] = f32(100.0 * float(c) + 0.25 * float(x) - 2.0 * float(y) - 50.0);
+            }
+        }
+    }
+    let input: Image = clone(expected);
+    let defects = image(15, 13, 1, 0.0);
+    defects.cards = ["ROWORDER= 'BOTTOM-UP'"];
+    for (let y = 2; y <= 4; y += 1) {
+        for (let x = 5; x <= 8; x += 1) {
+            defects.samples[index(defects,0,x,12-y)] = f32(0.5);
+            for (let c = 0; c < 3; c += 1) { input.samples[index(input,c,x,y)] = f32(1.0e20); }
+        }
+    }
+    defects.samples[index(defects,0,0,0)] = missingSample();
+    defects.samples[index(defects,0,1,0)] = f32(-1.0);
+    const views = [new NamedImage {id: "Defects", image: defects}];
+    const output = applyCosmetic(input, new CosmeticOptions {mapId: "Defects", detectTarget: false}, views)?;
+    samePixels(output, expected);
+    expect(history(output,"repaired=36 without_donor=0")).toBe(true);
+}
+
+test "Cosmetic RGB maps mark only their planes, and Bayer targets read the matching RGB map filter" {
+    let source = image(9, 9, 3, 0.0);
+    let map = image(9, 9, 3, 0.0);
+    map.cards = ["ROWORDER= 'BOTTOM-UP'"];
+    for (let c = 0; c < 3; c += 1) { source.samples[index(source,c,4,2)] = f32(31+c); }
+    map.samples[index(map,1,4,6)] = f32(1.0);
+    const opt = new CosmeticOptions {mapId: "RGBflags", detectTarget: false};
+    const repaired = applyCosmetic(source, opt, [new NamedImage {id:"RGBflags",image:map}])?;
+    expect(float(repaired.samples[index(repaired,0,4,2)])).toBe(31.0);
+    expect(float(repaired.samples[index(repaired,1,4,2)])).toBe(0.0);
+    expect(float(repaired.samples[index(repaired,2,4,2)])).toBe(33.0);
+    let raw = image(9,9,1,-4.0);
+    raw.cards.push("BAYERPAT= 'RGGB'");
+    // Even-even is red. A mark in blue at the same sample is irrelevant.
+    let sites = image(9,9,3,0.0);
+    sites.samples[index(sites,2,4,2)] = f32(1); sites.samples[index(sites,0,2,2)] = f32(1);
+    raw.samples[index(raw,0,4,2)] = f32(9); raw.samples[index(raw,0,2,2)] = f32(8);
+    const out = applyCosmetic(raw,opt,[new NamedImage {id:"RGBflags",image:sites}])?;
+    expect(float(out.samples[index(out,0,4,2)])).toBe(9.0);
+    expect(float(out.samples[index(out,0,2,2)])).toBe(-4.0);
+}
+
+test "A master dark discovers column and cluster defects, aligns them to the target, and unions a supplied map" {
+    const w = 18;
+    const h = 13;
+    let target = image(w,h,1,-0.75);
+    let dark = image(w,h,1,-20.0);
+    let extra = image(w,h,1,0.0);
+    dark.cards = ["ROWORDER= 'BOTTOM-UP'"];
+    for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+            const hot = x == 3;
+            const cold = x >= 9 && x <= 11 && y >= 2 && y <= 4;
+            if hot || cold {
+                dark.samples[index(dark,0,x,h-1-y)] = hot ? f32(300.0) : f32(-400.0);
+                target.samples[index(target,0,x,y)] = f32(999.0);
+            }
+        }
+    }
+    extra.samples[index(extra,0,15,9)] = f32(1.0);
+    target.samples[index(target,0,15,9)] = f32(-1234.0);
+    target.samples[index(target,0,15,2)] = f32(500.0);
+    dark.samples[index(dark,0,15,h-1-2)] = missingSample();
+    const refs = [new NamedImage {id:"Map",image:extra},new NamedImage {id:"Dark",image:dark}];
+    const opt = parseCosmetic(["unused","6","6","auto","true","Map","Dark","false","2","corrected"],1)?;
+    const result = applyCosmetic(target,opt,refs)?;
+    let mapOpt: CosmeticOptions = clone(opt);
+    mapOpt.product = CosmeticProduct.Map;
+    const outputMap = applyCosmetic(target,mapOpt,refs)?;
+    for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+            const marked = x == 3 || x >= 9 && x <= 11 && y >= 2 && y <= 4 || x == 15 && y == 9;
+            expect(float(outputMap.samples[index(outputMap,0,x,y)])).toBe(marked ? 1.0 : 0.0);
+            expect(float(result.samples[index(result,0,x,y)])).toBe(x == 15 && y == 2 ? 500.0 : -0.75);
+        }
+    }
+    const ids = cosmeticViewIds(opt);
+    expect(ids.length).toBe(2); expect(ids[0]).toBe("Map"); expect(ids[1]).toBe("Dark");
+}
+
+test "Missing sample repair is optional and preserves original NaN, infinity and signed zero bits when disabled" {
+    let input = image(7,7,1,-0.0);
+    const center = index(input,0,3,4);
+    input.samples[center] = float32FromBits(u32(0x7fc12345));
+    input.samples[0] = float32FromBits(u32(0x7f800000));
+    let marked = image(7,7,1,0.0);
+    marked.samples[center] = f32(1.0);
+    const views = [new NamedImage {id:"Map",image:marked}];
+    const left = applyCosmetic(input, new CosmeticOptions {detectTarget:false,repairMissing:false,mapId:"Map"},views)?;
+    samePixels(left,input);
+    const filled = applyCosmetic(input,new CosmeticOptions {detectTarget:false,repairMissing:true},[])?;
+    expect(float(filled.samples[center])).toBe(0.0);
+    expect(isFinite(filled.samples[0])).toBe(true);
+    expect(float32Bits(filled.samples[1])).toBe(u32(0x80000000));
+}
+
+test "Large defect regions use only original donors with deterministic visual ties and keep unrepairable samples" {
+    let input = image(21,15,1,123.0);
+    let map = image(21,15,1,1.0);
+    input.samples[0]=f32(7.0); input.samples[314]=f32(9.0);
+    map.samples[0]=f32(0.0); map.samples[314]=f32(0.0);
+    const opts = new CosmeticOptions {mapId:"Bad",detectTarget:false,radius:1};
+    const out = applyCosmetic(input,opts,[new NamedImage {id:"Bad",image:map}])?;
+    expect(float(out.samples[index(out,0,2,8)])).toBe(7.0);
+    expect(float(out.samples[index(out,0,17,10)])).toBe(9.0);
+    expect(float(out.samples[index(out,0,10,7)])).toBe(7.0);
+    expect(history(out,"without_donor=0")).toBe(true);
+    let blank = image(4,4,1,100.0);
+    blank.samples[1]=missingSample();
+    const all = image(4,4,1,1.0);
+    const unchanged = applyCosmetic(blank,opts,[new NamedImage {id:"Bad",image:all}])?;
+    samePixels(unchanged,blank);
+    expect(isNaN(float(unchanged.samples[1]))).toBe(true);
+    expect(history(unchanged,"without_donor=16")).toBe(true);
+}
+
+test "Cosmetic validates shapes, CFA, options and view IDs and uses the active snapshot by name" {
+    expect(parseCosmetic(["-6"],0)).toBeErr();
+    expect(parseCosmetic(["6","nan"],0)).toBeErr();
+    expect(parseCosmetic(["6","6","RGRG"],0)).toBeErr();
+    expect(parseCosmetic(["6","6","auto","maybe"],0)).toBeErr();
+    expect(parseCosmetic(["6","6","auto","true","bad view"],0)).toBeErr();
+    expect(parseCosmetic(["6","6","auto","true","","","true","0"],0)).toBeErr();
+    expect(parseCosmetic(["6","6","auto","true","","","true","2","bad"],0)).toBeErr();
+    const target = image(7,7,1,0.0);
+    const rgb = image(7,7,3,0.0);
+    expect(applyCosmetic(rgb,new CosmeticOptions {cfa:"RGGB"},[])).toBeErr();
+    let bad: Image=clone(target); bad.cards.push("BAYERPAT= 'bad'");
+    expect(applyCosmetic(bad,new CosmeticOptions {},[])).toBeErr();
+    expect(applyCosmetic(bad,new CosmeticOptions {cfa:"off"},[])).toBeOk();
+    const distinct = [new NamedImage {id:"M",image:image(5,3,1,0.0)}];
+    expect(applyCosmetic(target,new CosmeticOptions {darkId:"M"},distinct)).toBeErr();
+    expect(applyCosmetic(target,new CosmeticOptions {mapId:"Q"},distinct)).toBeErr();
+    const twice = [new NamedImage {id:"M", image:image(7,7,1,0.0)},new NamedImage {id:"M",image:image(7,7,1,0.0)}];
+    expect(applyCosmetic(target,new CosmeticOptions {mapId:"M"},twice)).toBeErr();
+    let dark: Image=clone(target); dark.samples[10]=f32(100);
+    const self = applyCosmetic(dark,new CosmeticOptions {darkId:"M",detectTarget:false,product:CosmeticProduct.Map},distinct,"M")?;
+    expect(float(self.samples[10])).toBe(1.0);
+    expect(cosmeticViewIds(new CosmeticOptions {mapId:"M",darkId:"M"}).length).toBe(1);
+}
+
+test "Cosmetic detects impulses in very small physical units and never borrows from a different CFA phase" {
+    let faint = image(11,11,1,-1.25e-26);
+    const original = faint.samples[0];
+    faint.samples[index(faint,0,4,4)] = f32(2.8e-25);
+    const corrected = applyCosmetic(faint,new CosmeticOptions {},[])?;
+    expect(float32Bits(corrected.samples[index(corrected,0,4,4)])).toBe(float32Bits(original));
+    let raw = image(13,11,1,100.0);
+    raw.cards.push("BAYERPAT= 'GBRG'");
+    for (let y=0; y<raw.height; y+=2) {
+        for (let x=0; x<raw.width; x+=2) { raw.samples[index(raw,0,x,y)] = missingSample(); }
+    }
+    const protected = applyCosmetic(raw,new CosmeticOptions {detectTarget:false,radius:1},[])?;
+    samePixels(protected,raw);
+    expect(history(protected,"without_donor=42")).toBe(true);
+}

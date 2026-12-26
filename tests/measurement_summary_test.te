@@ -1,0 +1,38 @@
+import {expect} from "std/testing";
+import {Image, missingSample} from "../src/image";
+import {PreviewRect} from "../src/image_view_state";
+import {signalStatistics} from "../src/measurement_summary";
+import {pixelReadoutText} from "../src/navigation_measure";
+
+test "per-channel source statistics keep display coordinates, inclusive limits, missing samples and fractional ranks" {
+    const frame = new Image {width:3,height:2,channels:3,samples:[
+        f32(99),f32(3),f32(4),f32(99),f32(1),f32(2),
+        f32(99),f32(1),missingSample(),f32(99),f32(8),f32(-1),
+        f32(99),f32(8),f32(8),f32(99),f32(8),f32(8)]};
+    const area = new PreviewRect {x:1,y:0,width:2,height:2};
+    const result = signalStatistics(frame, area, 1.0, 4.0)?;
+    expect(result.length).toBe(3);
+    expect(result[0].count).toBe(4);
+    expect(result[0].mean ?? 0.0).toBe(2.5);
+    expect(result[0].mad ?? 0.0).toBe(1.0);
+    expect(result[0].q1 ?? 0.0).toBe(1.75);
+    expect(result[0].q3 ?? 0.0).toBe(3.25);
+    expect(result[0].variance ?? 0.0).toBe(5.0 / 3.0);
+    expect(result[0].minimumAt?.x ?? -1).toBe(1);
+    expect(result[0].maximumAt?.y ?? -1).toBe(1);
+    expect(result[1].finite).toBe(3);
+    expect(result[1].count).toBe(1);
+    expect(result[1].variance == null).toBe(true);
+    expect(result[2].count).toBe(0);
+    expect(result[2].median == null).toBe(true);
+    expect(pixelReadoutText(frame, 3, 0)).toBeErr();
+    expect(signalStatistics(frame, area, 3.0, 2.0)).toBeErr();
+}
+
+test "mixed-scale signed Float32 measurement preserves the small residual between bright samples" {
+    const frame = new Image {width:3,height:1,channels:1,samples:[f32(1e30),f32(3),f32(-1e30)]};
+    const result = signalStatistics(frame, new PreviewRect {x:0,y:0,width:3,height:1}, null, null)?;
+    expect(result[0].sum ?? 0.0).toBe(3.0);
+    expect(result[0].mean ?? 0.0).toBe(1.0);
+    expect(result[0].median ?? 0.0).toBe(3.0);
+}

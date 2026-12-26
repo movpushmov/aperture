@@ -1,0 +1,244 @@
+import {Json, JsonEntry, integer, parse, real, stringify} from "std/json";
+import {Map} from "std/maps";
+import {isFinite} from "std/math";
+import {clone, read} from "std/memory";
+import {fromUtf8, utf8} from "std/text";
+import {Checkpoint} from "./edit_history";
+import {Image, sampleCount} from "./image";
+import {ImageNavigation, NamedPreview, PreviewRect, ViewState, validateViewState} from "./image_view_state";
+import {maskCompatible, validViewId} from "./image_views";
+import {jsonValue, stringField} from "./plugins/bundle";
+import {WorkspaceProject} from "./project_types";
+import {RecipeStep, decodeRecipe, encodeRecipe} from "./recipe";
+
+// The native range reader and atomic publisher take signed 32-bit offsets.
+export const maximumProjectBytes = 2147483646;
+export const maximumManifestBytes = 16777216;
+export const projectPrefixBytes = 12;
+export const projectDigestBytes = 32;
+
+export struct FrameSpec {
+    width: int; height: int; channels: int; cards: string[];
+    label: string = ""; steps: RecipeStep[] = []; plugin: bool = false;
+}
+export struct DocumentSpec {
+    id: string; title: string; linear: bool; midtone: float;
+    maskId: string | null; maskEnabled: bool; maskInverted: bool; maskVisible: bool;
+    history: bool; cursor: int; frames: FrameSpec[];
+    viewState: ViewState = new ViewState {};
+}
+export struct ProjectSpec { activeId: string; documents: DocumentSpec[]; syncNavigation: bool = false; }
+
+fn imageSpec(image: &Image): FrameSpec => new FrameSpec {width: image.width, height: image.height,
+    channels: image.channels, cards: clone(image.cards)};
+
+fn historySpec(entry: &Checkpoint): FrameSpec => new FrameSpec {width: entry.width, height: entry.height,
+    channels: entry.channels, cards: read(entry.cards, cards => clone(cards)), label: entry.label,
+    steps: clone(entry.steps), plugin: entry.plugin};
+
+export fn describeProject(project: &WorkspaceProject): ProjectSpec {
+    let documents: DocumentSpec[] = [];
+    for (let i = 0; i < project.documents.length; i += 1) {
+        const doc = &project.documents[i];
+        let frames: FrameSpec[] = [];
+        const history = doc.history.entries.length > 0;
+        if history {
+            for (let j = 0; j < doc.history.entries.length; j += 1) { frames.pushMove(historySpec(doc.history.entries[j])); }
+        } else { frames.pushMove(read(doc.image, image => imageSpec(image))); }
+        documents.pushMove(new DocumentSpec {id: doc.id, title: doc.title, linear: doc.linear, midtone: doc.midtone,
+            maskId: doc.maskId, maskEnabled: doc.maskEnabled, maskInverted: doc.maskInverted, maskVisible: doc.maskVisible,
+            history: history, cursor: doc.history.cursor, frames: frames, viewState: clone(doc.viewState)});
+    }
+    return new ProjectSpec {activeId: project.activeId, documents: documents, syncNavigation: project.syncNavigation};
+}
+
+fn geometry(spec: &FrameSpec): Image =>
+    new Image {width: spec.width, height: spec.height, channels: spec.channels, samples: []};
+
+// Validate the complete graph before allocating an image or materializing a
+// checkpoint. Only the metadata of the cursor revision describes its mask.
+export fn projectFileSize(spec: &ProjectSpec, manifestBytes: int): Result<int, string> {
+    if manifestBytes <= 0 || manifestBytes > maximumManifestBytes { return Err("Project manifest exceeds 16 MiB"); }
+    let total = i64(projectPrefixBytes + manifestBytes + projectDigestBytes);
+    let positions = Map<string, int>.make();
+    for (let i = 0; i < spec.documents.length; i += 1) {
+        const doc = &spec.documents[i];
+        if !validViewId(doc.id) { return Err("Invalid project document ID: " + doc.id); }
+        if positions.has(doc.id) { return Err("Duplicate project document ID: " + doc.id); }
+        positions.set(doc.id, i);
+        if !isFinite(doc.midtone) || doc.midtone <= 0.0 || doc.midtone >= 1.0 {
+            return Err("Project preview midtone must be between zero and one");
+        }
+        if doc.cursor < 0 || doc.cursor >= doc.frames.length || !doc.history && doc.frames.length != 1 {
+            return Err("Invalid project revision count or cursor");
+        }
+        const current = &doc.frames[doc.cursor];
+        match validateViewState(doc.viewState, current.width, current.height) {
+            Ok(_) => {},
+            Err(error) => { return Err("Invalid previews for project document " + doc.id + ": " + error); },
+        };
+        for (let j = 0; j < doc.frames.length; j += 1) {
+            const frame = &doc.frames[j];
+            const count = sampleCount(frame.width, frame.height, frame.channels)?;
+            total += i64(count) * 4;
+            if total > i64(maximumProjectBytes) { return Err("Project exceeds the supported 2 GiB file range"); }
+        }
+    }
+    if !positions.has(spec.activeId) { return Err("The active document is missing from the project"); }
+    for (let i = 0; i < spec.documents.length; i += 1) {
+        const doc = &spec.documents[i];
+        match &doc.maskId {
+            null => { if doc.maskEnabled || doc.maskVisible { return Err("An enabled or visible mask needs a reference"); } },
+            id: string => {
+                if id == doc.id { return Err("A project document cannot mask itself"); }
+                const index = match positions.get(id) { at: int => at, null => { return Err("Missing project mask: " + id); } };
+                if doc.maskEnabled {
+                    const other = &spec.documents[index];
+                    if !maskCompatible(geometry(doc.frames[doc.cursor]), geometry(other.frames[other.cursor])) {
+                        return Err("Enabled project mask has incompatible dimensions or channels");
+                    }
+                }
+            },
+        };
+    }
+    return Ok(int(total));
+}
+
+fn entry(key: &string, data: Json): JsonEntry => new JsonEntry {key: key, value: data};
+
+fn encodeFrame(frame: &FrameSpec): Result<Json, string> {
+    let cards: Json[] = [];
+    for (let i = 0; i < frame.cards.length; i += 1) { cards.pushMove(Json.String(frame.cards[i])); }
+    let recipe: Json = Json.Null;
+    if frame.steps.length > 0 { recipe = parse(encodeRecipe(frame.steps)?)?; }
+    return Ok(Json.Object([entry("width", integer(frame.width)), entry("height", integer(frame.height)),
+        entry("channels", integer(frame.channels)), entry("cards", Json.Array(cards)), entry("label", Json.String(frame.label)),
+        entry("plugin", Json.Boolean(frame.plugin)), entry("recipe", recipe)]));
+}
+
+fn defaultViewState(state: &ViewState): bool =>
+    state.previews.length == 0 && state.selected == "" && state.navigation.zoom == 0.0
+        && state.navigation.centerX == 0.5 && state.navigation.centerY == 0.5;
+
+fn encodeNavigation(value: &ImageNavigation): Result<Json, string> {
+    return Ok(Json.Object([entry("zoom", real(value.zoom)?), entry("centerX", real(value.centerX)?),
+        entry("centerY", real(value.centerY)?)]));
+}
+
+fn encodeViewState(state: &ViewState): Result<Json, string> {
+    let previews: Json[] = [];
+    for (let i = 0; i < state.previews.length; i += 1) {
+        const preview = &state.previews[i];
+        const rect = &preview.rect;
+        previews.pushMove(Json.Object([entry("id", Json.String(preview.id)),
+            entry("rect", Json.Object([entry("x", integer(rect.x)), entry("y", integer(rect.y)),
+                entry("width", integer(rect.width)), entry("height", integer(rect.height))])),
+            entry("navigation", encodeNavigation(preview.navigation)?)]));
+    }
+    return Ok(Json.Object([entry("previews", Json.Array(previews)), entry("selected", Json.String(state.selected)),
+        entry("navigation", encodeNavigation(state.navigation)?)]));
+}
+
+export fn encodeManifest(spec: &ProjectSpec): Result<u8[], string> {
+    let documents: Json[] = [];
+    let version = spec.syncNavigation ? 2 : 1;
+    for (let i = 0; i < spec.documents.length; i += 1) {
+        const doc = &spec.documents[i];
+        let frames: Json[] = [];
+        for (let j = 0; j < doc.frames.length; j += 1) { frames.pushMove(encodeFrame(doc.frames[j])?); }
+        const mask: Json = match &doc.maskId { id: string => Json.String(id), null => Json.Null };
+        let fields = [entry("id", Json.String(doc.id)), entry("title", Json.String(doc.title)),
+            entry("linear", Json.Boolean(doc.linear)), entry("midtone", real(doc.midtone)?), entry("maskId", mask),
+            entry("maskEnabled", Json.Boolean(doc.maskEnabled)), entry("maskInverted", Json.Boolean(doc.maskInverted)),
+            entry("maskVisible", Json.Boolean(doc.maskVisible)),
+            entry("history", Json.Boolean(doc.history)), entry("cursor", integer(doc.cursor)), entry("frames", Json.Array(frames))];
+        if !defaultViewState(doc.viewState) {
+            fields.pushMove(entry("viewState", encodeViewState(doc.viewState)?));
+            version = 2;
+        }
+        documents.pushMove(Json.Object(fields));
+    }
+    let root = [entry("version", integer(version)), entry("activeId", Json.String(spec.activeId)),
+        entry("documents", Json.Array(documents))];
+    if version == 2 { root.pushMove(entry("syncNavigation", Json.Boolean(spec.syncNavigation))); }
+    return utf8(stringify(Json.Object(root))?);
+}
+
+fn fields(value: &Json, allowed: &string[]): Result<null, string> =>
+    match value.checkRecordKeys(allowed) { Ok(_) => Ok(null), Err(error) => Err(error.message) };
+fn intField(value: &Json, key: &string): Result<int, string> => jsonValue(jsonValue(value.get(key))?.asInt());
+fn floatField(value: &Json, key: &string): Result<float, string> => jsonValue(jsonValue(value.get(key))?.asFloat());
+fn boolField(value: &Json, key: &string): Result<bool, string> => jsonValue(jsonValue(value.get(key))?.asBool());
+fn arrayField(value: &Json, key: &string): Result<Json[], string> => jsonValue(jsonValue(value.get(key))?.asArray());
+
+fn decodeFrame(value: &Json): Result<FrameSpec, string> {
+    fields(value, ["width", "height", "channels", "cards", "label", "plugin", "recipe"])?;
+    const entries = arrayField(value, "cards")?;
+    let cards: string[] = [];
+    for (let i = 0; i < entries.length; i += 1) { cards.push(jsonValue(entries[i].asString())?); }
+    const recipe = jsonValue(value.get("recipe"))?;
+    let steps: RecipeStep[] = [];
+    match &recipe { Json.Null => {}, _ => { steps = decodeRecipe(stringify(recipe)?)?; } };
+    return Ok(new FrameSpec {width: intField(value, "width")?, height: intField(value, "height")?,
+        channels: intField(value, "channels")?, cards: cards, label: stringField(value, "label")?,
+        plugin: boolField(value, "plugin")?, steps: steps});
+}
+
+fn decodeNavigation(value: &Json): Result<ImageNavigation, string> {
+    fields(value, ["zoom", "centerX", "centerY"])?;
+    return Ok(new ImageNavigation {zoom: floatField(value, "zoom")?,
+        centerX: floatField(value, "centerX")?, centerY: floatField(value, "centerY")?});
+}
+
+fn decodeViewState(value: &Json): Result<ViewState, string> {
+    fields(value, ["previews", "selected", "navigation"])?;
+    const values = arrayField(value, "previews")?;
+    let previews: NamedPreview[] = [];
+    for (let i = 0; i < values.length; i += 1) {
+        const item = &values[i];
+        fields(item, ["id", "rect", "navigation"])?;
+        const rect = jsonValue(item.get("rect"))?;
+        fields(rect, ["x", "y", "width", "height"])?;
+        previews.pushMove(new NamedPreview {id: stringField(item, "id")?,
+            rect: new PreviewRect {x: intField(rect, "x")?, y: intField(rect, "y")?, width: intField(rect, "width")?,
+                height: intField(rect, "height")?},
+            navigation: decodeNavigation(jsonValue(item.get("navigation"))?)?});
+    }
+    return Ok(new ViewState {previews: previews, selected: stringField(value, "selected")?,
+        navigation: decodeNavigation(jsonValue(value.get("navigation"))?)?});
+}
+
+fn decodeDocument(value: &Json, version: int): Result<DocumentSpec, string> {
+    let allowed = ["id", "title", "linear", "midtone", "maskId", "maskEnabled", "maskInverted", "maskVisible", "history", "cursor", "frames"];
+    if version == 2 { allowed.push("viewState"); }
+    fields(value, allowed)?;
+    const mask = jsonValue(value.get("maskId"))?;
+    let maskId: string | null = null;
+    match &mask { Json.Null => {}, _ => { maskId = jsonValue(mask.asString())?; } };
+    const entries = arrayField(value, "frames")?;
+    let frames: FrameSpec[] = [];
+    for (let i = 0; i < entries.length; i += 1) { frames.pushMove(decodeFrame(entries[i])?); }
+    const history = boolField(value, "history")?;
+    if !history && frames.length == 1 && (frames[0].steps.length != 0 || frames[0].plugin || frames[0].label != "") {
+        return Err("An unedited document has unexpected revision metadata");
+    }
+    return Ok(new DocumentSpec {id: stringField(value, "id")?, title: stringField(value, "title")?,
+        linear: boolField(value, "linear")?, midtone: jsonValue(jsonValue(value.get("midtone"))?.asFloat())?,
+        maskId: maskId, maskEnabled: boolField(value, "maskEnabled")?, maskInverted: boolField(value, "maskInverted")?,
+        maskVisible: value.has("maskVisible") ? boolField(value, "maskVisible")? : false,
+        history: history, cursor: intField(value, "cursor")?, frames: frames,
+        viewState: value.has("viewState") ? decodeViewState(jsonValue(value.get("viewState"))?)? : new ViewState {}});
+}
+
+export fn decodeManifest(bytes: &u8[]): Result<ProjectSpec, string> {
+    const root = parse(fromUtf8(bytes)?)?;
+    const version = intField(root, "version")?;
+    if version == 1 { fields(root, ["version", "activeId", "documents"])?; }
+    else if version == 2 { fields(root, ["version", "activeId", "documents", "syncNavigation"])?; }
+    else { return Err("Unsupported YASIP project version"); }
+    const syncNavigation = version == 2 ? boolField(root, "syncNavigation")? : false;
+    const entries = arrayField(root, "documents")?;
+    let documents: DocumentSpec[] = [];
+    for (let i = 0; i < entries.length; i += 1) { documents.pushMove(decodeDocument(entries[i], version)?); }
+    return Ok(new ProjectSpec {activeId: stringField(root, "activeId")?, documents: documents, syncNavigation: syncNavigation});
+}

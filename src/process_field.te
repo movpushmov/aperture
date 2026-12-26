@@ -1,0 +1,17 @@
+import { toString } from "std/text";
+import { Field, field } from "std/forms";
+
+export struct ProcessField {
+    name: string;
+    input: Field<string>;
+    choices: string[];
+}
+
+export fn processParameter(name: string, initial: string, choices: string[] = []): ProcessField =>
+    new ProcessField {
+        name,
+        input: field(initial),
+        choices
+    };
+
+export fn numericText(value: float | null): string => value == null ? "" : toString(value);

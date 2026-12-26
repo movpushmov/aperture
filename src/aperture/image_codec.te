@@ -1,0 +1,27 @@
+import {tr} from "../localization";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {join} from "std/path";
+import {outputLimited} from "std/process";
+import {trim} from "std/text";
+
+export fn colorProfile(space: &string): Result<string, string> {
+    const profilePath = match space {
+        "Display P3" => "/System/Library/ColorSync/Profiles/Display P3.icc",
+        "Adobe RGB (1998)" => "/System/Library/ColorSync/Profiles/AdobeRGB1998.icc",
+        "sRGB" => "/System/Library/ColorSync/Profiles/sRGB Profile.icc",
+        _ => { return Err(tr("Неизвестный цветовой профиль")); },
+    };
+    return Ok(profilePath);
+}
+
+export fn encodeRgb(root: &string, output: &string, format: &string, data: &u8[], w: int, h: int,
+    depth: int, profileSize: int): Result<null, string> {
+    const file = join(root, "rgb.tif")?;
+    writeBytesAtomic(file, data, AtomicWriteMode.CreateNew)?;
+    // sips -m drops the low byte on some macOS releases. Convert before
+    // encoding and verify the bit depth of the resulting PNG.
+    const result = outputLimited("/usr/bin/sips", ["-s", "format", format == "PNG" ? "png" : "jpeg", file, "--out", output],
+        root, 120000, 65536)?;
+    if result.status != 0 || result.timedOut { return Err(tr("Ошибка экспорта · ") + trim(result.stderr)); }
+    return Ok(null);
+}

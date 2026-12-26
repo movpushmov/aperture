@@ -1,0 +1,93 @@
+import {AtomicWriteMode} from "std/fs/atomic";
+import {print} from "std/io";
+import {max, min} from "std/math";
+import {parse} from "std/schema";
+import {toString} from "std/text";
+import {ExportSettings, exportKind, writeExportFrames, writeExportImage} from "./format_export";
+import {NormalizationMode} from "./local_normalization";
+import {normalizationModeName, normalizationSpacing, parseNormalizationMode} from "./normalization_parameters";
+import {NormalizationPlan, createNormalizationPlan, loadNormalizationPlan, normalizationInputImage,
+    saveNormalizationPlan} from "./normalization_plan";
+import {normalizationMapFrames} from "./normalization_plan_maps";
+import {loadRegistrationPlan} from "./registration_plan";
+
+export const normalizationUsage =
+    "  yasip-cli normalize create OUT REGISTRATION [--mode affine|offset|scale] [--spacing N] [--cfa auto|PATTERN]\n"
+    + "  yasip-cli normalize inspect PLAN\n"
+    + "  yasip-cli normalize apply OUTPUT PLAN FRAME\n"
+    + "  yasip-cli normalize maps OUTPUT PLAN FRAME\n"
+    + "    FRAME uses zero-based plan order. Apply retains the original detector sampling.\n"
+    + "    Maps export gain and offset on the reference model grid as a FITS or XISF image set.\n"
+    + "    CFA mode fits each stored Bayer phase separately. Patterns: RGGB, BGGR, GRBG or GBRG.";
+
+fn number(value: &string, label: &string): Result<int, string> => match parse<int>(value) {
+    Ok(index) => index >= 0 ? Ok(index) : Err(label + " cannot be negative"),
+    Err(_) => Err("Invalid " + label + " " + value),
+};
+
+fn create(args: &string[]): Result<null, string> {
+    let mode: NormalizationMode | null = null;
+    let spacing: int | null = null;
+    let cfa: string | null = null;
+    for (let i = 4; i < args.length; i += 2) {
+        const option = args[i];
+        if i + 1 >= args.length { return Err("Missing value for " + option); }
+        if option == "--mode" && mode == null { mode = parseNormalizationMode(args[i + 1])?; }
+        else if option == "--spacing" && spacing == null { spacing = normalizationSpacing(args[i + 1])?; }
+        else if option == "--cfa" && cfa == null { cfa = args[i + 1]; }
+        else { return Err("Unknown or repeated normalization option " + option); }
+    }
+    const plan = createNormalizationPlan(loadRegistrationPlan(args[3])?, mode ?? NormalizationMode.Affine, spacing ?? 128, cfa)?;
+    saveNormalizationPlan(args[2], plan, AtomicWriteMode.CreateNew)?;
+    print("Saved " + args[2]);
+    return Ok(null);
+}
+
+fn describe(plan: &NormalizationPlan) {
+    const reference = &plan.registration.frames[0];
+    print("Local normalization " + normalizationModeName(plan.mode) + " · grid spacing at most " + toString(plan.spacing)
+        + " px · CFA " + (plan.cfa ?? "off"));
+    print("0\t" + reference.path + " [" + reference.format + " " + toString(reference.index) + "]\treference (identity)");
+    for (let i = 0; i < plan.models.length; i += 1) {
+        const model = &plan.models[i];
+        const frame = &plan.registration.frames[i + 1];
+        let gainMin = model.gains[0];
+        let gainMax = gainMin;
+        let offsetMin = model.offsets[0];
+        let offsetMax = offsetMin;
+        let supported = 0;
+        for (let j = 0; j < model.gains.length; j += 1) {
+            gainMin = min(gainMin, model.gains[j]);
+            gainMax = max(gainMax, model.gains[j]);
+            offsetMin = min(offsetMin, model.offsets[j]);
+            offsetMax = max(offsetMax, model.offsets[j]);
+            if model.support[j] > 0 { supported += 1; }
+        }
+        print(toString(i + 1) + "\t" + frame.path + " [" + frame.format + " " + toString(frame.index) + "]\t"
+            + toString(model.columns) + " × " + toString(model.rows) + " × " + toString(model.planes)
+            + " · fitted " + toString(supported) + "/" + toString(model.gains.length));
+        print("  Gain [" + toString(gainMin) + ", " + toString(gainMax) + "]  Offset ["
+            + toString(offsetMin) + ", " + toString(offsetMax) + "]  Weight " + toString(frame.weight));
+    }
+}
+
+export fn normalizationCommand(args: &string[]): Result<null, string> {
+    if args.length >= 4 && args[1] == "create" { return create(args); }
+    if args.length == 3 && args[1] == "inspect" {
+        describe(loadNormalizationPlan(args[2])?);
+        return Ok(null);
+    }
+    if args.length == 5 && (args[1] == "apply" || args[1] == "maps") {
+        const index = number(args[4], "frame index")?;
+        const plan = loadNormalizationPlan(args[3])?;
+        const settings = new ExportSettings {kind: exportKind(args[2])};
+        if args[1] == "apply" {
+            writeExportImage(args[2], normalizationInputImage(plan, index)?, AtomicWriteMode.CreateNew, settings)?;
+        } else {
+            writeExportFrames(args[2], normalizationMapFrames(plan, index)?, AtomicWriteMode.CreateNew, settings)?;
+        }
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    return Err(normalizationUsage);
+}

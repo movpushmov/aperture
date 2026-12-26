@@ -1,0 +1,240 @@
+import {tr} from "../localization";
+import {FLOAT32_MAX, ceil, floor, isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {cardKey} from "../fits";
+import {FrameAnalysisOptions, analyzeFrame} from "../frame_analysis";
+import {Image, rowsTopDown, validateImage} from "../image";
+import {acceleratedBlur} from "./compute";
+import {NodeSettings} from "./graph";
+
+@cfg(os == "windows") {
+    import native fn exponential(value: float): float from "ucrtbase" as "exp";
+} else {
+    import native fn exponential(value: float): float from "m" as "exp";
+}
+
+fn exp(value: float): float => unsafe exponential(value);
+
+export fn apertureMix(before: &Image, after: Image, amount: float): Result<Image, string> {
+    let result = after;
+    for (let i = 0; i < result.samples.length; i += 1) {
+        const original = float(before.samples[i]);
+        const edited = float(result.samples[i]);
+        if isFinite(original) && isFinite(edited) {
+            const pixel = original + (edited - original) * amount;
+            if !isFinite(pixel) || pixel < -float(FLOAT32_MAX) || pixel > float(FLOAT32_MAX) { return Err(tr("Результат выходит за диапазон Float32")); }
+            result.samples[i] = f32(pixel);
+        } else {
+            result.samples[i] = before.samples[i];
+        }
+    }
+    return Ok(result);
+}
+
+fn kernel(sigma: float): float[] {
+    const radius = int(ceil(sigma * 3.0));
+    let weights: float[] = [];
+    for (let i = -radius; i <= radius; i += 1) {
+        weights.push(exp(-0.5 * float(i * i) / (sigma * sigma)));
+    }
+    return weights;
+}
+
+fn pass(source: &f32[], width: int, height: int, weights: &float[], horizontal: bool): f32[] {
+    const radius = weights.length / 2;
+    let output: f32[] = [];
+    output.reserve(width * height);
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            let sum = 0.0;
+            let support = 0.0;
+            for (let k = -radius; k <= radius; k += 1) {
+                const xx = horizontal ? max(0, min(width - 1, x + k)) : x;
+                const yy = horizontal ? y : max(0, min(height - 1, y + k));
+                const value = float(source[yy * width + xx]);
+                if !isFinite(value) { continue; }
+                const weight = weights[k + radius];
+                sum += value * weight;
+                support += weight;
+            }
+            output.push(support > 0.0 ? f32(sum / support) : source[y * width + x]);
+        }
+    }
+    return output;
+}
+
+fn blur(source: &f32[], width: int, height: int, weights: &float[]): f32[] {
+    const accelerated = acceleratedBlur(source, width, height, weights);
+    if accelerated != null { return accelerated; }
+    return pass(pass(source, width, height, weights, true), width, height, weights, false);
+}
+
+export fn smoothImage(image: &Image, sigma: float): Result<Image, string> {
+    validateImage(image)?;
+    if sigma < 0.0 || sigma > 12.0 { return Err(tr("Радиус размытия должен быть от 0 до 12 px")); }
+    if sigma == 0.0 { return Ok(clone(image)); }
+    const weights = kernel(sigma);
+    const area = image.width * image.height;
+    let output = new Image {width: image.width, height: image.height, channels: image.channels,
+        cards: clone(image.cards), samples: []};
+    output.samples.reserve(image.samples.length);
+    for (let c = 0; c < image.channels; c += 1) {
+        let plane: f32[] = [];
+        plane.reserve(area);
+        for (let i = 0; i < area; i += 1) { plane.push(image.samples[c * area + i]); }
+        output.samples.pushAll(blur(plane, image.width, image.height, weights));
+    }
+    return Ok(output);
+}
+
+export fn starMaskImage(image: &Image, settings: &NodeSettings): Result<Image, string> {
+    const analysis = analyzeFrame(image, new FrameAnalysisOptions {maxStars: 1024})?;
+    const top = rowsTopDown(image);
+    let values: f32[] = [];
+    const area = image.width * image.height;
+    values.reserve(area);
+    for (let i = 0; i < area; i += 1) { values.push(f32(0.0)); }
+    let strongest = 0.0;
+    for (let i = 0; i < analysis.objects.length; i += 1) { strongest = max(strongest, analysis.objects[i].flux); }
+    const threshold = strongest * settings.value * settings.value * 0.15;
+    for (let i = 0; i < analysis.objects.length; i += 1) {
+        const star = &analysis.objects[i];
+        if star.flux < threshold { continue; }
+        const sigma = max(0.65, min(20.0, star.fwhm / 2.35482 + settings.radius));
+        const radius = int(ceil(3.0 * sigma));
+        const boxX = int(floor(star.x));
+        const boxY = int(floor(star.y));
+        for (let y = max(0, boxY - radius); y <= min(image.height - 1, boxY + radius); y += 1) {
+            const row = top ? y : image.height - 1 - y;
+            const dy = float(y) - star.y;
+            for (let x = max(0, boxX - radius); x <= min(image.width - 1, boxX + radius); x += 1) {
+                const dx = float(x) - star.x;
+                const weight = exp(-0.5 * (dx * dx + dy * dy) / (sigma * sigma));
+                const at = row * image.width + x;
+                if weight > float(values[at]) { values[at] = f32(weight); }
+            }
+        }
+    }
+    let cards: string[] = [];
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const key = cardKey(image.cards[i]);
+        if key != "BAYERPAT" && key != "XBAYROFF" && key != "YBAYROFF" && key != "BAYOFFX" && key != "BAYOFFY" {
+            cards.push(image.cards[i]);
+        }
+    }
+    cards.push("HISTORY Aperture: PSF star mask");
+    return Ok(new Image {width: image.width, height: image.height, channels: 1, samples: values, cards: cards});
+}
+
+// Interpolate the stellar core from unmasked samples in eight directions.
+// Always sample the original, including when PSFs overlap. Preserve signed
+// and HDR values and leave missing pixels untouched.
+export fn starBackground(image: &Image, mask: &Image): Image {
+    let result = clone(image);
+    const dx = [-1, 1, 0, 0, -1, 1, -1, 1];
+    const dy = [0, 0, -1, 1, -1, -1, 1, 1];
+    const area = image.width * image.height;
+    for (let i = 0; i < area; i += 1) {
+        const strength = float(mask.samples[i]);
+        if strength <= 0.025 { continue; }
+        const x = i % image.width;
+        const y = i / image.width;
+        const t = min(1.0, (strength - 0.025) / 0.145);
+        const alpha = t * t * (3.0 - 2.0 * t);
+        for (let c = 0; c < image.channels; c += 1) {
+            const base = c * area;
+            const original = float(image.samples[base + i]);
+            if !isFinite(original) { continue; }
+            let sum = 0.0;
+            let weights = 0.0;
+            for (let d = 0; d < 8; d += 1) {
+                for (let step = 1; step <= 128; step += 1) {
+                    const sx = x + dx[d] * step;
+                    const sy = y + dy[d] * step;
+                    if sx < 0 || sx >= image.width || sy < 0 || sy >= image.height { break; }
+                    const p = sy * image.width + sx;
+                    if float(mask.samples[p]) > 0.025 { continue; }
+                    const value = float(image.samples[base + p]);
+                    if !isFinite(value) { continue; }
+                    const w = (d < 4 ? 1.0 : 0.70710678) / float(step);
+                    sum += value * w;
+                    weights += w;
+                    break;
+                }
+            }
+            if weights > 0.0 { result.samples[base + i] = f32((1.0 - alpha) * original + alpha * (sum / weights)); }
+        }
+    }
+    result.cards.push("HISTORY Aperture RemoveStars: interpolated PSF footprints");
+    return result;
+}
+
+// Richardson–Lucy with a normalized Gaussian PSF and damping of small updates.
+// The affine normalization is reversed at the end so signed linear data keeps its units.
+fn restoredPlane(image: &Image, c: int, weights: &float[], settings: &NodeSettings): Result<f32[], string> {
+    const area = image.width * image.height;
+    const start = c * area;
+    let low = float(FLOAT32_MAX);
+    let high = -float(FLOAT32_MAX);
+    for (let i = 0; i < area; i += 1) {
+        const sample = float(image.samples[start + i]);
+        if isFinite(sample) { low = min(low, sample); high = max(high, sample); }
+    }
+    let signal: f32[] = [];
+    signal.reserve(area);
+    if low >= high {
+        for (let i = 0; i < area; i += 1) { signal.push(image.samples[start + i]); }
+        return Ok(signal);
+    }
+    const span = high - low;
+    const epsilon = 1.0e-7;
+    for (let i = 0; i < area; i += 1) {
+        const value = float(image.samples[start + i]);
+        signal.push(isFinite(value) ? f32((value - low) / span + epsilon) : image.samples[start + i]);
+    }
+    let estimate = clone(signal);
+    for (let iteration = 0; iteration < settings.iterations; iteration += 1) {
+        const blurred = blur(estimate, image.width, image.height, weights);
+        let ratios: f32[] = [];
+        ratios.reserve(area);
+        for (let i = 0; i < area; i += 1) {
+            const value = float(signal[i]);
+            ratios.push(isFinite(value) ? f32(value / max(epsilon, float(blurred[i]))) : estimate[i]);
+        }
+        const correction = blur(ratios, image.width, image.height, weights);
+        for (let i = 0; i < area; i += 1) {
+            const delta = float(correction[i]) - 1.0;
+            if !isFinite(delta) || !isFinite(float(estimate[i])) { continue; }
+            const residual = delta < 0.0 ? -delta : delta;
+            const damp = residual / (residual + settings.regularization + epsilon);
+            estimate[i] = f32(max(epsilon, float(estimate[i]) * (1.0 + damp * delta)));
+        }
+    }
+    for (let i = 0; i < area; i += 1) {
+        const original = image.samples[start + i];
+        if !isFinite(float(original)) { estimate[i] = original; continue; }
+        const value = (float(estimate[i]) - epsilon) * span + low;
+        if !isFinite(value) || value < -float(FLOAT32_MAX) || value > float(FLOAT32_MAX) { return Err(tr("Деконволюция вышла за диапазон Float32")); }
+        estimate[i] = f32(value);
+    }
+    return Ok(estimate);
+}
+
+export fn deconvolveImage(image: &Image, settings: &NodeSettings): Result<Image, string> {
+    validateImage(image)?;
+    let sigma = settings.radius;
+    if settings.mode == "stars" {
+        const analysis = analyzeFrame(image, new FrameAnalysisOptions {maxStars: 64})?;
+        const fwhm = analysis.metrics.fwhm;
+        if fwhm == null { return Err(tr("Не удалось измерить PSF. Выберите ручной радиус")); }
+        sigma = min(12.0, max(0.35, fwhm / 2.35482));
+    }
+    if sigma < 0.35 || sigma > 12.0 { return Err(tr("Укажите радиус PSF от 0,35 до 12 px")); }
+    const weights = kernel(sigma);
+    let samples: f32[] = [];
+    samples.reserve(image.samples.length);
+    for (let c = 0; c < image.channels; c += 1) { samples.pushAll(restoredPlane(image, c, weights, settings)?); }
+    let cards = clone(image.cards);
+    cards.push("HISTORY Aperture: damped Richardson-Lucy deconvolution");
+    return Ok(new Image {width: image.width, height: image.height, channels: image.channels, samples: samples, cards: cards});
+}

@@ -1,0 +1,152 @@
+import {splice} from "std/collections";
+import {Map} from "std/maps";
+import {isFinite} from "std/math";
+import {clone} from "std/memory";
+import {Image, rowsTopDown} from "./image";
+import {validViewId} from "./image_views";
+import {cropImage} from "./spatial";
+
+// Half-open rectangle measured in full-resolution display pixels from the top left.
+export struct PreviewRect { x: int; y: int; width: int; height: int; }
+
+// Zoom zero fits the area. Manual zoom is screen pixels per full-resolution pixel.
+export struct ImageNavigation {
+    zoom: float = 0.0;
+    centerX: float = 0.5;
+    centerY: float = 0.5;
+}
+
+export struct NamedPreview { id: string; rect: PreviewRect; navigation: ImageNavigation = new ImageNavigation {}; }
+
+export struct ViewState {
+    previews: NamedPreview[] = [];
+    // Empty selection uses the full image and its own navigation.
+    selected: string = "";
+    navigation: ImageNavigation = new ImageNavigation {};
+}
+
+export fn validateNavigation(value: &ImageNavigation): Result<null, string> {
+    if !isFinite(value.zoom) || (value.zoom != 0.0 && (value.zoom < 1.0 / 64.0 || value.zoom > 64.0)) {
+        return Err("Preview zoom must be zero (fit) or between 1/64 and 64");
+    }
+    if !isFinite(value.centerX) || !isFinite(value.centerY)
+        || value.centerX < 0.0 || value.centerX > 1.0 || value.centerY < 0.0 || value.centerY > 1.0 {
+        return Err("Preview navigation center must be between zero and one");
+    }
+    return Ok(null);
+}
+
+export fn validatePreviewRect(rect: &PreviewRect, width: int, height: int): Result<null, string> {
+    if rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0
+        || rect.width > width || rect.height > height
+        || rect.x > width - rect.width || rect.y > height - rect.height {
+        return Err("Preview must be a positive rectangle within the displayed image");
+    }
+    return Ok(null);
+}
+
+export fn previewIndex(state: &ViewState, id: &string): int {
+    if id == "" { return -1; }
+    for (let i = 0; i < state.previews.length; i += 1) {
+        if state.previews[i].id == id { return i; }
+    }
+    return -1;
+}
+
+export fn validateViewState(state: &ViewState, width: int, height: int): Result<null, string> {
+    if width <= 0 || height <= 0 { return Err("Preview image dimensions must be positive"); }
+    validateNavigation(state.navigation)?;
+    let ids = Map<string, bool>.make();
+    for (let i = 0; i < state.previews.length; i += 1) {
+        const item = &state.previews[i];
+        if !validViewId(item.id) { return Err("Invalid preview ID: " + item.id); }
+        if ids.has(item.id) { return Err("Duplicate preview ID: " + item.id); }
+        ids.set(item.id, true);
+        validatePreviewRect(item.rect, width, height)?;
+        validateNavigation(item.navigation)?;
+    }
+    if state.selected != "" && !ids.has(state.selected) { return Err("Unknown selected preview: " + state.selected); }
+    return Ok(null);
+}
+
+export fn activePreviewRect(state: &ViewState, width: int, height: int): PreviewRect {
+    const index = previewIndex(state, state.selected);
+    return index < 0 ? new PreviewRect {x: 0, y: 0, width: width, height: height} : clone(state.previews[index].rect);
+}
+
+export fn activeNavigation(state: &ViewState): ImageNavigation {
+    const index = previewIndex(state, state.selected);
+    return index < 0 ? clone(state.navigation) : clone(state.previews[index].navigation);
+}
+
+export fn setActiveNavigation(state: &ViewState, navigation: &ImageNavigation): Result<ViewState, string> {
+    validateNavigation(navigation)?;
+    let next = clone(state);
+    if state.selected == "" { next.navigation = clone(navigation); }
+    else {
+        const index = previewIndex(state, state.selected);
+        if index < 0 { return Err("Unknown selected preview: " + state.selected); }
+        next.previews[index].navigation = clone(navigation);
+    }
+    return Ok(next);
+}
+
+export fn createPreview(state: &ViewState, id: &string, rect: &PreviewRect, width: int, height: int): Result<ViewState, string> {
+    validateViewState(state, width, height)?;
+    if !validViewId(id) { return Err("Invalid preview ID: " + id); }
+    if previewIndex(state, id) >= 0 { return Err("Duplicate preview ID: " + id); }
+    validatePreviewRect(rect, width, height)?;
+    let next = clone(state);
+    next.previews.pushMove(new NamedPreview {id: id, rect: clone(rect)});
+    return Ok(next);
+}
+
+export fn renamePreview(state: &ViewState, id: &string, nextId: &string): Result<ViewState, string> {
+    const index = previewIndex(state, id);
+    if index < 0 { return Err("Unknown preview: " + id); }
+    if !validViewId(nextId) { return Err("Invalid preview ID: " + nextId); }
+    if id != nextId && previewIndex(state, nextId) >= 0 { return Err("Duplicate preview ID: " + nextId); }
+    let next = clone(state);
+    next.previews[index].id = nextId;
+    if next.selected == id { next.selected = nextId; }
+    return Ok(next);
+}
+
+export fn removePreview(state: &ViewState, id: &string): Result<ViewState, string> {
+    const index = previewIndex(state, id);
+    if index < 0 { return Err("Unknown preview: " + id); }
+    let next = clone(state);
+    const removed = splice(next.previews, index, 1);
+    if next.selected == id { next.selected = ""; }
+    return Ok(next);
+}
+
+export fn selectPreview(state: &ViewState, id: &string): Result<ViewState, string> {
+    if id != "" && previewIndex(state, id) < 0 { return Err("Unknown preview: " + id); }
+    let next = clone(state);
+    next.selected = id;
+    return Ok(next);
+}
+
+export fn reconcileViewState(state: &ViewState, width: int, height: int): ViewState {
+    let next = new ViewState {navigation: clone(state.navigation)};
+    for (let i = 0; i < state.previews.length; i += 1) {
+        const entry = &state.previews[i];
+        const rect = &entry.rect;
+        if rect.x < 0 || rect.y < 0 || rect.x >= width || rect.y >= height || rect.width <= 0 || rect.height <= 0 { continue; }
+        const availableWidth = width - rect.x;
+        const availableHeight = height - rect.y;
+        const clipped = new PreviewRect {x: rect.x, y: rect.y,
+            width: rect.width < availableWidth ? rect.width : availableWidth,
+            height: rect.height < availableHeight ? rect.height : availableHeight};
+        next.previews.pushMove(new NamedPreview {id: entry.id, rect: clipped, navigation: clone(entry.navigation)});
+        if entry.id == state.selected { next.selected = entry.id; }
+    }
+    return next;
+}
+
+export fn extractPreview(image: &Image, rect: &PreviewRect): Result<Image, string> {
+    validatePreviewRect(rect, image.width, image.height)?;
+    const storageY = rowsTopDown(image) ? rect.y : image.height - rect.y - rect.height;
+    return cropImage(image, rect.x, storageY, rect.width, rect.height);
+}

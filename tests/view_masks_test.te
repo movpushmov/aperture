@@ -1,0 +1,63 @@
+import {absFloat} from "std/math";
+import {expect} from "std/testing";
+import {decodeFits, encodeFits} from "../src/fits";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+import {ViewMask, blendWithMask, finishMaskedEdit, validViewId} from "../src/image_views";
+import {applyRangeMask, parseRangeMask} from "../src/range_mask";
+
+test "partial masks align mono and RGB planes in sky orientation and copy exact IEEE endpoints" {
+    const before = new Image {width: 2, height: 2, channels: 3,
+        samples: [float32FromBits(u32(0x80000000)), 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 6.0]};
+    let result = new Image {width: 2, height: 2, channels: 3,
+        samples: [missingSample(), 10.0, 11.0, 12.0, 10.0, 11.0, 12.0, 13.0, 11.0, 12.0, 13.0, 14.0]};
+    const mask = new Image {width: 2, height: 2, channels: 1, samples: [1.0, missingSample(), 0.0, 0.25],
+        cards: ["ROWORDER= 'TOP-DOWN'"]};
+    finishMaskedEdit(before, result, mask, new ViewMask {id: "Range_1"})?;
+    expect(float32Bits(result.samples[0])).toBe(u32(0x80000000));
+    expect(result.samples[1]).toBe(f32(4.0));
+    expect(result.samples[2]).toBe(f32(11.0));
+    expect(result.samples[3]).toBe(f32(4.0));
+    expect(result.samples[5]).toBe(f32(5.0)); expect(result.samples[10]).toBe(f32(13.0));
+    expect(result.cards[0]).toBe("HISTORY YASIP mask Range_1");
+    const colorMask = new Image {width: 2, height: 2, channels: 3, samples: [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0]};
+    blendWithMask(before, result, colorMask, true)?;
+    expect(result.samples[5]).toBe(f32(3.0)); expect(result.samples[10]).toBe(f32(5.0));
+    const wrong = new Image {width: 1, height: 1, channels: 1, samples: [0.0]};
+    expect(blendWithMask(before, result, wrong, false)).toBeErr();
+}
+
+test "range masks distinguish inclusive thresholds, smooth intensity shoulders, screening and normalized Gaussian edges" {
+    const source = new Image {width: 5, height: 1, channels: 1, samples: [0.0, 0.25, 0.5, 0.75, 1.0],
+        cards: ["BAYERPAT= 'RGGB'", "CRPIX1  = 42", "BUNIT   = 'ADU'"]};
+    const soft = applyRangeMask(source, parseRangeMask(["0.5","0.5","0.5"], 0)?)?;
+    expect(soft.samples[0]).toBe(f32(0.0)); expect(soft.samples[1]).toBe(f32(0.5));
+    expect(soft.samples[2]).toBe(f32(1.0)); expect(soft.samples[3]).toBe(f32(0.5));
+    expect(soft.cards[0]).toBe("CRPIX1  = 42"); expect(soft.cards.length).toBe(2);
+    const screened = applyRangeMask(source, parseRangeMask(["0","1","0","0","luminance","screen","invert"],0)?)?;
+    expect(screened.samples[1]).toBe(f32(0.75)); expect(screened.samples[4]).toBe(f32(0.0));
+    const blur = applyRangeMask(source, parseRangeMask(["0.5","0.5","0","1"],0)?)?;
+    expect(absFloat(float(blur.samples[2]) - 0.39921113) < 0.00002).toBe(true);
+    expect(blur.samples[0]).toBe(blur.samples[4]);
+    expect(parseRangeMask(["0.6","0.2"],0)).toBeErr();
+    expect(parseRangeMask(["0","1","-1"],0)).toBeErr();
+}
+
+test "colour masks support linear luminance, CIE L-star and component modes" {
+    const rgb = new Image {width: 1, height: 1, channels: 3, samples: [1.0,0.0,0.0]};
+    const y = applyRangeMask(rgb, parseRangeMask(["0","1","0","0","luminance","screen"],0)?)?;
+    const lightness = applyRangeMask(rgb, parseRangeMask(["0","1","0","0","lightness","screen"],0)?)?;
+    expect(absFloat(float(y.samples[0]) - 0.2126) < 0.000001).toBe(true);
+    expect(absFloat(float(lightness.samples[0]) - 0.53233) < 0.0001).toBe(true);
+    const channels = applyRangeMask(rgb, parseRangeMask(["1","1","0","0","channels"],0)?)?;
+    expect(channels.channels).toBe(3); expect(channels.samples[0]).toBe(f32(1.0)); expect(channels.samples[1]).toBe(f32(0.0));
+}
+
+test "unscaled Float32 FITS retain NaN payloads and signed zero across worker transport" {
+    const source = new Image {width: 3, height: 1, channels: 1,
+        samples: [float32FromBits(u32(0xffc13456)), float32FromBits(u32(0x80000000)), float32FromBits(u32(0x7f800000))]};
+    const decoded = decodeFits(encodeFits(source)?)?;
+    expect(float32Bits(decoded.samples[0])).toBe(u32(0xffc13456));
+    expect(float32Bits(decoded.samples[1])).toBe(u32(0x80000000));
+    expect(float32Bits(decoded.samples[2])).toBe(u32(0x7fc00000));
+    expect(validViewId("Ha_2")).toBe(true); expect(validViewId("2Ha")).toBe(false); expect(validViewId("Ha-O")).toBe(false);
+}

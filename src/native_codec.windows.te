@@ -1,0 +1,12 @@
+import {Pointer, free, fromAddress, utf16} from "std/ffi";
+import native fn load(path: Pointer): Pointer from "kernel32.dll" as "LoadLibraryW";
+import native fn unload(handle: Pointer): int from "kernel32.dll" as "FreeLibrary";
+import native fn lookup(handle: Pointer, name: Pointer): Pointer from "kernel32.dll" as "GetProcAddress";
+
+export fn codecHandle(path: &string): Result<u64, string> {
+    const text = utf16(path)?.address();
+    defer { unsafe free(unsafe fromAddress(text)); }
+    return Ok((unsafe load(unsafe fromAddress(text))).address());
+}
+export unsafe fn closeLibrary(handle: Pointer): int => unload(handle);
+export unsafe fn findSymbol(handle: Pointer, name: Pointer): Pointer => lookup(handle, name);

@@ -1,0 +1,74 @@
+import {parse} from "std/json";
+import {clone, read, share, write} from "std/memory";
+import {expect} from "std/testing";
+import {fromUtf8, utf8} from "std/text";
+import {Node, Text} from "std/ui";
+import {ImageNavigation, PreviewRect, ViewState, activeNavigation} from "../src/image_view_state";
+import {Widget, WorkspaceEvent, WorkspaceInput, decodeWorkspaceReply, encodeWorkspaceRequestForApi} from "../src/plugins/workspace";
+import {workspaceInputs} from "../src/plugins/workspace_input";
+import {WorkspaceViewPreset, WorkspaceViewSnapshot, applyViewPreset, readViewPreset} from "../src/plugins/workspace_navigation";
+import {WorkspaceView, renderWorkspace} from "../src/plugins/workspace_view";
+import {jsonValue, stringField} from "../src/plugins/bundle";
+
+const preset = "{\"preview\":\"Core\",\"rect\":{\"x\":1120,\"y\":3,\"width\":8,\"height\":4},\"zoom\":4,\"centerX\":0.25}";
+
+test "a fixed size WASM window distributes its remaining space between nested image widgets" {
+    const tree = "{\"mode\":\"replace\",\"layout\":{\"kind\":\"column\",\"style\":{\"width\":300,\"height\":200,\"padding\":8,\"gap\":10},\"children\":[" +
+        "{\"kind\":\"row\",\"style\":{\"gap\":8},\"children\":[{\"kind\":\"preview\",\"key\":1,\"style\":{\"flex\":2}},{\"kind\":\"preview\",\"key\":2}]}," +
+        "{\"kind\":\"preview\",\"key\":3,\"style\":{\"flex\":2}}]}}";
+    const reply = decodeWorkspaceReply(utf8(tree)?, 4)?;
+    const widget = match &reply.layout { parsed: Widget => clone(parsed), null => { return Err("Missing layout"); }, };
+    const dimensions = share<float[]>([]);
+    const host = new WorkspaceView {inputs:workspaceInputs(), status:"", event:(_e,_a,_v) => {}, pointer:(_a,_x,_y,_m) => {},
+        command:_c => {}, process:_p => {}, inspector:_k => (new Text {value:""}).render(),
+        preview:(_k,w,h) => { write(dimensions,v=>{v.push(w);v.push(h);}); return (new Text {value:"frame"}).render(); }};
+    renderWorkspace(widget, host, 640.0, 480.0);
+    expect(read(dimensions, v=>clone(v))).toBe([184.0,58.0,92.0,58.0,284.0,116.0]);
+}
+
+test "a WASM button can create, select and recenter a named source preview on activation" {
+    const bytes = utf8("{\"mode\":\"replace\",\"surface\":{\"observeView\":true},\"layout\":{\"kind\":\"button\",\"key\":71,\"text\":\"Core\",\"view\":" + preset + "}}")?;
+    expect(decodeWorkspaceReply(bytes, 3)).toBeErr();
+    const reply = decodeWorkspaceReply(bytes, 4)?;
+    expect(reply.surface.observeView).toBe(true);
+    const widget = match &reply.layout { item: Widget => clone(item), null => { return Err("Missing preset button"); }, };
+    const changes = share<WorkspaceViewPreset[]>([]);
+    const host = new WorkspaceView {inputs:workspaceInputs(), status:"", event:(_e,_a,_v) => {}, pointer:(_a,_x,_y,_m) => {},
+        command:_c => {}, process:_p => {}, viewPreset:value => { write(changes, items => { items.pushMove(clone(value)); }); },
+        preview:(_k,_w,_h) => (new Text {value:""}).render(), inspector:_k => (new Text {value:""}).render()};
+    const node = renderWorkspace(widget, host, 240.0, 50.0);
+    expect(read(changes, items => items.length)).toBe(0);
+    match &node { Node.Button(button) => { button.onClick(); }, _ => { return Err("Expected preset button"); }, };
+    const state = new ViewState {};
+    const next = read(changes, items => applyViewPreset(state, 1400, 16, items[0]))?;
+    expect(next.selected).toBe("Core");
+    expect(next.previews[0].rect.x).toBe(1120);
+    expect(activeNavigation(next).zoom).toBe(4.0);
+    expect(activeNavigation(next).centerX).toBe(0.25);
+    expect(next.navigation.zoom).toBe(0.0);
+    const settings = readViewPreset(parse(preset)?)?;
+    expect(applyViewPreset(next, 1400, 16, settings)?.previews.length).toBe(1);
+    expect(applyViewPreset(state, 100, 16, settings)).toBeErr();
+    let conflict = settings;
+    conflict.rect = new PreviewRect {x:0,y:0,width:4,height:4};
+    expect(applyViewPreset(next, 1400, 16, conflict)).toBeErr();
+}
+
+test "opted-in WASM view events carry normalized navigation and full source coordinates" {
+    const input = new WorkspaceInput {event:WorkspaceEvent.View, view:new WorkspaceViewSnapshot {document:"M31", preview:"Core",
+        rect:new PreviewRect {x:1120,y:3,width:8,height:4}, navigation:new ImageNavigation {zoom:4.0,centerX:0.25}, synchronized:true}};
+    expect(encodeWorkspaceRequestForApi(input, 3)).toBeErr();
+    const packet = parse(fromUtf8(encodeWorkspaceRequestForApi(input, 4)?)?)?;
+    expect(stringField(packet, "event")?).toBe("view");
+    const view = jsonValue(packet.get("view"))?;
+    const rect = jsonValue(view.get("rect"))?;
+    expect(jsonValue(jsonValue(rect.get("x"))?.asInt())?).toBe(1120);
+    expect(jsonValue(jsonValue(view.get("synchronized"))?.asBool())?).toBe(true);
+    const legacy = parse(fromUtf8(encodeWorkspaceRequestForApi(new WorkspaceInput {event:WorkspaceEvent.Action,view:clone(input.view)}, 3)?)?)?;
+    expect(legacy.has("view")).toBe(false);
+    const invalid = ["{\"zoom\":0.001}", "{\"zoom\":2,\"centerX\":1.1}", "{\"zoom\":2,\"extra\":1}",
+        "{\"zoom\":1,\"rect\":{\"x\":0,\"y\":0,\"width\":2,\"height\":2}}"];
+    for (let i = 0; i < invalid.length; i += 1) {
+        expect(readViewPreset(parse(invalid[i])?)).toBeErr();
+    }
+}

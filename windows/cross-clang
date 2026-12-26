@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+gccpath=$(dirname "$(x86_64-w64-mingw32-gcc -print-libgcc-file-name)")
+case " $* " in
+    *" -c "*) ;;
+    *) set -- "$@" -Wl,--stack,67108864
+       if [ "${APERTURE_GUI:-}" = 1 ]; then
+           set -- "$@" -Wl,--subsystem,windows "$(dirname "$0")/assets/app.res"
+       fi ;;
+
+esac
+exec "${LLVM_PREFIX}/bin/clang" --target=x86_64-w64-windows-gnu --sysroot="${MINGW_PREFIX}/toolchain-x86_64" -L"$gccpath" -fuse-ld=lld -static-libgcc -Wno-unused-command-line-argument "$@"

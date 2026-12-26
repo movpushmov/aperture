@@ -1,0 +1,29 @@
+import {Image} from "./image";
+import {NamedImage, ViewMask, finishMaskedEdit, imageViewIndex, maskCompatible} from "./image_views";
+import {applyImageProcessWithViews, parseImageProcess, permitsMask} from "./processes";
+import {ProcessStep, resolveProcess} from "./recipe";
+
+export fn findMask(target: &Image, views: &NamedImage[], mask: &ViewMask, activeId: &string): Result<int, string> {
+    if mask.id == activeId { return Err("A view cannot serve as its own mask"); }
+    const index = imageViewIndex(views, mask.id);
+    if index < 0 { return Err("Missing mask view " + mask.id); }
+    if !maskCompatible(target, views[index].image) { return Err("Mask " + mask.id + " does not match the target geometry or channels"); }
+    return Ok(index);
+}
+
+export fn applyProcessStep(target: &Image, step: &ProcessStep, views: &NamedImage[], activeId: &string): Result<Image, string> {
+    const choice = resolveProcess(step)?;
+    const process = parseImageProcess(choice.id, step.parameters, 0)?;
+    let maskIndex = -1;
+    match &step.mask {
+        mask: ViewMask => {
+            if !permitsMask(choice.id) { return Err("This geometric process requires the mask to be disabled"); }
+            maskIndex = findMask(target, views, mask, activeId)?;
+        }, null => {},
+    }
+    let output = applyImageProcessWithViews(target, process, views, step.targetId ?? activeId)?;
+    match &step.mask {
+        mask: ViewMask => { finishMaskedEdit(target, output, views[maskIndex].image, mask)?; }, null => {},
+    }
+    return Ok(output);
+}

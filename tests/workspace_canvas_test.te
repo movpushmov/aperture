@@ -1,0 +1,240 @@
+import {Json, JsonEntry, parse} from "std/json";
+import {absFloat} from "std/math";
+import {clone, read, share, write} from "std/memory";
+import {expect} from "std/testing";
+import {Canvas, Event, EventKind, Modifier, Node, Row, UiRect, UiRenderBackend, UiRenderDrawing, UiRenderInput,
+    WindowSize, prepareUiRenderer, withUiRenderDrawing, withUiRenderInput} from "std/ui";
+import {CanvasCommand, CanvasDrawing, canvasColor, layoutWorkspaceCanvas, parseCanvasDrawing, workspaceCanvas} from "../src/plugins/workspace_canvas";
+
+fn drawing(json: &string): Result<CanvasDrawing, string> {
+    const root = match parse(json) { Ok(value) => value, Err(_) => { return Err("Invalid canvas fixture"); } };
+    return parseCanvasDrawing(root);
+}
+
+const example = "[{\"op\":\"rect\",\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"fill\":\"#101923\"},"
+    + "{\"op\":\"line\",\"x1\":0,\"y1\":1,\"x2\":1,\"y2\":0,\"color\":\"#FF9CE1D8\",\"stroke\":2},"
+    + "{\"op\":\"ellipse\",\"x\":0.4,\"y\":0.4,\"width\":0.2,\"height\":0.2,\"outline\":\"#FFFFFF\",\"stroke\":2},"
+    + "{\"op\":\"polyline\",\"points\":[[0,0.8],[0.5,0.2],[1,0.9]],\"color\":\"#E0AC6C\"},"
+    + "{\"op\":\"text\",\"x\":0.04,\"y\":0.03,\"width\":0.8,\"text\":\"Hα\",\"size\":14,\"color\":\"#FFFFFF\"}]";
+
+test "typed canvas primitives preserve draw order, ARGB alpha, defaults and Unicode" {
+    const model = drawing(example)?;
+    expect(model.commands.length).toBe(5);
+    expect(canvasColor("#40102030")?).toBe(u32(0x40102030));
+    expect(canvasColor("#abcdef")?).toBe(u32(0xffabcdef));
+    match &model.commands[0] {
+        CanvasCommand.Rect(box) => {
+            expect(box.fill ?? u32(0)).toBe(u32(0xff101923));
+            expect(box.outline == null).toBe(true);
+        },
+        _ => { panic("Expected background"); },
+    }
+    match &model.commands[3] {
+        CanvasCommand.Polyline(polyline) => { expect(polyline.points.length).toBe(3); expect(polyline.stroke).toBe(1.0); },
+        _ => { panic("Expected polyline"); },
+    }
+    match &model.commands[4] {
+        CanvasCommand.Text(caption) => { expect(caption.value).toBe("Hα"); expect(caption.size).toBe(14.0); },
+        _ => { panic("Expected text"); },
+    }
+    expect(drawing("[]")?.commands.length).toBe(0);
+    const defaults = drawing("[{\"op\":\"text\",\"x\":0,\"y\":0,\"width\":1,\"text\":\"α\",\"color\":\"#00ffffff\"}]")?;
+    match &defaults.commands[0] {
+        CanvasCommand.Text(caption) => { expect(caption.size).toBe(14.0); expect(caption.color).toBe(u32(0x00ffffff)); },
+        _ => { panic("Expected text defaults"); },
+    }
+}
+
+test "invalid canvas programs fail before the drawing reaches a native control" {
+    expect(drawing("{}")).toBeErr();
+    expect(drawing("[{\"op\":\"arc\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"line\",\"x1\":0,\"y1\":0,\"x2\":1.1,\"y2\":1,\"color\":\"#ffffff\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"rect\",\"x\":0,\"y\":0,\"width\":1,\"height\":1}]")).toBeErr();
+    expect(drawing("[{\"op\":\"rect\",\"x\":0,\"y\":0,\"width\":0,\"height\":1,\"fill\":\"#fff\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"ellipse\",\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"fill\":\"#ffffff\",\"stroke\":2}]")).toBeErr();
+    expect(drawing("[{\"op\":\"text\",\"x\":0,\"y\":0,\"width\":1,\"text\":\"\\n\",\"color\":\"#ffffff\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"text\",\"x\":0,\"y\":0,\"width\":1,\"text\":\"x\",\"color\":\"#01xy00\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"text\",\"x\":0,\"y\":0,\"width\":1,\"text\":\"x\",\"color\":\"#ffffff\",\"size\":97}]")).toBeErr();
+    expect(drawing("[{\"op\":\"polyline\",\"points\":[[0,0]],\"color\":\"#ffffff\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"polyline\",\"points\":[[0,0],[1,1,2]],\"color\":\"#ffffff\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"polyline\",\"points\":[[0,0],[1,\"1\"]],\"color\":\"#ffffff\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"polyline\",\"points\":[[0,0],[1,1]],\"stroke\":33,\"color\":\"#ffffff\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"line\",\"op\":\"rect\"}]")).toBeErr();
+    expect(drawing("[{\"op\":\"line\",\"extra\":42}]")).toBeErr();
+    expect(canvasColor("#FF")).toBeErr();
+}
+
+fn polyline(pointCount: int): Json {
+    let points: Json[] = [];
+    for (let i = 0; i < pointCount; i += 1) {
+        points.push(Json.Array([Json.Number("0"), Json.Number("1")]));
+    }
+    return Json.Object([new JsonEntry {key: "op", value: Json.String("polyline")},
+        new JsonEntry {key: "points", value: Json.Array(points)}, new JsonEntry {key: "color", value: Json.String("#FFFFFF")}]);
+}
+
+test "drawing parser bounds command count and individual and cumulative polyline size" {
+    const path = polyline(256);
+    let parts: Json[] = [];
+    for (let i = 0; i < 8; i += 1) { parts.push(clone(path)); }
+    expect(parseCanvasDrawing(Json.Array(clone(parts)))?.commands.length).toBe(8);
+    parts.push(polyline(2));
+    expect(parseCanvasDrawing(Json.Array(parts))).toBeErr();
+    expect(parseCanvasDrawing(Json.Array([polyline(257)]))).toBeErr();
+    const valid = polyline(2);
+    let tooMany: Json[] = [];
+    for (let i = 0; i < 256; i += 1) { tooMany.push(clone(valid)); }
+    expect(parseCanvasDrawing(Json.Array(clone(tooMany)))?.commands.length).toBe(256);
+    tooMany.push(clone(valid));
+    expect(parseCanvasDrawing(Json.Array(tooMany))).toBeErr();
+}
+
+fn pointer(kind: int, x: float, y: float, code: int = 0, flags: int = 0): Event => new Event {
+    kind: kind, code: code, key: 789, x: x, y: y, flags: flags, width: 600.0, height: 500.0, scale: 2.0,
+    seconds: 0.0, text: "", selectionAnchor: 0, selectionFocus: 0};
+
+test "only a primary completed tap delivers normalized live-canvas coordinates and key modifiers" {
+    const program = drawing("[]")?;
+    const result = share<float[]>([]);
+    const node = workspaceCanvas(789, "Star mask handles", 600.0, 500.0, program, (x, y, flags) => {
+        write(result, values => { values.push(x); values.push(y); values.push(float(flags)); });
+    });
+    const bounds = new Canvas {x: 20.0, y: 30.0, width: 200.0, height: 80.0, focused: true,
+        clip: new UiRect {x: 40.0, y: 30.0, width: 180.0, height: 80.0}};
+    match &node {
+        Node.Custom(canvas) => {
+            expect(canvas.label).toBe("Star mask handles");
+            expect(canvas.capturePointer).toBe(true);
+            expect(canvas.handle(pointer(EventKind.PointerUp, 100.0, 50.0), bounds)).toBe(false);
+            expect(canvas.handle(pointer(EventKind.PointerDown, 30.0, 50.0), bounds)).toBe(false);
+            expect(canvas.handle(pointer(EventKind.PointerDown, 70.0, 90.0, 1), bounds)).toBe(false);
+            expect(canvas.handle(pointer(EventKind.PointerUp, 70.0, 90.0, 1), bounds)).toBe(false);
+            expect(canvas.handle(pointer(EventKind.PointerDown, 70.0, 90.0), bounds)).toBe(true);
+            canvas.handle(pointer(EventKind.PointerCancel, 70.0, 90.0), bounds);
+            expect(canvas.handle(pointer(EventKind.PointerUp, 70.0, 90.0), bounds)).toBe(false);
+            canvas.handle(pointer(EventKind.PointerDown, 70.0, 90.0), bounds);
+            expect(canvas.handle(pointer(EventKind.PointerUp, 230.0, 90.0), bounds)).toBe(false);
+            canvas.handle(pointer(EventKind.PointerDown, 80.0, 50.0), bounds);
+            expect(canvas.handle(pointer(EventKind.PointerUp, 70.0, 90.0, 0, Modifier.Meta | Modifier.Shift | 32), bounds)).toBe(true);
+            expect(read(result, values => clone(values))).toBe([0.25, 0.75, 9.0]);
+            expect(canvas.handle(pointer(EventKind.PointerUp, 70.0, 90.0), bounds)).toBe(false);
+        },
+        _ => { panic("Expected a native canvas"); },
+    }
+    const staticNode = workspaceCanvas(790, "Distribution", 320.0, 180.0, program);
+    match &staticNode {
+        Node.Custom(canvas) => {
+            expect(canvas.label).toBe("Distribution");
+            expect(canvas.capturePointer).toBe(false);
+            expect(canvas.handle(pointer(EventKind.PointerDown, 90.0, 90.0), bounds)).toBe(false);
+            expect(canvas.handle(pointer(EventKind.PointerUp, 90.0, 90.0), bounds)).toBe(false);
+        },
+        _ => { panic("Expected a static canvas"); },
+    }
+}
+
+test "native drawing honors ordered composition, clipping, logical point widths and non-square geometry" {
+    const ops = share<string[]>([]);
+    const ordinates = share<float[]>([]);
+    const clipBounds = share<float[]>([]);
+    const ellipseEdges = share<float[]>([]);
+    const backend = share(new UiRenderBackend {
+        clear: _ => true, rect: (x, y, w, h, _r, color) => {
+            if color == u32(0xff101923) {
+                write(ops, records => { records.push("rect"); });
+                write(ordinates, values => { values.push(x); values.push(y); values.push(w); values.push(h); });
+            }
+            return true;
+        },
+        text: (value, x, y, w, size, color) => {
+            write(ops, records => { records.push(value); });
+            write(ordinates, values => { values.push(x); values.push(y); values.push(w); values.push(size); });
+            return color == u32(0xffffffff);
+        }, measureText: (_value, _w, _s, _color) => 12.0,
+        semanticText: (_key, _value, _x, _y, _w, _h) => true,
+        buttonRegion: (_key, _value, _x, _y, _w, _h) => true, buttonFocused: _ => false});
+    const drawingBackend = share(new UiRenderDrawing {
+        styledText: (_value, _x, _y, _w, _size, _color, _style, _limit) => true,
+        measureStyled: (_value, _w, _size, _style, _limit) => 12.0,
+        pushClip: (x, y, w, h) => { write(ops, items => { items.push("clip"); });
+            write(clipBounds, values => { values.push(x); values.push(y); values.push(w); values.push(h); }); return true; },
+        popClip: () => { write(ops, items => { items.push("restore"); }); return true; },
+        strokeRect: (_x, _y, _w, _h, _r, _stroke, _color) => true,
+        line: (x1, y1, x2, y2, stroke, color) => {
+            if color == u32(0xff9ce1d8) {
+                write(ops, records => { records.push("line"); });
+                write(ordinates, values => { values.push(x1); values.push(y1); values.push(x2); values.push(y2); values.push(stroke); });
+            } else if color == u32(0xffe0ac6c) { write(ops, records => { records.push("polyline"); }); }
+            else if color == u32(0xffffffff) {
+                // The injected drawing backend exercises the portable ellipse path.
+                write(ellipseEdges, values => { values.push(x1); values.push(y1); values.push(x2); values.push(y2); });
+            }
+            return true;
+        }});
+    const node = workspaceCanvas(789, "Spectrum", 600.0, 500.0, drawing(example)?);
+    const actual = new Canvas {x: 10.0, y: 20.0, width: 200.0, height: 100.0, focused: false,
+        clip: new UiRect {x: 30.0, y: 30.0, width: 140.0, height: 70.0}};
+    match &node {
+        Node.Custom(custom) => {
+            match &custom.drawResult {
+                draw: fn(&Canvas):Result<null, string> => {
+                    withUiRenderDrawing(backend, drawingBackend, ():Result<null, string> => draw(actual))?;
+                },
+                null => { panic("Expected a retained native draw callback"); },
+            }
+        },
+        _ => { panic("Expected a native drawing"); },
+    }
+    expect(read(ops, items => clone(items))).toBe(["clip", "rect", "line", "polyline", "polyline", "Hα", "restore"]);
+    expect(read(clipBounds, values => clone(values))).toBe([30.0, 30.0, 140.0, 70.0]);
+    const edges = read(ellipseEdges, values => clone(values));
+    expect(edges.length > 0).toBe(true);
+    for (let i = 0; i < edges.length; i += 2) {
+        const dx = (edges[i] - 110.0) / 20.0;
+        const dy = (edges[i + 1] - 70.0) / 10.0;
+        expect(absFloat(dx * dx + dy * dy - 1.0) < 1.0e-12).toBe(true);
+    }
+    const coordinates = read(ordinates, values => clone(values));
+    const expected = [10.0, 20.0, 200.0, 100.0, 10.0, 120.0, 210.0, 20.0, 2.0, 18.0, 23.0, 160.0, 14.0];
+    expect(coordinates.length).toBe(expected.length);
+    for (let i = 0; i < expected.length; i += 1) { expect(absFloat(coordinates[i] - expected[i]) < 1.0e-10).toBe(true); }
+}
+
+test "mounted workspace row distributes automatic canvas widths by flex and routes inputs in the assigned bounds" {
+    const positions = share<float[]>([]);
+    const clicks = share<float[]>([]);
+    const program = new CanvasDrawing {};
+    const initial = new WindowSize {width: 360.0, height: 70.0, scale: 2.0};
+    const renderer = prepareUiRenderer(initial, _ => (new Row {width: 360.0, height: 60.0, padding: 0.0, gap: 4.0,
+        children: [workspaceCanvas(787, "Fixed", 32.0, 60.0, program),
+            layoutWorkspaceCanvas(788, "Automatic", null, 60.0, 1.0, program, null),
+            layoutWorkspaceCanvas(789, "Wide", null, 60.0, 3.0, program, (x, y, flags) => {
+                write(clicks, values => { values.push(x); values.push(y); values.push(float(flags)); });
+            })]}).render(), () => true)?;
+    const basic = share(new UiRenderBackend {clear: _ => true,
+        rect: (_x, _y, _w, _h, _r, _c) => true, text: (_v, _x, _y, _w, _s, _c) => true,
+        measureText: (_v, _w, _s, _c) => 12.0, semanticText: (_k, _v, _x, _y, _w, _h) => true,
+        buttonRegion: (_k, _v, _x, _y, _w, _h) => true, buttonFocused: _ => false});
+    const drawing = share(new UiRenderDrawing {
+        styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true, measureStyled: (_v, _w, _s, _style, _n) => 12.0,
+        pushClip: (_x, _y, _w, _h) => true, popClip: () => true});
+    const input = share(new UiRenderInput {
+        region: (key, _label, _value, x, _y, w, _h, _cx, _cy, _ch) => {
+            if key >= 787 && key <= 789 { write(positions, values => { values.push(x); values.push(w); }); }
+            return true;
+        },
+        layout: (_key, _x, _y, _w, _size, _color) => true,
+        caret: (_value, _w, _size, _color, _start, _end, _trailing) => new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0},
+        selection: (_value, _x, _y, _w, _size, _color, _sel, _start, _end) => true,
+        accessible: (_key, _value, _bounds, _anchor, _focus) => true});
+    const paint = new Event {kind: EventKind.Draw, key: 0, code: 0, x: 0.0, y: 0.0, width: 360.0, height: 70.0,
+        scale: 2.0, seconds: 0.0, text: "", flags: 0, selectionAnchor: 0, selectionFocus: 0};
+    withUiRenderInput(basic, drawing, input, () => renderer.dispatch(paint))?;
+    expect(read(positions, values => clone(values))).toBe([0.0, 32.0, 36.0, 80.0, 120.0, 240.0]);
+    expect(renderer.pointerCaptureAt(55.0, 25.0)).toBe(u64(0));
+    expect(renderer.pointerCaptureAt(180.0, 15.0)).toBe(u64(789));
+    renderer.dispatch(pointer(EventKind.PointerDown, 180.0, 15.0))?;
+    renderer.dispatch(pointer(EventKind.PointerUp, 180.0, 15.0, 0, Modifier.Control))?;
+    expect(read(clicks, values => clone(values))).toBe([0.25, 0.25, 2.0]);
+    renderer.close()?;
+}

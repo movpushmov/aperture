@@ -1,0 +1,165 @@
+import { expect } from "std/testing";
+import { BatchArtifact } from "../src/batch_cache";
+import { GraphReport, GraphResult } from "../src/aperture/evaluate";
+import {
+    GraphNode,
+    NodeSettings,
+    ProcessingGraph,
+    graphInput,
+    blankProject
+} from "../src/aperture/graph";
+import {
+    GraphBook,
+    GraphCompare,
+    ProjectTab,
+    activeGraph,
+    addTool,
+    publishGraph,
+    syncParameters,
+    toneControls,
+    activeGraphTab,
+    currentGraphNode,
+    newGraphWorkspace,
+    nodePreview,
+    previewAnchor,
+    shownResult
+} from "../src/aperture/session";
+
+test "Preview queries use the selected project, graph and lane without changing the stored graph" {
+    const session = newGraphWorkspace();
+    let project = blankProject("M42");
+    project.graphs.pushMove(
+        new ProcessingGraph {
+            title: "Split",
+            selected: 17,
+            nodes: [
+                new GraphNode {
+                    id: 17,
+                    kind: "remove-stars",
+                    title: "Split",
+                    settings: new NodeSettings {},
+                    view: 1
+                },
+                new GraphNode {
+                    id: 28,
+                    kind: "source",
+                    title: "M42",
+                    settings: new NodeSettings {}
+                }
+            ],
+            edges: []
+        }
+    );
+    project.active = 1;
+    session.book.value = new GraphBook {
+        active: 1,
+        projects: [new ProjectTab {
+            project: blankProject("empty")
+        }, new ProjectTab {
+            project
+        }]
+    };
+
+    session.report.value = new GraphReport {
+        results: [
+            new GraphResult {
+                id: 17,
+                lane: 0,
+                state: "queued"
+            },
+            new GraphResult {
+                id: 17,
+                lane: 1,
+                state: "cached",
+                artifact: new BatchArtifact {
+                    path: "/frame",
+                    sha256: "background",
+                    bytes: 1
+                }
+            }
+        ]
+    };
+
+    let graph = activeGraph(session);
+    expect(activeGraphTab(session).project.title).toBe("M42");
+    expect(currentGraphNode(session)?.id ?? 0).toBe(17);
+    expect(shownResult(session, 17)?.state ?? "").toBe("cached");
+    expect(shownResult(session, 28) == null).toBe(true);
+    expect(nodePreview(session, 17) == null).toBe(true);
+    const compare = new GraphCompare {
+        a: 17,
+        b: 28,
+        mode: "split"
+    };
+
+    const report = session.report.value;
+    expect(previewAnchor(graph, report, compare, 28, false)).toBe("background");
+    expect(previewAnchor(graph, report, compare, 28, true)).toBe("");
+    expect(previewAnchor(graph, report, compare, 17, false)).toBe("");
+    graph.nodes[0].view = 0;
+    expect(previewAnchor(graph, report, compare, 28, false)).toBe("");
+    expect(shownResult(session, 17)?.state ?? "").toBe("cached");
+    session.book.value.active = 0;
+    expect(currentGraphNode(session) == null).toBe(true);
+    expect(shownResult(session, 17) == null).toBe(true);
+}
+
+test "The retained scene follows visual inputs without invalidating on wheel movement" {
+    const session = newGraphWorkspace();
+    const first = session.sceneRevision.peek();
+    expect(first > 0).toBe(true);
+    session.nav.value.zoom = 1.25;
+    session.nav.value.centerX = 300.0;
+    expect(session.sceneRevision.peek()).toBe(first);
+    session.studio.prefs.value.highlight = !session.studio.prefs.value.highlight;
+    const second = session.sceneRevision.peek();
+    expect(second != first).toBe(true);
+    session.compare.value.b = 17;
+    const third = session.sceneRevision.peek();
+    expect(third != second).toBe(true);
+    let book = session.book.value;
+    book.projects[0].project.graphs[0].title = "Updated graph";
+    session.book.value = book;
+    const fourth = session.sceneRevision.peek();
+    expect(fourth != third).toBe(true);
+    session.studio.rangeStart.value = 4;
+    expect(session.sceneRevision.peek() != fourth).toBe(true);
+    const range = session.sceneRevision.peek();
+    session.report.value = new GraphReport {results: []};
+    expect(session.sceneRevision.peek() != range).toBe(true);
+    const other = newGraphWorkspace();
+    expect(other.sceneRevision.peek() != session.sceneRevision.peek()).toBe(true);
+}
+
+import {startCurveDrag, endToneDrag, currentLayer} from "../src/aperture/tone-state";
+import {canonicalize} from "std/fs";
+
+test "adding a reference node preserves the running generation and selects the reference" {
+    const session = newGraphWorkspace();
+    const source = new GraphNode {id: 1, kind: "source", path: canonicalize(".")?, title: "L", settings: new NodeSettings {}};
+    publishGraph(session, new ProcessingGraph {title: "Field", nodes: [source], edges: [], selected: 1}, false, true);
+    const revision = session.revision.value;
+    addTool(session, "align");
+    const graph = activeGraph(session);
+    expect(graph.nodes.length).toBe(3);
+    expect(graphInput(graph, 2, "reference")).toBe(1);
+    expect(graphInput(graph, 2, "moving")).toBe(0);
+    expect(session.revision.value).toBe(revision);
+}
+
+test "a curve drag invalidates the preview signature but cancellation restores the stored map" {
+    const session = newGraphWorkspace();
+    addTool(session, "curves");
+    const editor = toneControls(session);
+    const original = session.draftSignature.get();
+    expect(currentLayer(editor).points.length).toBe(2);
+    startCurveDrag(editor, 0.5, 0.7, -1);
+    expect(session.draftSignature.get() != original).toBe(true);
+    endToneDrag(editor, true);
+    expect(session.draftSignature.get()).toBe(original);
+    startCurveDrag(editor, 0.5, 0.7, -1);
+    endToneDrag(editor, false);
+    expect(currentLayer(toneControls(session)).points.length).toBe(3);
+    syncParameters(session);
+    expect(currentLayer(editor).points.length).toBe(2);
+}

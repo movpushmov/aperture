@@ -1,0 +1,330 @@
+import {absFloat, isFinite} from "std/math";
+import {parse} from "std/schema";
+import {indexOf, slice, toUpperCase, trim} from "std/text";
+import {cardKey} from "./fits";
+import {Image, missingSample, sampleCount, validateImage} from "./image";
+
+export enum BayerPattern { Rggb, Bggr, Grbg, Gbrg }
+export enum DebayerMethod { Bilinear, Vng }
+
+export fn parseBayerPattern(value: &string): Result<BayerPattern, string> {
+    return match toUpperCase(trim(value)) {
+        "RGGB" => Ok(BayerPattern.Rggb),
+        "BGGR" => Ok(BayerPattern.Bggr),
+        "GRBG" => Ok(BayerPattern.Grbg),
+        "GBRG" => Ok(BayerPattern.Gbrg),
+        _ => Err("Unsupported Bayer pattern. Use RGGB, BGGR, GRBG or GBRG."),
+    };
+}
+
+export fn bayerPatternName(pattern: BayerPattern): string {
+    return match pattern {
+        BayerPattern.Rggb => "RGGB",
+        BayerPattern.Bggr => "BGGR",
+        BayerPattern.Grbg => "GRBG",
+        BayerPattern.Gbrg => "GBRG",
+    };
+}
+
+struct BayerPhase {
+    redX: int;
+    redY: int;
+}
+
+fn redPhase(pattern: BayerPattern): BayerPhase {
+    const x = pattern == BayerPattern.Grbg || pattern == BayerPattern.Bggr ? 1 : 0;
+    const y = pattern == BayerPattern.Gbrg || pattern == BayerPattern.Bggr ? 1 : 0;
+    return new BayerPhase {redX: x, redY: y};
+}
+
+export fn shiftBayerPattern(pattern: BayerPattern, xShift: int, yShift: int): BayerPattern {
+    const phase = redPhase(pattern);
+    const x = (phase.redX + (xShift & 1)) % 2;
+    const y = (phase.redY + (yShift & 1)) % 2;
+    if y == 0 { return x == 0 ? BayerPattern.Rggb : BayerPattern.Grbg; }
+    return x == 0 ? BayerPattern.Gbrg : BayerPattern.Bggr;
+}
+
+fn channelAt(redColumn: bool, redRow: bool): int {
+    if redColumn != redRow { return 1; }
+    return redRow ? 0 : 2;
+}
+
+export fn bayerColor(pattern: BayerPattern, x: int, y: int): int {
+    const phase = redPhase(pattern);
+    return channelAt((x & 1) == phase.redX, (y & 1) == phase.redY);
+}
+
+fn headerField(image: &Image, key: &string): Result<string | null, string> {
+    let field: string | null = null;
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const card = image.cards[i];
+        if cardKey(card) != key { continue; }
+        if field != null { return Err("Duplicate FITS keyword " + key); }
+        if slice(card, 8, 10) != "= " { return Err("Missing FITS value for " + key); }
+        const body = slice(card, 10, card.length);
+        const comment = indexOf(body, "/", 0);
+        field = trim(comment < 0 ? body : slice(body, 0, comment));
+    }
+    return Ok(field);
+}
+
+fn headerText(field: &string): string {
+    if field.length >= 2 && slice(field, 0, 1) == "'" && slice(field, field.length - 1, field.length) == "'" {
+        return trim(slice(field, 1, field.length - 1));
+    }
+    return field;
+}
+
+fn offsetParity(image: &Image, key: &string): Result<int, string> {
+    const field = headerField(image, key)?;
+    if field == null { return Ok(0); }
+    const spelling = slice(field, 0, 1) == "+" ? slice(field, 1, field.length) : field;
+    return match parse<i64>(spelling) {
+        Ok(value) => Ok(int(value & i64(1))),
+        Err(_) => Err("Invalid integer FITS value for " + key),
+    };
+}
+
+export fn bayerBottomUp(image: &Image): Result<bool, string> {
+    const order = toUpperCase(headerText(headerField(image, "ROWORDER")? ?? ""));
+    if order != "" && order != "TOP-DOWN" && order != "BOTTOM-UP" {
+        return Err("Unsupported FITS ROWORDER. Specify the stored Bayer pattern explicitly.");
+    }
+    return Ok(order == "BOTTOM-UP");
+}
+
+// Resolve the sensor pattern into the original pixel-array coordinates.
+// https://siril.readthedocs.io/en/stable/file-formats/FITS.html#retrieving-the-bayer-matrix
+export fn storedBayerPattern(image: &Image): Result<BayerPattern, string> {
+    const field = headerField(image, "BAYERPAT")?;
+    if field == null { return Err("FITS BAYERPAT is missing. Specify the Bayer pattern explicitly."); }
+    const pattern = parseBayerPattern(headerText(field))?;
+    const bottomUp = bayerBottomUp(image)?;
+    const x = offsetParity(image, "XBAYROFF")?;
+    let y = offsetParity(image, "YBAYROFF")?;
+    // The first stored row is sensor row height - 1 in a bottom-up frame.
+    // Without ROWORDER, use the header pattern in file order (legacy cameras).
+    if bottomUp && image.height % 2 == 0 { y += 1; }
+    return Ok(shiftBayerPattern(pattern, x, y));
+}
+
+export fn hasBayerLayout(image: &Image): bool {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const key = cardKey(image.cards[i]);
+        if key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF" || key == "BAYOFFX" || key == "BAYOFFY" { return true; }
+    }
+    return false;
+}
+
+struct SampleMean {
+    sum: float = 0.0;
+    count: int = 0;
+}
+
+fn include(image: &Image, x: int, y: int, estimate: &mut SampleMean) {
+    if x < 0 || x >= image.width || y < 0 || y >= image.height { return; }
+    const value = float(image.samples[y * image.width + x]);
+    if isFinite(value) {
+        estimate.sum += value;
+        estimate.count += 1;
+    }
+}
+
+fn interpolate(image: &Image, x: int, y: int, site: int, channel: int, redRow: bool): f32 {
+    let estimate = new SampleMean {};
+    if site == 1 {
+        // Each green sensor site has red neighbors along one axis and blue
+        // neighbors along the other axis.
+        const horizontalChannel = redRow ? 0 : 2;
+        if channel == horizontalChannel {
+            include(image, x - 1, y, estimate);
+            include(image, x + 1, y, estimate);
+        } else {
+            include(image, x, y - 1, estimate);
+            include(image, x, y + 1, estimate);
+        }
+    } else if channel == 1 {
+        include(image, x - 1, y, estimate);
+        include(image, x + 1, y, estimate);
+        include(image, x, y - 1, estimate);
+        include(image, x, y + 1, estimate);
+    } else {
+        include(image, x - 1, y - 1, estimate);
+        include(image, x + 1, y - 1, estimate);
+        include(image, x - 1, y + 1, estimate);
+        include(image, x + 1, y + 1, estimate);
+    }
+    if estimate.count == 0 { return missingSample(); }
+    return f32(estimate.sum / float(estimate.count));
+}
+
+type Neighborhood = float[25];
+
+fn nearby(window: &Neighborhood, x: int, y: int): float =>
+    window[(y + 2) * 5 + x + 2];
+
+fn absoluteDifference(window: &Neighborhood, x1: int, y1: int, x2: int, y2: int): float =>
+    absFloat(nearby(window, x1, y1) - nearby(window, x2, y2));
+
+// The rotated 5x5 stencils from Chang, Cheung and Pan (1999).
+// https://doi.org/10.1117/12.342861
+// https://acorn.stanford.edu/psych221/projects/1999/tingchen/algodep/vargra.html
+fn vngGradient(window: &Neighborhood, dx: int, dy: int, green: bool): float {
+    const along = absoluteDifference(window, dx, dy, -dx, -dy)
+        + absoluteDifference(window, 2 * dx, 2 * dy, 0, 0);
+    if dx == 0 || dy == 0 {
+        const xPerp = -dy;
+        const yPerp = dx;
+        const forwardX = 2 * dx;
+        const forwardY = 2 * dy;
+        return along + 0.5 * (
+            absoluteDifference(window, dx + xPerp, dy + yPerp, -dx + xPerp, -dy + yPerp)
+            + absoluteDifference(window, dx - xPerp, dy - yPerp, -dx - xPerp, -dy - yPerp)
+            + absoluteDifference(window, forwardX + xPerp, forwardY + yPerp, xPerp, yPerp)
+            + absoluteDifference(window, forwardX - xPerp, forwardY - yPerp, -xPerp, -yPerp));
+    }
+    if green {
+        return along + absoluteDifference(window, dx, 2 * dy, -dx, 0)
+            + absoluteDifference(window, 2 * dx, dy, 0, -dy);
+    }
+    return along + 0.5 * (
+        absoluteDifference(window, 0, dy, -dx, 0)
+        + absoluteDifference(window, dx, 0, 0, -dy)
+        + absoluteDifference(window, dx, 2 * dy, 0, dy)
+        + absoluteDifference(window, 2 * dx, dy, dx, 0));
+}
+
+fn directionalColor(window: &Neighborhood, dx: int, dy: int, site: int, target: int, redRow: bool): float {
+    const diagonal = dx != 0 && dy != 0;
+    if target == site {
+        if site == 1 && diagonal { return nearby(window, dx, dy); }
+        return (nearby(window, 0, 0) + nearby(window, 2 * dx, 2 * dy)) * 0.5;
+    }
+    if site == 1 {
+        const horizontal = redRow ? 0 : 2;
+        if diagonal {
+            // The diagonal moves to the other kind of green CFA site.
+            if target == horizontal {
+                return (nearby(window, dx, dy - 1) + nearby(window, dx, dy + 1)) * 0.5;
+            }
+            return (nearby(window, dx - 1, dy) + nearby(window, dx + 1, dy)) * 0.5;
+        }
+        const nearest = dy == 0 ? horizontal : 2 - horizontal;
+        if target == nearest { return nearby(window, dx, dy); }
+        return (nearby(window, dx - 1, dy - 1) + nearby(window, dx + 1, dy - 1)
+            + nearby(window, dx - 1, dy + 1) + nearby(window, dx + 1, dy + 1)) * 0.25;
+    }
+    if diagonal {
+        if target != 1 { return nearby(window, dx, dy); }
+        return (nearby(window, dx - 1, dy) + nearby(window, dx + 1, dy)
+            + nearby(window, dx, dy - 1) + nearby(window, dx, dy + 1)) * 0.25;
+    }
+    if target == 1 { return nearby(window, dx, dy); }
+    return (nearby(window, dx - dy, dy + dx) + nearby(window, dx + dy, dy - dx)) * 0.5;
+}
+
+fn refineVngPixel(image: &Image, x: int, y: int, site: int, redRow: bool, samples: &mut f32[]) {
+    let window: Neighborhood = [
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    for (let row = 0; row < 5; row += 1) {
+        const begin = (y - 2 + row) * image.width + x - 2;
+        for (let col = 0; col < 5; col += 1) {
+            const value = float(image.samples[begin + col]);
+            // The existing bilinear estimate tolerates missing neighbors.
+            if !isFinite(value) { return; }
+            window[row * 5 + col] = value;
+        }
+    }
+
+    let gradients: float[9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let minimum = 0.0;
+    let maximum = 0.0;
+    for (let direction = 0; direction < 9; direction += 1) {
+        if direction == 4 { continue; }
+        const dx = direction % 3 - 1;
+        const dy = direction / 3 - 1;
+        const gradient = vngGradient(window, dx, dy, site == 1);
+        gradients[direction] = gradient;
+        if direction == 0 || gradient < minimum { minimum = gradient; }
+        if gradient > maximum { maximum = gradient; }
+    }
+
+    let sums: float[3] = [0.0, 0.0, 0.0];
+    let count = 0;
+    const threshold = 1.5 * minimum + 0.5 * (maximum - minimum);
+    for (let direction = 0; direction < 9; direction += 1) {
+        if direction == 4 || gradients[direction] > threshold { continue; }
+        const dx = direction % 3 - 1;
+        const dy = direction / 3 - 1;
+        for (let channel = 0; channel < 3; channel += 1) {
+            sums[channel] += directionalColor(window, dx, dy, site, channel, redRow);
+        }
+        count += 1;
+    }
+
+    const plane = image.width * image.height;
+    const position = y * image.width + x;
+    const measured = nearby(window, 0, 0);
+    for (let channel = 0; channel < 3; channel += 1) {
+        if channel == site { continue; }
+        const value = f32(measured + (sums[channel] - sums[site]) / float(count));
+        // A color difference can overshoot even finite input values.
+        if isFinite(value) { samples[channel * plane + position] = value; }
+    }
+}
+
+export fn debayerImageWithMethod(image: &Image, pattern: BayerPattern | null, method: DebayerMethod): Result<Image, string> {
+    validateImage(image)?;
+    if image.channels != 1 || image.width < 2 || image.height < 2 {
+        return Err("Debayer requires a single-plane CFA image with a complete 2x2 cell.");
+    }
+    const outputCount = sampleCount(image.width, image.height, 3)?;
+    const stored = pattern ?? storedBayerPattern(image)?;
+    const phase = redPhase(stored);
+    let samples: f32[] = [];
+    samples.reserve(outputCount);
+    for (let channel = 0; channel < 3; channel += 1) {
+        for (let y = 0; y < image.height; y += 1) {
+            const redRow = y % 2 == phase.redY;
+            const start = y * image.width;
+            for (let x = 0; x < image.width; x += 1) {
+                const site = channelAt(x % 2 == phase.redX, redRow);
+                if site == channel {
+                    const value = image.samples[start + x];
+                    samples.push(isFinite(value) ? value : missingSample());
+                } else {
+                    samples.push(interpolate(image, x, y, site, channel, redRow));
+                }
+            }
+        }
+    }
+    if method == DebayerMethod.Vng {
+        for (let y = 2; y < image.height - 2; y += 1) {
+            const redRow = y % 2 == phase.redY;
+            for (let x = 2; x < image.width - 2; x += 1) {
+                refineVngPixel(image, x, y, channelAt(x % 2 == phase.redX, redRow), redRow, samples);
+            }
+        }
+    }
+    let cards: string[] = [];
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const key = cardKey(image.cards[i]);
+        if key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF" ||
+            key == "BAYOFFX" || key == "BAYOFFY" || key == "COLORTYP" {
+            continue;
+        }
+        cards.push(image.cards[i]);
+    }
+    const label = method == DebayerMethod.Vng ? "VNG" : "Bilinear";
+    cards.push("HISTORY Debayer " + label + " storage CFA " + bayerPatternName(stored));
+    return Ok(new Image {width: image.width, height: image.height, channels: 3, samples: samples, cards: cards});
+}
+
+export fn debayerImage(image: &Image, pattern: BayerPattern | null): Result<Image, string> =>
+    debayerImageWithMethod(image, pattern, DebayerMethod.Bilinear);

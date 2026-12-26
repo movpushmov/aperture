@@ -1,0 +1,36 @@
+import {AtomicWriteMode} from "std/fs/atomic";
+import {endsWith, toLowerCase} from "std/text";
+import {FitsTileOptions, saveTiledFits, saveTiledFitsSet} from "./fits_gzip_write";
+import {saveFitsSet, saveFitsWithChecksums} from "./fits_write";
+import {Image} from "./image";
+import {LiveImage} from "./image_views";
+import {XisfWriteOptions, saveXisfWithOptions, saveXisfSetWithOptions} from "./xisf_write";
+
+export enum ExportKind { Fits, TiledFits, Xisf }
+export struct ExportSettings {
+    kind: ExportKind;
+    fits: FitsTileOptions = new FitsTileOptions {};
+    xisf: XisfWriteOptions = new XisfWriteOptions {};
+}
+
+export fn exportKind(path: &string): ExportKind {
+    const lower = toLowerCase(path);
+    if endsWith(lower,".xisf") { return ExportKind.Xisf; }
+    return endsWith(lower,".fz") ? ExportKind.TiledFits : ExportKind.Fits;
+}
+
+export fn writeExportImage(path: &string, image: &Image, mode: AtomicWriteMode, settings: &ExportSettings): Result<null,string> {
+    return match settings.kind {
+        ExportKind.Fits => saveFitsWithChecksums(path,image,mode,settings.fits.checksums),
+        ExportKind.TiledFits => saveTiledFits(path,image,mode,settings.fits),
+        ExportKind.Xisf => saveXisfWithOptions(path,image,mode,settings.xisf),
+    };
+}
+
+export fn writeExportFrames(path: &string, frames: &LiveImage[], mode: AtomicWriteMode, settings: &ExportSettings): Result<null,string> {
+    return match settings.kind {
+        ExportKind.Fits => saveFitsSet(path,frames,mode,settings.fits.checksums),
+        ExportKind.TiledFits => saveTiledFitsSet(path,frames,mode,settings.fits),
+        ExportKind.Xisf => saveXisfSetWithOptions(path,frames,mode,settings.xisf),
+    };
+}

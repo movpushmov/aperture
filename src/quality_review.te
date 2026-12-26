@@ -1,0 +1,334 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {max, min} from "std/math";
+import {clone} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {DocumentDialogError} from "std/system/documents/dialogs";
+import {documentDialogs} from "./file_panels";
+import {Future, ownFuture, sleep} from "std/tasks";
+import {Align, Column, Node, Text, WindowSize} from "std/ui";
+import {ImageView} from "std/ui/image";
+import {defaultMidtone, makeRaster} from "./documents";
+import {QualityCriteria, applyQualityCriteria} from "./quality_criteria";
+import {exportQualityInWorker, previewQualityInWorker, scanQualityInWorker} from "./quality_job";
+import {QualityPanelAction, QualityPanelForm, QualityPanelState, newQualityPanelForm, qualityPageForFrame,
+    qualityPanel, restoreQualityExpressions, restoreQualityThresholds} from "./quality_panel";
+import {saveQualityCsv, saveQualityReport} from "./quality_report";
+import {QualityInput, QualityReport, QualitySource} from "./quality_report_types";
+import {QualityThresholds, autoQualityReference, qualityFrameUsable, setQualityAccepted, setQualityLocked, setQualityReference} from "./quality_selection";
+import {acceptedQualityCount} from "./stack_form";
+import {DisplayRange, autoRange} from "./tone";
+
+const previewCacheSize = 4;
+const blinkDelay = 650;
+
+struct SeriesPreview { index: int; raster: ImageView; }
+
+export struct QualityReview {
+    form: QualityPanelForm;
+    state: Store<QualityPanelState>;
+    private range: Store<DisplayRange | null>;
+    private previews: Store<SeriesPreview[]>;
+    private previewProblem: Store<string>;
+    private generation: Store<int>;
+    private reweight: Store<bool>;
+    private closed: Store<bool>;
+    private scanTask: Store<Future<null> | null>;
+    private previewTask: Store<Future<null> | null>;
+    private blinkTask: Store<Future<null> | null>;
+    private exportTask: Store<Future<null> | null>;
+}
+
+export fn newQualityReview(): QualityReview => new QualityReview {
+    form: newQualityPanelForm(new QualityThresholds {}), state: store(new QualityPanelState {}),
+    range: store<DisplayRange | null>(null), previews: store<SeriesPreview[]>([]), previewProblem: store(""),
+    generation: store(0), reweight: store(false), closed: store(false), scanTask: store<Future<null> | null>(null),
+    previewTask: store<Future<null> | null>(null), blinkTask: store<Future<null> | null>(null), exportTask: store<Future<null> | null>(null),
+};
+
+fn cancel(task: &Store<Future<null> | null>) {
+    const running = task.value;
+    task.value = null;
+    match running { job: Future<null> => { job.cancel(); }, null => {}, };
+}
+
+export fn QualityReview.close(self: &Self) {
+    self.closed.value = true;
+    self.generation.value += 1;
+    cancel(self.scanTask);
+    cancel(self.previewTask);
+    cancel(self.blinkTask);
+    cancel(self.exportTask);
+    const previews = self.previews.value;
+    self.previews.value = [];
+    for (let i = 0; i < previews.length; i += 1) { reportFailure(previews[i].raster.close()); }
+}
+
+fn cachedPreview(review: &QualityReview, index: int): ImageView | null {
+    const previews = review.previews.value;
+    for (let i = 0; i < previews.length; i += 1) {
+        if previews[i].index == index { return clone(previews[i].raster); }
+    }
+    return null;
+}
+
+fn cachePreview(review: &QualityReview, index: int, raster: ImageView) {
+    const previous = review.previews.value;
+    const first = max(0, previous.length - previewCacheSize + 1);
+    let next: SeriesPreview[] = [];
+    for (let i = first; i < previous.length; i += 1) { next.push(clone(previous[i])); }
+    next.pushMove(new SeriesPreview {index: index, raster: raster});
+    review.previews.value = next;
+    for (let i = 0; i < first; i += 1) { reportFailure(previous[i].raster.close()); }
+}
+
+async fn finishPreview(review: QualityReview, source: QualitySource, index: int, generation: int): null {
+    await sleep(1);
+    const result = await ownFuture(previewQualityInWorker(source));
+    if review.closed.value || review.generation.value != generation { return null; }
+    reportFailure(review.previewTask.set(null));
+    const raster = match result {
+        Ok(image) => {
+            const range = review.range.value ?? match autoRange(image) {
+                Ok(value) => value, Err(_) => new DisplayRange {black: 0.0, white: 1.0},
+            };
+            reportFailure(review.range.set(clone(range)));
+            makeRaster(image, range, defaultMidtone)
+        },
+        Err(error) => Err(error),
+    };
+    match raster {
+        Ok(image) => { cachePreview(review, index, image); },
+        Err(error) => { reportFailure(review.previewProblem.set(error)); },
+    };
+    review.state.value.previewLoading = false;
+    return null;
+}
+
+fn selectFrame(review: &QualityReview, report: &QualityReport, index: int) {
+    if index < 0 || index >= report.frames.length { return; }
+    const generation = review.generation.value + 1;
+    review.generation.value = generation;
+    cancel(review.previewTask);
+    review.previewProblem.value = "";
+    const cached = cachedPreview(review, index) != null;
+    const readable = qualityFrameUsable(report.frames[index]);
+    const page = qualityPageForFrame(review.form, report, index);
+    review.state.value.selected = index;
+    review.state.value.page = page;
+    review.state.value.previewLoading = readable && !cached;
+    if !readable {
+        review.previewProblem.value = report.frames[index].error;
+        return;
+    }
+    if !cached { review.previewTask.value = finishPreview(clone(review), clone(report.frames[index].source), index, generation); }
+}
+
+export fn QualityReview.show(self: &Self, report: &QualityReport) {
+    const limits = clone(report.thresholds) ?? new QualityThresholds {};
+    restoreQualityThresholds(self.form, limits);
+    restoreQualityExpressions(self.form, report.approval, report.weighting);
+    reportFailure(self.state.update(state => {
+        state.loading = false; state.report = clone(report); state.error = "";
+        state.applied = clone(limits); state.approval = report.approval; state.weighting = report.weighting;
+    }));
+    let first = report.reference;
+    if first < 0 {
+        for (let i = 0; i < report.frames.length; i += 1) {
+            if qualityFrameUsable(report.frames[i]) { first = i; break; }
+        }
+    }
+    selectFrame(self, report, max(0, first));
+}
+
+async fn finishScan(review: QualityReview, inputs: QualityInput[], cfa: string, allImages: bool): null {
+    await sleep(1);
+    const result = await ownFuture(scanQualityInWorker(inputs, cfa, allImages));
+    if review.closed.value { return null; }
+    reportFailure(review.scanTask.set(null));
+    match result {
+        Ok(report) => { review.show(report); },
+        Err(error) => { reportFailure(review.state.update(state => { state.loading = false; state.error = clone(error); })); },
+    };
+    return null;
+}
+
+export fn QualityReview.scan(self: &Self, inputs: QualityInput[], cfa: string, allImages: bool) {
+    self.reweight.value = true;
+    self.state.value.loading = true;
+    self.scanTask.value = finishScan(clone(self), inputs, cfa, allImages);
+}
+
+fn cycle(review: &QualityReview, report: &QualityReport, delta: int, scanReadable: bool) {
+    const count = report.frames.length;
+    if count < 2 { return; }
+    const current = max(0, review.state.value.selected);
+    for (let step = 1; step < count; step += 1) {
+        const index = (count + current + delta * step) % count;
+        if !scanReadable || qualityFrameUsable(report.frames[index]) { selectFrame(review, report, index); return; }
+    }
+}
+
+async fn blink(review: QualityReview): null {
+    while !review.closed.value && review.state.value.playing {
+        await sleep(blinkDelay);
+        if review.closed.value { return null; }
+        const state = review.state.value;
+        if !state.playing { return null; }
+        if state.previewLoading { continue; }
+        match &state.report { report: QualityReport => { cycle(review, report, 1, true); }, null => {}, };
+    }
+    return null;
+}
+
+fn playback(review: &QualityReview, enabled: bool) {
+    if review.state.value.playing == enabled { return; }
+    review.state.value.playing = enabled;
+    if enabled { review.blinkTask.value = blink(clone(review)); } else { cancel(review.blinkTask); }
+}
+
+fn updateReport(review: &QualityReview, result: Result<QualityReport, string>) {
+    match result {
+        Ok(report) => {
+            reportFailure(review.state.update(state => {
+                state.report = clone(report); state.error = ""; state.message = "";
+                state.applied = clone(report.thresholds) ?? new QualityThresholds {};
+                state.approval = report.approval; state.weighting = report.weighting;
+            }));
+        },
+        Err(error) => { review.state.value.error = clone(error); },
+    };
+}
+
+fn applyReviewCriteria(review: &QualityReview, report: &QualityReport, criteria: &QualityCriteria) {
+    const result = applyQualityCriteria(report, criteria);
+    match &result {
+        Ok(updated) => { review.reweight.value = updated.weighting == ""; }, Err(_) => {},
+    };
+    updateReport(review, result);
+}
+
+fn reviewDialogResult(review: &QualityReview, result: Result<null, DocumentDialogError>) {
+    match result {
+        Ok(_) => {},
+        Err(error) => {
+            match error {
+                DocumentDialogError.Cancelled => {},
+                DocumentDialogError.Unavailable => { review.state.value.error = tr("Системный диалог недоступен"); },
+                DocumentDialogError.Failed(reason) => { review.state.value.error = clone(reason); },
+            };
+        },
+    };
+}
+
+fn saveReview(review: &QualityReview, report: &QualityReport, csv: bool) {
+    playback(review, false);
+    const snapshot = clone(report);
+    const suggested = csv ? "series.csv" : "series.yasip-quality.json";
+    const result = documentDialogs().withSaveFile(suggested, path => {
+        if csv { saveQualityCsv(path, snapshot, AtomicWriteMode.Replace)?; }
+        else { saveQualityReport(path, snapshot, AtomicWriteMode.Replace)?; }
+        review.state.value.message = csv ? tr("CSV сохранён") : tr("Отчёт сохранён");
+        review.state.value.error = "";
+        return Ok(null);
+    });
+    reviewDialogResult(review, result);
+}
+
+async fn finishExport(review: QualityReview, report: QualityReport, destination: string): null {
+    await sleep(1);
+    const result = await ownFuture(exportQualityInWorker(report, destination));
+    if review.closed.value { return null; }
+    reportFailure(review.exportTask.set(null));
+    match result {
+        Ok(_) => { reportFailure(review.state.update(state => { state.message = tr("Кадры с весами сохранены в XISF"); state.error = ""; })); },
+        Err(error) => { reportFailure(review.state.update(state => { state.message = ""; state.error = clone(error); })); },
+    };
+    return null;
+}
+
+fn exportReview(review: &QualityReview, report: &QualityReport) {
+    if review.exportTask.value != null { return; }
+    playback(review, false);
+    const target = clone(review);
+    const snapshot = clone(report);
+    const result = documentDialogs().withSaveFile("selected.xisf", path => {
+        target.state.value.message = tr("Экспортирую принятые кадры в XISF…");
+        target.state.value.error = "";
+        target.exportTask.value = finishExport(clone(target), clone(snapshot), clone(path));
+        return Ok(null);
+    });
+    reviewDialogResult(review, result);
+}
+
+fn performAction(review: &QualityReview, action: QualityPanelAction, attach: fn(QualityReport): void, close: fn(): void) {
+    if action == QualityPanelAction.Close { close(); return; }
+    const state = review.state.value;
+    const report = match &state.report { value: QualityReport => clone(value), null => { return; }, };
+    match action {
+        QualityPanelAction.SelectFrame(index) => { playback(review, false); selectFrame(review, report, index); },
+        QualityPanelAction.Previous => { playback(review, false); cycle(review, report, -1, false); },
+        QualityPanelAction.Next => { playback(review, false); cycle(review, report, 1, false); },
+        QualityPanelAction.Playback(enabled) => { playback(review, enabled); },
+        QualityPanelAction.Page(page) => { review.state.value.page = page; },
+        QualityPanelAction.SetReference(index) => { updateReport(review, setQualityReference(report, index)); },
+        QualityPanelAction.AutoReference => {
+            const index = autoQualityReference(report);
+            if index >= 0 { updateReport(review, setQualityReference(report, index)); }
+        },
+        QualityPanelAction.ToggleFrame(index) => {
+            if index >= 0 && index < report.frames.length {
+                const weighted: bool | null = review.reweight.value ? state.applied.weighted : null;
+                updateReport(review, setQualityAccepted(report, index, !report.frames[index].accepted, weighted));
+            }
+        },
+        QualityPanelAction.ToggleLock(index) => { updateReport(review, setQualityLocked(report, index)); },
+        QualityPanelAction.ApplyThresholds(thresholds) => {
+            applyReviewCriteria(review, report, new QualityCriteria {thresholds: thresholds,
+                approval: clone(state.approval), weighting: clone(state.weighting)});
+        },
+        QualityPanelAction.ApplyExpressions(draft) => {
+            applyReviewCriteria(review, report, new QualityCriteria {thresholds: clone(draft.thresholds),
+                approval: clone(draft.approval), weighting: clone(draft.weighting)});
+        },
+        QualityPanelAction.InvalidThresholds(error) => { review.state.value.error = clone(error); },
+        QualityPanelAction.SaveReport => { saveReview(review, report, false); },
+        QualityPanelAction.ExportCsv => { saveReview(review, report, true); },
+        QualityPanelAction.ExportXisf => { exportReview(review, report); },
+        QualityPanelAction.Attach => {
+            if acceptedQualityCount(report) >= 2 { attach(clone(report)); }
+            else { review.state.value.error = tr("Для сложения нужны как минимум два принятых кадра"); }
+        },
+        QualityPanelAction.Close => {},
+    };
+}
+
+fn previewNode(review: &QualityReview, index: int, key: u64, width: float, height: float): Node {
+    const raster = cachedPreview(review, index);
+    match &raster {
+        image: ImageView => {
+            match image.dimensions() {
+                Ok(size) => {
+                    const fit = min(width, height * float(size.width) / float(size.height));
+                    match image.custom(key, tr("Предпросмотр кадра"), max(1.0, fit)) {
+                        Ok(view) => { return view.render(); }, Err(_) => {},
+                    };
+                }, Err(_) => {},
+            };
+        },
+        null => {},
+    };
+    const problem = review.previewProblem.value;
+    const text = review.state.value.previewLoading ? tr("Загрузка кадра…") : problem == "" ? tr("Выберите кадр") : problem;
+    return (new Column {width: width, height: height, align: Align.Center,
+        children: [(new Text {value: text, size: 13.0, color: u32(0xffa9b8c5), maxLines: 4}).render()]}).render();
+}
+
+export fn qualityReviewNode(review: &QualityReview, size: &WindowSize, attach: fn(QualityReport): void, close: fn(): void): Node {
+    const target = clone(review);
+    const useReport = clone(attach);
+    const dismiss = clone(close);
+    return qualityPanel(review.form, review.state.value, size, (index, key, width, height) => previewNode(target, index, key, width, height),
+        action => performAction(target, action, clone(useReport), clone(dismiss)));
+}

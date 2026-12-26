@@ -1,0 +1,317 @@
+import {E, PI, isFinite, isNaN} from "std/math";
+import {clone} from "std/memory";
+import {padEnd, slice, startsWith, toString, trim} from "std/text";
+import {cardKey} from "./fits";
+import {Image, missingSample, rowsTopDown, sampleCount, validateImage} from "./image";
+import {NamedImage} from "./image_views";
+import {compilePixelMath, parsePMSymbols, resolvePMRegion} from "./pixelmath_compile";
+import {pmClamp, pmScalar, pmUnit} from "./pixelmath_eval";
+import {PMConstant, PMInstruction, PMOp, PMProgram, PMQuery, pmError} from "./pixelmath_ops";
+import {PMStatValue, pmStatistic} from "./pixelmath_stats";
+
+export enum PixelMathOutput { Same, Mono, RGB }
+export enum PixelMathRange { Preserve, Truncate, Rescale }
+
+export struct PixelMathSettings {
+    programs: PMProgram[];
+    output: PixelMathOutput;
+    range: PixelMathRange;
+    symbols: PMConstant[];
+}
+
+fn outputName(s: &string): bool => s == "same" || s == "mono" || s == "rgb";
+fn rangeName(s: &string): bool => s == "preserve" || s == "truncate" || s == "rescale";
+
+fn compilePlane(source: &string, channel: &string, symbols: &PMConstant[]): Result<PMProgram, string> {
+    return match compilePixelMath(source, symbols) {
+        Ok(program) => Ok(program), Err(error) => Err(channel + " " + error)
+    };
+}
+
+export fn parsePixelMath(arguments: &string[], start: int): Result<PixelMathSettings, string> {
+    if start < 0 || start > arguments.length || arguments.length - start > 6 {
+        return Err("PixelMath accepts RGB/K or R, optional G and B, output mode, range policy and symbols");
+    }
+    let values = ["$T", "", "", "same", "preserve", ""];
+    const count = arguments.length - start;
+    // The full five positional arguments are unambiguous, even for views
+    // named "rgb" or "preserve". Short forms allow EXPR rgb rescale.
+    if count >= 5 {
+        for (let i = 0; i < count; i += 1) { values[i] = arguments[start + i]; }
+    } else {
+        let expressions = count;
+        if expressions > 1 && rangeName(arguments[start + expressions - 1]) {
+            expressions -= 1;
+            values[4] = arguments[start + expressions];
+        }
+        if expressions > 1 && outputName(arguments[start + expressions - 1]) {
+            expressions -= 1;
+            values[3] = arguments[start + expressions];
+        }
+        if expressions > 3 { return Err("PixelMath expects same, mono or rgb after the third expression"); }
+        for (let i = 0; i < expressions; i += 1) { values[i] = arguments[start + i]; }
+    }
+    if !outputName(values[3]) { return Err("PixelMath output mode must be same, mono or rgb"); }
+    if !rangeName(values[4]) { return Err("PixelMath range policy must be preserve, truncate or rescale"); }
+    const output: PixelMathOutput = values[3] == "same" ? PixelMathOutput.Same :
+        (values[3] == "mono" ? PixelMathOutput.Mono : PixelMathOutput.RGB);
+    const range: PixelMathRange = values[4] == "preserve" ? PixelMathRange.Preserve :
+        (values[4] == "truncate" ? PixelMathRange.Truncate : PixelMathRange.Rescale);
+    const separate = trim(values[1]).length > 0 || trim(values[2]).length > 0;
+    if separate && output == PixelMathOutput.Mono { return Err("Separate G/B expressions require RGB output"); }
+    const symbols = match parsePMSymbols(values[5]) {
+        Ok(items) => items, Err(error) => { return Err("Symbols " + error); }
+    };
+    let programs: PMProgram[] = [];
+    programs.push(compilePlane(values[0], separate ? "R" : "RGB/K", symbols)?);
+    if separate {
+        programs.push(compilePlane(trim(values[1]).length == 0 ? "$T" : values[1], "G", symbols)?);
+        programs.push(compilePlane(trim(values[2]).length == 0 ? "$T" : values[2], "B", symbols)?);
+    }
+    return Ok(new PixelMathSettings {programs: programs, output: output, range: range, symbols: symbols});
+}
+
+export fn pixelMathViewIds(settings: &PixelMathSettings): string[] {
+    let result: string[] = [];
+    for (let p = 0; p < settings.programs.length; p += 1) {
+        for (let i = 0; i < settings.programs[p].names.length; i += 1) {
+            const id = &settings.programs[p].names[i];
+            let exists = false;
+            for (let j = 0; j < result.length; j += 1) {
+                if result[j] == id { exists = true; break; }
+            }
+            if !exists { result.push(clone<string>(id)); }
+        }
+    }
+    return result;
+}
+
+struct Source {
+    index: int = -1;
+    channels: int;
+    flipRows: bool = false;
+}
+
+fn locate(id: &string, pos: int, target: &Image, topDown: bool, views: &NamedImage[], activeId: &string): Result<Source, string> {
+    if id == activeId { return Ok(new Source {channels: target.channels}); }
+    let found = -1;
+    for (let i = 0; i < views.length; i += 1) {
+        if views[i].id == id {
+            if found >= 0 { return Err(pmError(pos, "ambiguous view '" + id + "'")); }
+            found = i;
+        }
+    }
+    if found < 0 { return Err(pmError(pos, "view '" + id + "' is unavailable")); }
+    const source = &views[found].image;
+    match validateImage(source) {
+        Ok(_) => {}, Err(error) => { return Err(pmError(pos, "invalid view '" + id + "': " + error)); }
+    };
+    if source.width != target.width || source.height != target.height {
+        return Err(pmError(pos, "view '" + id + "' does not match the target dimensions"));
+    }
+    return Ok(new Source {index: found, channels: source.channels, flipRows: rowsTopDown(source) != topDown});
+}
+
+fn boundStatistic(query: &PMQuery, source: int, channel: int, flip: bool, target: &Image, topDown: bool,
+    views: &NamedImage[], cache: &mut PMStatValue[]): Result<float, string> {
+    if query.geometry.length > 0 {
+        const resolved = resolvePMRegion(query, target.width, target.height, target.channels)?;
+        return boundStatistic(resolved, source, channel, flip, target, topDown, views, cache);
+    }
+    return Ok(source < 0 ? pmStatistic(query, -1, channel, target, topDown, cache) :
+        pmStatistic(query, source, channel, views[source].image, topDown != flip, cache));
+}
+
+fn bindProgram(program: &PMProgram, plane: int, target: &Image, topDown: bool, views: &NamedImage[],
+    activeId: &string, symbols: &PMConstant[], cache: &mut PMStatValue[]): Result<PMInstruction[], string> {
+    let code: PMInstruction[] = clone(program.code);
+    let sources: Source[] = [];
+    for (let i = 0; i < program.names.length; i += 1) {
+        let pos = 0;
+        for (let j = 0; j < code.length; j += 1) {
+            if (code[j].op == PMOp.Read || code[j].op == PMOp.Statistic) && code[j].view == i { pos = code[j].pos; break; }
+        }
+        sources.push(locate(program.names[i], pos, target, topDown, views, activeId)?);
+    }
+    const area = target.width * target.height;
+    for (let i = 0; i < code.length; i += 1) {
+        if code[i].op == PMOp.ColorConstant {
+            const symbol = &symbols[code[i].view];
+            code[i].value = plane == 1 ? symbol.green : (plane == 2 ? symbol.blue : symbol.value);
+            code[i].op = PMOp.Literal;
+            continue;
+        }
+        if code[i].op != PMOp.Read && code[i].op != PMOp.Statistic { continue; }
+        const index = code[i].view;
+        let channels = target.channels;
+        if index >= 0 {
+            channels = sources[index].channels;
+            code[i].view = sources[index].index;
+            code[i].flipRows = sources[index].flipRows;
+        }
+        const channel = code[i].channel >= 0 ? code[i].channel : (channels == 1 ? 0 : plane);
+        if channel >= channels {
+            const id = index < 0 ? "$T" : program.names[index];
+            return Err(pmError(code[i].pos, "view '" + id + "' has no channel " + toString(channel)));
+        }
+        code[i].planeOffset = channel * area;
+        if code[i].op == PMOp.Statistic {
+            const source = code[i].view;
+            const query = &program.queries[code[i].query];
+            const value = boundStatistic(query, source, channel, code[i].flipRows, target, topDown, views, cache)?;
+            code[i].op = PMOp.Literal;
+            code[i].value = value;
+        }
+    }
+    return Ok(code);
+}
+
+fn inputSample(step: &PMInstruction, target: &Image, views: &NamedImage[], row: int, reverseRow: int, x: int): f32 {
+    const i = step.planeOffset + (step.flipRows ? reverseRow : row) + x;
+    return step.view < 0 ? target.samples[i] : views[step.view].image.samples[i];
+}
+
+fn evaluate(code: &PMInstruction[], stack: &mut float[], target: &Image, views: &NamedImage[],
+    row: int, reverseRow: int, x: int, y: int, invalid: float): float {
+    let depth = 0;
+    let pc = 0;
+    while pc < code.length {
+        const step = &code[pc];
+        const op = step.op;
+        pc += 1;
+        if op == PMOp.JumpFalse {
+            const condition = stack[depth - 1];
+            if isNaN(condition) { pc = step.end; continue; }
+            depth -= 1;
+            if condition == 0.0 { pc = step.jump; }
+            continue;
+        }
+        if op == PMOp.Jump { pc = step.jump; continue; }
+        if step.n > 0 {
+            depth -= step.n;
+            const value = pmScalar(op, stack, depth, step.n, invalid);
+            stack[depth] = value;
+        } else {
+            stack[depth] = match op {
+                PMOp.Literal => step.value,
+                PMOp.Read => float(inputSample(step, target, views, row, reverseRow, x)),
+                PMOp.Pi => PI,
+                PMOp.E => E,
+                PMOp.X => float(x),
+                PMOp.Y => float(y),
+                PMOp.NormalizedX => target.width == 1 ? 0.0 : float(x) / float(target.width - 1),
+                PMOp.NormalizedY => target.height == 1 ? 0.0 : float(y) / float(target.height - 1),
+                PMOp.Width => float(target.width),
+                PMOp.Height => float(target.height),
+                PMOp.Area => float(target.width * target.height),
+                PMOp.Channels => float(target.channels),
+                _ => invalid
+            };
+        }
+        depth += 1;
+    }
+    return stack[0];
+}
+
+fn thirdAxis(key: &string): bool {
+    const standard = ["CTYPE3", "CUNIT3", "CRVAL3", "CDELT3", "CRPIX3", "CROTA3", "CNAME3", "CRDER3", "CSYER3"];
+    for (let i = 0; i < standard.length; i += 1) { if startsWith(key, standard[i]) { return true; } }
+    return startsWith(key, "PV3_") || startsWith(key, "PS3_") ||
+        (startsWith(key, "PC") || startsWith(key, "CD")) &&
+        (slice(key, 2, 4) == "3_" || slice(key, 3, 5) == "_3");
+}
+
+fn outputCards(target: &Image, channels: int): string[] {
+    let cards: string[] = [];
+    for (let i = 0; i < target.cards.length; i += 1) {
+        const card = &target.cards[i];
+        if target.channels != channels {
+            const key = cardKey(card);
+            if key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF" ||
+                key == "BAYOFFX" || key == "BAYOFFY" || key == "COLORTYP" || key == "COLORSPC" ||
+                key == "FILTER" || key == "NAXIS3" || thirdAxis(key) { continue; }
+            if startsWith(key, "WCSAXES") && trim(slice(card, 10, 30)) == "3" {
+                cards.push(padEnd(key, 8, " ") + "=                    2" + slice(card, 30, card.length));
+                continue;
+            }
+        }
+        cards.push(clone<string>(card));
+    }
+    cards.push("HISTORY YASIP PixelMath");
+    return cards;
+}
+
+struct BoundPlane { code: PMInstruction[]; }
+
+export fn applyPixelMath(target: &Image, settings: &PixelMathSettings, views: &NamedImage[]): Result<Image, string> =>
+    applyPixelMath(target, settings, views, "");
+
+export fn applyPixelMath(target: &Image, settings: &PixelMathSettings, views: &NamedImage[], activeId: &string): Result<Image, string> {
+    validateImage(target)?;
+    const channels = settings.output == PixelMathOutput.RGB ? 3 :
+        (settings.output == PixelMathOutput.Mono ? 1 : target.channels);
+    const count = sampleCount(target.width, target.height, channels)?;
+    if settings.programs.length != 1 && (settings.programs.length != 3 || channels != 3) {
+        return Err("PixelMath requires one RGB/K expression, or three expressions for an RGB output");
+    }
+    const ordered = rowsTopDown(target);
+    for (let i = 0; i < settings.symbols.length; i += 1) {
+        const sym = &settings.symbols[i];
+        if sym.name == activeId { return Err("Symbols " + pmError(sym.pos, "symbol collides with active view '" + sym.name + "'")); }
+    }
+    let bound: BoundPlane[] = [];
+    let cache: PMStatValue[] = [];
+    let capacity = 0;
+    for (let plane = 0; plane < channels; plane += 1) {
+        const program = &settings.programs[settings.programs.length == 1 ? 0 : plane];
+        if program.stackSize <= 0 || program.stackSize > 2048 { return Err("Invalid compiled PixelMath program"); }
+        const code = bindProgram(program, plane, target, ordered, views, activeId, settings.symbols, cache)?;
+        bound.push(new BoundPlane {code: code});
+        if program.stackSize > capacity { capacity = program.stackSize; }
+    }
+    let stack: float[] = [];
+    stack.reserve(capacity);
+    for (let i = 0; i < capacity; i += 1) { stack.push(0.0); }
+    const invalid = float(missingSample());
+    let result: f32[] = [];
+    result.reserve(count);
+    let minimum = 0.0;
+    let maximum = 0.0;
+    let haveFinite = false;
+    const scale = settings.range == PixelMathRange.Rescale;
+    // Two passes retain double precision for HDR expressions during rescale
+    // without allocating a second full-size raster.
+    for (let pass = 0; pass < (scale ? 2 : 1); pass += 1) {
+        for (let plane = 0; plane < channels; plane += 1) {
+            const code = &bound[plane].code;
+            const direct = code.length == 1 && code[0].op == PMOp.Read;
+            for (let row = 0; row < target.height; row += 1) {
+                const reverse = target.height - 1 - row;
+                const y = ordered ? row : reverse;
+                const base = row * target.width;
+                const other = reverse * target.width;
+                for (let x = 0; x < target.width; x += 1) {
+                    if direct && settings.range == PixelMathRange.Preserve {
+                        result.push(inputSample(code[0], target, views, base, other, x));
+                        continue;
+                    }
+                    let value = evaluate(code, stack, target, views, base, other, x, y, invalid);
+                    if scale && pass == 0 {
+                        if isFinite(value) {
+                            if !haveFinite || value < minimum { minimum = value; }
+                            if !haveFinite || value > maximum { maximum = value; }
+                            haveFinite = true;
+                        }
+                        continue;
+                    }
+                    if scale && isFinite(value) {
+                        value = minimum == maximum ? pmClamp(value, 0.0, 1.0) : pmUnit(value, minimum, maximum);
+                    } else if settings.range == PixelMathRange.Truncate { value = pmClamp(value, 0.0, 1.0); }
+                    result.push(f32(value));
+                }
+            }
+        }
+    }
+    return Ok(new Image {width: target.width, height: target.height, channels: channels,
+        samples: result, cards: outputCards(target, channels)});
+}

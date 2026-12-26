@@ -1,0 +1,149 @@
+import {XmlElement, XmlNode} from "std/data/xml";
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+import {TextBuilder, codeUnitAt, padEnd, slice, trim} from "std/text";
+import {xisfWeightCard, xisfWeightCardKey, xisfWeightFromCards} from "./xisf_image_weight";
+import {imageWeightProperty} from "./xisf_metadata_weight";
+import {parseXisfUnsigned} from "./xisf_numbers";
+
+const cardLength = 80;
+const keywordLength = 8;
+
+export fn validXisfFitsKeyword(name: &string): bool {
+    if name.length == 0 || name.length > keywordLength { return false; }
+    let index = 0;
+    while index < name.length {
+        const unit = match codeUnitAt(name, index) { Ok(code) => code, Err(_) => 0 };
+        if (unit < 65 || unit > 90) && (unit < 48 || unit > 57) && unit != 45 && unit != 95 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+fn fitsText(text: &string, limit: int): string {
+    let builder = TextBuilder.make();
+    let index = 0;
+    while index < text.length && index < limit {
+        const unit = match codeUnitAt(text, index) { Ok(code) => int(code), Err(_) => 32 };
+        builder.appendUnit(unit < 32 || unit > 126 ? u16(63) : u16(unit));
+        index += 1;
+    }
+    return builder.finish();
+}
+
+fn fitsKeyword(element: &XmlElement): string | null {
+    const name = trim(element.findAttribute("name") ?? "");
+    // A saved FITS keyword may describe a source file with a different row order.
+    if !validXisfFitsKeyword(name) || name == "ROWORDER" { return null; }
+    const prefix = padEnd(name, keywordLength);
+    const value = element.findAttribute("value") ?? "";
+    const comment = element.findAttribute("comment") ?? "";
+    if name == "COMMENT" || name == "HISTORY" {
+        return prefix + fitsText(comment == "" ? value : comment, cardLength - keywordLength);
+    }
+    const room = cardLength - keywordLength - 2;
+    if value.length > room { return null; }
+    const body = prefix + "= " + fitsText(value, room);
+    if comment == "" || body.length + 3 >= cardLength { return body; }
+    return body + " / " + fitsText(comment, cardLength - body.length - 3);
+}
+
+fn metadataPositions(root: &XmlElement): Map<string, int> {
+    let positions = Map<string, int>.make();
+    let index = 0;
+    while index < root.children.length {
+        match &root.children[index] {
+            XmlNode.Element(element) => {
+                if element.namespaceUri == root.namespaceUri
+                    && (element.localName == "FITSKeyword" || element.localName == "ColorFilterArray") {
+                    const uid = element.findAttribute("uid") ?? "";
+                    if uid != "" && !positions.has(uid) { positions.set(uid, index); }
+                }
+            },
+            _ => {},
+        };
+        index += 1;
+    }
+    return positions;
+}
+
+struct ImageMetadata {
+    cards: string[] = [];
+    pattern: string = "";
+}
+
+fn bayerPattern(element: &XmlElement): string {
+    const width = parseXisfUnsigned(element.findAttribute("width") ?? "", u64(2));
+    const height = parseXisfUnsigned(element.findAttribute("height") ?? "", u64(2));
+    const isBayer = match width { Ok(value) => value == u64(2), Err(_) => false }
+        && match height { Ok(value) => value == u64(2), Err(_) => false };
+    if !isBayer { return ""; }
+    const value = element.findAttribute("pattern") ?? "";
+    return value == "RGGB" || value == "BGGR" || value == "GRBG" || value == "GBRG" ? value : "";
+}
+
+fn collect(element: &XmlElement, output: &mut ImageMetadata): Result<null, string> {
+    if element.localName == "FITSKeyword" {
+        match fitsKeyword(element) {
+            card: string => { output.cards.push(card); },
+            null => {
+                if trim(element.findAttribute("name") ?? "") == xisfWeightCardKey {
+                    return Err("Invalid XISF YASIPWGT image-weight card");
+                }
+            },
+        };
+    } else if element.localName == "ColorFilterArray" && output.pattern == "" {
+        output.pattern = bayerPattern(element);
+    }
+    return Ok(null);
+}
+
+export fn xisfCards(root: &XmlElement, image: &XmlElement): Result<string[], string> {
+    const weight = imageWeightProperty(root, image)?;
+    const positions = metadataPositions(root);
+    let output = new ImageMetadata {};
+    for (let child = 0; child < image.children.length; child += 1) {
+        match &image.children[child] {
+            XmlNode.Element(element) => {
+                if element.namespaceUri == image.namespaceUri {
+                    if element.localName == "Reference" {
+                        const ref = element.findAttribute("ref") ?? "";
+                        match positions.get(ref) {
+                            position: int => {
+                                match &root.children[position] {
+                                    XmlNode.Element(referenced) => { collect(referenced, &mut output)?; },
+                                    _ => {},
+                                };
+                            },
+                            null => {},
+                        };
+                    } else {
+                        collect(element, &mut output)?;
+                    }
+                }
+            },
+            _ => {},
+        };
+    }
+    const legacyWeight = xisfWeightFromCards(output.cards)?;
+    if weight != null {
+        if legacyWeight != null { return Err("Conflicting XISF PCL:ImageWeight property and YASIPWGT card"); }
+        output.cards.push(xisfWeightCard(weight)?);
+    }
+    output.cards.push("ROWORDER= 'TOP-DOWN'");
+    if output.pattern == "" { return Ok(clone(output.cards)); }
+    for (let index = 0; index < output.cards.length; index += 1) {
+        if slice(output.cards[index], 0, 8) == "BAYERPAT" { return Ok(clone(output.cards)); }
+    }
+    // The native CFA matrix is already aligned with the serialized pixels.
+    let cards: string[] = [];
+    for (let index = 0; index < output.cards.length; index += 1) {
+        const card = clone(output.cards[index]);
+        const key = trim(slice(card, 0, 8));
+        if key != "XBAYROFF" && key != "YBAYROFF" { cards.push(card); }
+    }
+    cards.push("BAYERPAT= '" + output.pattern + "'");
+    return Ok(cards);
+}

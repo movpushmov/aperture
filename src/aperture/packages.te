@@ -1,0 +1,267 @@
+import {extensionLabel, tr} from "../localization";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {FileKind, canonicalize, metadata, readFileBounded, removeFile} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {clone} from "std/memory";
+import {fileName, join, parent} from "std/path";
+import {endsWith, fromUtf8, indexOf, toString, utf8} from "std/text";
+import {batchJson, parseBatchJson} from "../batch_manifest";
+import {admitParameters, supportsImage} from "../plugins/admission";
+import {bundleBytes, inspectBundle, maxBundleBytes, parameterValue, validPluginId} from "../plugins/bundle";
+import {InstalledPlugin, installedBundle, pluginDestination} from "../plugins/catalog";
+import {withCatalogLock} from "../plugins/catalog_lock";
+import {validateModule} from "../plugins/wasm_engine";
+import {Member, packFiles, unpackFiles} from "./archives";
+import {NodeDefinition, NodeSettings, groupValue} from "./graph";
+import {LibraryNode, libraryDestination} from "./library";
+import {stepParameter, validateNodeCode} from "./operations";
+
+export const packageLimit = 32 * 1024 * 1024;
+export const nodeLimit = 1400 * 1024;
+export const manifestLimit = 128 * 1024;
+const packageCount = 64;
+
+export struct Delivery {
+    nodes: LibraryNode[] = [];
+    plugins: InstalledPlugin[] = [];
+    origin: string = "";
+    revision: string = "";
+}
+
+export fn packageLabel(plan: &Delivery): string {
+    let labels: string[] = [];
+    for (let i = 0; i < plan.nodes.length; i += 1) { labels.push(plan.nodes[i].definition.name); }
+    for (let i = 0; i < plan.plugins.length; i += 1) {
+        let linked = false;
+        for (let j = 0; j < plan.nodes.length; j += 1) {
+            if plan.nodes[j].pluginId == plan.plugins[i].manifest.id { linked = true; }
+            const steps = clone(plan.nodes[j].definition.steps) ?? [];
+            for (let k = 0; k < steps.length; k += 1) {
+                if steps[k].kind == "plugin" && steps[k].command == plan.plugins[i].manifest.id { linked = true; }
+            }
+        }
+        if !linked { labels.push(extensionLabel(plan.plugins[i].manifest.id, plan.plugins[i].manifest.name)); }
+    }
+    if labels.length == 1 { return labels[0]; }
+    return tr("Пак · ") + toString(labels.length) + tr(" расширений");
+}
+
+export fn channelBundle(definition: &NodeDefinition, wasm: &u8[]): Result<u8[], string> {
+    validateNodeCode(definition)?;
+    const json = "{\"kind\":\"node.channel\",\"api\":1,\"version\":\"1.0.0\",\"id\":" + batchJson(definition.id)? +
+        ",\"name\":" + batchJson(definition.name)? + ",\"parameter\":{\"label\":" + batchJson(definition.parameter)? +
+        ",\"min\":-1000000,\"max\":1000000,\"default\":" + batchJson(definition.initial)? + "}}";
+    return bundleBytes(utf8(json)?, wasm);
+}
+
+fn digest(bytes: &u8[]): string => encodeHex(sha256(bytes));
+
+fn registerPlugin(plan: &mut Delivery, bytes: &u8[], linked: bool): Result<null, string> {
+    const plugin = inspectBundle(bytes)?;
+    validateModule(plugin.wasm, plugin.manifest.profile)?;
+    for (let i = 0; i < plan.plugins.length; i += 1) {
+        if plan.plugins[i].manifest.id == plugin.manifest.id {
+            if linked && digest(plan.plugins[i].bytes) == digest(bytes) { return Ok(null); }
+            return Err(tr("Повтор идентификатора плагина ") + plugin.manifest.id);
+        }
+    }
+    plan.plugins.pushMove(new InstalledPlugin {manifest: clone(plugin.manifest), bytes: clone(bytes)});
+    return Ok(null);
+}
+
+export fn registerNode(plan: &mut Delivery, definition: &NodeDefinition, bundle: &u8[]): Result<null, string> {
+    validateNodeCode(definition)?;
+    for (let i = 0; i < plan.nodes.length; i += 1) {
+        if plan.nodes[i].definition.id == definition.id { return Err(tr("Повтор идентификатора ноды ") + definition.id); }
+    }
+    let node = new LibraryNode {definition: clone(definition), origin: plan.origin, revision: plan.revision};
+    if definition.kind == "wasm" {
+        const plugin = inspectBundle(bundle)?;
+        if !supportsImage(plugin.manifest.profile) { return Err(tr("Ноде нужен модуль обработки изображения")); }
+        admitParameters(plugin.wasm, plugin.manifest.profile, 1 + (definition.parameters?.length ?? 0))?;
+        if plugin.manifest.parameter != null { parameterValue(plugin.manifest, definition.initial)?; }
+        registerPlugin(plan, bundle, true)?;
+        node.pluginId = plugin.manifest.id;
+        node.definition.mask = plugin.manifest.mask;
+        node.definition.halo = plugin.manifest.halo;
+        node.pluginDigest = digest(plugin.wasm);
+        node.definition.bundle = "module.aplugin";
+    } else if bundle.length > 0 { return Err(tr("Лишний модуль внутри ноды")); }
+    const steps = clone(definition.steps) ?? [];
+    for (let i = 0; i < steps.length; i += 1) {
+        const step = &steps[i];
+        if step.kind != "plugin" { continue; }
+        let j = 0;
+        while j < plan.plugins.length && plan.plugins[j].manifest.id != step.command { j += 1; }
+        if j == plan.plugins.length { return Err(tr("Нет встроенного модуля ") + step.command); }
+        stepParameter(step, plan.plugins[j].bytes, groupValue(definition, new NodeSettings {value: definition.initial}, i, step.settings.value))?;
+    }
+    plan.nodes.pushMove(node);
+    return Ok(null);
+}
+
+export fn nodeBytes(definition: &NodeDefinition, bundle: &u8[]): Result<u8[], string> {
+    let plan = new Delivery {};
+    validateNodeCode(definition)?;
+    const steps = clone(definition.steps) ?? [];
+    for (let i = 0; i < steps.length; i += 1) {
+        if steps[i].kind == "plugin" { registerPlugin(plan, installedBundle(steps[i].command)?.bytes, true)?; }
+    }
+    registerNode(plan, definition, bundle)?;
+    const json = utf8(batchJson(plan.nodes[0].definition)?)?;
+    if json.length > manifestLimit { return Err(tr("Описание ноды превышает 128 КиБ")); }
+    let files = [new Member {name: "node.json", bytes: json}];
+    if bundle.length > 0 { files.pushMove(new Member {name: "module.aplugin", bytes: clone(bundle)}); }
+    if definition.kind == "group" {
+        for (let i = 0; i < plan.plugins.length; i += 1) {
+            const p = &plan.plugins[i];
+            files.pushMove(new Member {name: "p-" + p.manifest.id + ".aplugin", bytes: clone(p.bytes)});
+        }
+    }
+    return packFiles(files, nodeLimit, maxBundleBytes, 33);
+}
+
+export fn exportNode(entry: &LibraryNode): Result<u8[], string> {
+    if entry.definition.kind != "wasm" { return nodeBytes(entry.definition, []); }
+    const bundle = installedBundle(entry.pluginId)?;
+    if digest(inspectBundle(bundle.bytes)?.wasm) != entry.pluginDigest { return Err(tr("Модуль ноды изменился")); }
+    return nodeBytes(entry.definition, bundle.bytes);
+}
+
+export fn isExtension(name: &string): bool =>
+    endsWith(name, ".anode") || endsWith(name, ".aplugin") || endsWith(name, ".yasip-plugin");
+
+fn registerMember(plan: &mut Delivery, item: &Member): Result<null, string> {
+    if !isExtension(item.name) || indexOf(item.name, "/", 0) >= 0 { return Err(tr("В паке допустимы только файлы .anode и .aplugin")); }
+    if !endsWith(item.name, ".anode") { return registerPlugin(plan, item.bytes, false); }
+    const files = unpackFiles(item.bytes, nodeLimit, maxBundleBytes, 33)?;
+    let json = "";
+    let bundle: u8[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+        const file = &files[i];
+        if file.name == "node.json" && file.bytes.length <= manifestLimit { json = fromUtf8(file.bytes)?; }
+        else if file.name == "module.aplugin" { bundle = clone(file.bytes); }
+        else if !endsWith(file.name, ".aplugin") { return Err(tr("Некорректный состав файла .anode")); }
+    }
+    const definition = parseBatchJson<NodeDefinition>(json)?;
+    if definition.kind == "wasm" && definition.bundle != "module.aplugin" { return Err(tr("Ожидается встроенный module.aplugin")); }
+    validateNodeCode(definition)?;
+    const steps = clone(definition.steps) ?? [];
+    let modules: string[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+        const file = &files[i];
+        if file.name == "node.json" || file.name == "module.aplugin" { continue; }
+        const id = inspectBundle(file.bytes)?.manifest.id;
+        let used = false;
+        for (let j = 0; j < steps.length; j += 1) {
+            if steps[j].kind == "plugin" && id == steps[j].command { used = true; }
+        }
+        if !used || file.name != "p-" + id + ".aplugin" { return Err(tr("Лишний плагин в группе")); }
+        modules.push(id);
+        registerPlugin(plan, file.bytes, true)?;
+    }
+    for (let i = 0; i < steps.length; i += 1) {
+        if steps[i].kind != "plugin" { continue; }
+        let present = false;
+        for (let j = 0; j < modules.length; j += 1) { if modules[j] == steps[i].command { present = true; } }
+        if !present { return Err(tr("Группе не хватает модуля ") + steps[i].command); }
+    }
+    return registerNode(plan, definition, bundle);
+}
+
+export fn readDelivery(name: &string, bytes: &u8[], origin: string = "", revision: string = ""): Result<Delivery, string> {
+    let plan = new Delivery {origin: origin, revision: revision};
+    if endsWith(name, ".apack") {
+        const files = unpackFiles(bytes, packageLimit, nodeLimit, packageCount)?;
+        // Standalone plugins may also be referenced by one or more nodes.
+        for (let pass = 0; pass < 2; pass += 1) {
+            for (let i = 0; i < files.length; i += 1) {
+                if endsWith(files[i].name, ".anode") == (pass == 1) { registerMember(plan, files[i])?; }
+            }
+        }
+    } else { registerMember(plan, new Member {name: name, bytes: clone(bytes)})?; }
+    return Ok(plan);
+}
+
+export fn makePack(files: &Member[]): Result<u8[], string> {
+    const bytes = packFiles(files, packageLimit, nodeLimit, packageCount)?;
+    readDelivery("check.apack", bytes)?;
+    return Ok(bytes);
+}
+
+export fn loadDelivery(path: &string): Result<Delivery, string> {
+    if endsWith(path, ".json") || endsWith(path, ".aperture-node") {
+        const text = fromUtf8(readFileBounded(path, manifestLimit)?)?;
+        const def = match parseBatchJson<NodeDefinition>(text) {
+            Ok(value) => value, Err(_) => parseBatchJson<LibraryNode>(text)?.definition,
+        };
+        let plan = new Delivery {};
+        let bytes: u8[] = [];
+        if def.kind == "wasm" {
+            const dir = parent(canonicalize(path)?)? ?? "";
+            if !isExtension(def.bundle) || indexOf(def.bundle, "..", 0) >= 0 { return Err(tr("Проверьте путь к бандлу")); }
+            const file = join(dir, def.bundle)?;
+            if canonicalize(file)? != file || indexOf(file, dir + "/", 0) != 0 { return Err(tr("Бандл должен находиться рядом с манифестом")); }
+            bytes = readFileBounded(file, maxBundleBytes)?;
+        }
+        registerNode(plan, def, bytes)?;
+        return Ok(plan);
+    }
+    const limit = endsWith(path, ".apack") ? packageLimit : nodeLimit;
+    return readDelivery(fileName(path)? ?? "", readFileBounded(path, limit)?);
+}
+
+fn stage(files: &mut Member[], path: &string, bytes: &u8[], limit: int): Result<null, string> {
+    if bytes.length > limit { return Err(tr("Запись превышает ограничение размера")); }
+    const existing = metadata(path)?;
+    if existing != null {
+        if existing.kind != FileKind.File || canonicalize(path)? != path || digest(readFileBounded(path, limit)?) != digest(bytes) {
+            return Err(tr("Уже установлена другая версия «") + (fileName(path)? ?? "") + "»");
+        }
+        return Ok(null);
+    }
+    files.pushMove(new Member {name: path, bytes: clone(bytes)});
+    return Ok(null);
+}
+
+fn commitDelivery(plan: &Delivery): Result<null, string> {
+    let files: Member[] = [];
+    for (let i = 0; i < plan.plugins.length; i += 1) {
+        const plug = &plan.plugins[i];
+        stage(files, pluginDestination(plug.manifest.id)?, plug.bytes, maxBundleBytes)?;
+    }
+    for (let i = 0; i < plan.nodes.length; i += 1) {
+        const node = &plan.nodes[i];
+        stage(files, libraryDestination(node.definition.id)?, utf8(batchJson(node)? + "\n")?, 256 * 1024)?;
+    }
+    // All conflicts are known before the first write. Roll back only our own new files.
+    for (let i = 0; i < files.length; i += 1) {
+        match writeBytesAtomic(files[i].name, files[i].bytes, AtomicWriteMode.CreateNew) {
+            Ok(_) => {},
+            Err(error) => {
+                let detail = error;
+                for (let j = i - 1; j >= 0; j -= 1) {
+                    const file = &files[j];
+                    match readFileBounded(file.name, file.bytes.length) {
+                        Ok(value) => {
+                            if digest(value) == digest(file.bytes) {
+                                match removeFile(file.name) { Ok(_) => {}, Err(reason) => { detail += " · " + reason; } };
+                            }
+                        },
+                        Err(reason) => { detail += " · " + reason; },
+                    };
+                }
+                return Err(detail);
+            },
+        };
+    }
+    return Ok(null);
+}
+
+export fn installDelivery(plan: &Delivery): Result<null, string> {
+    if plan.nodes.length + plan.plugins.length == 0 { return Err(tr("Пустой пакет")); }
+    const path = plan.plugins.length > 0 ? pluginDestination(plan.plugins[0].manifest.id)? : libraryDestination(plan.nodes[0].definition.id)?;
+    const root = parent(path)? ?? "";
+    return withCatalogLock(root, () => commitDelivery(plan));
+}

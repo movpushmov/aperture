@@ -1,0 +1,334 @@
+import {tr} from "./localization";
+import { reportFailure } from "./diagnostics";
+import { isFinite } from "std/math";
+import { clone } from "std/memory";
+import { Store, store } from "std/reactivity";
+import { parse } from "std/schema";
+import { split, trim } from "std/text";
+import { ProcessField, processParameter } from "./process_field";
+import { CosmeticOptions } from "./cosmetic";
+import { BayerPattern } from "./debayer";
+import { DrizzleOptions, validateDrizzleOptions } from "./drizzle";
+import {
+    FileStackRequest,
+    StackJob,
+    StackMasterPaths,
+    validateFileStackRequest
+} from "./jobs";
+import { NormalizationOptions } from "./local_normalization";
+import { normalizationSpacing, parseNormalizationMode } from "./normalization_parameters";
+import { DebayerSettings, debayerSettings, readDebayerMethod } from "./processes";
+import { Combine } from "./processing";
+import { QualityReport } from "./quality_report_types";
+import { qualityFrameUsable } from "./quality_selection";
+import { parseStackProduct, rejectionSettings } from "./rejection_settings";
+import { parseRejectionMethod } from "./stack_rejection";
+import { StackWork } from "./stack_job";
+import { normalizeFitsWeightKeyword, subframeWeightKeyword } from "./xisf_image_weight";
+
+export enum StackMode {
+    Mean,
+    Median,
+    Drizzle
+}
+
+export enum StackSensor {
+    Native,
+    Debayer,
+    Cfa
+}
+
+export enum StackMaster {
+    Bias,
+    Dark,
+    Flat
+}
+
+export const stackPageSize = 8;
+
+export struct StackForm {
+    inputs: Store<string[]>;
+    quality: Store<QualityReport | null>;
+    allImages: Store<bool>;
+    allStackImages: Store<bool>;
+    xisfWeights: Store<bool>;
+    fitsWeights: Store<bool>;
+    plan: Store<string>;
+    normalizedPlan: Store<bool>;
+    planBayer: Store<string>;
+    page: Store<int>;
+    reference: Store<int>;
+    align: Store<bool>;
+    mode: Store<StackMode>;
+    sensor: Store<StackSensor>;
+    cosmetic: Store<bool>;
+    coverage: Store<bool>;
+    sigma: Store<bool>;
+    scale: ProcessField;
+    drop: ProcessField;
+    pattern: ProcessField;
+    method: ProcessField;
+    weights: ProcessField;
+    weightKeyword: ProcessField;
+    normalization: ProcessField;
+    normSpacing: ProcessField;
+    rejection: ProcessField;
+    rejectLow: ProcessField;
+    rejectHigh: ProcessField;
+    product: ProcessField;
+    darkScale: ProcessField;
+    masters: Store<StackMasterPaths>;
+    error: Store<string>;
+}
+
+export fn newStackForm(sigma: &Store<bool>): StackForm => new StackForm {
+    inputs: store<string[]>([]),
+    quality: store<QualityReport | null>(null),
+    allImages: store(false),
+    allStackImages: store(false),
+    xisfWeights: store(false),
+    fitsWeights: store(false),
+    plan: store(""),
+    normalizedPlan: store(false),
+    planBayer: store(""),
+    page: store(0),
+    reference: store(0),
+    align: store(true),
+    mode: store(StackMode.Mean),
+    sensor: store(StackSensor.Native),
+    cosmetic: store(false),
+    coverage: store(false),
+    sigma: clone(sigma),
+    scale: processParameter(tr("Масштаб выходной сетки"), "2", ["1", "2", "3", "4"]),
+    drop: processParameter(tr("Сторона отпечатка (0 < значение ≤ 1)"), "0.9"),
+    pattern: processParameter(
+        tr("Фаза матрицы Bayer"),
+        "auto",
+        ["auto", "RGGB", "BGGR", "GRBG", "GBRG"]
+    ),
+    method: processParameter(tr("Дебайеризация"), "bilinear", ["bilinear", "vng"]),
+    weights: processParameter(tr("Веса кадров через запятую (необязательно)"), ""),
+    weightKeyword: processParameter(tr("Имя ключа веса FITS"), subframeWeightKeyword, []),
+    normalization: processParameter(
+        tr("Локальная нормализация"),
+        "off",
+        ["off", "affine", "offset", "scale"]
+    ),
+    normSpacing: processParameter(tr("Шаг сетки нормализации (пиксели)"), "128"),
+    rejection: processParameter(
+        tr("Отбраковка"),
+        "off",
+        ["off", "sigma", "winsorized", "percentile", "minmax"]
+    ),
+    rejectLow: processParameter(tr("Нижний порог (пусто для авто)"), ""),
+    rejectHigh: processParameter(tr("Верхний порог (пусто для авто)"), ""),
+    product: processParameter(tr("Результат"), "image", ["image", "rejected", "low", "high"]),
+    darkScale: processParameter(tr("Коэффициент master dark"), "1"),
+    masters: store(new StackMasterPaths {
+        bias: "",
+        dark: "",
+        flat: ""
+    }),
+    error: store(""),
+};
+
+export fn StackForm.setInputs(self: &Self, paths: &string[]) {
+    self.inputs.value = clone(paths);
+    self.quality.value = null;
+    self.plan.value = "";
+    self.normalizedPlan.value = false;
+    self.planBayer.value = "";
+    self.reference.value = 0;
+    self.page.value = 0;
+    self.weights.input.value = "";
+    self.error.value = "";
+}
+
+export fn acceptedQualityCount(report: &QualityReport): int {
+    let count = 0;
+    for (let i = 0; i < report.frames.length; i += 1) {
+        if report.frames[i].accepted && qualityFrameUsable(report.frames[i]) {
+            count += 1;
+        }
+    }
+
+    return count;
+}
+
+export fn StackForm.setMaster(self: &Self, selected: StackMaster, path: &string) {
+    reportFailure(
+        self.masters.update(
+            masters => {
+                match selected {
+                    StackMaster.Bias => {
+                        masters.bias = path;
+                    },
+                    StackMaster.Dark => {
+                        masters.dark = path;
+                    },
+                    StackMaster.Flat => {
+                        masters.flat = path;
+                    },
+                };
+            }
+        )
+    );
+    self.error.value = "";
+}
+
+fn number(input: &string, name: &string): Result<float, string> => match parse<float>(trim(input)) {
+    Ok(value) => isFinite(value) ? Ok(value) : Err(tr("Требуется конечное число: ") + name),
+    Err(_) => Err(tr("Введите число: ") + name),
+};
+
+fn weights(input: &string): Result<float[], string> {
+    let result: float[] = [];
+    if trim(input) == "" {
+        return Ok(result);
+    }
+
+    const parts = split(input, ",");
+    for (let i = 0; i < parts.length; i += 1) {
+        result.push(number(parts[i], tr("веса кадров"))?);
+    }
+
+    return Ok(result);
+}
+
+fn optionalNumber(field: &ProcessField): Result<float | null, string> {
+    const text = field.input.value;
+    return trim(text) == "" ? Ok(null) : Ok(number(text, field.name)?);
+}
+
+export fn StackForm.config(self: &Self): Result<StackWork, string> {
+    const mode = self.mode.value;
+    const sensor = self.sensor.value;
+    const plan = self.plan.value;
+    const quality = self.quality.value;
+    const normalizedPlan = plan != "" && self.normalizedPlan.value;
+    let request = new FileStackRequest {
+        align: plan != "" || self.align.value
+    };
+
+    if mode == StackMode.Median {
+        request.options.method = Combine.Median;
+    }
+
+    if mode != StackMode.Drizzle {
+        const rejection = self.rejection.input.value;
+        if rejection != "off" {
+            request.options.rejection = rejectionSettings(
+                parseRejectionMethod(rejection)?,
+                optionalNumber(self.rejectLow)?,
+                optionalNumber(self.rejectHigh)?
+            );
+        } else if mode == StackMode.Mean && self.sigma.value {
+            request.options.sigma = 3.0;
+        }
+
+        if rejection != "off" || request.options.sigma != null {
+            request.options.product = parseStackProduct(self.product.input.value)?;
+        }
+    }
+
+    const norm = self.normalization.input.value;
+    if !normalizedPlan && norm != "off" {
+        request.normalization = new NormalizationOptions {
+            mode: parseNormalizationMode(norm)?,
+            spacing: normalizationSpacing(self.normSpacing.input.value)?
+        };
+    }
+
+    let pattern: BayerPattern | null = null;
+    if sensor == StackSensor.Debayer || (sensor == StackSensor.Cfa && mode == StackMode.Drizzle) {
+        const recorded = self.planBayer.value;
+        const bayer = debayerSettings(recorded == "" ? self.pattern.input.value : recorded)?;
+        pattern = bayer.pattern;
+    }
+
+    if mode == StackMode.Drizzle {
+        const scale = match parse<int>(self.scale.input.value) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(tr("Выберите масштаб Drizzle"));
+            },
+        };
+
+        let options = new DrizzleOptions {
+            scale: scale,
+            drop: number(self.drop.input.value, tr("сторона отпечатка"))?,
+            coverage: self.coverage.value,
+            cfa: sensor == StackSensor.Cfa
+        };
+
+        if options.cfa {
+            options.pattern = pattern;
+        }
+
+        validateDrizzleOptions(options)?;
+        request.drizzle = options;
+    }
+
+    if plan != "" {
+        return Ok(new StackWork {
+            plan: plan,
+            normalizedPlan: normalizedPlan,
+            job: new StackJob {
+                paths: [],
+                request: request
+            }
+        });
+    }
+
+    if sensor == StackSensor.Debayer {
+        request.debayer = new DebayerSettings {
+            pattern: pattern,
+            method: readDebayerMethod(self.method.input.value)?
+        };
+    }
+
+    if self.cosmetic.value {
+        request.cosmetic = new CosmeticOptions {};
+    }
+
+    if quality == null {
+        request.allImages = self.allStackImages.value;
+        request.xisfWeights = mode != StackMode.Median && self.xisfWeights.value;
+        if mode != StackMode.Median && self.fitsWeights.value {
+            request.weightKeyword = normalizeFitsWeightKeyword(self.weightKeyword.input.value)?;
+        }
+
+        request.reference = request.allImages ? 0 : self.reference.value;
+        if !request.xisfWeights && request.weightKeyword == "" {
+            request.weights = weights(self.weights.input.value)?;
+        }
+    }
+
+    let masters = self.masters.value;
+    const calibrate = masters.bias != "" || masters.dark != "" || masters.flat != "";
+    if calibrate {
+        if masters.bias == "" || masters.dark == "" || masters.flat == "" {
+            return Err(tr("Укажите все три master-кадра: bias, dark и flat"));
+        }
+
+        masters.darkScale = number(self.darkScale.input.value, tr("коэффициент master dark"))?;
+    }
+
+    const paths = self.inputs.value;
+    const count = quality == null ? paths.length : acceptedQualityCount(quality);
+    if !request.allImages {
+        validateFileStackRequest(request, count)?;
+    } else if count == 0 {
+        return Err(tr("Выберите файлы для сложения"));
+    }
+
+    const inputs = quality == null ? paths : [];
+    return Ok(new StackWork {
+        quality: quality,
+        job: new StackJob {
+            paths: inputs,
+            request: request,
+            masters: calibrate ? masters : null
+        }
+    });
+}

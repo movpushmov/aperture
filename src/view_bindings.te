@@ -1,0 +1,58 @@
+import {parse} from "std/schema";
+import {startsWith} from "std/text";
+import {NamedImage, ViewMask, validViewId} from "./image_views";
+import {loadFrameAt} from "./jobs";
+
+export struct ViewBinding { id: string; path: string; index: int | null = null; }
+export struct ViewOptions { start: int; targetId: string = ""; bindings: ViewBinding[] = []; mask: ViewMask | null = null; }
+
+export fn parseViewOptions(args: &string[], first: int): Result<ViewOptions, string> {
+    let options = new ViewOptions {start: first};
+    while options.start < args.length {
+        const at = options.start;
+        const key = args[at];
+        if key == "--" { options.start += 1; break; }
+        if !startsWith(key, "--") { break; }
+        if at + 1 >= args.length || !validViewId(args[at + 1]) { return Err("Expected an image view ID after " + key); }
+        const id = args[at + 1];
+        if key == "--view" || key == "--view-frame" {
+            if at + 2 >= args.length { return Err("Supply a view ID and an image path"); }
+            for (let i = 0; i < options.bindings.length; i += 1) {
+                if options.bindings[i].id == id { return Err("Duplicate image view " + id); }
+            }
+            let index: int | null = null;
+            if key == "--view-frame" {
+                if at + 3 >= args.length { return Err("Supply a frame index after the image path"); }
+                const n = match parse<int>(args[at + 3]) { Ok(value) => value, Err(_) => { return Err("Invalid image view frame index"); } };
+                if n < 0 { return Err("An image view frame index must be nonnegative"); }
+                index = n;
+            }
+            options.bindings.pushMove(new ViewBinding {id: id, path: args[at + 2], index: index});
+            options.start += key == "--view" ? 3 : 4;
+        } else if key == "--target-id" {
+            if options.targetId != "" { return Err("Supply at most one --target-id"); }
+            options.targetId = id;
+            options.start += 2;
+        } else if key == "--mask" || key == "--invert-mask" {
+            if options.mask != null { return Err("Supply only one mask for this operation"); }
+            options.mask = new ViewMask {id: id, inverted: key == "--invert-mask"};
+            options.start += 2;
+        } else { return Err("Unknown view option " + key); }
+    }
+    for (let i = 0; i < options.bindings.length; i += 1) {
+        if options.bindings[i].id == options.targetId { return Err("The target ID also names another view"); }
+    }
+    return Ok(options);
+}
+
+export fn loadBoundViews(bindings: &ViewBinding[]): Result<NamedImage[], string> {
+    let views: NamedImage[] = [];
+    for (let i = 0; i < bindings.length; i += 1) {
+        const binding = &bindings[i];
+        match loadFrameAt(binding.path, binding.index) {
+            Ok(image) => { views.pushMove(new NamedImage {id: binding.id, image: image}); },
+            Err(reason) => { return Err("Image view " + binding.id + ": " + reason); },
+        }
+    }
+    return Ok(views);
+}

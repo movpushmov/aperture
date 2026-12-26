@@ -1,0 +1,235 @@
+import {tr} from "../localization";
+import {reportFailure} from "../diagnostics";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {FileKind, FileMetadata, canonicalize, metadata, readFileBounded} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic, writeBytesAtomic} from "std/fs/atomic";
+import {TempEntry, TempOptions, createDirectory} from "std/fs/temp";
+import {eprint} from "std/io";
+import {read} from "std/memory";
+import {join} from "std/path";
+import {executablePath} from "std/platform";
+import {outputLimited} from "std/process";
+import {parse} from "std/schema";
+import {ownFuture} from "std/tasks";
+import {toString, trim} from "std/text";
+import {Image, sameShape} from "../image";
+import {loadFits, maximumFileBytes, saveFits} from "../fits";
+import {AstroFormat, astroSource, outputFormat, saveAstroImage} from "../formats";
+import {captureWindowWorker} from "../worker_capture";
+import {ModuleProfile, supportsWorkspace, workspaceBufferBytes} from "./admission";
+import {inspectBundle, loadBundle, parameterValue} from "./bundle";
+import {installedBundle} from "./catalog";
+import {transformNodeModule, transformWorkspace} from "./wasm_engine";
+import {ImageEffect, WorkspaceEvent, WorkspaceInput, WorkspaceReply, decodeWorkspaceReply, encodeWorkspaceRequestForApi} from "./workspace";
+
+export const workerFlag = "--yasip-wasm-worker";
+const workspaceWorkerFlag = "--yasip-workspace-worker";
+const jobTimeout = 180000;
+const workspaceTimeout = 4000;
+const workerOutputLimit = 8192;
+
+@cfg(os == "macos") {
+    import {guestTimeoutMessage, guestTimeoutStatus} from "./wasm_engine";
+
+    fn checkGuestTimeout(status: int): Result<null, string> =>
+        status == guestTimeoutStatus ? Err(guestTimeoutMessage) : Ok(null);
+} else {
+    fn checkGuestTimeout(_status: int): Result<null, string> => Ok(null);
+}
+
+async fn executeViewerWorker(executable: string, arguments: string[], directory: string, timeout: int): Result<null, string> {
+    const execution = (await ownFuture(captureWindowWorker(executable, arguments, directory, timeout, workerOutputLimit)))?;
+    return checkedExit(execution.status, execution.stderr, execution.timedOut);
+}
+
+struct JobPaths {
+    directory: string;
+    bundle: string;
+    input: string;
+    output: string;
+}
+
+fn paths(entry: &TempEntry): Result<JobPaths, string> {
+    const root = canonicalize(entry.path())?;
+    return Ok(new JobPaths {directory: root, bundle: join(root, "module.yasip-plugin")?,
+        input: join(root, "input")?, output: join(root, "output")?});
+}
+
+export fn parseValue(spelling: &string): Result<float, string> {
+    return match parse<float>(spelling) {
+        Ok(value) => Ok(value), Err(_) => Err("Invalid numeric plug-in parameter"),
+    };
+}
+
+fn workerArgs(bundle: &string, input: &string, output: &string, value: float | null,
+    extra: float[] | null = null): string[] {
+    let args = [workerFlag, bundle, input, output, (value == null ? "" : toString(value))];
+    const values = extra ?? [];
+    for (let i = 0; i < values.length; i += 1) { args.push(toString(values[i])); }
+    return args;
+}
+
+fn checkedExit(status: int, stderr: &string, timedOut: bool): Result<null, string> {
+    if timedOut { return Err("The plug-in worker exceeded its three minute processing window"); }
+    checkGuestTimeout(status)?;
+    if status != 0 {
+        const detail = trim(stderr);
+        return Err(detail == "" ? "The WASM worker failed with exit status " + toString(status) : detail);
+    }
+    return Ok(null);
+}
+
+fn stageBundle(job: &JobPaths, id: &string, value: float | null, digest: &string | null): Result<null, string> {
+    const plugin = installedBundle(id)?;
+    parameterValue(plugin.manifest, value)?;
+    if digest != null && encodeHex(sha256(inspectBundle(plugin.bytes)?.wasm)) != digest {
+        return Err("Installed WASM module differs from recipe for " + id);
+    }
+    writeBytesAtomic(job.bundle, plugin.bytes, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+export fn runPluginFile(id: &string, input: &string, output: &string, value: float | null): Result<null, string> =>
+    runPluginFilePinned(id, input, output, value, null);
+
+export fn runPluginFilePinned(id: &string, input: &string, output: &string, value: float | null, digest: string | null): Result<null, string> =>
+    runNodeFile(id, input, output, value, digest, null);
+
+export fn runNodeFile(id: &string, input: &string, output: &string, value: float | null, digest: string | null, extra: float[] | null): Result<null, string> {
+    const source = canonicalize(input)?;
+    const worker = executablePath()?;
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-wasm-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const job = paths(temporary)?;
+    stageBundle(job, id, value, digest)?;
+    const execution = outputLimited(worker, workerArgs(job.bundle, source, job.output, value, extra), job.directory,
+        jobTimeout, workerOutputLimit)?;
+    checkedExit(execution.status, execution.stderr, execution.timedOut)?;
+    const result = match metadata(job.output)? {
+        entry: FileMetadata => entry,
+        null => { return Err("The WASM worker did not publish an image"); },
+    };
+    if result.kind != FileKind.File || result.size <= i64(0) || result.size > i64(maximumFileBytes) {
+        return Err("The WASM worker produced an invalid output file");
+    }
+    if outputFormat(output) == AstroFormat.Xisf {
+        return saveAstroImage(output, loadFits(job.output)?, AstroFormat.Xisf, AtomicWriteMode.CreateNew);
+    }
+    copyFileAtomic(output, job.output, int(result.size), AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+export async fn runPluginImage(id: string, source: Shared<Image>, value: float | null): Result<Image, string> =>
+    await ownFuture(runPluginImagePinned(id, source, value, null));
+
+// Synchronous graph workers may execute multiple WASM steps inside a single group.
+export fn runGroupPlugin(id: &string, image: &Image, value: float | null, digest: &string, extra: float[] | null = null): Result<Image, string> {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-group-"})?;
+    defer { reportFailure(tmp.cleanup()); }
+    const job = paths(tmp)?;
+    stageBundle(job, id, value, digest)?;
+    saveFits(job.input, image, AtomicWriteMode.CreateNew)?;
+    const result = outputLimited(executablePath()?, workerArgs(job.bundle, job.input, job.output, value, extra), job.directory,
+        jobTimeout, workerOutputLimit)?;
+    checkedExit(result.status, result.stderr, result.timedOut)?;
+    const output = loadFits(job.output)?;
+    if !sameShape(image, output) { return Err(tr("Размер изображения изменился внутри группы")); }
+    return Ok(output);
+}
+
+export async fn runPluginImagePinned(id: string, source: Shared<Image>, value: float | null, digest: string | null): Result<Image, string> {
+    const worker = executablePath()?;
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-wasm-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const job = paths(temporary)?;
+    stageBundle(job, id, value, digest)?;
+    const inputPath = job.input;
+    read(source, image => saveFits(inputPath, image, AtomicWriteMode.CreateNew))?;
+    const arguments = workerArgs(job.bundle, job.input, job.output, value);
+    (await ownFuture(executeViewerWorker(worker, arguments, job.directory, jobTimeout)))?;
+    const result = loadFits(job.output)?;
+    if !read(source, image => sameShape(image, result)) { return Err("The WASM result has an unexpected shape"); }
+    return Ok(result);
+}
+
+export async fn runPluginWorkspace(id: string, input: WorkspaceInput): Result<WorkspaceReply, string> {
+    const worker = executablePath()?;
+    const plugin = installedBundle(id)?;
+    if !supportsWorkspace(plugin.manifest.profile) { return Err("This plug-in has no workspace interface"); }
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-wasm-ui-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const job = paths(temporary)?;
+    writeBytesAtomic(job.bundle, plugin.bytes, AtomicWriteMode.CreateNew)?;
+    const request = encodeWorkspaceRequestForApi(input, plugin.manifest.api)?;
+    writeBytesAtomic(job.input, request, AtomicWriteMode.CreateNew)?;
+    (await ownFuture(executeViewerWorker(worker, [workspaceWorkerFlag, job.bundle, job.input, job.output],
+        job.directory, workspaceTimeout)))?;
+    const bytes = readFileBounded(job.output, workspaceBufferBytes)?;
+    const result = decodeWorkspaceReply(bytes, plugin.manifest.api)?;
+    match &result.apply {
+        effect: ImageEffect => {
+            if input.event != WorkspaceEvent.Action && input.event != WorkspaceEvent.Change {
+                return Err("A plug-in can apply image processing only from a user control");
+            }
+            parameterValue(plugin.manifest, effect.value)?;
+        },
+        null => {},
+    };
+    return Ok(result);
+}
+
+fn processWorker(arguments: &string[]): Result<null, string> {
+    if arguments.length < 5 || arguments.length > 36 { return Err("Invalid internal WASM job"); }
+    let extra: float[] = [];
+    for (let i = 5; i < arguments.length; i += 1) { extra.push(parseValue(arguments[i])?); }
+    const bundle = loadBundle(arguments[1])?;
+    const request: float | null = arguments[4] == "" ? null : parseValue(arguments[4])?;
+    const value = parameterValue(bundle.manifest, request)?;
+    const image = astroSource(arguments[2])?.load(null)?;
+    let result = transformNodeModule(bundle.wasm, image, value, true, bundle.manifest.profile == ModuleProfile.Channel, bundle.manifest.halo, extra)?;
+    result.cards.push("HISTORY YASIP plug-in " + bundle.manifest.id);
+    result.cards.push("HISTORY Plug-in version " + bundle.manifest.version);
+    result.cards.push("HISTORY Plug-in value " + toString(value));
+    result.cards.push("HISTORY SHA256 " + encodeHex(sha256(bundle.wasm)));
+    return saveFits(arguments[3], result, AtomicWriteMode.CreateNew);
+}
+
+fn processWorkspaceWorker(arguments: &string[]): Result<null, string> {
+    if arguments.length != 4 { return Err("Invalid internal WASM workspace job"); }
+    const bundle = loadBundle(arguments[1])?;
+    const request = readFileBounded(arguments[2], workspaceBufferBytes)?;
+    const reply = transformWorkspace(bundle.wasm, request, bundle.manifest.profile, true)?;
+    writeBytesAtomic(arguments[3], reply, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+export fn isWasmWorker(arguments: &string[]): bool =>
+    arguments.length > 0 && (arguments[0] == workerFlag || arguments[0] == workspaceWorkerFlag);
+
+export fn runWasmWorker(arguments: &string[]): int {
+    const result = arguments[0] == workspaceWorkerFlag ? processWorkspaceWorker(arguments) : processWorker(arguments);
+    return match result {
+        Ok(_) => 0,
+        Err(error) => { eprint(error); return 1; },
+    };
+}
+
+// Probe an uninstalled node in the same separate process as a graph execution.
+export async fn probeImage(bytes: u8[], value: float | null, image: Image, extra: float[] | null): Result<Image, string> {
+    const bundle = inspectBundle(bytes)?;
+    parameterValue(bundle.manifest, value)?;
+    const temp = createDirectory(new TempOptions {prefix: "aperture-probe-"})?;
+    defer { reportFailure(temp.cleanup()); }
+    const job = paths(temp)?;
+    writeBytesAtomic(job.bundle, bytes, AtomicWriteMode.CreateNew)?;
+    saveFits(job.input, image, AtomicWriteMode.CreateNew)?;
+    (await ownFuture(executeViewerWorker(executablePath()?, workerArgs(job.bundle, job.input, job.output, value, extra), job.directory, jobTimeout)))?;
+    return loadFits(job.output);
+}
+
+export async fn probeBundle(bytes: u8[], value: float | null, sample: float, extra: float[] | null): Result<float, string> {
+    const pixel = new Image {width: 1, height: 1, channels: 3, samples: [f32(sample), f32(sample), f32(sample)]};
+    const result = (await ownFuture(probeImage(bytes, value, pixel, extra)))?;
+    return Ok(float(result.samples[0]));
+}

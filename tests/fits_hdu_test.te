@@ -1,0 +1,205 @@
+import {canonicalize} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {isFinite} from "std/math";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {indexOf, padEnd, utf8Lossy} from "std/text";
+import {cardKey, decodeFits, encodeFits, listFitsImages, listFitsImagesForSet, loadFits, loadFitsImage} from "../src/fits";
+
+const blockSize = 2880;
+
+fn appendHdu(file: &mut u8[], cards: &string[], sampleBytes: &u8[], declaredBytes: int): void {
+    let header = "";
+    let i = 0;
+    while i < cards.length {
+        header += padEnd(cards[i], 80);
+        i += 1;
+    }
+    header += padEnd("END", 80);
+    const bytes = utf8Lossy(padEnd(header, ((header.length + blockSize - 1) / blockSize) * blockSize));
+    i = 0;
+    while i < bytes.length {
+        file.push(bytes[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < sampleBytes.length {
+        file.push(sampleBytes[i]);
+        i += 1;
+    }
+    const end = file.length - sampleBytes.length + ((declaredBytes + blockSize - 1) / blockSize) * blockSize;
+    while file.length < end { file.push(u8(0)); }
+}
+
+fn appendEmptyPrimary(file: &mut u8[]): void {
+    appendHdu(file, ["SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 0", "EXTEND  = T"], [], 0);
+}
+
+fn appendMonoExtension(file: &mut u8[]): void {
+    appendHdu(file, [
+        "XTENSION= 'IMAGE   '", "BITPIX  = 8", "NAXIS   = 3", "NAXIS1  = 1", "NAXIS2  = 1", "NAXIS3  = 1",
+        "PCOUNT  = 0", "GCOUNT  = 1",
+    ], [u8(73)], 1);
+}
+
+fn containsError<T>(result: Result<T, string>, part: &string): bool {
+    return match result { Err(error) => indexOf(error, part, 0) >= 0, Ok(_) => false };
+}
+
+test "Enumerates actual HDU indexes across a table heap and unsupported image shapes" {
+    let bytes: u8[] = [];
+    appendEmptyPrimary(bytes);
+    appendHdu(bytes, [
+        "XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 8", "NAXIS2  = 1",
+        "PCOUNT  = 2880", "GCOUNT  = 1", "TFIELDS = 1", "TFORM1  = '1PB     '", "THEAP   = 16",
+    ], [], 2888);
+    appendHdu(bytes, [
+        "XTENSION= 'IMAGE   '", "BITPIX  = 8", "NAXIS   = 1", "NAXIS1  = 9", "PCOUNT  = 0", "GCOUNT  = 1",
+    ], [], 9);
+    appendHdu(bytes, [
+        "XTENSION= 'IMAGE   '", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 3", "NAXIS2  = 1",
+        "PCOUNT  = 0", "GCOUNT  = 1", "EXTNAME = ' O''Brien/SII  ' / Name includes a slash",
+        "BSCALE  = 2D0", "BZERO   = +65536", "BLANK   = -32767",
+        "CRPIX1  = 2", "HISTORY Trial reduction",
+    ], [u8(128), u8(0), u8(128), u8(1), u8(127), u8(255)], 6);
+    appendHdu(bytes, [
+        "XTENSION= 'IMAGE   '", "BITPIX  = -32", "NAXIS   = 3", "NAXIS1  = 1", "NAXIS2  = 1", "NAXIS3  = 3",
+        "PCOUNT  = 0", "GCOUNT  = 1", "EXTNAME = 'RGB     '",
+    ], [u8(63), u8(128), u8(0), u8(0), u8(64), u8(0), u8(0), u8(0), u8(192), u8(64), u8(0), u8(0)], 12);
+
+    const folder = createDirectory(new TempOptions {prefix: "yasip-fits-hdu-"})?;
+    defer { const _cleanup = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "multi.fits")?;
+    writeBytesAtomic(path, bytes, AtomicWriteMode.CreateNew)?;
+    const frames = listFitsImages(path)?;
+    expect(frames.length).toBe(2);
+    expect(frames[0].name).toBe(" O'Brien/SII");
+    expect(frames[0].index).toBe(3);
+    expect(frames[0].width).toBe(3);
+    expect(frames[0].height).toBe(1);
+    expect(frames[0].channels).toBe(1);
+    expect(frames[0].bitpix).toBe(16);
+    expect(frames[1].name).toBe("RGB");
+    expect(frames[1].index).toBe(4);
+    expect(frames[1].channels).toBe(3);
+    expect(frames[1].bitpix).toBe(-32);
+
+    const image = loadFits(path)?;
+    const buffered = decodeFits(bytes)?;
+    expect(float(image.samples[0])).toBe(0.0);
+    expect(isFinite(image.samples[1])).toBe(false);
+    expect(float(image.samples[2])).toBe(131070.0);
+    expect(float(buffered.samples[2])).toBe(131070.0);
+    expect(image.cards.length).toBe(3);
+    expect(cardKey(image.cards[0])).toBe("EXTNAME");
+    expect(cardKey(image.cards[1])).toBe("CRPIX1");
+    expect(cardKey(image.cards[2])).toBe("HISTORY");
+    const exported = decodeFits(encodeFits(image)?)?;
+    expect(exported.cards).toBe(image.cards);
+    expect(float(exported.samples[2])).toBe(131070.0);
+
+    const rgb = loadFitsImage(path, 4)?;
+    expect(rgb.samples).toBe([f32(1.0), f32(2.0), f32(-3.0)]);
+    expect(containsError(loadFitsImage(path, 0), "has no image data")).toBe(true);
+    expect(containsError(loadFitsImage(path, 1), "BINTABLE extension")).toBe(true);
+    expect(containsError(loadFitsImage(path, 2), "unsupported image shape")).toBe(true);
+    expect(containsError(loadFitsImage(path, 5), "out of range")).toBe(true);
+    expect(containsError(loadFitsImage(path, -1), "nonnegative")).toBe(true);
+}
+
+test "Keeps the primary image and crosses a FITS header block boundary" {
+    let cards = ["SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 1", "NAXIS2  = 1", "EXTEND  = T"];
+    while cards.length < 36 { cards.push("COMMENT Header spans a full block"); }
+    cards.push("HISTORY Primary data reduced");
+    let bytes: u8[] = [];
+    appendHdu(bytes, cards, [u8(33)], 1);
+    appendMonoExtension(bytes);
+    const image = decodeFits(bytes)?;
+    expect(image.samples).toBe([f32(33.0)]);
+    expect(cardKey(image.cards[30])).toBe("HISTORY");
+
+    const folder = createDirectory(new TempOptions {prefix: "yasip-fits-primary-"})?;
+    defer { const _cleanup = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "multi.fits")?;
+    writeBytesAtomic(path, bytes, AtomicWriteMode.CreateNew)?;
+    const frames = listFitsImages(path)?;
+    expect(frames.length).toBe(2);
+    expect(frames[0].index).toBe(0);
+    expect(frames[0].name).toBe("Primary");
+    expect(frames[1].index).toBe(1);
+    const second = loadFitsImage(path, 1)?;
+    expect(second.samples).toBe([f32(73.0)]);
+}
+
+test "Skips primary random groups, an ASCII table and an image with a zero axis" {
+    let bytes: u8[] = [];
+    appendHdu(bytes, [
+        "SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 0", "NAXIS2  = 720", "EXTEND  = T",
+        "GROUPS  = T", "PCOUNT  = 1", "GCOUNT  = 2",
+    ], [], 2884);
+    appendHdu(bytes, [
+        "XTENSION= 'TABLE   '", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 8", "NAXIS2  = 1",
+        "PCOUNT  = 0", "GCOUNT  = 1", "TFIELDS = 1", "TBCOL1  = 1", "TFORM1  = 'A8      '",
+    ], utf8Lossy(padEnd("star    ", blockSize)), 8);
+    appendHdu(bytes, [
+        "XTENSION= 'IMAGE   '", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 9223372036854775807", "NAXIS2  = 0",
+        "PCOUNT  = 0", "GCOUNT  = 1",
+    ], [], 0);
+    appendMonoExtension(bytes);
+    const image = decodeFits(bytes)?;
+    expect(image.samples).toBe([f32(73.0)]);
+}
+
+test "Rejects an invalid ZIMAGE table and skips it before a usable extension" {
+    let bytes: u8[] = [];
+    appendEmptyPrimary(bytes);
+    appendHdu(bytes, [
+        "XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 8", "NAXIS2  = 1", "PCOUNT  = 0",
+        "GCOUNT  = 1", "TFIELDS = 1", "TFORM1  = '1PB     '", "TTYPE1  = 'COMPRESSED_DATA'",
+        "ZIMAGE  = T", "ZBITPIX = 16", "ZNAXIS  = 2", "ZNAXIS1 = 1", "ZNAXIS2 = 1",
+        "ZTILE1  = 1", "ZTILE2  = 1", "ZCMPTYPE= 'RICE_1  '",
+    ], [], 8);
+    expect(containsError(decodeFits(bytes), "HDU 1 has invalid or unsupported FITS tile compression")).toBe(true);
+    appendMonoExtension(bytes);
+    const image = decodeFits(bytes)?;
+    expect(image.samples).toBe([f32(73.0)]);
+
+    const folder = createDirectory(new TempOptions {prefix: "yasip-fits-compressed-"})?;
+    defer { const _cleanup = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "compressed.fits")?;
+    writeBytesAtomic(path, bytes, AtomicWriteMode.CreateNew)?;
+    expect(containsError(loadFitsImage(path, 1), "invalid or unsupported FITS tile compression")).toBe(true);
+    const frames = listFitsImages(path)?;
+    expect(frames.length).toBe(1);
+    expect(frames[0].index).toBe(2);
+    expect(containsError(listFitsImagesForSet(path), "invalid or unsupported FITS tile compression")).toBe(true);
+}
+
+test "Rejects missing FITS geometry, truncated data, and malformed headers" {
+    let missing: u8[] = [];
+    appendEmptyPrimary(missing);
+    appendHdu(missing, [
+        "XTENSION= 'IMAGE   '", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 1", "NAXIS2  = 1", "GCOUNT  = 1",
+    ], [], 0);
+    expect(containsError(decodeFits(missing), "require PCOUNT and GCOUNT")).toBe(true);
+
+    let huge: u8[] = [];
+    appendEmptyPrimary(huge);
+    appendHdu(huge, [
+        "XTENSION= 'IMAGE   '", "BITPIX  = -64", "NAXIS   = 2", "NAXIS1  = 9223372036854775807",
+        "NAXIS2  = 9223372036854775807", "PCOUNT  = 0", "GCOUNT  = 1",
+    ], [], 0);
+    expect(containsError(decodeFits(huge), "HDU 1: FITS HDU data is truncated")).toBe(true);
+
+    let partial: u8[] = [];
+    appendEmptyPrimary(partial);
+    appendMonoExtension(partial);
+    partial.pop();
+    expect(containsError(decodeFits(partial), "2880-byte block padding")).toBe(true);
+
+    let noEnd = utf8Lossy(padEnd(padEnd("SIMPLE  = T", 80) + padEnd("BITPIX  = 8", 80) + padEnd("NAXIS   = 0", 80), 2880));
+    expect(containsError(decodeFits(noEnd), "END card is missing")).toBe(true);
+    noEnd[300] = u8(0);
+    expect(containsError(decodeFits(noEnd), "non-ASCII card data")).toBe(true);
+}

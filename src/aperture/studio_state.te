@@ -1,0 +1,177 @@
+import {tr, preference} from "../localization";
+import {editor} from "std/ui/forms";
+import {metadata, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {join} from "std/path";
+import {environment} from "std/platform";
+import {share} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {UiPoint} from "std/ui";
+import {TextEditor} from "std/ui/input";
+import {batchJson, parseBatchJson} from "../batch_manifest";
+import {batchSubdirectory, ensureBatchDirectory} from "../batch_cache";
+import {BundledExample} from "../plugins/examples";
+import {PluginReplacement} from "../plugins/catalog";
+import {Delivery} from "./packages";
+import {GraphStep, ProcessingGraph} from "./graph";
+import {CacheUsage} from "./storage";
+import {gainSource} from "./compiler";
+
+export struct Preferences {
+    language: string = "auto";
+    grid: int = 1;
+    minimap: bool = true;
+    highlight: bool = true;
+    hints: bool = true;
+    motion: bool = true;
+    rememberWidth: bool = true;
+    width: float = 0.0;
+    reuse: bool = true;
+    backend: int = 0;
+    threads: int = 0;
+    memoryGB: int = 8;
+    uiScale: int = 100;
+    livePreview: bool = true;
+    previewScale: int = 50;
+    disk: bool = true;
+    quotaGB: int = 16;
+    retention: int = 30;
+    autoSave: bool = false;
+    interval: int = 5;
+    reopen: bool = false;
+    last: string = "";
+    projectFolder: string = "";
+    format: string = "TIFF";
+    depth: int = 16;
+}
+
+export fn dataRoot(): Result<string, string> {
+    const directory = environment("APERTURE_HOME")? ?? "";
+    if directory != "" { return ensureBatchDirectory(directory); }
+    return defaultRoot();
+}
+@cfg(os == "windows") {
+    fn defaultRoot(): Result<string, string> {
+        const home = environment("LOCALAPPDATA")? ?? "";
+        if home == "" { return Err(tr("Нет папки LOCALAPPDATA")); }
+        return batchSubdirectory(ensureBatchDirectory(home)?, "Aperture");
+    }
+} else {
+    @cfg(os == "linux") {
+        fn defaultRoot(): Result<string, string> {
+            const home = ensureBatchDirectory(environment("HOME")? ?? "")?;
+            const library = batchSubdirectory(home, ".local")?;
+            return batchSubdirectory(batchSubdirectory(library, "share")?, "aperture");
+        }
+    } else {
+        fn defaultRoot(): Result<string, string> {
+            const home = ensureBatchDirectory(environment("HOME")? ?? "")?;
+            const library = batchSubdirectory(home, "Library")?;
+            return batchSubdirectory(batchSubdirectory(library, "Application Support")?, "Aperture");
+        }
+    }
+}
+
+fn preferencesFile(): Result<string, string> => join(dataRoot()?, "preferences.json");
+
+export fn loadPreferences(): Result<Preferences, string> {
+    const path = preferencesFile()?;
+    if metadata(path)? == null { return Ok(new Preferences {}); }
+    let prefs = parseBatchJson<Preferences>(readFileTextBounded(path, 65536)?)?;
+    prefs.language = preference(prefs.language);
+    if !prefs.rememberWidth || prefs.width < 0.0 || prefs.width > 10000.0 { prefs.width = 0.0; }
+    if prefs.interval < 1 || prefs.interval > 60 { prefs.interval = 5; }
+    if prefs.format != "FITS" && prefs.format != "XISF" && prefs.format != "TIFF" && prefs.format != "PNG" && prefs.format != "JPEG" { prefs.format = "TIFF"; }
+    if prefs.depth != 8 && prefs.depth != 16 { prefs.depth = 16; }
+    if prefs.backend < 0 || prefs.backend > 2 { prefs.backend = 0; }
+    if prefs.threads < 0 || prefs.threads > 64 { prefs.threads = 0; }
+    if prefs.memoryGB < 1 || prefs.memoryGB > 256 { prefs.memoryGB = 8; }
+    if prefs.uiScale < 80 || prefs.uiScale > 150 { prefs.uiScale = 100; }
+    if prefs.previewScale < 10 || prefs.previewScale > 100 { prefs.previewScale = 50; }
+    if prefs.quotaGB < 1 || prefs.quotaGB > 1024 { prefs.quotaGB = 16; }
+    if prefs.retention < 0 || prefs.retention > 365 { prefs.retention = 30; }
+    return Ok(prefs);
+}
+
+export fn persist(prefs: &Preferences): Result<null, string> {
+    writeTextAtomic(preferencesFile()?, batchJson(prefs)?, AtomicWriteMode.Replace)?;
+    return Ok(null);
+}
+
+export struct ParameterEditor {step: int; label: Store<TextEditor>; initial: Store<TextEditor>;}
+export struct DropArea {view: float = 0.0; x: float = 0.0; y: float = 0.0; width: float = 0.0; height: float = 0.0;}
+
+export struct Studio {
+    menuX: Store<float>;
+    menuY: Store<float>;
+    groupControls: Store<ParameterEditor[]>;
+    wasmControls: Store<ParameterEditor[]>;
+    dragging: Store<string>;
+    insertion: Store<int>;
+    chainZoom: Store<float>;
+    insertMenu: Store<int>;
+    showIdentifier: Store<bool>;
+    dropArea: Shared<DropArea>;
+    page: Store<string>;
+    section: Store<int>;
+    dropdown: Store<u64>;
+    rangeStart: Store<int>;
+    lastCard: Store<int>;
+    lastClick: Store<u64>;
+    usage: Store<CacheUsage>;
+    catalog: Store<bool>;
+    filter: Store<int>;
+    installedFilter: Store<int>;
+    enableAfterInstall: Store<bool>;
+    query: Store<TextEditor>;
+    examples: Store<BundledExample[]>;
+    detail: Store<int>;
+    freshPlugin: Store<string>;
+    replacement: Store<PluginReplacement | null>;
+    pending: Store<Delivery | null>;
+    picked: Store<string[]>;
+    mode: Store<int>;
+    source: Store<TextEditor>;
+    parameter: Store<TextEditor>;
+    initial: Store<TextEditor>;
+    sample: Store<TextEditor>;
+    trial: Store<string>;
+    listing: Store<string[]>;
+    inputFile: Store<string>;
+    templateFile: Store<string>;
+    templateTarget: Store<int>;
+    steps: Store<GraphStep[]>;
+    selected: Store<int>;
+    exposed: Store<int>;
+    prefs: Store<Preferences>;
+    resizing: Store<bool>;
+    shelf: Store<ProcessingGraph[]>;
+    shelfZoom: Store<float>;
+    shelfCenter: Store<UiPoint>;
+    shelfDrag: Store<UiPoint | null>;
+    inputFormat: Store<string>;
+    graph: Store<ProcessingGraph | null>;
+    byName: Store<bool>;
+    destination: Store<string>;
+    saveName: Store<TextEditor>;
+    exportFormat: Store<string>;
+    exportProfile: Store<string>;
+    exportDepth: Store<int>;
+    savePreview: Store<bool>;
+}
+
+export fn newStudio(): Studio {
+    const prefs = match loadPreferences() { Ok(value) => value, Err(_) => new Preferences {} };
+    return new Studio {menuX: store(0.0), menuY: store(0.0), groupControls: store<ParameterEditor[]>([]), wasmControls: store<ParameterEditor[]>([]),
+        dragging: store(""), insertion: store(-1), chainZoom: store(1.0), insertMenu: store(-1), showIdentifier: store(false), dropArea: share(new DropArea {}), usage: store(new CacheUsage {}), dropdown: store(u64(0)),
+        rangeStart: store(0), lastCard: store(0), lastClick: store(u64(0)), page: store(""), section: store(0), catalog: store(false), filter: store(0), installedFilter: store(0), enableAfterInstall: store(true),
+        query: editor(), examples: store<BundledExample[]>([]), detail: store(-1),
+        freshPlugin: store(""), replacement: store<PluginReplacement | null>(null), pending: store<Delivery | null>(null), picked: store<string[]>([]),
+        mode: store(1), source: editor(gainSource), parameter: editor(tr("Усиление")),
+        initial: editor("1.2"), sample: editor("0.40"), trial: store(""), listing: store<string[]>([]),
+        inputFile: store(""), templateFile: store(""), templateTarget: store(-1), steps: store<GraphStep[]>([]), selected: store(-1), exposed: store(-1),
+        prefs: store(prefs), resizing: store(false), shelf: store<ProcessingGraph[]>([]),
+        shelfZoom: store(1.0), shelfCenter: store(new UiPoint {x: 0.0, y: 0.0}),
+        shelfDrag: store<UiPoint | null>(null), inputFormat: store(""), graph: store<ProcessingGraph | null>(null),
+        byName: store(false), destination: store(""), saveName: editor(), exportFormat: store("FITS"), exportProfile: store("sRGB"), exportDepth: store(16), savePreview: store(true)};
+}

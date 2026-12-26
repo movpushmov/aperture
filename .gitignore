@@ -1,0 +1,37 @@
+# Local build outputs and test data
+/dist/
+/.build/
+/.cache/
+.teyra/
+*.dSYM/
+*.pdb
+*.log
+*.profraw
+*.trace
+*.aproj
+*.fits
+*.fit
+*.fts
+*.xisf
+!tests/fixtures/*.xisf
+!tests/fixtures/*.fits
+__pycache__/
+*.pyc
+
+# Local configuration, signing material and editor metadata
+.env
+.env.*
+*.key
+*.p12
+*.pfx
+*.pem
+*.mobileprovision
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+.codex/
+
+!examples/Aperture-Branches.aproj

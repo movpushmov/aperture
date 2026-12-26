@@ -1,0 +1,136 @@
+// One SDL document window per process. Apply declarative plug-in changes
+// only to the calling UI thread's unowned top-level window.
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <wchar.h>
+#include <commctrl.h>
+#include <windowsx.h>
+#define API __declspec(dllexport)
+API int ap_update(int english) {
+    wchar_t exe[32768], args[128], temp[32768];
+    DWORD n=GetModuleFileNameW(NULL,exe,32768);
+    if (!n || n>=32768 || !wcsrchr(exe,L'\\')) return 0;
+    wchar_t *base=wcsrchr(exe,L'\\')+1;
+    if (base-exe+32>=32768) return 0;
+    wcscpy(base,L"aperture-update.exe");
+    n=GetTempPathW(32768,temp);
+    if (!n || n>=32768) return 0;
+    swprintf(args,128,L"aperture-update.exe %lu %ls",GetCurrentProcessId(),english ? L"en" : L"ru");
+    STARTUPINFOW startup={.cb=sizeof(startup)};
+    PROCESS_INFORMATION process={0};
+    if (!CreateProcessW(exe,args,NULL,NULL,FALSE,0,NULL,temp,&startup,&process)) return 0;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return 1;
+}
+static int scale = 100;
+API int ap_scale(int percent) {
+    if (percent>=85 && percent<=150) scale=percent;
+    return scale;
+}
+API int ap_reduced(void) {
+    BOOL enabled=TRUE;
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) && !enabled;
+}
+
+static BOOL CALLBACK find_window(HWND hwnd, LPARAM result) {
+    RECT client;
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd,GW_OWNER) || !GetClientRect(hwnd,&client) ||
+        client.right<100 || client.bottom<100) return TRUE;
+    *(HWND *)result=hwnd;
+    return FALSE;
+}
+API int ap_language(int english) {
+    HWND hwnd=NULL;
+    EnumThreadWindows(GetCurrentThreadId(),find_window,(LPARAM)&hwnd);
+    WCHAR title[64];
+    if (!hwnd || !GetWindowTextW(hwnd,title,64)) return 0;
+    if (wcscmp(title,L"Апертура") && wcscmp(title,L"Aperture")) return 1;
+    return SetWindowTextW(hwnd,english ? L"Aperture" : L"Апертура");
+}
+static struct {
+    HWND hwnd;
+    RECT bounds;
+    LONG_PTR style;
+    wchar_t title[4096],current[4096];
+    int visible,unified,buttons,resize,movable;
+} original;
+
+static LRESULT CALLBACK drag(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data) {
+    (void)data;
+    if (msg==WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd,drag,id);
+        original.hwnd=NULL;
+    }
+    LRESULT result=DefSubclassProc(hwnd,msg,w,l);
+    if (msg==WM_NCHITTEST && result==HTCLIENT && original.movable) {
+        POINT p={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+        RECT client;
+        if (ScreenToClient(hwnd,&p) && GetClientRect(hwnd,&client) &&
+            p.y>=0 && p.y<40*scale/100 && p.x>client.right/3 && p.x<client.right*2/3)
+            return HTCAPTION;
+    }
+    return result;
+}
+
+API int ap_restore(void) {
+    HWND hwnd=original.hwnd;
+    if (!hwnd || !IsWindow(hwnd)) return 1;
+    RECT r=original.bounds;
+    RemoveWindowSubclass(hwnd,drag,1);
+    SetWindowLongPtrW(hwnd,GWL_STYLE,original.style);
+    SetWindowTextW(hwnd,original.title);
+    original.hwnd=NULL;
+    return SetWindowPos(hwnd,NULL,r.left,r.top,r.right-r.left,r.bottom-r.top,
+        SWP_NOACTIVATE|SWP_NOZORDER|SWP_FRAMECHANGED);
+}
+API int ap_patch(const wchar_t *title,int changeTitle,int visible,int resize,int unified,int buttons,
+                 int movable,int width,int height,double x,double y) {
+    if (!original.hwnd) {
+        HWND hwnd=NULL;
+        EnumThreadWindows(GetCurrentThreadId(),find_window,(LPARAM)&hwnd);
+        if (!hwnd || !GetWindowRect(hwnd,&original.bounds)) return 0;
+        original.style=GetWindowLongPtrW(hwnd,GWL_STYLE);
+        GetWindowTextW(hwnd,original.title,4096);
+        lstrcpynW(original.current,original.title,4096);
+        original.visible=1;original.unified=0;original.movable=0;
+        original.buttons=!!(original.style&WS_SYSMENU);
+        original.resize=!!(original.style&WS_THICKFRAME);
+        if (!SetWindowSubclass(hwnd,drag,1,0)) return 0;
+        original.hwnd=hwnd;
+    }
+    HWND hwnd=original.hwnd;
+    if (changeTitle) lstrcpynW(original.current,title,4096);
+    if (visible>=0) original.visible=visible;
+    if (resize>=0) original.resize=resize;
+    if (buttons>=0) original.buttons=buttons;
+    if (unified>=0) original.unified=unified;
+    if (movable>=0) original.movable=movable;
+    LONG_PTR style=GetWindowLongPtrW(hwnd,GWL_STYLE);
+    style&=~(WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_THICKFRAME);
+    if (!original.unified || original.buttons) style|=WS_CAPTION;
+    if (original.resize) style|=WS_THICKFRAME;
+    if (original.buttons) style|=WS_SYSMENU|WS_MINIMIZEBOX|(original.resize?WS_MAXIMIZEBOX:0);
+    RECT r;
+    MONITORINFO m={.cbSize=sizeof(m)};
+    if (!GetWindowRect(hwnd,&r) || !GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&m)) return 0;
+    RECT bounds=m.rcWork;
+    int w=r.right-r.left,h=r.bottom-r.top;
+    int maxW=bounds.right-bounds.left,maxH=bounds.bottom-bounds.top;
+    if (width>0 && height>0) {
+        RECT client={0,0,width*scale/100,height*scale/100};
+        AdjustWindowRectEx(&client,(DWORD)style,FALSE,(DWORD)GetWindowLongPtrW(hwnd,GWL_EXSTYLE));
+        w=min(client.right-client.left,maxW);
+        h=min(client.bottom-client.top,maxH);
+    }
+    int left=x>=0?bounds.left+(int)((maxW-w)*x):r.left;
+    int top=y>=0?bounds.top+(int)((maxH-h)*y):r.top;
+    if (width>0 || x>=0) {
+        left=max(bounds.left,min(bounds.right-w,left));
+        top=max(bounds.top,min(bounds.bottom-h,top));
+    }
+    SetWindowLongPtrW(hwnd,GWL_STYLE,style);
+    SetWindowTextW(hwnd,original.visible?original.current:L"");
+    return SetWindowPos(hwnd,NULL,left,top,w,h,SWP_NOACTIVATE|SWP_NOZORDER|SWP_FRAMECHANGED);
+}

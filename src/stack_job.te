@@ -1,0 +1,175 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {canonicalize, readFileBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {eprint} from "std/io";
+import {join} from "std/path";
+import {executablePath} from "std/platform";
+import {encode, parse} from "std/schema";
+import {ownFuture} from "std/tasks";
+import {fromUtf8, trim} from "std/text";
+import {CosmeticOptions} from "./cosmetic";
+import {BayerPattern, DebayerMethod, bayerPatternName, parseBayerPattern} from "./debayer";
+import {DrizzleOptions, DrizzleResult} from "./drizzle";
+import {astroSource} from "./formats";
+import {FileStackRequest, StackJob, StackMasterPaths} from "./jobs";
+import {NormalizationOptions} from "./local_normalization";
+import {normalizationModeName, parseNormalizationMode} from "./normalization_parameters";
+import {clone} from "std/memory";
+import {DebayerSettings} from "./processes";
+import {Combine, StackOptions} from "./processing";
+import {saveQualityReport} from "./quality_report";
+import {QualityReport} from "./quality_report_types";
+import {parseStackProduct, stackProductName} from "./rejection_settings";
+import {RejectionSettings, parseRejectionMethod, rejectionMethodName} from "./stack_rejection";
+import {saveStackOutput} from "./stack_output";
+import {StackWork, executeStackWork} from "./stack_work";
+export {StackWork} from "./stack_work";
+import {captureWindowWorker} from "./worker_capture";
+
+const flag = "--yasip-stack-worker";
+const maximumRequest = 4 * 1024 * 1024;
+
+// Transport only the controls exposed by the native stack dialog. The worker
+// applies the same processing requests as the CLI after decoding this record.
+struct StackWire {
+    paths: string[];
+    plan: string;
+    reference: int;
+    align: bool;
+    median: bool;
+    sigma: float | null;
+    weights: float[];
+    masters: StackMasterPaths | null;
+    cosmetic: bool;
+    debayer: bool;
+    vng: bool;
+    bayer: string;
+    scale: int;
+    drop: float;
+    cfa: bool;
+    coverage: bool;
+    normalizedPlan: bool = false;
+    normalization: string = "";
+    spacing: int = 128;
+    rejection: string = "";
+    rejectLow: float = 3.0;
+    rejectHigh: float = 3.0;
+    product: string = "image";
+    indices: int[] | null = null;
+    qualityPath: string = "";
+    xisfWeights: bool = false;
+    weightKeyword: string = "";
+    allImages: bool = false;
+}
+
+fn encodeWork(work: &StackWork, qualityPath: &string): Result<string, string> {
+    const request = &work.job.request;
+    let bayer: BayerPattern | null = null;
+    let vng = false;
+    let scale = 0;
+    let drop = 1.0;
+    let cfa = false;
+    let coverage = false;
+    let normalization = "";
+    let spacing = 128;
+    let rejection = "";
+    let rejectLow = 3.0;
+    let rejectHigh = 3.0;
+    match &request.debayer {
+        settings: DebayerSettings => { bayer = settings.pattern; vng = settings.method == DebayerMethod.Vng; }, null => {},
+    };
+    match &request.drizzle {
+        settings: DrizzleOptions => {
+            scale = settings.scale; drop = settings.drop; cfa = settings.cfa; coverage = settings.coverage;
+            if cfa { bayer = settings.pattern; }
+        }, null => {},
+    };
+    match &request.normalization {
+        options: NormalizationOptions => { normalization = normalizationModeName(options.mode); spacing = options.spacing; },
+        null => {},
+    };
+    match &request.options.rejection {
+        options: RejectionSettings => {
+            rejection = rejectionMethodName(options.method); rejectLow = options.low; rejectHigh = options.high;
+        },
+        null => {},
+    };
+    const pattern = match bayer { value: BayerPattern => bayerPatternName(value), null => "", };
+    const wire = new StackWire {paths: clone(work.job.paths), plan: work.plan, reference: request.reference, align: request.align,
+        median: request.options.method == Combine.Median, sigma: request.options.sigma, weights: clone(request.weights),
+        masters: clone(work.job.masters), cosmetic: request.cosmetic != null, debayer: request.debayer != null,
+        vng: vng, bayer: pattern, scale: scale, drop: drop, cfa: cfa, coverage: coverage,
+        normalizedPlan: work.normalizedPlan, normalization: normalization, spacing: spacing,
+        rejection: rejection, rejectLow: rejectLow, rejectHigh: rejectHigh, product: stackProductName(request.options.product),
+        indices: clone(request.indices), qualityPath: qualityPath, xisfWeights: request.xisfWeights,
+        weightKeyword: request.weightKeyword, allImages: request.allImages};
+    return match encode(wire) {
+        Ok(value) => Ok(value), Err(error) => Err("Cannot serialize stack request " + error.path + " · " + error.message),
+    };
+}
+
+fn decodeWork(json: &string): Result<StackWork, string> {
+    const saved = match parse<StackWire>(json) {
+        Ok(value) => value, Err(error) => { return Err("Invalid stack request " + error.path + " · " + error.message); },
+    };
+    const pattern: BayerPattern | null = saved.bayer == "" ? null : parseBayerPattern(saved.bayer)?;
+    const debayer: DebayerSettings | null = saved.debayer
+        ? new DebayerSettings {pattern: pattern, method: saved.vng ? DebayerMethod.Vng : DebayerMethod.Bilinear} : null;
+    const drizzle: DrizzleOptions | null = saved.scale == 0 ? null :
+        new DrizzleOptions {scale: saved.scale, drop: saved.drop, cfa: saved.cfa, pattern: saved.cfa ? pattern : null, coverage: saved.coverage};
+    const normalization: NormalizationOptions | null = saved.normalization == "" ? null :
+        new NormalizationOptions {mode: parseNormalizationMode(saved.normalization)?, spacing: saved.spacing};
+    const rejection: RejectionSettings | null = saved.rejection == "" ? null :
+        new RejectionSettings {method: parseRejectionMethod(saved.rejection)?, low: saved.rejectLow, high: saved.rejectHigh};
+    const request = new FileStackRequest {reference: saved.reference, align: saved.align, weights: clone(saved.weights),
+        indices: clone(saved.indices) ?? [], xisfWeights: saved.xisfWeights, weightKeyword: saved.weightKeyword, allImages: saved.allImages,
+        options: new StackOptions {method: saved.median ? Combine.Median : Combine.WeightedMean, sigma: saved.sigma,
+            rejection: rejection, product: parseStackProduct(saved.product)?},
+        cosmetic: saved.cosmetic ? new CosmeticOptions {} : null, debayer: debayer, drizzle: drizzle, normalization: normalization};
+    return Ok(new StackWork {plan: saved.plan, normalizedPlan: saved.normalizedPlan, qualityPath: saved.qualityPath,
+        job: new StackJob {paths: clone(saved.paths), request: request, masters: clone(saved.masters)}});
+}
+
+export fn isStackWorker(args: &string[]): bool => args.length > 0 && args[0] == flag;
+
+fn runRequest(args: &string[]): Result<null, string> {
+    if args.length != 3 { return Err("Expected a stack request and output path"); }
+    const json = fromUtf8(readFileBounded(args[1], maximumRequest)?)?;
+    return saveStackOutput(args[2], executeStackWork(decodeWork(json)?)?);
+}
+
+export fn runStackWorker(args: &string[]): int => match runRequest(args) {
+    Ok(_) => 0, Err(error) => { eprint(error); return 1; },
+};
+
+export async fn stackInWorker(work: StackWork): Result<DrizzleResult, string> {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-stack-"})?;
+    defer { reportFailure(folder.cleanup()); }
+    const directory = canonicalize(folder.path())?;
+    const request = join(directory, "stack.json")?;
+    const output = join(directory, "stack.fits")?;
+    const qualityPath = match &work.quality {
+        report: QualityReport => {
+            if work.qualityPath != "" || work.plan != "" { return Err("Supply one input report or plan"); }
+            const path = join(directory, "quality.json")?;
+            saveQualityReport(path, report, AtomicWriteMode.CreateNew)?;
+            path
+        },
+        null => work.qualityPath,
+    };
+    const json = encodeWork(work, qualityPath)?;
+    writeTextAtomic(request, json, AtomicWriteMode.CreateNew)?;
+    const args = [flag, request, output];
+    const job = (await ownFuture(captureWindowWorker(executablePath()?, args, directory, 3600000, 16384)))?;
+    if job.status != 0 || job.timedOut {
+        const reason = trim(job.stderr);
+        return Err(reason == "" ? tr("Не удалось собрать стек") : reason);
+    }
+    const source = astroSource(output)?;
+    const frames = source.imagesForSet()?;
+    if frames.length < 1 || frames.length > 2 { return Err(tr("Недопустимый набор кадров интеграции")); }
+    return Ok(new DrizzleResult {image: source.load(frames[0].index)?,
+        coverage: frames.length == 2 ? source.load(frames[1].index)? : null});
+}

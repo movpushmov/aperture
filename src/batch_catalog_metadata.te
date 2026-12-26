@@ -1,0 +1,228 @@
+import {isFinite} from "std/math";
+import {Map} from "std/maps";
+import {PlainDate, Instant} from "std/time";
+import {endsWith, indexOf, replaceAll, slice, split, startsWith, toLowerCase, toString, toUpperCase, trim} from "std/text";
+import {BayerPattern, bayerPatternName, storedBayerPattern} from "./debayer";
+import {fitsCardKey, number, quotedValue} from "./fits_tiles_cards";
+import {Image} from "./image";
+import {QualitySource} from "./quality_report_types";
+import {parseXisfUnsigned} from "./xisf_numbers";
+import {BatchFrame, BatchInput} from "./batch_catalog_types";
+
+const captureKeys = ["IMAGETYP", "FRAMETYP", "FRAME", "OBSTYPE", "OBJECT", "OBJNAME", "OBJCTNAM", "TARGNAME", "TARGET", "FILTER", "FILTNAME",
+    "SESSION", "NIGHT", "OBSNIGHT", "DATE-OBS", "DATEOBS", "DATE-BEG", "DATE-AVG", "TIME-OBS", "TIMEOBS", "UT-START", "UT", "EXPTIME",
+    "EXPOSURE", "ITIME", "DARKTIME", "CCD-TEMP", "CCD_TEMP", "CCDTEMP", "TEMPERAT", "SENSOR-T", "DETTEMP", "INSTRUME",
+    "CAMERA", "DETECTOR", "READMODE", "READOUTM", "READOUT", "GAIN", "CAMGAIN", "GAINSET", "ISOSPEED", "ISO", "OFFSET", "CAMOFFS",
+    "OFFSETAD", "TELESCOP", "FOCALLEN", "FOCAL", "OPTICID", "OPTICS", "FLATSET", "ROTANGLE", "ROTATOR", "ROTANG"];
+const regionKeys = ["XBINNING", "YBINNING", "BINX", "BINY", "XBIN", "YBIN", "BINNING", "CCDSUM", "XORGSUBF", "YORGSUBF", "XORIGIN",
+    "YORIGIN", "ROI_X", "ROI_Y", "ROIX", "ROIY", "DETSEC", "CCDSEC", "DATASEC", "TRIMSEC"];
+
+fn captureKeyword(keys: &string[], key: &string): bool {
+    for (let i = 0; i < keys.length; i += 1) { if key == keys[i] { return true; } }
+    return false;
+}
+
+fn cardValue(card: &string, key: &string): Result<string, string> {
+    if slice(card, 8, 10) != "= " { return Err("Missing FITS value for " + key); }
+    const body = trim(slice(card, 10, card.length));
+    if startsWith(body, "'") { return quotedValue(card, key); }
+    const slash = indexOf(body, "/", 0);
+    return Ok(slash >= 0 ? trim(slice(body, 0, slash)) : body);
+}
+
+fn captureMetadata(image: &Image, keys: &string[]): Result<Map<string, string>, string> {
+    let metadata = Map<string, string>.make();
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const card = &image.cards[i];
+        const key = fitsCardKey(card);
+        if !captureKeyword(keys, key) { continue; }
+        const value = cardValue(card, key)?;
+        if value == "" { continue; }
+        match metadata.get(key) {
+            existing: string => { if value != existing { return Err("Conflicting FITS batch metadata " + key); } },
+            null => { metadata.set(key, value); },
+        };
+    }
+    return Ok(metadata);
+}
+
+fn preferred(metadata: &Map<string, string>, aliases: &string[]): string {
+    for (let i = 0; i < aliases.length; i += 1) {
+        const value = metadata.get(aliases[i]) ?? "";
+        if value != "" { return value; }
+    }
+    return "";
+}
+
+fn optionalNumber(metadata: &Map<string, string>, aliases: &string[]): Result<float | null, string> {
+    const value = preferred(metadata, aliases);
+    if value == "" { return Ok(null); }
+    const parsed = number<float>("METADATA= " + value, aliases[0], true)?;
+    if !isFinite(parsed) { return Err("Nonfinite FITS batch metadata " + aliases[0]); }
+    return Ok(parsed);
+}
+
+fn integerField(value: &string, name: &string, minimum: int, maximum: int): Result<int, string> {
+    const result = number<int>("METADATA= " + value, name)?;
+    if result < minimum || result > maximum { return Err("Invalid FITS batch metadata " + name); }
+    return Ok(result);
+}
+
+struct Binning {x: int = 1; y: int = 1;}
+
+fn commonBinning(text: &string): Result<Binning, string> {
+    if text == "" { return Ok(new Binning {}); }
+    const normalized = replaceAll(replaceAll(toLowerCase(trim(text)), "x", " "), "\t", " ");
+    const fields = split(normalized, " ");
+    let values: int[] = [];
+    for (let i = 0; i < fields.length; i += 1) {
+        if fields[i] != "" { values.push(integerField(fields[i], "BINNING", 1, 128)?); }
+    }
+    if values.length == 1 { return Ok(new Binning {x: values[0], y: values[0]}); }
+    if values.length == 2 { return Ok(new Binning {x: values[0], y: values[1]}); }
+    return Err("Invalid two-axis FITS binning");
+}
+
+fn getBinning(metadata: &Map<string, string>): Result<Binning, string> {
+    const x = preferred(metadata, ["XBINNING", "BINX", "XBIN"]);
+    const y = preferred(metadata, ["YBINNING", "BINY", "YBIN"]);
+    if x != "" && y != "" {
+        return Ok(new Binning {x: integerField(x, "XBINNING", 1, 128)?, y: integerField(y, "YBINNING", 1, 128)?});
+    }
+    const together = preferred(metadata, ["BINNING", "CCDSUM"]);
+    if together == "" && (x != "" || y != "") {
+        const axis = integerField(x != "" ? x : y, "BINNING", 1, 128)?;
+        return Ok(new Binning {x: axis, y: axis});
+    }
+    const common = commonBinning(together)?;
+    return Ok(new Binning {x: x == "" ? common.x : integerField(x, "XBINNING", 1, 128)?,
+        y: y == "" ? common.y : integerField(y, "YBINNING", 1, 128)?});
+}
+
+fn origin(metadata: &Map<string, string>, aliases: &string[]): Result<int, string> {
+    const value = preferred(metadata, aliases);
+    return value == "" ? Ok(0) : integerField(value, aliases[0], 0, 100000000);
+}
+
+export fn batchRole(value: &string): Result<string, string> {
+    const label = toLowerCase(trim(value));
+    if label == "auto" { return Ok("auto"); }
+    if label == "" || label == "light" || label == "light frame" || label == "object" || label == "science" {
+        return Ok("light");
+    }
+    if label == "bias" || label == "bias frame" || label == "zero" || label == "offset" { return Ok("bias"); }
+    if label == "dark" || label == "dark frame" { return Ok("dark"); }
+    if label == "flat" || label == "flat field" || label == "flat frame" || label == "flatfield" || label == "sky flat"
+        || label == "dome flat" { return Ok("flat"); }
+    if label == "darkflat" || label == "flatdark" || label == "dark flat" || label == "flat dark" || label == "dark-flat"
+        || label == "dark_flat" || label == "flat-dark" || label == "flat_dark" || label == "dark flat frame"
+        || label == "flat dark frame" { return Ok("darkflat"); }
+    return Err("Unsupported batch frame role " + value + ". Choose light, bias, dark, flat or darkflat");
+}
+
+fn observationDate(text: &string): Result<PlainDate, string> {
+    if text.length == 8 && slice(text, 2, 3) == "/" && slice(text, 5, 6) == "/" {
+        const day = int(parseXisfUnsigned(slice(text, 0, 2), u64(31))?);
+        const month = int(parseXisfUnsigned(slice(text, 3, 5), u64(12))?);
+        const year = 1900 + int(parseXisfUnsigned(slice(text, 6, 8), u64(99))?);
+        return PlainDate.make(year, month, day);
+    }
+    return PlainDate.fromISO(text);
+}
+
+fn observedNight(dateText: &string, clockText: &string): Result<string, string> {
+    const old = slice(dateText, 2, 3) == "/" && slice(dateText, 5, 6) == "/";
+    const dateLength = old ? 8 : 10;
+    const date = observationDate(slice(dateText, 0, dateLength))?;
+    if dateText.length > dateLength && slice(dateText, dateLength, dateLength + 1) != "T"
+        && slice(dateText, dateLength, dateLength + 1) != "t" && slice(dateText, dateLength, dateLength + 1) != " " {
+        return Err("Invalid FITS observation timestamp");
+    }
+    let clock = dateText.length > dateLength ? trim(slice(dateText, dateLength + 1, dateText.length)) : trim(clockText);
+    if clock == "" { return Ok(date.toISO()); }
+    // FITS can record leap seconds. Mapping :60 to :59 keeps the correct observing night.
+    if slice(clock, 0, 8) == "23:59:60" { clock = "23:59:59" + slice(clock, 8, clock.length); }
+    const hasOffset = endsWith(toUpperCase(clock), "Z") || indexOf(clock, "+", 0) >= 0 || indexOf(clock, "-", 0) >= 0;
+    const instant = Instant.parse(date.toISO() + "T" + clock + (hasOffset ? "" : "Z"))?;
+    const seconds = instant.epochSeconds() - i64(43200);
+    const days = (seconds < i64(0) ? seconds - i64(86399) : seconds) / i64(86400);
+    return Ok(PlainDate.fromEpochDays(days)?.toISO());
+}
+
+fn sessionName(input: &BatchInput, metadata: &Map<string, string>): string {
+    const entered = trim(input.session);
+    if entered != "" { return entered; }
+    const header = preferred(metadata, ["SESSION", "NIGHT", "OBSNIGHT"]);
+    if header != "" { return header; }
+    return match observedNight(preferred(metadata, ["DATE-OBS", "DATEOBS", "DATE-BEG", "DATE-AVG"]),
+        preferred(metadata, ["TIME-OBS", "TIMEOBS", "UT-START", "UT"])) { Ok(value) => value, Err(_) => "", };
+}
+
+export fn batchStoredPattern(image: &Image): Result<BayerPattern | null, string> {
+    let value = "";
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const card = &image.cards[i];
+        if fitsCardKey(card) != "BAYERPAT" { continue; }
+        const candidate = toLowerCase(trim(cardValue(card, "BAYERPAT")?));
+        if candidate != "" {
+            if value != "" && value != candidate { return Err("Conflicting FITS batch metadata BAYERPAT"); }
+            value = candidate;
+        }
+    }
+    if value == "" || value == "none" || value == "mono" || value == "monochrome" || value == "n/a" { return Ok(null); }
+    if image.channels != 1 { return Err("A Bayer capture must be a mono mosaic"); }
+    return Ok(storedBayerPattern(image)?);
+}
+
+fn section(value: &string): string => replaceAll(replaceAll(value, " ", ""), "\t", "");
+
+export struct BatchDetectorRegion {
+    binX: int;
+    binY: int;
+    originX: int;
+    originY: int;
+    sensorSection: string;
+    dataSection: string;
+}
+
+export fn batchDetectorRegion(image: &Image): Result<BatchDetectorRegion, string> {
+    const metadata = captureMetadata(image, regionKeys)?;
+    const binning = getBinning(metadata)?;
+    return Ok(new BatchDetectorRegion {binX: binning.x, binY: binning.y,
+        originX: origin(metadata, ["XORGSUBF", "XORIGIN", "ROI_X", "ROIX"])?,
+        originY: origin(metadata, ["YORGSUBF", "YORIGIN", "ROI_Y", "ROIY"])?,
+        sensorSection: section(preferred(metadata, ["DETSEC", "CCDSEC"])),
+        dataSection: section(preferred(metadata, ["DATASEC", "TRIMSEC"]))});
+}
+
+export fn readBatchMetadata(source: QualitySource, image: &Image, input: &BatchInput): Result<BatchFrame, string> {
+    const metadata = captureMetadata(image, captureKeys)?;
+    let role = batchRole(input.role)?;
+    if role == "auto" { role = batchRole(preferred(metadata, ["IMAGETYP", "FRAMETYP", "FRAME", "OBSTYPE"]))?; }
+    if role == "auto" { return Err("Choose a physical role for this FITS frame"); }
+    const target = trim(input.target);
+    const filter = trim(input.filter);
+    const region = batchDetectorRegion(image)?;
+    const exposure = optionalNumber(metadata, ["EXPTIME", "EXPOSURE", "ITIME", "DARKTIME"])?;
+    if (exposure ?? 0.0) < 0.0 { return Err("Negative FITS frame exposure"); }
+    const electronic = optionalNumber(metadata, ["GAIN", "CAMGAIN", "GAINSET"])?;
+    const gain = electronic == null ? optionalNumber(metadata, ["ISOSPEED", "ISO"])? : electronic;
+    const recordedKind = electronic == null ? "iso" : "gain";
+    const telescope = toLowerCase(preferred(metadata, ["TELESCOP"]));
+    const focal = optionalNumber(metadata, ["FOCALLEN", "FOCAL"])?;
+    const focalLabel = focal == null ? "" : toString(focal);
+    const train = toLowerCase(preferred(metadata, ["OPTICID", "OPTICS", "FLATSET"]));
+    const optics = telescope == "" && focal == null && train == "" ? "" :
+        toString(telescope.length) + ":" + telescope + ":" + focalLabel + ":" + train;
+    const storedCfa = batchStoredPattern(image)?;
+    return Ok(new BatchFrame {source: source, role: role, session: sessionName(input, metadata),
+        filter: filter == "" ? preferred(metadata, ["FILTER", "FILTNAME"]) : filter,
+        target: target == "" ? preferred(metadata, ["OBJECT", "OBJNAME", "OBJCTNAM", "TARGNAME", "TARGET"]) : target,
+        exposure: exposure ?? -1.0, cfa: storedCfa == null ? "" : bayerPatternName(storedCfa),
+        temperature: optionalNumber(metadata, ["CCD-TEMP", "CCD_TEMP", "CCDTEMP", "TEMPERAT", "SENSOR-T", "DETTEMP"])?,
+        camera: preferred(metadata, ["INSTRUME", "CAMERA", "DETECTOR"]), readMode: preferred(metadata, ["READMODE", "READOUTM", "READOUT"]),
+        gain: gain, gainKind: gain == null ? "" : recordedKind,
+        offset: optionalNumber(metadata, ["OFFSET", "CAMOFFS", "OFFSETAD"])?, binX: region.binX, binY: region.binY,
+        originX: region.originX, originY: region.originY, sensorSection: region.sensorSection, dataSection: region.dataSection,
+        optics: optics, rotation: optionalNumber(metadata, ["ROTANGLE", "ROTATOR", "ROTANG"])?});
+}

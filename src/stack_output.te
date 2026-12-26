@@ -1,0 +1,24 @@
+import {AtomicWriteMode} from "std/fs/atomic";
+import {replace, share} from "std/memory";
+import {DrizzleResult} from "./drizzle";
+import {ExportSettings, exportKind, writeExportFrames, writeExportImage} from "./format_export";
+import {Image} from "./image";
+import {LiveImage} from "./image_views";
+
+export fn takeStackImage(source: &mut Image): Image {
+    return new Image {width: source.width, height: source.height, channels: source.channels,
+        cards: replace(source.cards, []), samples: replace(source.samples, [])};
+}
+
+export fn saveStackOutput(path: &string, output: DrizzleResult): Result<null, string> {
+    const settings = new ExportSettings {kind: exportKind(path)};
+    let result = output;
+    if result.coverage == null { return writeExportImage(path, result.image, AtomicWriteMode.CreateNew, settings); }
+    let frames = [new LiveImage {id: "Integrated", image: share(takeStackImage(result.image))}];
+    const coverage = replace(result.coverage, null);
+    match coverage {
+        image: Image => { frames.pushMove(new LiveImage {id: "Coverage", image: share(image)}); },
+        null => { return Err("Missing integration coverage"); },
+    };
+    return writeExportFrames(path, frames, AtomicWriteMode.CreateNew, settings);
+}

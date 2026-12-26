@@ -1,0 +1,15 @@
+{
+  "api": 1,
+  "kind": "image.tile",
+  "id": "aperture.halo",
+  "name": "Маска ореолов",
+  "version": "1.0.0",
+  "parameter": {
+    "label": "Порог",
+    "min": 0,
+    "max": 1,
+    "default": 0.5
+  },
+  "halo": 4,
+  "mask": true
+}

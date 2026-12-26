@@ -1,0 +1,246 @@
+import {absFloat,isFinite} from "std/math";
+import {clone,share} from "std/memory";
+import {expect} from "std/testing";
+import {indexOf} from "std/text";
+import {BatchMasters,buildBatchMaster,calibrateBatchLight,prepareBatchFlat} from "../src/batch_calibration";
+import {BayerPattern,storedBayerPattern} from "../src/debayer";
+import {Image,float32Bits,float32FromBits,missingSample,rowsTopDown} from "../src/image";
+
+fn row(values:f32[]):Image => new Image {width:values.length,height:1,channels:1,samples:values,cards:["BUNIT   = 'ADU'"]};
+fn use(result:Result<Image,string>):Image {
+    return match result {Ok(image)=>image,Err(error)=>{expect(error).toBe(""); return row([]);}};
+}
+
+fn fails(result:Result<Image,string>,message:&string):bool =>
+    match result {Err(error)=>indexOf(error,message,0)>=0, Ok(_)=>false};
+
+fn header(image:&Image,fragment:&string):bool {
+    for(let i=0;i<image.cards.length;i+=1) {
+        if indexOf(image.cards[i],fragment,0)>=0 { return true; }
+    }
+    return false;
+}
+
+fn frame(w:int,h:int,channels:int,visual:&f32[],top:bool,extra:string[]):Image {
+    let pixels:f32[]=[];
+    pixels.reserve(visual.length);
+    for(let i=0;i<visual.length;i+=1) {
+        const pos=i%(w*h);
+        const row=pos/w;
+        pixels.push(visual[i-pos+(top ? row : h-1-row)*w+pos%w]);
+    }
+    let cards=extra;
+    cards.push(top ? "ROWORDER= 'TOP-DOWN'" : "ROWORDER= 'BOTTOM-UP'");
+    return new Image {width:w,height:h,channels:channels,samples:pixels,cards:cards};
+}
+
+fn pixel(image:&Image,x:int,y:int,c:int):f32 {
+    const sy=rowsTopDown(image) ? y : image.height-1-y;
+    return image.samples[(c*image.height+sy)*image.width+x];
+}
+
+test "Matched raw dark removes its pedestal once even when an unused bias pixel is missing" {
+    const light=row([119.0,95.0,143.0,126.0]);
+    const additive=new BatchMasters {bias:share(row([100.0,missingSample(),101.0,104.0])),dark:share(row([110.0,111.0,108.0,122.0]))};
+    const out=use(calibrateBatchLight(light,additive,"auto"));
+    expect(out.samples[0]).toBe(f32(9.0));
+    expect(out.samples[1]).toBe(f32(-16.0));
+    expect(out.samples[2]).toBe(f32(35.0));
+    expect(out.samples[3]).toBe(f32(4.0));
+    expect(light.samples[0]).toBe(f32(119.0));
+}
+
+test "Median masters align opposing storage rows, ignore nonfinite inputs and carry reference astrometry" {
+    const nan=missingSample();
+    const inf=float32FromBits(u32(0x7f800000));
+    const max=float32FromBits(u32(0x7f7fffff));
+    const a=frame(3,2,1,[max,nan,4.0,-6.0,1.0,nan],false,["CRPIX1  = 8.125","BUNIT   = 'ADU'","NCOMBINE= 19"]);
+    const b=frame(3,2,1,[max,3.0,6.0,nan,7.0,inf],true,[]);
+    const c=frame(3,2,1,[nan,5.0,8.0,-3.0,2.0,-inf],false,[]);
+    const out=use(buildBatchMaster([a,b,c]));
+    expect(rowsTopDown(out)).toBe(false);
+    expect(header(out,"CRPIX1  = 8.125")).toBe(true);
+    expect(header(out,"BUNIT   = 'ADU'")).toBe(true);
+    expect(header(out,"NCOMBINE= 3")).toBe(true);
+    expect(header(out,"NCOMBINE= 19")).toBe(false);
+    expect(pixel(out,0,0,0)).toBe(max);
+    expect(pixel(out,1,0,0)).toBe(f32(4.0));
+    expect(pixel(out,2,0,0)).toBe(f32(6.0));
+    expect(pixel(out,0,1,0)).toBe(f32(-4.5));
+    expect(pixel(out,1,1,0)).toBe(f32(2.0));
+    expect(isFinite(pixel(out,2,1,0))).toBe(false);
+    const one=use(buildBatchMaster([row([-12.5,inf,14.0])]));
+    expect(one.samples[0]).toBe(f32(-12.5));
+    expect(float32Bits(one.samples[1])).toBe(u32(0x7fc00000));
+}
+
+test "Calibrating normalized flats individually before combining removes illumination scale" {
+    const add=new BatchMasters {bias:share(row([95.0,97.0,99.0])),dark:share(row([100.0,100.0,100.0]))};
+    const a=use(prepareBatchFlat(row([105.0,110.0,120.0]),add,"auto"));
+    const b=use(prepareBatchFlat(row([140.0,110.0,120.0]),add,"auto"));
+    expect(a.samples[0]).toBe(f32(0.5));
+    expect(a.samples[1]).toBe(f32(1.0));
+    expect(b.samples[1]).toBe(f32(0.5));
+    const center=use(buildBatchMaster([a,b]));
+    expect(center.samples[0]).toBe(f32(1.25));
+    expect(center.samples[1]).toBe(f32(0.75));
+    expect(center.samples[2]).toBe(f32(1.5));
+    expect(header(center,"BUNIT   = '1'")).toBe(true);
+    expect(header(center,"BUNIT   = 'ADU'")).toBe(false);
+    const light=frame(3,1,1,[125.0,85.0,130.0],true,["CTYPE1  = 'RA---TAN'","BUNIT   = 'electron'","SATURATE= 25000"]);
+    const out=use(calibrateBatchLight(light,new BatchMasters {dark:share(row([100.0,100.0,100.0])),flat:share(center)},"auto"));
+    expect(out.samples[0]).toBe(f32(20.0));
+    expect(out.samples[1]).toBe(f32(-20.0));
+    expect(out.samples[2]).toBe(f32(20.0));
+    expect(header(out,"CTYPE1  = 'RA---TAN'")).toBe(true);
+    expect(header(out,"BUNIT   = 'electron'")).toBe(true);
+    expect(header(out,"SATURATE")).toBe(false);
+    expect(header(out,"divided by normalized")).toBe(true);
+}
+
+test "Bias fallback, scale zero and scaled dark current preserve the single electronic pedestal" {
+    const raw=row([130.0,90.0]);
+    const bias=share(row([100.0,100.0]));
+    const dark=share(row([110.0,120.0]));
+    const biasOnly=use(calibrateBatchLight(raw,new BatchMasters {bias:clone(bias)},"auto"));
+    expect(biasOnly.samples[0]).toBe(f32(30.0));
+    expect(biasOnly.samples[1]).toBe(f32(-10.0));
+    const scaled=use(calibrateBatchLight(raw,new BatchMasters {bias:clone(bias),dark:clone(dark),darkScale:2.0},"none"));
+    expect(scaled.samples[0]).toBe(f32(10.0));
+    expect(scaled.samples[1]).toBe(f32(-50.0));
+    const zero=use(calibrateBatchLight(raw,new BatchMasters {bias:clone(bias),dark:share(row([missingSample(),missingSample()])),darkScale:0.0},"auto"));
+    expect(zero.samples[0]).toBe(f32(30.0));
+    expect(zero.samples[1]).toBe(f32(-10.0));
+    const large=f32(1.0e30);
+    const scale=1.0000000000000002;
+    const near=use(calibrateBatchLight(row([2.0]),new BatchMasters {bias:share(row([large])),dark:share(row([2.0])),darkScale:scale},"none"));
+    expect(near.samples[0]).toBe(f32((scale-1.0)*(float(large)-2.0)));
+    expect(fails(calibrateBatchLight(raw,new BatchMasters {dark:clone(dark),darkScale:2.0},"auto"),"separate master bias")).toBe(true);
+    expect(fails(calibrateBatchLight(raw,new BatchMasters {darkScale:-0.1},"auto"),"nonnegative")).toBe(true);
+    expect(fails(calibrateBatchLight(raw,new BatchMasters {darkScale:float(missingSample())},"auto"),"finite")).toBe(true);
+    const negZero=float32FromBits(u32(0x80000000));
+    const copy=use(calibrateBatchLight(row([negZero,-46000.5,76.0]),new BatchMasters {},"auto"));
+    expect(float32Bits(copy.samples[0])).toBe(u32(0x80000000));
+    expect(copy.samples[1]).toBe(f32(-46000.5));
+}
+
+test "RGB median uses each channel, and missing or nonpositive flat responses are local" {
+    const nan=missingSample();
+    const raw=frame(4,1,3,[5.0,0.0,10.0,20.0,20.0,40.0,80.0,-1.0,300.0,600.0,nan,1200.0],true,[]);
+    const flat=use(prepareBatchFlat(raw,new BatchMasters {},"auto"));
+    expect(flat.samples[0]).toBe(f32(0.5));
+    expect(isFinite(flat.samples[1])).toBe(false);
+    expect(flat.samples[3]).toBe(f32(2.0));
+    expect(flat.samples[4]).toBe(f32(0.5));
+    expect(flat.samples[5]).toBe(f32(1.0));
+    expect(isFinite(flat.samples[7])).toBe(false);
+    expect(flat.samples[9]).toBe(f32(1.0));
+    expect(isFinite(flat.samples[10])).toBe(false);
+    expect(flat.samples[11]).toBe(f32(2.0));
+    const inf=float32FromBits(u32(0x7f800000));
+    const divided=use(calibrateBatchLight(row([-1.0,2.0,3.0,4.0,-250.0]),new BatchMasters {flat:share(row([0.0,-1.0,inf,nan,0.25]))},"none"));
+    for(let i=0;i<4;i+=1) { expect(float32Bits(divided.samples[i])).toBe(u32(0x7fc00000)); }
+    expect(divided.samples[4]).toBe(f32(-1000.0));
+    const none=frame(2,1,3,[1.0,2.0,-2.0,nan,4.0,5.0],false,[]);
+    expect(fails(prepareBatchFlat(none,new BatchMasters {},"auto"),"positive finite")).toBe(true);
+    expect(fails(prepareBatchFlat(raw,new BatchMasters {flat:share(row([1.0]))},"auto"),"additive masters only")).toBe(true);
+    expect(fails(prepareBatchFlat(raw,new BatchMasters {},"BGGR"),"single-plane")).toBe(true);
+}
+
+test "Four independent detector phases include the two different green responses with flipped storage and Bayer offsets" {
+    const w=6;
+    const h=4;
+    const levels:float[]=[100.0,1300.0,220.0,560.0];
+    const gain:float[]=[0.5,1.0,2.0];
+    let lamp:f32[]=[];
+    let bias:f32[]=[];
+    for(let y=0;y<h;y+=1) {
+        for(let x=0;x<w;x+=1) {
+            const pedestal=float(60+y*w+x);
+            lamp.push(f32(pedestal+levels[(y%2)*2+x%2]*gain[x/2]));
+            bias.push(f32(pedestal));
+        }
+    }
+    const raw=frame(w,h,1,lamp,false,["BAYERPAT= 'BGGR'","XBAYROFF= 1","YBAYROFF= 1"]);
+    const dark=frame(w,h,1,bias,true,["BAYERPAT= 'RGGB'"]);
+    const subtract=new BatchMasters {dark:share(dark)};
+    const flat=use(prepareBatchFlat(raw,subtract,"auto"));
+    const forced=use(prepareBatchFlat(raw,subtract,"GBRG"));
+    for(let y=0;y<h;y+=1) { for(let x=0;x<w;x+=1) {
+        expect(pixel(flat,x,y,0)).toBe(f32(gain[x/2]));
+        expect(pixel(forced,x,y,0)).toBe(f32(gain[x/2]));
+    } }
+    expect(header(flat,"XBAYROFF= 1")).toBe(true);
+    expect(header(forced,"XBAYROFF")).toBe(false);
+    expect(match storedBayerPattern(forced) { Ok(p)=>p==BayerPattern.Gbrg,Err(_)=>false}).toBe(true);
+    const mono=use(prepareBatchFlat(raw,subtract,"none"));
+    expect(pixel(mono,0,0,0)!=pixel(mono,1,0,0)).toBe(true);
+    const wrong=frame(w,h,1,bias,true,["BAYERPAT= 'BGGR'"]);
+    expect(fails(prepareBatchFlat(raw,new BatchMasters {bias:share(wrong)},"auto"),"different detector Bayer phase")).toBe(true);
+}
+
+test "Invalid detector geometry or absence of usable phase gives a diagnostic before rendering" {
+    expect(fails(buildBatchMaster([]),"at least one")).toBe(true);
+    expect(fails(buildBatchMaster([row([1.0]),row([1.0,2.0])]),"width, height")).toBe(true);
+    expect(fails(calibrateBatchLight(row([1.0]),new BatchMasters {bias:share(row([1.0,2.0]))},"auto"),"width, height")).toBe(true);
+    expect(fails(prepareBatchFlat(row([1.0,2.0]),new BatchMasters {},"RGGB"),"all four")).toBe(true);
+    const partial=frame(2,2,1,[3.0,5.0,-2.0,7.0],true,["BAYERPAT= 'GRBG'"]);
+    expect(fails(prepareBatchFlat(partial,new BatchMasters {},"auto"),"positive finite")).toBe(true);
+    expect(fails(calibrateBatchLight(row([1.0]),new BatchMasters {},"RGXG"),"Unsupported Bayer pattern")).toBe(true);
+    const invalid=new Image {width:2,height:1,channels:1,samples:[1.0],cards:[]};
+    expect(fails(buildBatchMaster([invalid]),"buffer")).toBe(true);
+    const wrongOrder=new Image {width:1,height:1,channels:1,samples:[1.0],cards:["ROWORDER= 'sideways'"]};
+    expect(fails(prepareBatchFlat(wrongOrder,new BatchMasters {},"none"),"ROWORDER")).toBe(true);
+}
+
+test "Conventional negative Bayer keywords in mono-camera FITS still use a single gain median" {
+    const modes:string[]=["'NONE'","'MONO'","'MONOCHROME'","'N/A'","''"];
+    for(let i=0;i<modes.length;i+=1) {
+        const raw=frame(4,1,1,[2.0,4.0,8.0,16.0],true,["BAYERPAT= "+modes[i]]);
+        const flat=use(prepareBatchFlat(raw,new BatchMasters {},"auto"));
+        expect(flat.samples[1]).toBe(f32(4.0/6.0));
+        const master=use(buildBatchMaster([raw]));
+        expect(master.samples[0]).toBe(f32(2.0));
+    }
+}
+
+test "Equal dimensions at different detector positions, binning, or sections cannot calibrate the same pixels" {
+    const raw=frame(2,2,1,[22.0,25.0,30.0,35.0],true,["XORGSUBF= 16","YORGSUBF= 8","CCDSUM  = '2 2'","DETSEC  = '[17:20,9:12]'"]);
+    const alias=frame(2,2,1,[2.0,3.0,4.0,5.0],false,["ROI_X   = 16","ROI_Y   = 8","XBINNING= 2","YBINNING= 2","CCDSEC  = '[17:20, 9:12]'"]);
+    const out=use(calibrateBatchLight(raw,new BatchMasters {dark:share(clone(alias))},"auto"));
+    expect(pixel(out,0,0,0)).toBe(f32(20.0));
+    expect(pixel(out,1,1,0)).toBe(f32(30.0));
+    const shifted=frame(2,2,1,[0.0,1.0,2.0,3.0],true,["XORGSUBF= 18","YORGSUBF= 8","BINNING = '2x2'","DETSEC  = '[17:20,9:12]'"]);
+    const wrongBin=frame(2,2,1,[0.0,1.0,2.0,3.0],true,["XORGSUBF= 16","YORGSUBF= 8","BINNING = '1x2'","DETSEC  = '[17:20,9:12]'"]);
+    const wrongSection=frame(2,2,1,[0.0,1.0,2.0,3.0],true,["XORGSUBF= 16","YORGSUBF= 8","BINNING = '2x2'","DETSEC  = '[9:12,17:20]'"]);
+    expect(fails(buildBatchMaster([alias,shifted]),"detector binning")).toBe(true);
+    expect(fails(calibrateBatchLight(raw,new BatchMasters {bias:share(wrongBin)},"auto"),"detector binning")).toBe(true);
+    expect(fails(calibrateBatchLight(raw,new BatchMasters {flat:share(wrongSection)},"auto"),"readout section")).toBe(true);
+}
+
+test "Normalize physical calibration differences in double precision before the final Float32 sample" {
+    const limit=float32FromBits(u32(0x7f7fffff));
+    const half=f32(float(limit)*0.5);
+    const norm=use(prepareBatchFlat(row([limit,half]),new BatchMasters {bias:share(row([-limit,-half]))},"auto"));
+    expect(norm.samples[0]).toBe(f32(4.0/3.0));
+    expect(norm.samples[1]).toBe(f32(2.0/3.0));
+    const overflow=use(calibrateBatchLight(row([limit]),new BatchMasters {bias:share(row([-limit]))},"none"));
+    expect(float32Bits(overflow.samples[0])).toBe(u32(0x7fc00000));
+}
+
+test "Bounded radix medians select two neighboring ranks even when their positive double prefixes split" {
+    const w=513;
+    const h=512;
+    const n=w*h;
+    let samples:f32[]=[];
+    samples.reserve(n);
+    for(let i=0;i<n;i+=1) { samples.push(i%2==0 ? f32(3.125) : f32(33.25)); }
+    samples[3]=missingSample();
+    samples[4]=f32(-10.0);
+    const flat=use(prepareBatchFlat(new Image {width:w,height:h,channels:1,samples:samples},new BatchMasters {},"none"));
+    expect(flat.samples[0]).toBe(f32(3.125/18.1875));
+    expect(flat.samples[1]).toBe(f32(33.25/18.1875));
+    expect(float32Bits(flat.samples[3])).toBe(u32(0x7fc00000));
+    expect(float32Bits(flat.samples[4])).toBe(u32(0x7fc00000));
+    expect(flat.samples[n-1]).toBe(f32(33.25/18.1875));
+}

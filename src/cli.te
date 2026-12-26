@@ -1,0 +1,226 @@
+import {computeDevice} from "./aperture/compute";
+import {configureRuntime} from "./aperture/resources";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {eprint, print} from "std/io";
+import {clone} from "std/memory";
+import {args} from "std/process";
+import {parse} from "std/schema";
+import {toString} from "std/text";
+import {astroSource, outputFormat, saveAstroImage} from "./formats";
+import {Image, imageStats} from "./image";
+import {FileStackRequest, loadFrame, loadFrameAt, loadCalibration, calibrateFrame, integrateFiles} from "./jobs";
+import {Combine, StackOptions} from "./processing";
+import {register} from "./registration";
+import {applyStretch, autoRange} from "./tone";
+import {ProcessStep, defaultMask, loadRecipe} from "./recipe";
+import {runRecipeFileWithViews} from "./recipe_runner";
+import {applyProcessStep} from "./bound_process";
+import {loadBoundViews, parseViewOptions} from "./view_bindings";
+import {projectCommand, projectUsage} from "./cli_project";
+import {measurementUsage, statsCommand} from "./cli_measurements";
+import {ProcessChoice, processByCommand} from "./processes";
+import {registrationCommand, registrationUsage} from "./cli_registration";
+import {normalizationCommand, normalizationUsage} from "./cli_normalization";
+import {qualityCommand, qualityUsage} from "./cli_quality";
+import {batchCommand, batchUsage} from "./cli_batch";
+import {runStack, stackOptionsUsage, stackUsage} from "./cli_stack";
+import {isImageWorker, runImageWorker} from "./process_worker";
+import {pluginCommand} from "./plugins/commands";
+import {isWasmWorker, runWasmWorker} from "./plugins/runner";
+import {convertImages, exportProject, formatUsage, packImages, verifyFitsCommand} from "./cli_formats";
+import {xisfImageWeight} from "./xisf_image_weight";
+import {apertureUsage, graphCommand, nodeCommand} from "./aperture/commands";
+import {isGraphWorker, runGraphWorker} from "./aperture/worker";
+import {ownFuture} from "std/tasks";
+
+const usage = "Usage:\n"
+    + apertureUsage + "\n"
+    + "  yasip-cli inspect INPUT [INDEX]\n"
+    + measurementUsage + "\n"
+    + qualityUsage + "\n"
+    + batchUsage + "\n"
+    + "  yasip-cli images INPUT\n"
+    + formatUsage + "\n"
+    + "  yasip-cli master OUTPUT.fit INPUT.fit INPUT.fit ...\n"
+    + "  yasip-cli calibrate OUTPUT.fit LIGHT.fit BIAS.fit DARK.fit FLAT.fit [DARK_SCALE]\n"
+    + "  yasip-cli register REFERENCE.fit MOVING.fit\n"
+    + registrationUsage + "\n"
+    + normalizationUsage + "\n"
+    + stackUsage + "\n"
+    + "  yasip-cli cosmetic [VIEW OPTIONS] OUTPUT INPUT [HOT COLD CFA REPAIR MAP_ID DARK_ID DETECT RADIUS PRODUCT]\n"
+    + "  yasip-cli local-normalization [VIEW OPTIONS] OUTPUT INPUT REF_ID [affine|offset|scale [SPACING [auto|off|PATTERN]]]\n"
+    + "  yasip-cli debayer OUTPUT.fit CFA.fit [PATTERN [bilinear|vng]]\n"
+    + "  yasip-cli crop OUTPUT.fit INPUT.fit X Y WIDTH HEIGHT\n"
+    + "  yasip-cli flip-x|flip-y|rotate90|rotate180|rotate270 OUTPUT.fit INPUT.fit\n"
+    + "  yasip-cli resize OUTPUT.fit INPUT.fit WIDTH HEIGHT [bilinear|nearest]\n"
+    + "  yasip-cli background OUTPUT INPUT [subtract|divide|model [surface [grid [radius [preserve|raw [centers]]]]]]\n"
+    + "  yasip-cli background-neutralization OUTPUT INPUT [ROI [low [high [mode [target]]]]]\n"
+    + "  yasip-cli color-calibration OUTPUT INPUT [BG_ROI [WHITE_ROI [bgLow [bgHigh [whiteLow [whiteHigh [gains [mode]]]]]]]]\n"
+    + "  yasip-cli histogram OUTPUT INPUT [channel [shadows midtones highlights [low high]]]\n"
+    + "  yasip-cli curves OUTPUT INPUT [channel [akima|linear|cubic|pchip [x:y,...]]]\n"
+    + "  yasip-cli stretch OUTPUT.fit INPUT.fit [MIDTONE]\n"
+    + "  yasip-cli recipe [VIEW OPTIONS] OUTPUT INPUT RECIPE.json\n"
+    + "  yasip-cli pixelmath [VIEW OPTIONS] OUTPUT INPUT EXPR [GREEN BLUE same|mono|rgb preserve|truncate|rescale [SYMBOLS]]\n"
+    + "  yasip-cli range-mask [VIEW OPTIONS] OUTPUT INPUT [LOW HIGH FEATHER SIGMA SOURCE MODE POLARITY]\n"
+    + "  View options: --view ID IMAGE, --view-frame ID IMAGE INDEX, --target-id ID, --mask ID, --invert-mask ID.\n"
+    + projectUsage + "\n"
+    + "  yasip-cli plugin [--help]\n\n"
+    + "Image inputs accept FITS or XISF. A .xisf output selects XISF. Image indices start at zero.\n\n"
+    + "Stack options:\n" + stackOptionsUsage;
+
+fn number(value: &string): Result<float, string> {
+    return match parse<float>(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(_) => Err("Invalid number: " + value),
+    };
+}
+
+fn inspect(image: &Image): Result<null, string> {
+    const stats = imageStats(image)?;
+    const weight = xisfImageWeight(image)?;
+    print(toString(image.width) + " × " + toString(image.height) + "   " + toString(image.channels) + " plane(s)");
+    print("Finite samples: " + toString(stats.valid) + " / " + toString(image.samples.length));
+    print("Minimum: " + toString(stats.minimum) + "   Maximum: " + toString(stats.maximum) + "   Mean: " + toString(stats.mean));
+    if weight != null { print("PCL:ImageWeight: " + toString(weight)); }
+    return Ok(null);
+}
+
+fn imageIndex(value: &string): Result<int, string> {
+    return match parse<int>(value) {
+        Ok(index) => index < 0 ? Err("Image index cannot be negative") : Ok(index),
+        Err(_) => Err("Invalid image index: " + value),
+    };
+}
+
+fn listImages(path: &string): Result<null, string> {
+    const images = astroSource(path)?.images()?;
+    if images.length == 0 { return Err("No supported image frames found in " + path); }
+    for (let i = 0; i < images.length; i += 1) {
+        const frame = &images[i];
+        print(toString(frame.index) + "\t" + frame.name + "\t" + toString(frame.width) + " × " + toString(frame.height)
+            + "\t" + toString(frame.channels) + " plane(s)\t" + frame.sampleFormat);
+    }
+    return Ok(null);
+}
+
+fn inspectRegistration(referencePath: &string, movingPath: &string): Result<null, string> {
+    const reference = loadFrame(referencePath)?;
+    const moving = loadFrame(movingPath)?;
+    const result = register(reference, moving)?;
+    print("Matched stars: " + toString(result.matched));
+    print("Mean squared residual (px^2): " + toString(result.meanSquareError));
+    print("Reference to moving: a=" + toString(result.mapping.real) + " b=" + toString(result.mapping.imaginary)
+        + " tx=" + toString(result.mapping.offsetX) + " ty=" + toString(result.mapping.offsetY));
+    return Ok(null);
+}
+
+fn publish(output: &string, result: &Image): Result<null, string> {
+    saveAstroImage(output, result, outputFormat(output), AtomicWriteMode.CreateNew)?;
+    print("Saved " + output);
+    return Ok(null);
+}
+
+fn processImage(command: &string, arguments: &string[]): Result<Image, string> {
+    match command {
+        "master" => {
+            return integrateFiles(arguments, new FileStackRequest {start: 2,
+                options: new StackOptions {method: Combine.Median}}, null);
+        },
+        "calibrate" => {
+            if arguments.length != 6 && arguments.length != 7 { return Err(usage); }
+            const scale = arguments.length == 7 ? number(arguments[6])? : 1.0;
+            const light = loadFrame(arguments[2])?;
+            const masters = loadCalibration(arguments[3], arguments[4], arguments[5], scale)?;
+            return calibrateFrame(light, masters);
+        },
+        "stretch" => {
+            if arguments.length != 3 && arguments.length != 4 { return Err(usage); }
+            const midtone = arguments.length == 4 ? number(arguments[3])? : 0.22;
+            const image = loadFrame(arguments[2])?;
+            return applyStretch(image, autoRange(image)?, midtone);
+        },
+        _ => { return Err(usage); },
+    };
+}
+
+fn run(arguments: &string[]): Result<null, string> {
+    if arguments.length == 0 || (arguments.length == 1 && arguments[0] == "--help") {
+        print(usage);
+        return Ok(null);
+    }
+    const command = arguments[0];
+    if command == "project" && arguments.length > 1 && arguments[1] == "export" { return exportProject(arguments); }
+    if command == "project" { return projectCommand(arguments); }
+    if command == "gpu" && arguments.length == 1 {
+        const device = computeDevice();
+        print((device.label == "" ? "CPU" : device.label) + (device.detail == "" ? "" : " · " + device.detail));
+        return Ok(null);
+    }
+    if command == "graph" { return graphCommand(arguments); }
+    if command == "stats" { return statsCommand(arguments); }
+    if command == "recipe" {
+        const options = parseViewOptions(arguments, 1)?;
+        if arguments.length != options.start + 3 { return Err(usage); }
+        const steps = defaultMask(loadRecipe(arguments[options.start + 2])?, clone(options.mask));
+        return publish(arguments[options.start], runRecipeFileWithViews(steps,
+            loadFrame(arguments[options.start + 1])?, loadBoundViews(options.bindings)?, options.targetId)?);
+    }
+    if command == "plugin" { return pluginCommand(arguments); }
+    if command == "images" && arguments.length == 2 { return listImages(arguments[1]); }
+    if command == "inspect" && (arguments.length == 2 || arguments.length == 3) {
+        const index: int | null = arguments.length == 2 ? null : imageIndex(arguments[2])?;
+        const image = loadFrameAt(arguments[1], index)?;
+        return inspect(image);
+    }
+    if command == "convert" { return convertImages(arguments); }
+    if command == "pack" { return packImages(arguments); }
+    if command == "verify-fits" { return verifyFitsCommand(arguments); }
+    if command == "register" && arguments.length == 3 {
+        return inspectRegistration(arguments[1], arguments[2]);
+    }
+    if command == "registration" { return registrationCommand(arguments); }
+    if command == "normalize" { return normalizationCommand(arguments); }
+    if command == "quality" { return qualityCommand(arguments); }
+    if command == "batch" { return batchCommand(arguments); }
+    if command == "stack" || command == "align-stack" || command == "preprocess" || command == "drizzle" {
+        return runStack(command, arguments);
+    }
+    if arguments.length < 3 { return Err(usage); }
+    match processByCommand(command) {
+        choice: ProcessChoice => {
+            const options = parseViewOptions(arguments, 1)?;
+            if arguments.length < options.start + 2 { return Err(usage); }
+            let parameters: string[] = [];
+            for (let i = options.start + 2; i < arguments.length; i += 1) { parameters.push(arguments[i]); }
+            const step = new ProcessStep {command: choice.command, parameters: parameters, mask: clone(options.mask)};
+            const result = applyProcessStep(loadFrame(arguments[options.start + 1])?, step, loadBoundViews(options.bindings)?, options.targetId)?;
+            return publish(arguments[options.start], result);
+        },
+        null => {},
+    };
+    const result = processImage(command, arguments)?;
+    return publish(arguments[1], result);
+}
+
+async fn main(): int {
+    match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; } }
+    const result = match args() {
+        Ok(arguments) => {
+            if isWasmWorker(arguments) { return runWasmWorker(arguments); }
+            if isImageWorker(arguments) { return runImageWorker(arguments); }
+            if isGraphWorker(arguments) { return runGraphWorker(arguments); }
+            const packCommand = arguments.length > 1 && arguments[0] == "pack" &&
+                (arguments[1] == "create" || arguments[1] == "validate" || arguments[1] == "install" || arguments[1] == "git");
+            if arguments.length > 0 && (arguments[0] == "node" || packCommand || (arguments[0] == "plugin" && arguments.length > 1 && arguments[1] == "git")) {
+                const result = await ownFuture(nodeCommand(arguments));
+                return match result { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+            }
+            run(arguments)
+        },
+        Err(error) => Err(error),
+    };
+    return match result {
+        Ok(_) => 0,
+        Err(error) => { eprint(error); return 1; },
+    };
+}

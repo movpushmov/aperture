@@ -1,0 +1,166 @@
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {canonicalize, metadata, readBytes, readFileTextBounded, writeBytes} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {absFloat} from "std/math";
+import {clone, share} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {indexOf} from "std/text";
+import {qualityCommand} from "../src/cli_quality";
+import {saveFitsSet} from "../src/fits_write";
+import {FrameMetrics} from "../src/frame_analysis";
+import {Image} from "../src/image";
+import {LiveImage} from "../src/image_views";
+import {QualityFrame, QualityInput, beginQualityRead, loadQualityImage, loadQualityReport, readQualityFrame,
+    saveQualityReport, scanQuality, selectedQualityInputs, verifyQualityRead} from "../src/quality_report";
+import {loadRegistrationPlan} from "../src/registration_plan";
+import {XisfWriteOptions, saveXisfSetWithOptions} from "../src/xisf_write";
+
+const width = 110;
+const height = 96;
+
+@cfg(os == "windows") {
+    import native fn gaussian(value: float): float from "ucrtbase" as "exp";
+} else {
+    import native fn gaussian(value: float): float from "m" as "exp";
+}
+
+fn exposure(dx: int, dy: int, blur: float, stars: bool): Image {
+    const columns = [13.2, 23.4, 74.8, 94.1, 39.9, 69.2, 49.7, 83.3, 34.1, 88.2];
+    const rows = [15.4, 44.5, 73.2, 52.4, 66.6, 31.5, 17.2, 19.2, 29.3, 82.0];
+    let samples: f32[] = [];
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            let light = 2.0 + 0.0013 * float(x) + 0.0021 * float(y) + float((x * 13 + y * 5) % 23) * 0.003;
+            if stars {
+                for (let i = 0; i < columns.length; i += 1) {
+                    const a = (float(x - dx) - columns[i]) / (blur * 1.15);
+                    const b = (float(y - dy) - rows[i]) / blur;
+                    light += float(30 + 6 * i) * (unsafe gaussian(-0.5 * (a * a + b * b)));
+                }
+            }
+            samples.push(f32(light));
+        }
+    }
+    return new Image {width: width, height: height, channels: 1, samples: samples,
+        cards: ["ROWORDER= 'TOP-DOWN'"]};
+}
+
+fn verifyImage(result: &FrameMetrics, fwhm: float): void {
+    expect(result.stars >= 8).toBe(true);
+    expect(absFloat((result.fwhm ?? 0.0) - fwhm) < 0.3).toBe(true);
+    expect((result.noise ?? 0.0) > 0.0).toBe(true);
+    expect((result.background ?? 0.0) > 2.0).toBe(true);
+    expect((result.snr ?? 0.0) > 5.0).toBe(true);
+}
+
+fn requiredMetric(frame: &QualityFrame): Result<FrameMetrics, string> =>
+    match &frame.metrics { found: FrameMetrics => Ok(clone(found)), null => Err("Frame measurements are missing"), };
+
+fn hasError<T>(result: Result<T, string>, inside: &string): bool => match result {
+    Err(error) => indexOf(error, inside, 0) >= 0, Ok(_) => false,
+};
+
+test "Quality workflow measures real FITS and XISF frames, keeps failures and verifies accepted source identity" {
+    const area = createDirectory(new TempOptions {prefix: "yasip-quality-test-"})?;
+    defer { const _ = area.cleanup(); }
+    const root = canonicalize(area.path())?;
+    const fits = join(root, "Ночь, \"M42\".fits")?;
+    const xisf = join(root, "offset.xisf")?;
+    const absent = join(root, "unavailable.fits")?;
+    const json = join(root, "quality.json")?;
+    const copy = join(root, "copied-report.json")?;
+    const output = join(root, "selected.json")?;
+    const csv = join(root, "quality.csv")?;
+    const planPath = join(root, "registration.json")?;
+
+    const sharp = share(exposure(0, 0, 1.85, true));
+    const wider = share(exposure(4, -2, 2.35, true));
+    const sky = share(exposure(0, 0, 1.85, false));
+    saveFitsSet(fits, [new LiveImage {id: "Sky", image: clone(sky)}, new LiveImage {id: "Sharp", image: clone(sharp)}],
+        AtomicWriteMode.CreateNew, true)?;
+    saveXisfSetWithOptions(xisf, [new LiveImage {id: "Sky", image: clone(sky)}, new LiveImage {id: "Wider", image: clone(wider)}],
+        AtomicWriteMode.CreateNew, new XisfWriteOptions {})?;
+
+    qualityCommand(["quality", "scan", json, "--cfa", "none", "--frame", absent, "--frame", fits, "--index", "91",
+        "--frame", fits, "--index", "2", "--frame", xisf, "--index", "1", "--frame", fits])?;
+    qualityCommand(["quality", "inspect", json])?;
+    qualityCommand(["quality", "psf", fits, "--index", "2", "--cfa", "none"])?;
+    qualityCommand(["quality", "csv", csv, json])?;
+    expect(indexOf(readFileTextBounded(csv, 65536)?, "Ночь, \"\"M42\"\".fits", 0) > 0).toBe(true);
+    const report = loadQualityReport(json)?;
+    expect(report.frames.length).toBe(5);
+    expect(report.reference).toBe(2);
+    expect(report.cfa).toBe("none");
+    expect(report.frames[0].source.byteCount).toBe(0);
+    expect(report.frames[0].metrics == null && !report.frames[0].accepted && report.frames[0].error != "").toBe(true);
+    expect(report.frames[1].source.index).toBe(91);
+    expect(report.frames[1].source.byteCount > 0).toBe(true);
+    expect(report.frames[1].metrics == null && !report.frames[1].accepted && report.frames[1].error != "").toBe(true);
+    expect(report.frames[2].source.index).toBe(2);
+    expect(report.frames[2].source.format).toBe("FITS");
+    expect(report.frames[2].source.sha256).toBe(encodeHex(sha256(readBytes(fits)?)));
+    expect(report.frames[3].source.index).toBe(1);
+    expect(report.frames[3].source.format).toBe("XISF");
+    expect(report.frames[3].source.topDown).toBe(true);
+    expect(report.frames[4].source.index).toBe(1);
+    verifyImage(requiredMetric(report.frames[2])?, 4.67);
+    verifyImage(requiredMetric(report.frames[3])?, 5.94);
+    const faint = requiredMetric(report.frames[4])?;
+    expect(faint.stars).toBe(0);
+    expect(faint.fwhm == null).toBe(true);
+    expect(report.frames[2].weight > report.frames[3].weight).toBe(true);
+
+    qualityCommand(["quality", "select", output, json, "--min-stars", "4", "--uniform-weights"])?;
+    let filtered = loadQualityReport(output)?;
+    expect(!filtered.frames[4].accepted).toBe(true);
+    expect(filtered.reference).toBe(2);
+    expect(filtered.frames[2].weight).toBe(1.0);
+    expect(filtered.frames[3].weight).toBe(1.0);
+    filtered.reference = 3;
+    filtered.frames[2].weight = 1.75;
+    filtered.frames[3].weight = 2.25;
+    saveQualityReport(copy, filtered, AtomicWriteMode.CreateNew)?;
+    const selected = selectedQualityInputs(loadQualityReport(copy)?)?;
+    expect(selected.indices.length).toBe(2);
+    expect(selected.indices[0]).toBe(2);
+    expect(selected.indices[1]).toBe(1);
+    expect(selected.reference).toBe(1);
+    expect(selected.weights[0]).toBe(1.75);
+    let access = beginQualityRead(filtered)?;
+    expect(readQualityFrame(access, 1)?.width).toBe(width);
+    expect(readQualityFrame(access, 0)?.height).toBe(height);
+    verifyQualityRead(access)?;
+    expect(loadQualityImage(filtered.frames[2].source)?.channels).toBe(1);
+
+    qualityCommand(["quality", "registration", planPath, copy])?;
+    const plan = loadRegistrationPlan(planPath)?;
+    expect(plan.frames[0].path).toBe(xisf);
+    expect(plan.frames[0].index).toBe(1);
+    expect(plan.frames[0].weight).toBe(2.25);
+    expect(plan.frames[1].weight).toBe(1.75);
+    expect(absFloat(plan.frames[1].mapping.offsetX + 4.0) < 0.2).toBe(true);
+    expect(absFloat(plan.frames[1].mapping.offsetY - 2.0) < 0.2).toBe(true);
+
+    let wrong = clone(filtered.frames[2].source);
+    wrong.topDown = false;
+    expect(hasError(loadQualityImage(wrong), "ROWORDER")).toBe(true);
+    wrong.topDown = true;
+    wrong.index = 91;
+    expect(hasError(loadQualityImage(wrong), "91")).toBe(true);
+    let changed = readBytes(xisf)?;
+    const last = changed.length - 1;
+    changed[last] = u8(changed[last] ^ u8(1));
+    writeBytes(xisf, changed)?;
+    expect(hasError(selectedQualityInputs(filtered), "SHA-256")).toBe(true);
+    const refused = join(root, "must-not-create.json")?;
+    expect(hasError(qualityCommand(["quality", "registration", refused, copy]), "SHA-256")).toBe(true);
+    expect(metadata(refused)? == null).toBe(true);
+
+    const failed = scanQuality([new QualityInput {path: absent}], "auto")?;
+    expect(failed.reference).toBe(-1);
+    expect(failed.frames.length).toBe(1);
+    expect(hasError(selectedQualityInputs(failed), "no accepted frames")).toBe(true);
+}

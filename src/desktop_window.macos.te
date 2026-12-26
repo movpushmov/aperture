@@ -1,0 +1,325 @@
+import {tr} from "./localization";
+import {Pointer, free, fromAddress, nullPointer, readUtf8, utf8} from "std/ffi";
+import {max, min} from "std/math";
+import {clone} from "std/memory";
+import {WindowChrome, WindowDimensions, WindowPatch, WindowPosition} from "./plugins/workspace";
+import {apertureName} from "./aperture/graph";
+
+const resizableMask: u64 = 8;
+const fullSizeContentMask: u64 = 32768;
+
+struct NativeSize {
+    width: float;
+    height: float;
+}
+
+struct NativePoint {
+    x: float;
+    y: float;
+}
+
+struct NativeRect {
+    origin: NativePoint;
+    size: NativeSize;
+}
+
+struct WindowButtons {
+    closeHidden: bool;
+    minimizeHidden: bool;
+    zoomHidden: bool;
+}
+
+export struct WindowRestore {
+    window: u64 = 0;
+    title: string | null = null;
+    frame: NativeRect | null = null;
+    titleVisibility: u64 | null = null;
+    resizable: bool | null = null;
+    fullSizeContent: bool | null = null;
+    titlebarTransparent: bool | null = null;
+    originalButtons: WindowButtons | null = null;
+    controlsVisible: bool | null = null;
+    movableByBackground: bool | null = null;
+}
+
+import native fn objcClass(name: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_getClass";
+import native fn objcSelector(name: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "sel_registerName";
+import native fn object(receiver: Pointer, selector: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn objectAt(receiver: Pointer, selector: Pointer, index: u64): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn flag(receiver: Pointer, selector: Pointer): u8 from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn classFlag(receiver: Pointer, selector: Pointer, kind: Pointer): u8 from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn integer(receiver: Pointer, selector: Pointer): u64 from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn setObject(receiver: Pointer, selector: Pointer, value: Pointer): void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn setInteger(receiver: Pointer, selector: Pointer, value: u64): void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn setSize(receiver: Pointer, selector: Pointer, value: NativeSize): void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn setPoint(receiver: Pointer, selector: Pointer, value: NativePoint): void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn setRect(receiver: Pointer, selector: Pointer, value: NativeRect, display: bool): void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+@cfg(arch == "x86_64") {
+    import native fn rectangle(receiver: Pointer, selector: Pointer): NativeRect from "/usr/lib/libobjc.A.dylib" as "objc_msgSend_stret";
+} else {
+    import native fn rectangle(receiver: Pointer, selector: Pointer): NativeRect from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+}
+import native fn cfString(allocator: Pointer, name: Pointer, encoding: u32): Pointer from "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" as "CFStringCreateWithCString";
+import native fn cfRelease(value: Pointer): void from "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" as "CFRelease";
+
+fn selector(name: &string): Result<Pointer, string> {
+    const encoded = utf8(name)?;
+    const address = encoded.address();
+    defer { unsafe free(unsafe fromAddress(address)); }
+    return Ok(unsafe objcSelector(unsafe fromAddress(address)));
+}
+
+fn cocoaClass(name: &string): Result<Pointer, string> {
+    const encoded = utf8(name)?;
+    const address = encoded.address();
+    defer { unsafe free(unsafe fromAddress(address)); }
+    return Ok(unsafe objcClass(unsafe fromAddress(address)));
+}
+
+export fn reducedWindowMotion(): Result<bool, string> {
+    const workspace = unsafe object(cocoaClass("NSWorkspace")?, selector("sharedWorkspace")?);
+    return Ok((unsafe flag(workspace, selector("accessibilityDisplayShouldReduceMotion")?)) != 0);
+}
+
+fn hasDocumentView(window: u64, panel: u64): Result<bool, string> {
+    if window == 0 { return Ok(false); }
+    if (unsafe classFlag(unsafe fromAddress(window), selector("isKindOfClass:")?, unsafe fromAddress(panel))) != 0 { return Ok(false); }
+    const content = unsafe object(unsafe fromAddress(window), selector("contentView")?);
+    return Ok(!content.isNull());
+}
+
+fn appWindow(): Result<u64, string> {
+    const app = unsafe object(cocoaClass("NSApplication")?, selector("sharedApplication")?).address();
+    // An inactive app can own a document window while both mainWindow and keyWindow are nil.
+    const windows = unsafe object(unsafe fromAddress(app), selector("windows")?).address();
+    const count = unsafe integer(unsafe fromAddress(windows), selector("count")?);
+    const at = selector("objectAtIndex:")?.address();
+    const panel = cocoaClass("NSPanel")?.address();
+    let candidate: u64 = 0;
+    let eligible: u64 = 0;
+    for (let index: u64 = 0; index < count; index += 1) {
+        const window = unsafe objectAt(unsafe fromAddress(windows), unsafe fromAddress(at), index).address();
+        if !hasDocumentView(window, panel)? { continue; }
+        match currentTitle(window) {
+            Ok(title) => { if title == apertureName || title == "Aperture" { return Ok(window); } },
+            Err(_) => {}
+        }
+        if (unsafe flag(unsafe fromAddress(window), selector("canBecomeMainWindow")?)) != 0 {
+            candidate = window;
+            eligible += 1;
+        }
+    }
+    if eligible == 1 { return Ok(candidate); }
+    const main = unsafe object(unsafe fromAddress(app), selector("mainWindow")?).address();
+    if hasDocumentView(main, panel)? { return Ok(main); }
+    const key = unsafe object(unsafe fromAddress(app), selector("keyWindow")?).address();
+    if hasDocumentView(key, panel)? { return Ok(key); }
+    return Err(tr("Окно «Апертуры» недоступно"));
+}
+
+fn currentTitle(window: u64): Result<string, string> {
+    const title = unsafe object(unsafe fromAddress(window), selector("title")?);
+    const data = unsafe object(title, selector("UTF8String")?);
+    return unsafe readUtf8(data, 4096);
+}
+
+fn changeTitle(window: u64, title: &string): Result<null, string> {
+    const encoded = utf8(title)?;
+    const address = encoded.address();
+    defer { unsafe free(unsafe fromAddress(address)); }
+    const string = unsafe cfString(nullPointer(), unsafe fromAddress(address), u32(0x08000100));
+    const label = string.address();
+    if label == 0 { return Err(tr("Не удалось подготовить заголовок окна")); }
+    defer { unsafe cfRelease(unsafe fromAddress(label)); }
+    unsafe setObject(unsafe fromAddress(window), selector("setTitle:")?, unsafe fromAddress(label));
+    return Ok(null);
+}
+
+fn currentSize(window: u64): Result<NativeSize, string> {
+    const view = unsafe object(unsafe fromAddress(window), selector("contentView")?);
+    if view.isNull() { return Err(tr("Рабочая область «Апертуры» недоступна")); }
+    return Ok((unsafe rectangle(view, selector("bounds")?)).size);
+}
+
+fn currentFrame(window: u64): Result<NativeRect, string> =>
+    Ok(unsafe rectangle(unsafe fromAddress(window), selector("frame")?));
+
+fn visibleFrame(window: u64): Result<NativeRect | null, string> {
+    const screen = unsafe object(unsafe fromAddress(window), selector("screen")?);
+    if screen.isNull() { return Ok(null); }
+    const visible = unsafe rectangle(screen, selector("visibleFrame")?);
+    return Ok(visible.size.width > 0.0 && visible.size.height > 48.0 ? visible : null);
+}
+
+fn changeSize(window: u64, dimensions: &WindowDimensions): Result<null, string> {
+    let size = new NativeSize {width: float(dimensions.width), height: float(dimensions.height)};
+    const screen = visibleFrame(window)?;
+    if screen != null {
+        const frame = currentFrame(window)?;
+        const content = currentSize(window)?;
+        size.width = min(size.width, max(1.0, screen.size.width - max(0.0, frame.size.width - content.width)));
+        size.height = min(size.height, max(1.0, screen.size.height - max(0.0, frame.size.height - content.height)));
+    }
+    unsafe setSize(unsafe fromAddress(window), selector("setContentSize:")?, size);
+    return Ok(null);
+}
+
+fn changePosition(window: u64, position: &WindowPosition): Result<null, string> {
+    const screen = visibleFrame(window)?;
+    if screen == null { return Err(tr("Видимая область экрана недоступна")); }
+    const frame = currentFrame(window)?;
+    const origin = new NativePoint {x: screen.origin.x + max(0.0, screen.size.width - frame.size.width) * position.x,
+        y: screen.origin.y + max(0.0, screen.size.height - frame.size.height) * (1.0 - position.y)};
+    unsafe setPoint(unsafe fromAddress(window), selector("setFrameOrigin:")?, origin);
+    return Ok(null);
+}
+
+fn changeStyle(window: u64, mask: u64, enabled: bool): Result<bool, string> {
+    const current = unsafe integer(unsafe fromAddress(window), selector("styleMask")?);
+    const wasEnabled = (current & mask) != 0;
+    if wasEnabled != enabled {
+        const next = enabled ? current | mask : current & ~mask;
+        unsafe setInteger(unsafe fromAddress(window), selector("setStyleMask:")?, next);
+    }
+    return Ok(wasEnabled);
+}
+
+fn nativeFlag(window: u64, name: &string): Result<bool, string> =>
+    Ok(unsafe flag(unsafe fromAddress(window), selector(name)?) != 0);
+
+fn changeFlag(window: u64, name: &string, value: bool): Result<null, string> {
+    unsafe setInteger(unsafe fromAddress(window), selector(name)?, value ? u64(1) : u64(0));
+    return Ok(null);
+}
+
+fn standardButton(window: u64, kind: u64): Result<u64, string> =>
+    Ok(unsafe objectAt(unsafe fromAddress(window), selector("standardWindowButton:")?, kind).address());
+
+fn windowButtons(window: u64): Result<WindowButtons, string> =>
+    Ok(new WindowButtons {closeHidden: nativeFlag(standardButton(window, 0)?, "isHidden")?,
+        minimizeHidden: nativeFlag(standardButton(window, 1)?, "isHidden")?,
+        zoomHidden: nativeFlag(standardButton(window, 2)?, "isHidden")?});
+
+fn changeButtons(window: u64, buttons: &WindowButtons): Result<null, string> {
+    changeFlag(standardButton(window, 0)?, "setHidden:", buttons.closeHidden)?;
+    changeFlag(standardButton(window, 1)?, "setHidden:", buttons.minimizeHidden)?;
+    changeFlag(standardButton(window, 2)?, "setHidden:", buttons.zoomHidden)?;
+    return Ok(null);
+}
+
+fn changeAppearance(window: u64, patch: &WindowPatch, restore: &mut WindowRestore): Result<null, string> {
+    if restore.originalButtons == null && (patch.controlsVisible != null || patch.chrome != null || patch.resizable != null) {
+        restore.originalButtons = windowButtons(window)?;
+    }
+    const chrome = patch.chrome;
+    if chrome != null {
+        const unified = chrome == WindowChrome.Unified;
+        if restore.titlebarTransparent == null { restore.titlebarTransparent = nativeFlag(window, "titlebarAppearsTransparent")?; }
+        const original = changeStyle(window, fullSizeContentMask, unified)?;
+        if restore.fullSizeContent == null { restore.fullSizeContent = original; }
+        changeFlag(window, "setTitlebarAppearsTransparent:", unified)?;
+    }
+    const resizable = patch.resizable;
+    if resizable != null {
+        const original = changeStyle(window, resizableMask, resizable)?;
+        if restore.resizable == null { restore.resizable = original; }
+    }
+    const movable = patch.movableByBackground;
+    if movable != null {
+        if restore.movableByBackground == null { restore.movableByBackground = nativeFlag(window, "isMovableByWindowBackground")?; }
+        changeFlag(window, "setMovableByWindowBackground:", movable)?;
+    }
+    if patch.controlsVisible != null { restore.controlsVisible = patch.controlsVisible; }
+    const controls = restore.controlsVisible;
+    if controls != null {
+        const hidden = !controls;
+        changeButtons(window, new WindowButtons {closeHidden: hidden, minimizeHidden: hidden, zoomHidden: hidden})?;
+    }
+    return Ok(null);
+}
+
+export fn applyWindowPatch(patch: &WindowPatch, restore: &mut WindowRestore): Result<null, string> {
+    if patch.isEmpty() { return Ok(null); }
+    if patch.reset {
+        restoreWindow(restore)?;
+        let next = clone(patch);
+        next.reset = false;
+        if next.isEmpty() { return Ok(null); }
+    }
+    if restore.window == 0 { restore.window = appWindow()?; }
+    const window = restore.window;
+    if restore.frame == null && (patch.dimensions != null || patch.position != null || patch.chrome != null) {
+        restore.frame = currentFrame(window)?;
+    }
+    changeAppearance(window, patch, restore)?;
+    match &patch.dimensions {
+        dimensions: WindowDimensions => { changeSize(window, dimensions)?; },
+        null => {},
+    };
+    match &patch.position {
+        position: WindowPosition => { changePosition(window, position)?; },
+        null => {},
+    };
+    match patch.title {
+        title: string => {
+            if restore.title == null { restore.title = currentTitle(window)?; }
+            changeTitle(window, title)?;
+        },
+        null => {},
+    };
+    const visible = patch.titleVisible;
+    if visible != null {
+        if restore.titleVisibility == null {
+            restore.titleVisibility = unsafe integer(unsafe fromAddress(window), selector("titleVisibility")?);
+        }
+        unsafe setInteger(unsafe fromAddress(window), selector("setTitleVisibility:")?, visible ? u64(0) : u64(1));
+    }
+    return Ok(null);
+}
+
+export fn restoreWindow(restore: &mut WindowRestore): Result<null, string> {
+    const window = restore.window;
+    if window == 0 { return Ok(null); }
+    match restore.resizable {
+        enabled: bool => { changeStyle(window, resizableMask, enabled)?; restore.resizable = null; },
+        null => {},
+    };
+    match restore.fullSizeContent {
+        enabled: bool => { changeStyle(window, fullSizeContentMask, enabled)?; restore.fullSizeContent = null; },
+        null => {},
+    };
+    match restore.titlebarTransparent {
+        transparent: bool => { changeFlag(window, "setTitlebarAppearsTransparent:", transparent)?; restore.titlebarTransparent = null; },
+        null => {},
+    };
+    match restore.movableByBackground {
+        movable: bool => { changeFlag(window, "setMovableByWindowBackground:", movable)?; restore.movableByBackground = null; },
+        null => {},
+    };
+    match &restore.originalButtons {
+        buttons: WindowButtons => { changeButtons(window, buttons)?; },
+        null => {},
+    };
+    restore.controlsVisible = null;
+    restore.originalButtons = null;
+    match restore.titleVisibility {
+        visibility: u64 => {
+            unsafe setInteger(unsafe fromAddress(window), selector("setTitleVisibility:")?, visibility);
+            restore.titleVisibility = null;
+        },
+        null => {},
+    };
+    match &restore.frame {
+        frame: NativeRect => {
+            unsafe setRect(unsafe fromAddress(window), selector("setFrame:display:")?, clone(frame), true);
+        },
+        null => {},
+    };
+    restore.frame = null;
+    match restore.title {
+        title: string => { changeTitle(window, title)?; restore.title = null; },
+        null => {},
+    };
+    restore.window = 0;
+    return Ok(null);
+}

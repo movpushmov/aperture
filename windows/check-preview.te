@@ -1,0 +1,73 @@
+// Run beside Aperture.exe. Exercise the real right-hand Scroll and Custom
+// hit regions on the Windows renderer, without reading user files.
+import {eprint, print} from "std/io";
+import {store} from "std/reactivity";
+import {Event, EventKind, Modifier, WindowControl, WindowSize, prepareUiRenderer, requestRedraw, window} from "std/ui";
+import {ImageView} from "std/ui/image";
+import {BatchArtifact} from "../src/batch_cache";
+import {trackViewportPointer} from "../src/viewport_geometry";
+import {GraphReport, GraphResult} from "../src/aperture/evaluate";
+import {GraphNode, ProcessingGraph, NodeSettings} from "../src/aperture/graph";
+import {GraphThumbnail, PreviewSlot, newGraphWorkspace, stopGraphWorkspace, publishGraph, GraphWorkspace} from "../src/aperture/session";
+import {PreviewInfo} from "../src/aperture/worker";
+import {PreviewScale} from "../src/aperture/preview_scale";
+import {inspectorPane} from "../src/aperture/inspector";
+import {configureRuntime} from "../src/aperture/resources";
+
+fn setup(session: &GraphWorkspace): Result<null,string> {
+    const source = new GraphNode {kind: "source", id: 1, title: "Preview", path: "C:/test.fit", settings: new NodeSettings {}};
+    publishGraph(session, new ProcessingGraph {title: "Test", selected: 1, nodes: [source], edges: []}, false);
+    session.report.value = new GraphReport {results: [new GraphResult {id: 1, lane: 0, state: "cached",
+        artifact: new BatchArtifact {path: "C:/test.fit", sha256: "test", bytes: 16}}]};
+    let rgba: u8[] = [];
+    for (let i = 0; i < 16; i += 1) { rgba.push(u8(i * 17)); }
+    const picture = ImageView.fromRgba(2, 2, rgba)?;
+    session.previews.value = [new PreviewSlot {digest: "test", anchor: "", mask: false, image: new GraphThumbnail {
+        raster: picture, info: new PreviewInfo {detail: true, width: 2, height: 2, sourceWidth: 2, sourceHeight: 2,
+            channels: 3, scale: new PreviewScale {}}}}];
+    return Ok(null);
+}
+
+fn input(kind: int, x: float, y: float, flags: int, time: float): Event =>
+    new Event {kind: kind, code: 0, key: 0, x: x, y: y, width: 354.0, height: 650.0,
+        scale: 1.0, seconds: time, text: "", flags: flags, selectionAnchor: 0, selectionFocus: 0};
+
+fn run(): Result<null,string> {
+    configureRuntime()?;
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const phase = store(0);
+    const renderer = prepareUiRenderer(new WindowSize {width: 354.0, height: 650.0},
+        size => inspectorPane(session, 354.0, 650.0, false), () => requestRedraw())?;
+    defer { const _ = renderer.close(); }
+    return window("Aperture preview check", 354, 650, event => {
+        if event.kind == EventKind.Frame { return WindowControl.Redraw; }
+        if event.kind != EventKind.Draw { return WindowControl.None; }
+        const step = phase.peek();
+        if step == 0 {
+            match setup(session) { Ok(_) => {}, Err(e) => { eprint(e); return -1; } };
+        }
+        if step == 3 {
+            const move = input(EventKind.PointerMove, 139.0, 300.0, 0, event.seconds);
+            trackViewportPointer(session.pointer, move);
+            match renderer.dispatch(move) { Ok(_) => {}, Err(e) => { eprint(e); return -1; } };
+        }
+        if step >= 4 && step <= 6 {
+            const wheel = input(EventKind.Scroll, 0.0, step == 6 ? -32.0 : 32.0, step == 4 ? 0 : Modifier.Control, event.seconds);
+            match renderer.dispatch(wheel) { Ok(_) => {}, Err(e) => { eprint(e); return -1; } };
+            const expected = step == 5 ? 1.25 : 1.0;
+            if session.previewNav.value.factor != expected { eprint("Unexpected inspector zoom"); return -1; }
+        }
+        match renderer.dispatch(event) { Ok(_) => {}, Err(e) => { eprint(e); return -1; } };
+        if step >= 7 { return WindowControl.Close; }
+        phase.value = step + 1;
+        return WindowControl.RequestFrame;
+    });
+}
+
+fn main(): int {
+    match run() {
+        Ok(_) => { print("APERTURE_PREVIEW_OK"); return 0; },
+        Err(e) => { eprint(e); return 1; },
+    }
+}

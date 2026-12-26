@@ -1,0 +1,367 @@
+import {bytes as packBytes, fromAddress, readBytes} from "std/ffi";
+import {allocate, copy, loadU8, release, storeU8} from "std/raw";
+import {split, trim} from "std/text";
+import {Lz4Encoder, ZstdCodec, decodeZlib, encodeZlib} from "./xisf_compression_native";
+import {parseXisfUnsigned} from "./xisf_numbers";
+
+const maximumBlockBytes = 805306368;
+
+enum Codec { Zlib, Lz4, Zstd }
+
+export enum XisfCompression { None, Zlib, Lz4, Lz4Hc, Zstd }
+
+export fn xisfCompressionName(codec: XisfCompression): string => match codec {
+    XisfCompression.None => "none",
+    XisfCompression.Zlib => "zlib",
+    XisfCompression.Lz4 => "lz4",
+    XisfCompression.Lz4Hc => "lz4hc",
+    XisfCompression.Zstd => "zstd",
+};
+
+struct Compression {
+    codec: Codec;
+    itemSize: int;
+}
+
+struct Subblock {
+    stored: int;
+    decoded: int;
+}
+
+fn positiveSize(field: &string, limit: u64, label: &string): Result<u64, string> {
+    match parseXisfUnsigned(field, limit) {
+        Ok(value) => {
+            if value > u64(0) { return Ok(value); }
+        },
+        Err(_) => {}
+    }
+    return Err("Invalid XISF " + label);
+}
+
+fn describeCompression(attribute: &string, expected: int): Result<Compression, string> {
+    if expected <= 0 || expected > maximumBlockBytes {
+        return Err("XISF decoded block size is outside the supported range");
+    }
+    const fields = split(attribute, ":");
+    if fields.length < 2 || fields.length > 3 { return Err("Invalid XISF compression attribute"); }
+    const name = trim(&fields[0]);
+    let codec = Codec.Zlib;
+    let shuffled = false;
+    match name {
+        "zlib" => {},
+        "zlib+sh" => { shuffled = true; },
+        "lz4" => { codec = Codec.Lz4; },
+        "lz4hc" => { codec = Codec.Lz4; },
+        "lz4+sh" => { codec = Codec.Lz4; shuffled = true; },
+        "lz4hc+sh" => { codec = Codec.Lz4; shuffled = true; },
+        "zstd" => { codec = Codec.Zstd; },
+        "zstd+sh" => { codec = Codec.Zstd; shuffled = true; },
+        _ => { return Err("Unsupported XISF compression codec " + name); }
+    }
+    const size = positiveSize(&fields[1], u64(expected), "uncompressed size")?;
+    if size != u64(expected) { return Err("XISF declared uncompressed size does not match the data block"); }
+    if !shuffled {
+        if fields.length != 2 { return Err("Unexpected XISF byte-shuffle item size"); }
+        return Ok(new Compression {codec: codec, itemSize: 1});
+    }
+    if fields.length != 3 { return Err("Missing XISF byte-shuffle item size"); }
+    const item = positiveSize(&fields[2], u64(18446744073709551615), "byte-shuffle item size")?;
+    const itemSize = item <= u64(expected) ? int(item) : 1;
+    return Ok(new Compression {codec: codec, itemSize: itemSize});
+}
+
+fn describeSubblocks(attribute: string | null, storedLength: int | null,
+    expected: int): Result<Subblock[], string> {
+    const storedLimit = storedLength ?? maximumBlockBytes;
+    if storedLimit <= 0 || storedLimit > maximumBlockBytes {
+        return Err("XISF stored block size is outside the supported range");
+    }
+    if attribute == null {
+        if storedLength == null { return Ok([]); }
+        return Ok([new Subblock {stored: storedLimit, decoded: expected}]);
+    }
+    const parts = split(&attribute, ":");
+    let subblocks: Subblock[] = [];
+    let storedRemaining = storedLimit;
+    let decodedRemaining = expected;
+    for (let i = 0; i < parts.length; i += 1) {
+        const sizes = split(&parts[i], ",");
+        if sizes.length != 2 { return Err("Invalid XISF subblocks attribute"); }
+        const stored = int(positiveSize(&sizes[0], u64(storedRemaining), "stored subblock size")?);
+        const decoded = int(positiveSize(&sizes[1], u64(decodedRemaining), "decoded subblock size")?);
+        subblocks.push(new Subblock {stored: stored, decoded: decoded});
+        storedRemaining -= stored;
+        decodedRemaining -= decoded;
+    }
+    if (storedLength != null && storedRemaining != 0) || decodedRemaining != 0 {
+        return Err("XISF subblocks do not cover the data block");
+    }
+    return Ok(subblocks);
+}
+
+export fn validateXisfCompression(compression: &string, subblocks: string | null,
+    storedLength: int | null, expected: int): Result<null, string> {
+    const description = describeCompression(compression, expected)?;
+    const parts = describeSubblocks(subblocks, storedLength, expected)?;
+    return Ok(null);
+}
+
+struct Lz4Length {
+    size: int;
+    next: int;
+}
+
+fn lz4Length(source: u64, length: int, at: int, initial: int, bound: int): Result<Lz4Length, string> {
+    let size = initial;
+    let next = at;
+    if size > bound { return Err("XISF LZ4 sequence exceeds the decoded subblock"); }
+    if initial == 15 {
+        let more = 255;
+        while more == 255 {
+            if next == length { return Err("Truncated XISF LZ4 sequence length"); }
+            more = int(unsafe loadU8(unsafe fromAddress(source + u64(next))));
+            next += 1;
+            if more > bound - size { return Err("XISF LZ4 sequence exceeds the decoded subblock"); }
+            size += more;
+        }
+    }
+    return Ok(new Lz4Length {size: size, next: next});
+}
+
+fn copyLz4Match(target: u64, distance: int, length: int) {
+    // An overlapping match repeats its prefix. Double each initialized run
+    // through nonoverlapping copies without reading any unwritten bytes.
+    let copied = distance < length ? distance : length;
+    unsafe copy(unsafe fromAddress(target), unsafe fromAddress(target - u64(distance)), u64(copied));
+    while copied < length {
+        const step = copied < length - copied ? copied : length - copied;
+        unsafe copy(unsafe fromAddress(target + u64(copied)), unsafe fromAddress(target), u64(step));
+        copied += step;
+    }
+}
+
+fn decodeLz4(source: u64, length: int, target: u64, expected: int): Result<null, string> {
+    let at = 0;
+    let produced = 0;
+    let hadMatch = false;
+    while at < length {
+        const token = int(unsafe loadU8(unsafe fromAddress(source + u64(at))));
+        const literal = lz4Length(source, length, at + 1, token / 16, expected - produced)?;
+        at = literal.next;
+        if literal.size > length - at { return Err("Truncated XISF LZ4 literals"); }
+        unsafe copy(unsafe fromAddress(target + u64(produced)), unsafe fromAddress(source + u64(at)),
+            u64(literal.size));
+        at += literal.size;
+        produced += literal.size;
+        if at == length {
+            if produced != expected || (hadMatch && literal.size < 5) {
+                return Err("Invalid XISF LZ4 final sequence or inconsistent decoded size");
+            }
+            return Ok(null);
+        }
+        if length - at < 2 || expected - produced < 12 {
+            return Err("Invalid XISF LZ4 match position");
+        }
+        const low = int(unsafe loadU8(unsafe fromAddress(source + u64(at))));
+        const high = int(unsafe loadU8(unsafe fromAddress(source + u64(at + 1))));
+        const distance = low + high * 256;
+        if distance == 0 || distance > produced { return Err("Invalid XISF LZ4 match offset"); }
+        const matchLength = lz4Length(source, length, at + 2, token % 16, expected - produced - 4)?;
+        at = matchLength.next;
+        copyLz4Match(target + u64(produced), distance, matchLength.size + 4);
+        produced += matchLength.size + 4;
+        hadMatch = true;
+    }
+    return Err("Missing final literal sequence in XISF LZ4 subblock");
+}
+
+fn needsZstd(codec: Codec, parts: &Subblock[]): bool {
+    if codec != Codec.Zstd { return false; }
+    for (let i = 0; i < parts.length; i += 1) {
+        if parts[i].stored != parts[i].decoded { return true; }
+    }
+    return false;
+}
+
+fn decodeSubblocks(codec: Codec, parts: &Subblock[], source: u64, target: u64): Result<null, string> {
+    let zstd: ZstdCodec | null = null;
+    if needsZstd(codec, parts) { zstd = ZstdCodec.open()?; }
+    defer { if zstd != null { zstd.close(); } }
+    let inputOffset = u64(0);
+    let outputOffset = u64(0);
+    for (let i = 0; i < parts.length; i += 1) {
+        const stored = parts[i].stored;
+        const decoded = parts[i].decoded;
+        if stored == decoded {
+            unsafe copy(unsafe fromAddress(outputOffset + target), unsafe fromAddress(inputOffset + source), u64(decoded));
+        } else if zstd != null {
+            zstd.decode(source + inputOffset, stored, target + outputOffset, decoded)?;
+        } else if codec == Codec.Zlib {
+            decodeZlib(source + inputOffset, stored, target + outputOffset, decoded)?;
+        } else {
+            decodeLz4(source + inputOffset, stored, target + outputOffset, decoded)?;
+        }
+        inputOffset += u64(stored);
+        outputOffset += u64(decoded);
+    }
+    return Ok(null);
+}
+
+fn readUnshuffled(source: u64, length: int, itemSize: int): Result<u8[], string> {
+    if itemSize <= 1 { return unsafe readBytes(unsafe fromAddress(source), length); }
+    const items = length / itemSize;
+    let data: u8[] = [];
+    data.reserve(length);
+    for (let item = 0; item < items; item += 1) {
+        for (let lane = 0; lane < itemSize; lane += 1) {
+            data.push(unsafe loadU8(unsafe fromAddress(source + u64(lane * items + item))));
+        }
+    }
+    for (let at = items * itemSize; at < length; at += 1) {
+        data.push(unsafe loadU8(unsafe fromAddress(source + u64(at))));
+    }
+    return Ok(data);
+}
+
+export fn decompressXisfBlock(encoded: &u8[], compression: &string, subblocks: string | null,
+    expected: int): Result<u8[], string> {
+    const description = describeCompression(compression, expected)?;
+    const parts = describeSubblocks(subblocks, encoded.length, expected)?;
+    const source = packBytes(encoded).address();
+    defer { unsafe release(unsafe fromAddress(source)); }
+    const target = (unsafe allocate(u64(expected))).address();
+    defer { unsafe release(unsafe fromAddress(target)); }
+    decodeSubblocks(description.codec, &parts, source, target)?;
+    return readUnshuffled(target, expected, description.itemSize);
+}
+
+export struct XisfEncodedBlock {
+    bytes: u8[];
+    compression: string | null;
+}
+
+enum EncoderProvider { None, Zlib, Lz4(Lz4Encoder), Zstd(ZstdCodec) }
+
+export struct XisfBlockEncoder {
+    private provider: EncoderProvider;
+    private nativeLevel: int;
+    level: int;
+}
+
+fn defaultLevel(codec: XisfCompression): int => match codec {
+    XisfCompression.None => 1,
+    XisfCompression.Zlib => 67,
+    XisfCompression.Lz4 => 100,
+    XisfCompression.Lz4Hc => 67,
+    XisfCompression.Zstd => 10,
+};
+
+fn nativeLevel(codec: XisfCompression, level: int): int {
+    match codec {
+        XisfCompression.None => { return 0; },
+        XisfCompression.Zlib => { return ((level - 1) * 9 + 49) / 99; },
+        // LZ4 fast increases acceleration as the compression level falls.
+        XisfCompression.Lz4 => { return 1 + ((100 - level) * 15 + 49) / 99; },
+        XisfCompression.Lz4Hc => { return 3 + ((level - 1) * 9 + 49) / 99; },
+        XisfCompression.Zstd => { return 1 + ((level - 1) * 21 + 49) / 99; },
+    }
+}
+
+export fn XisfBlockEncoder.open(codec: XisfCompression, requestedLevel: int | null): Result<Self, string> {
+    const level = requestedLevel ?? defaultLevel(codec);
+    if level < 1 || level > 100 { return Err("XISF compression level must be between 1 and 100"); }
+    const provider: EncoderProvider = match codec {
+        XisfCompression.None => EncoderProvider.None,
+        XisfCompression.Zlib => EncoderProvider.Zlib,
+        XisfCompression.Lz4 => EncoderProvider.Lz4(Lz4Encoder.open(false)?),
+        XisfCompression.Lz4Hc => EncoderProvider.Lz4(Lz4Encoder.open(true)?),
+        XisfCompression.Zstd => EncoderProvider.Zstd(ZstdCodec.open()?),
+    };
+    return Ok(new XisfBlockEncoder {provider: provider, nativeLevel: nativeLevel(codec, level), level: level});
+}
+
+export fn XisfBlockEncoder.close(self: &Self) {
+    match &self.provider {
+        EncoderProvider.Lz4(library) => { library.close(); },
+        EncoderProvider.Zstd(library) => { library.close(); },
+        _ => {},
+    }
+}
+
+fn encodedCapacity(encoder: &XisfBlockEncoder, length: int): Result<int, string> {
+    match &encoder.provider {
+        EncoderProvider.Zstd(library) => { return library.maximumEncodedSize(length); },
+        _ => { return Ok(length - 1); },
+    }
+}
+
+fn writeCompressed(encoder: &XisfBlockEncoder, source: u64, length: int, target: u64, capacity: int): Result<int, string> {
+    const level = encoder.nativeLevel;
+    match &encoder.provider {
+        EncoderProvider.None => { return Ok(0); },
+        EncoderProvider.Zlib => { return encodeZlib(source, length, target, level); },
+        EncoderProvider.Lz4(library) => { return library.encode(source, length, target, level); },
+        EncoderProvider.Zstd(library) => { return library.encode(source, length, target, capacity, level); },
+    }
+}
+
+fn encodePacked(encoder: &XisfBlockEncoder, source: u64, length: int): Result<u8[] | null, string> {
+    const capacity = encodedCapacity(encoder, length)?;
+    const target = (unsafe allocate(u64(capacity))).address();
+    defer { unsafe release(unsafe fromAddress(target)); }
+    const written = writeCompressed(encoder, source, length, target, capacity)?;
+    if written == 0 { return Ok(null); }
+    const bytes = unsafe readBytes(unsafe fromAddress(target), written)?;
+    return Ok(bytes);
+}
+
+// Each subblock is either strictly smaller than its input or stored verbatim.
+// The caller shuffles the complete logical data block before partitioning it.
+export fn XisfBlockEncoder.encode(self: &Self, values: &u8[]): Result<u8[] | null, string> {
+    if values.length <= 1 { return Ok(null); }
+    if values.length > maximumBlockBytes { return Err("XISF subblock exceeds the supported size"); }
+    const source = packBytes(values).address();
+    defer { unsafe release(unsafe fromAddress(source)); }
+    return encodePacked(self, source, values.length);
+}
+
+fn copyBytes(data: &u8[]): u8[] {
+    let result: u8[] = [];
+    result.reserve(data.length);
+    for (let i = 0; i < data.length; i += 1) { result.push(data[i]); }
+    return result;
+}
+
+fn packShuffled(data: &u8[], itemSize: int): u64 {
+    const target = (unsafe allocate(u64(data.length))).address();
+    const items = data.length / itemSize;
+    for (let lane = 0; lane < itemSize; lane += 1) {
+        const start = target + u64(lane * items);
+        for (let item = 0; item < items; item += 1) {
+            unsafe storeU8(unsafe fromAddress(start + u64(item)), data[item * itemSize + lane]);
+        }
+    }
+    for (let at = items * itemSize; at < data.length; at += 1) {
+        unsafe storeU8(unsafe fromAddress(target + u64(at)), data[at]);
+    }
+    return target;
+}
+
+export fn compressXisfZlib(data: &u8[], itemSize: int): Result<XisfEncodedBlock, string> {
+    if itemSize <= 0 { return Err("Invalid XISF byte-shuffle item size"); }
+    if data.length > maximumBlockBytes { return Err("XISF block size is outside the supported range"); }
+    if data.length <= 1 {
+        return Ok(new XisfEncodedBlock {bytes: copyBytes(data), compression: null});
+    }
+    const shuffled = itemSize > 1 && itemSize < data.length;
+    const input = shuffled ? packShuffled(data, itemSize) : packBytes(data).address();
+    defer { unsafe release(unsafe fromAddress(input)); }
+    const encoder = XisfBlockEncoder.open(XisfCompression.Zlib, null)?;
+    const bytes = encodePacked(&encoder, input, data.length)?;
+    if bytes == null {
+        return Ok(new XisfEncodedBlock {bytes: copyBytes(data), compression: null});
+    }
+    const size = data.length.toString();
+    const compression = shuffled ? "zlib+sh:" + size + ":" + itemSize.toString() : "zlib:" + size;
+    return Ok(new XisfEncodedBlock {bytes: bytes, compression: compression});
+}

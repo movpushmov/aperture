@@ -1,0 +1,268 @@
+import {absFloat, isFinite} from "std/math";
+import {clone, read, share, write} from "std/memory";
+import {expect} from "std/testing";
+import {Canvas, Event, EventKind, Modifier, Node, UiRenderBackend, UiRenderDrawing, withUiRenderDrawing} from "std/ui";
+import {decodeFits, encodeFits} from "../src/fits";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+import {CurveInterpolation, CurvePoint, HistogramSettings, IntensityChannel, IntensityHistogram, applyCurve, applyHistogram,
+    curveInterpolation, curvePoints, curveValue, histogramValue, intensityHistogram, makeCurve, parseCurve,
+    parseHistogram, parseIntensityChannel} from "../src/intensity";
+import {intensityPlot} from "../src/intensity_plot";
+import {ProcessId} from "../src/processes";
+
+fn closeTo(actual: float, expected: float, tolerance: float) {
+    expect(absFloat(actual - expected) <= tolerance).toBe(true);
+}
+
+test "histogram clipping precedes midtones and expansion on the selected Float32 plane" {
+    const image = new Image {width: 4, height: 1, channels: 3, samples: [
+        f32(-0.5), f32(0.3125), f32(0.5), f32(1.5),
+        float32FromBits(u32(0x80000000)), missingSample(), f32(0.12345), f32(5.0),
+        f32(0.05), f32(0.3), f32(0.8), f32(2.0)],
+        cards: ["FILTER  = 'RGB'"]};
+    const settings = parseHistogram(["discard", "R", "0.125", "0.25", "0.875", "-0.25", "1.25"], 1)?;
+    const output = applyHistogram(image, settings)?;
+    const saved = decodeFits(encodeFits(output)?)?;
+    const expected = [1.0 / 6.0, 0.5, 2.0 / 3.0, 5.0 / 6.0];
+    for (let i = 0; i < 4; i += 1) {
+        closeTo(histogramValue(settings, float(image.samples[i])), expected[i], 1.0e-12);
+        closeTo(float(saved.samples[i]), expected[i], 3.0e-8);
+    }
+    for (let i = 4; i < image.samples.length; i += 1) {
+        expect(float32Bits(output.samples[i])).toBe(float32Bits(image.samples[i]));
+    }
+    expect(float(image.samples[0])).toBe(-0.5);
+    expect(image.cards.length).toBe(1);
+    expect(output.cards[0]).toBe("FILTER  = 'RGB'");
+}
+
+test "midtones extremes, collapsed clipping interval and range-only HDR expansion" {
+    const threshold = parseHistogram(["rgb/k", "0.25", "0.25", "0.25"], 0)?;
+    expect(histogramValue(threshold, -2.0)).toBe(0.5);
+    expect(histogramValue(threshold, 2.0)).toBe(0.5);
+    const white = parseHistogram(["rgb", "0", "0", "1"], 0)?;
+    const black = parseHistogram(["k", "0", "1", "1"], 0)?;
+    expect(histogramValue(white, -1.0)).toBe(0.0);
+    expect(histogramValue(white, 0.001)).toBe(1.0);
+    expect(histogramValue(black, 0.999)).toBe(0.0);
+    expect(histogramValue(black, 1.0)).toBe(1.0);
+    const expand = parseHistogram(["rgb", "0", "0.5", "1", "-1", "3"], 0)?;
+    expect(histogramValue(expand, -1.0)).toBe(0.0);
+    expect(histogramValue(expand, 0.0)).toBe(0.25);
+    expect(histogramValue(expand, 2.0)).toBe(0.75);
+    expect(histogramValue(expand, 4.0)).toBe(1.25);
+    const large = new HistogramSettings {low: -1.0e308, high: 1.0e308};
+    expect(histogramValue(large, 0.0)).toBe(0.5);
+}
+
+test "identity curves and histogram preserve HDR, signed zero, infinity and NaN payloads" {
+    const source = new Image {width: 5, height: 1, channels: 1, samples: [
+        f32(-2.75), float32FromBits(u32(0x80000000)), float32FromBits(u32(0x7fc12345)),
+        float32FromBits(u32(0x7f800000)), f32(27.25)]};
+    const histogram = applyHistogram(source, parseHistogram([], 0)?)?;
+    const defaultCurve = parseCurve([], 0)?;
+    expect(curveInterpolation(defaultCurve)).toBe(CurveInterpolation.Akima);
+    const identity = parseCurve(["rgb", "cubic", "0:0,0.125:0.125,0.75:0.75,1:1"], 0)?;
+    const curves = applyCurve(source, identity)?;
+    for (let i = 0; i < source.samples.length; i += 1) {
+        expect(float32Bits(curves.samples[i])).toBe(float32Bits(source.samples[i]));
+        expect(float32Bits(histogram.samples[i])).toBe(float32Bits(source.samples[i]));
+    }
+    expect(curveValue(identity, -5.0)).toBe(-5.0);
+    expect(curveValue(identity, 7.0)).toBe(7.0);
+    expect(curves.cards.length).toBe(0);
+}
+
+test "normalized histograms count nearest bins and explicitly retain outliers and missing samples" {
+    const image = new Image {width: 6, height: 1, channels: 3, samples: [
+        f32(0.0), f32(0.125), f32(0.5), f32(1.0), f32(-1.0), missingSample(),
+        f32(0.0), f32(0.25), f32(0.75), f32(1.0), f32(2.0), float32FromBits(u32(0x7f800000)),
+        f32(0.125), f32(0.375), f32(0.625), f32(0.875), f32(2.0), f32(-2.0)]};
+    const all = intensityHistogram(image, IntensityChannel.RGBK, 5)?;
+    expect(all.bins).toBe([2, 3, 2, 2, 3]);
+    expect(all.finite).toBe(16);
+    expect(all.below).toBe(2);
+    expect(all.above).toBe(2);
+    expect(all.missing).toBe(2);
+    const red = intensityHistogram(image, IntensityChannel.Red, 5)?;
+    expect(red.bins).toBe([1, 1, 1, 0, 1]);
+    expect(red.below).toBe(1);
+    expect(red.above).toBe(0);
+    const green = intensityHistogram(image, IntensityChannel.Green, 5)?;
+    expect(green.bins).toBe([1, 1, 0, 1, 1]);
+    const blue = intensityHistogram(image, IntensityChannel.Blue, 5)?;
+    expect(blue.bins).toBe([0, 1, 1, 1, 1]);
+    expect(intensityHistogram(image, IntensityChannel.Red, 1)).toBeErr();
+    expect(intensityHistogram(image, IntensityChannel.Red, 65537)).toBeErr();
+}
+
+fn compareSpline(method: &string, reference: &float[]): Result<null, string> {
+    const curve = parseCurve(["blue", method, "0:0.02,0.08:0.12,0.21:0.39,0.53:0.47,0.81:0.93,1:0.98"], 0)?;
+    const locations = [0.04, 0.14, 0.35, 0.70, 0.95];
+    for (let i = 0; i < locations.length; i += 1) {
+        closeTo(curveValue(curve, locations[i]), reference[i], 2.0e-12);
+    }
+    const points = curvePoints(curve);
+    for (let i = 0; i < points.length; i += 1) { expect(curveValue(curve, points[i].x)).toBe(points[i].y); }
+    return Ok(null);
+}
+
+test "prepared splines on unequal knot intervals agree with independent SciPy references" {
+    // numpy.interp, CubicSpline(bc_type="natural"), Akima1DInterpolator, PchipInterpolator.
+    compareSpline("linear", [0.07, 0.244615384615385, 0.425, 0.749285714285714, 0.966842105263158])?;
+    compareSpline("cubic", [0.062760190254666, 0.245901980599917, 0.464620845305963, 0.749199105444483, 0.986630112657522])?;
+    compareSpline("akima", [0.063288740245262, 0.244860510340579, 0.448439103715947, 0.761666869229138, 0.992225876678174])?;
+    compareSpline("pchip", [0.064044796155197, 0.258597825651257, 0.429563808145419, 0.766789877911797, 0.975638626468736])?;
+}
+
+test "Akima follows the natural cubic fallback for short curves and keeps a deliberate corner" {
+    const short = "0:0.1,0.42:0.92,1:0.3";
+    const akima = parseCurve(["rgb", "akima", short], 0)?;
+    const natural = parseCurve(["rgb", "cubic", short], 0)?;
+    closeTo(curveValue(akima, 0.22), 0.63081085, 1.0e-8);
+    for (let i = 0; i <= 100; i += 1) {
+        const value = float(i) / 100.0;
+        expect(curveValue(akima, value)).toBe(curveValue(natural, value));
+    }
+    const corner = parseCurve(["rgb", "akima", "0:0,0.25:0.125,0.5:0.25,0.75:0.625,1:1"], 0)?;
+    expect(curveValue(corner, 0.375)).toBe(0.1875);
+    expect(curveValue(corner, 0.625)).toBe(0.4375);
+}
+
+test "PCHIP preserves plateaus and local extrema while natural cubic overshoot stays in gamut" {
+    const pchip = parseCurve(["rgb", "pchip", "0:0,0.25:0.65,0.63:0.65,0.72:0.2,1:0.15"], 0)?;
+    let previous = curveValue(pchip, 0.0);
+    for (let i = 1; i <= 100; i += 1) {
+        const value = curveValue(pchip, float(i) / 100.0);
+        if i <= 25 { expect(value >= previous).toBe(true); }
+        else if i <= 63 { expect(value).toBe(0.65); }
+        else { expect(value <= previous).toBe(true); }
+        previous = value;
+    }
+    const natural = parseCurve(["rgb", "cubic", "0:0,0.25:1,0.75:1,1:0"], 0)?;
+    expect(curveValue(natural, 0.5)).toBe(1.0);
+}
+
+test "blue curve editing preserves the other planes, endpoint behavior and missing sample bits" {
+    let points = [new CurvePoint {x: 0.0, y: 0.125}, new CurvePoint {x: 0.5, y: 0.75},
+        new CurvePoint {x: 1.0, y: 0.875}];
+    const curve = makeCurve(IntensityChannel.Blue, CurveInterpolation.Linear, points)?;
+    points[1] = new CurvePoint {x: 0.5, y: 0.0};
+    let edited = curvePoints(curve);
+    edited[0] = new CurvePoint {x: 0.0, y: 0.4};
+    const image = new Image {width: 5, height: 1, channels: 3, samples: [
+        f32(-2.0), f32(0.5), f32(2.0), float32FromBits(u32(0xff800000)), f32(0.0),
+        f32(0.0), f32(0.25), f32(0.5), f32(0.75), f32(1.0),
+        f32(-1.0), f32(0.5), f32(8.0), float32FromBits(u32(0x7fc12345)), float32FromBits(u32(0x7f800000))]};
+    const result = applyCurve(image, curve)?;
+    for (let i = 0; i < 10; i += 1) { expect(float32Bits(result.samples[i])).toBe(float32Bits(image.samples[i])); }
+    expect(float(result.samples[10])).toBe(0.125);
+    expect(float(result.samples[11])).toBe(0.75);
+    expect(float(result.samples[12])).toBe(0.875);
+    expect(float32Bits(result.samples[13])).toBe(u32(0x7fc12345));
+    expect(float32Bits(result.samples[14])).toBe(u32(0x7f800000));
+    const copy = decodeFits(encodeFits(result)?)?;
+    expect(isFinite(copy.samples[13])).toBe(false);
+    expect(isFinite(curveValue(curve, float(missingSample())))).toBe(false);
+}
+
+test "linked RGB applies the same transfer independently to every plane" {
+    const source = new Image {width: 1, height: 1, channels: 3, samples: [f32(0.25), f32(0.5), f32(0.75)]};
+    const inverted = applyCurve(source, parseCurve(["rgb/k", "linear", "0:1,1:0"], 0)?)?;
+    expect(inverted.samples).toBe([f32(0.75), f32(0.5), f32(0.25)]);
+    const midtones = applyHistogram(source, parseHistogram(["rgb", "0", "0.25", "1"], 0)?)?;
+    expect(midtones.samples).toBe([f32(0.5), f32(0.75), f32(0.9)]);
+}
+
+fn pointer(kind: int, x: float, y: float, code: int = 0, flags: int = 0): Event => new Event {
+    kind: kind, code: code, key: 144, x: x, y: y, flags: flags, width: 232.0, height: 168.0,
+    scale: 1.0, seconds: 0.0, text: "", selectionAnchor: 0, selectionFocus: 0};
+
+test "plot gestures preview, commit, cancel, and delete a knot while protecting endpoints" {
+    const commits = share<string[]>([]);
+    const node = intensityPlot(new IntensityHistogram {bins: [1, 3, 8, 0]}, ProcessId.Curves,
+        ["rgb", "pchip", "0:0,1:1"], 232.0, value => { write(commits, entries => { entries.push(value); }); });
+    const canvas = new Canvas {x: 10.0, y: 20.0, width: 232.0, height: 168.0, focused: true};
+    match &node {
+        Node.Custom(plot) => {
+            expect(plot.capturePointer).toBe(true);
+            expect(plot.handle(pointer(EventKind.PointerDown, 81.0, 115.0), canvas)).toBe(true);
+            expect(plot.handle(pointer(EventKind.PointerMove, 131.0, 57.0), canvas)).toBe(true);
+            expect(read(commits, entries => entries.length)).toBe(0);
+            expect(plot.handle(pointer(EventKind.PointerUp, 131.0, 57.0), canvas)).toBe(true);
+            expect(read(commits, entries => clone(entries[0]))).toBe("0:0,0.5:0.75,1:1");
+            plot.handle(pointer(EventKind.PointerDown, 131.0, 57.0), canvas);
+            plot.handle(pointer(EventKind.PointerMove, 81.0, 115.0), canvas);
+            plot.handle(pointer(EventKind.PointerCancel, 81.0, 115.0), canvas);
+            expect(read(commits, entries => entries.length)).toBe(1);
+            expect(plot.handle(pointer(EventKind.PointerDown, 131.0, 57.0, 0, Modifier.Alt), canvas)).toBe(true);
+            expect(read(commits, entries => clone(entries[1]))).toBe("0:0,1:1");
+            expect(plot.handle(pointer(EventKind.PointerDown, 31.0, 144.0, 1), canvas)).toBe(false);
+            plot.handle(pointer(EventKind.PointerDown, 31.0, 144.0), canvas);
+            plot.handle(pointer(EventKind.PointerUp, 81.0, 115.0), canvas);
+            expect(read(commits, entries => clone(entries[2]))).toBe("0:0.25,1:1");
+        },
+        _ => { panic("Expected a native plot"); },
+    }
+}
+
+test "native canvas draws the full histogram distribution and a calibrated transfer line" {
+    const heights = share<float[]>([]);
+    const ordinates = share<float[]>([]);
+    const backend = share(new UiRenderBackend {
+        clear: _ => true, rect: (_x, _y, _w, h, _r, color) => {
+            if color == u32(0xff3d657a) { write(heights, entries => { entries.push(h); }); }
+            return true;
+        },
+        text: (_value, _x, _y, _w, _s, _color) => true, measureText: (_value, _w, _s, _color) => 12.0,
+        semanticText: (_key, _value, _x, _y, _w, _h) => true,
+        buttonRegion: (_key, _value, _x, _y, _w, _h) => true, buttonFocused: _ => false});
+    const drawing = share(new UiRenderDrawing {
+        styledText: (_value, _x, _y, _w, _size, _color, _style, _limit) => true,
+        measureStyled: (_value, _w, _size, _style, _limit) => 12.0,
+        pushClip: (_x, _y, _w, _h) => true, popClip: () => true,
+        strokeRect: (_x, _y, _w, _h, _r, _stroke, _color) => true,
+        line: (_x1, _y1, _x2, y2, _s, color) => {
+            if color == u32(0xfff0deaf) { write(ordinates, entries => { entries.push(y2); }); }
+            return true;
+        }});
+    const node = intensityPlot(new IntensityHistogram {bins: [0, 1, 4, 2]}, ProcessId.Histogram,
+        ["rgb", "0", "0.25", "1"], 232.0, _ => {});
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 232.0, height: 168.0, focused: false};
+    match &node {
+        Node.Custom(plot) => {
+            expect(plot.capturePointer).toBe(false);
+            withUiRenderDrawing(backend, drawing, () => { plot.draw(canvas); });
+        },
+        _ => { panic("Expected a native plot"); },
+    }
+    expect(read(heights, values => clone(values))).toBe([29.0, 116.0, 58.0]);
+    expect(read(ordinates, values => values.length)).toBe(200);
+    closeTo(read(ordinates, values => values[99]), 37.0, 1.0e-12);
+}
+
+test "parsers reject ambiguous coordinates, invalid levels and incompatible images" {
+    expect(parseIntensityChannel(" RGB/K ")?).toBe(IntensityChannel.RGBK);
+    expect(parseIntensityChannel("green")?).toBe(IntensityChannel.Green);
+    expect(parseIntensityChannel("L")).toBeErr();
+    expect(parseHistogram(["r", "0", "0.5"], 0)).toBeErr();
+    expect(parseHistogram(["r", "0.9", "0.5", "0.5"], 0)).toBeErr();
+    expect(parseHistogram(["r", "0", "-1", "1"], 0)).toBeErr();
+    expect(parseHistogram(["r", "0", "0.5", "1", "-1", "0.75"], 0)).toBeErr();
+    expect(parseHistogram(["r", "no", "0.5", "1"], 0)).toBeErr();
+    expect(parseCurve(["r", "other"], 0)).toBeErr();
+    expect(parseCurve(["r", "linear", "0.1:0,1:1"], 0)).toBeErr();
+    expect(parseCurve(["r", "linear", "0:0,0.5:0.2,0.5:0.7,1:1"], 0)).toBeErr();
+    expect(parseCurve(["r", "linear", "0:0,1:2"], 0)).toBeErr();
+    expect(parseCurve(["r", "pchip", "0:0,0.3:0.5:0.6,1:1"], 0)).toBeErr();
+    expect(parseCurve(["r", "pchip", "0:0,1:1,"], 0)).toBeErr();
+    expect(parseCurve(["r"], -1)).toBeErr();
+    const mono = new Image {width: 1, height: 1, channels: 1, samples: [f32(0.25)]};
+    expect(applyCurve(mono, parseCurve(["blue"], 0)?)).toBeErr();
+    expect(applyHistogram(mono, parseHistogram(["red"], 0)?)).toBeErr();
+    expect(applyHistogram(mono, new HistogramSettings {midtones: float(missingSample())})).toBeErr();
+    expect(intensityHistogram(mono, IntensityChannel.Green, 256)).toBeErr();
+    const broken = new Image {width: 2, height: 1, channels: 1, samples: [f32(0.5)]};
+    expect(applyCurve(broken, parseCurve([], 0)?)).toBeErr();
+    expect(applyHistogram(broken, parseHistogram([], 0)?)).toBeErr();
+}

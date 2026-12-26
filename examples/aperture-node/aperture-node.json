@@ -1,0 +1,9 @@
+{
+  "api": 1,
+  "id": "aperture.soft-luminance",
+  "name": "Мягкая яркость",
+  "kind": "expression",
+  "expression": "$T + amount * ($T - median($T))",
+  "parameter": "Интенсивность",
+  "initial": 0.25
+}

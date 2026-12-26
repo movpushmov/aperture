@@ -1,0 +1,247 @@
+import {Pointer, fromAddress, free, utf8} from "std/ffi";
+import {allocate, loadU64, release, storeU64} from "std/raw";
+import {join, parent} from "std/path";
+import {executablePath} from "std/platform";
+
+@cfg(os == "macos") {
+    import native fn uncompress2(target: Pointer, targetLength: Pointer,
+        source: Pointer, sourceLength: Pointer): int from "/usr/lib/libz.1.dylib" as "uncompress2";
+    import native fn compress2(target: Pointer, targetLength: Pointer, source: Pointer,
+        sourceLength: u64, level: int): int from "/usr/lib/libz.1.dylib" as "compress2";
+}
+
+@cfg(os == "linux") {
+    import native fn uncompress2(target: Pointer, targetLength: Pointer,
+        source: Pointer, sourceLength: Pointer): int from "libz.so.1" as "uncompress2";
+    import native fn compress2(target: Pointer, targetLength: Pointer, source: Pointer,
+        sourceLength: u64, level: int): int from "libz.so.1" as "compress2";
+}
+
+@cfg(os == "windows") {
+    // zlib uLong is 32 bits on Win64 (LLP64).
+    import {loadU32, storeU32} from "std/raw";
+    import native fn uncompress2(target: Pointer, targetLength: Pointer,
+        source: Pointer, sourceLength: Pointer): int from "zlib1.dll" as "uncompress2";
+    import native fn compress2(target: Pointer, targetLength: Pointer, source: Pointer,
+        sourceLength: u32, level: int): int from "zlib1.dll" as "compress2";
+
+    export fn decodeZlib(source: u64, length: int, target: u64, expected: int): Result<null, string> {
+        const lengths = (unsafe allocate(u64(16))).address();
+        defer { unsafe release(unsafe fromAddress(lengths)); }
+        unsafe storeU32(unsafe fromAddress(lengths), u32(expected));
+        unsafe storeU32(unsafe fromAddress(lengths + u64(8)), u32(length));
+        const status = unsafe uncompress2(unsafe fromAddress(target), unsafe fromAddress(lengths),
+            unsafe fromAddress(source), unsafe fromAddress(lengths + u64(8)));
+        if status != 0 || unsafe loadU32(unsafe fromAddress(lengths)) != u32(expected)
+            || unsafe loadU32(unsafe fromAddress(lengths + u64(8))) != u32(length) {
+            return Err("Invalid XISF zlib subblock or inconsistent decoded size");
+        }
+        return Ok(null);
+    }
+
+    // Leave one byte of margin so an incompressible block can fall back to its original bytes.
+    export fn encodeZlib(source: u64, length: int, target: u64, level: int): Result<int, string> {
+        const targetLength = (unsafe allocate(u64(8))).address();
+        defer { unsafe release(unsafe fromAddress(targetLength)); }
+        unsafe storeU32(unsafe fromAddress(targetLength), u32(length - 1));
+        const status = unsafe compress2(unsafe fromAddress(target), unsafe fromAddress(targetLength),
+            unsafe fromAddress(source), u32(length), level);
+        if status == -5 { return Ok(0); }
+        if status != 0 { return Err("Cannot compress XISF zlib data"); }
+        return Ok(int(unsafe loadU32(unsafe fromAddress(targetLength))));
+    }
+}
+
+@cfg(os == "macos" || os == "linux") {
+    export fn decodeZlib(source: u64, length: int, target: u64, expected: int): Result<null, string> {
+        const lengths = (unsafe allocate(u64(16))).address();
+        defer { unsafe release(unsafe fromAddress(lengths)); }
+        unsafe storeU64(unsafe fromAddress(lengths), u64(expected));
+        unsafe storeU64(unsafe fromAddress(lengths + u64(8)), u64(length));
+        const status = unsafe uncompress2(unsafe fromAddress(target), unsafe fromAddress(lengths),
+            unsafe fromAddress(source), unsafe fromAddress(lengths + u64(8)));
+        if status != 0 || unsafe loadU64(unsafe fromAddress(lengths)) != u64(expected)
+            || unsafe loadU64(unsafe fromAddress(lengths + u64(8))) != u64(length) {
+            return Err("Invalid XISF zlib subblock or inconsistent decoded size");
+        }
+        return Ok(null);
+    }
+
+    // Leave one byte of margin so an incompressible block can fall back to its original bytes.
+    export fn encodeZlib(source: u64, length: int, target: u64, level: int): Result<int, string> {
+        const targetLength = (unsafe allocate(u64(8))).address();
+        defer { unsafe release(unsafe fromAddress(targetLength)); }
+        unsafe storeU64(unsafe fromAddress(targetLength), u64(length - 1));
+        const status = unsafe compress2(unsafe fromAddress(target), unsafe fromAddress(targetLength),
+            unsafe fromAddress(source), u64(length), level);
+        if status == -5 { return Ok(0); }
+        if status != 0 { return Err("Cannot compress XISF zlib data"); }
+        return Ok(int(unsafe loadU64(unsafe fromAddress(targetLength))));
+    }
+}
+
+@cfg(os != "macos" && os != "linux" && os != "windows") {
+    export fn decodeZlib(source: u64, length: int, target: u64, expected: int): Result<null, string> =>
+        Err("XISF zlib is unavailable on this platform");
+    export fn encodeZlib(source: u64, length: int, target: u64, level: int): Result<int, string> =>
+        Err("XISF zlib is unavailable on this platform");
+}
+
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+    import {codecHandle, closeLibrary, findSymbol} from "./native_codec";
+    import native fn frameLength(fnAddress: Pointer, source: Pointer, length: u64): u64 from "pointer";
+    import native fn decompressFrame(fnAddress: Pointer, target: Pointer, expected: u64,
+        source: Pointer, length: u64): u64 from "pointer";
+    import native fn zstdIsError(fnAddress: Pointer, code: u64): u32 from "pointer";
+    import native fn zstdBound(fnAddress: Pointer, length: u64): u64 from "pointer";
+    import native fn compressFrame(fnAddress: Pointer, target: Pointer, capacity: u64,
+        source: Pointer, length: u64, level: int): u64 from "pointer";
+    import native fn compressLz4(fnAddress: Pointer, source: Pointer, target: Pointer,
+        length: int, capacity: int, level: int): int from "pointer";
+
+    export struct ZstdCodec {
+        private library: u64;
+        private frameSize: u64;
+        private decompress: u64;
+        private isError: u64;
+        private compressBound: u64;
+        private compress: u64;
+    }
+
+    export struct Lz4Encoder {
+        private library: u64;
+        private compress: u64;
+    }
+
+    @cfg(os == "macos") {
+        fn zstdLibraryName(): string => "libzstd.1.dylib";
+        fn zstdSystemPaths(): string[] => ["/opt/homebrew/lib/libzstd.1.dylib", "/usr/local/lib/libzstd.1.dylib"];
+        fn lz4LibraryName(): string => "liblz4.1.dylib";
+        fn lz4SystemPaths(): string[] => ["/opt/homebrew/lib/liblz4.1.dylib", "/usr/local/lib/liblz4.1.dylib"];
+    }
+    @cfg(os == "windows") {
+        fn zstdLibraryName(): string => "Resources/Runtime/libzstd.dll";
+        fn zstdSystemPaths(): string[] => [];
+        fn lz4LibraryName(): string => "Resources/Runtime/liblz4.dll";
+        fn lz4SystemPaths(): string[] => [];
+    }
+    @cfg(os == "linux") {
+        fn zstdLibraryName(): string => "Resources/Runtime/libzstd.so.1";
+        fn zstdSystemPaths(): string[] => ["libzstd.so.1"];
+        fn lz4LibraryName(): string => "Resources/Runtime/liblz4.so.1";
+        fn lz4SystemPaths(): string[] => ["liblz4.so.1"];
+    }
+
+    fn symbol(handle: u64, name: &string): Result<u64, string> {
+        const text = utf8(name)?.address();
+        defer { unsafe free(unsafe fromAddress(text)); }
+        const address = (unsafe findSymbol(unsafe fromAddress(handle), unsafe fromAddress(text))).address();
+        if address == u64(0) { return Err("Missing XISF codec symbol " + name); }
+        return Ok(address);
+    }
+
+    fn codecLibrary(name: &string, systemPaths: &string[]): Result<u64, string> {
+        const location = executablePath()?;
+        const directory = parent(&location)?;
+        if directory != null {
+            const path = join(&directory, name)?;
+            const bundled = codecHandle(&path)?;
+            if bundled != u64(0) { return Ok(bundled); }
+        }
+        for (let i = 0; i < systemPaths.length; i += 1) {
+            const installed = codecHandle(&systemPaths[i])?;
+            if installed != u64(0) { return Ok(installed); }
+        }
+        return Err("XISF codec library " + name + " could not be loaded");
+    }
+
+    fn closeCodec(handle: u64) {
+        const ignored = unsafe closeLibrary(unsafe fromAddress(handle));
+    }
+
+    fn zstdSymbols(handle: u64): Result<ZstdCodec, string> => Ok(new ZstdCodec {
+        library: handle,
+        frameSize: symbol(handle, "ZSTD_findFrameCompressedSize")?,
+        decompress: symbol(handle, "ZSTD_decompress")?,
+        isError: symbol(handle, "ZSTD_isError")?,
+        compressBound: symbol(handle, "ZSTD_compressBound")?,
+        compress: symbol(handle, "ZSTD_compress")?,
+    });
+
+    export fn ZstdCodec.open(): Result<Self, string> {
+        const handle = codecLibrary(zstdLibraryName(), zstdSystemPaths())?;
+        match zstdSymbols(handle) {
+            Ok(codec) => { return Ok(codec); },
+            Err(message) => { closeCodec(handle); return Err(message); }
+        }
+    }
+
+    export fn ZstdCodec.close(self: &Self) { closeCodec(self.library); }
+
+    export fn ZstdCodec.decode(self: &Self, source: u64, length: int, target: u64, expected: int): Result<null, string> {
+        const frame = unsafe frameLength(unsafe fromAddress(self.frameSize), unsafe fromAddress(source), u64(length));
+        if unsafe zstdIsError(unsafe fromAddress(self.isError), frame) != u32(0) || frame != u64(length) {
+            return Err("XISF Zstandard subblock must contain exactly one complete frame");
+        }
+        const decoded = unsafe decompressFrame(unsafe fromAddress(self.decompress), unsafe fromAddress(target),
+            u64(expected), unsafe fromAddress(source), u64(length));
+        if unsafe zstdIsError(unsafe fromAddress(self.isError), decoded) != u32(0) || decoded != u64(expected) {
+            return Err("Invalid XISF Zstandard subblock or inconsistent decoded size");
+        }
+        return Ok(null);
+    }
+
+    export fn ZstdCodec.maximumEncodedSize(self: &Self, length: int): Result<int, string> {
+        const capacity = unsafe zstdBound(unsafe fromAddress(self.compressBound), u64(length));
+        if capacity < u64(length) || capacity > u64(2147483647)
+            || unsafe zstdIsError(unsafe fromAddress(self.isError), capacity) != u32(0) {
+            return Err("Zstandard XISF subblock bound exceeds the supported size");
+        }
+        return Ok(int(capacity));
+    }
+
+    export fn ZstdCodec.encode(self: &Self, source: u64, length: int, target: u64,
+        capacity: int, level: int): Result<int, string> {
+        const written = unsafe compressFrame(unsafe fromAddress(self.compress), unsafe fromAddress(target),
+            u64(capacity), unsafe fromAddress(source), u64(length), level);
+        if written > u64(capacity) || unsafe zstdIsError(unsafe fromAddress(self.isError), written) != u32(0) {
+            return Err("Cannot compress XISF Zstandard data");
+        }
+        return Ok(written < u64(length) ? int(written) : 0);
+    }
+
+    export fn Lz4Encoder.open(highCompression: bool): Result<Self, string> {
+        const handle = codecLibrary(lz4LibraryName(), lz4SystemPaths())?;
+        const name = highCompression ? "LZ4_compress_HC" : "LZ4_compress_fast";
+        match symbol(handle, &name) {
+            Ok(compress) => { return Ok(new Lz4Encoder {library: handle, compress: compress}); },
+            Err(message) => { closeCodec(handle); return Err(message); }
+        }
+    }
+
+    export fn Lz4Encoder.close(self: &Self) { closeCodec(self.library); }
+
+    export fn Lz4Encoder.encode(self: &Self, source: u64, length: int, target: u64, level: int): Result<int, string> {
+        const written = unsafe compressLz4(unsafe fromAddress(self.compress), unsafe fromAddress(source),
+            unsafe fromAddress(target), length, length - 1, level);
+        if written < 0 || written >= length { return Err("Cannot compress XISF LZ4 data"); }
+        return Ok(written);
+    }
+}
+
+@cfg(os != "macos" && os != "linux" && os != "windows") {
+    export struct ZstdCodec {}
+    export fn ZstdCodec.open(): Result<Self, string> => Err("XISF Zstandard is unavailable on this platform");
+    export fn ZstdCodec.close(self: &Self) {}
+    export fn ZstdCodec.decode(self: &Self, source: u64, length: int,
+        target: u64, expected: int): Result<null, string> => Err("XISF Zstandard is unavailable on this platform");
+    export fn ZstdCodec.maximumEncodedSize(self: &Self, length: int): Result<int, string> =>
+        Err("XISF Zstandard is unavailable on this platform");
+    export fn ZstdCodec.encode(self: &Self, source: u64, length: int, target: u64, capacity: int,
+        level: int): Result<int, string> => Err("XISF Zstandard is unavailable on this platform");
+    export struct Lz4Encoder {}
+    export fn Lz4Encoder.open(highCompression: bool): Result<Self, string> => Err("XISF LZ4 is unavailable on this platform");
+    export fn Lz4Encoder.close(self: &Self) {}
+    export fn Lz4Encoder.encode(self: &Self, source: u64, length: int, target: u64,
+        level: int): Result<int, string> => Err("XISF LZ4 is unavailable on this platform");
+}

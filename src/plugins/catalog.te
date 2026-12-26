@@ -1,0 +1,273 @@
+import {tr} from "../localization";
+import {sort} from "std/collections";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {FileKind, FileMetadata, canonicalize, createDirectory, metadata, readDirectory, readFileBounded, removeFile} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {clone} from "std/memory";
+import {fileName, isFullyQualified, join, normalize, parent} from "std/path";
+import {environment} from "std/platform";
+import {compareVersions, parseVersion} from "std/semver";
+import {endsWith, indexOf, slice} from "std/text";
+import {PluginManifest, extension, inspectBundle, loadBundle, maxBundleBytes, validPluginId} from "./bundle";
+import {withCatalogLock} from "./catalog_lock";
+import {BundledExample} from "./examples";
+import {validateModule} from "./wasm_engine";
+
+export struct PluginInfo {
+    manifest: PluginManifest;
+    enabled: bool;
+}
+
+export struct InstalledPlugin {
+    manifest: PluginManifest;
+    bytes: u8[];
+}
+
+fn resolveCatalogRoot(path: &string): Result<string, string> {
+    const normalized = normalize(path)?;
+    let base = parent(normalized)? ?? "";
+    if base == "" { return Ok(normalized); }
+    let tail = fileName(normalized)? ?? "";
+    // Resolve the user-selected parent (including macOS /var and /tmp) even
+    // before the catalog exists. Its final component and each archive stay distinct.
+    while metadata(base)? == null {
+        const segment = fileName(base)? ?? "";
+        const containing = parent(base)? ?? "";
+        if segment == "" || containing == "" { return Err("Cannot locate the plug-in catalog parent"); }
+        tail = join(segment, tail)?;
+        base = containing;
+    }
+    const root = join(canonicalize(base)?, tail)?;
+    directoryPresent(root)?;
+    return Ok(root);
+}
+
+fn directory(): Result<string, string> {
+    match environment("YASIP_PLUGIN_DIR")? {
+        path: string => {
+            if !isFullyQualified(path)? { return Err("YASIP_PLUGIN_DIR must be an absolute path"); }
+            return resolveCatalogRoot(path);
+        },
+        null => {},
+    };
+    return defaultDirectory();
+}
+@cfg(os == "windows") {
+    fn defaultDirectory(): Result<string, string> {
+        const home = environment("LOCALAPPDATA")? ?? "";
+        if !isFullyQualified(home)? { return Err(tr("Нет папки LOCALAPPDATA")); }
+        return resolveCatalogRoot(join(home, "Aperture/Plugins")?);
+    }
+} else {
+    @cfg(os == "linux") {
+        fn defaultDirectory(): Result<string, string> {
+            const home = environment("HOME")? ?? "";
+            if !isFullyQualified(home)? { return Err("YASIP could not locate the user's home directory"); }
+            return resolveCatalogRoot(join(home, ".local/share/aperture/Plugins")?);
+        }
+    } else {
+        fn defaultDirectory(): Result<string, string> {
+            const home = environment("HOME")? ?? "";
+            if !isFullyQualified(home)? { return Err("YASIP could not locate the user's home directory"); }
+            return resolveCatalogRoot(join(home, "Library/Application Support/YASIP/Plugins")?);
+        }
+    }
+}
+
+fn regularFile(path: &string): Result<bool, string> {
+    return match metadata(path)? {
+        value: FileMetadata => {
+            if value.kind != FileKind.File { return Err("Plug-in catalog entry must be a regular file"); }
+            return Ok(true);
+        },
+        null => Ok(false),
+    };
+}
+
+fn directoryPresent(path: &string): Result<bool, string> {
+    return match metadata(path)? {
+        entry: FileMetadata => {
+            if entry.kind != FileKind.Directory { return Err("Plug-in catalog path must be a directory"); }
+            return Ok(true);
+        },
+        null => Ok(false),
+    };
+}
+
+fn ensureDirectory(path: &string, depth: int): Result<null, string> {
+    if directoryPresent(path)? { return Ok(null); }
+    if depth == 0 { return Err("The plug-in directory is nested too deeply"); }
+    const containing = (parent(path)?) ?? "";
+    if containing == "" || containing == path { return Err("No parent directory for plug-ins"); }
+    ensureDirectory(containing, depth - 1)?;
+    match createDirectory(path) {
+        Ok(_) => { return Ok(null); },
+        Err(error) => {
+            if directoryPresent(path)? { return Ok(null); }
+            return Err(error);
+        },
+    };
+}
+
+fn pluginPath(root: &string, id: &string): Result<string, string> {
+    if !validPluginId(id) { return Err("Invalid plug-in ID"); }
+    return join(root, id + extension);
+}
+
+fn flagPath(root: &string, id: &string): Result<string, string> => join(root, id + ".disabled");
+
+export fn listPlugins(): Result<PluginInfo[], string> {
+    const root = directory()?;
+    if !directoryPresent(root)? { return Ok([]); }
+    let names = readDirectory(root)?;
+    sort(names);
+    let plugins: PluginInfo[] = [];
+    let index = 0;
+    while index < names.length {
+        const file = names[index];
+        if endsWith(file, extension) {
+            const id = slice(file, 0, file.length - extension.length);
+            if validPluginId(id) {
+                const path = pluginPath(root, id)?;
+                const bundle = loadBundle(path)?;
+                if bundle.manifest.id != id { return Err("Installed plug-in ID does not match its filename"); }
+                const disabled = regularFile(flagPath(root, id)?)?;
+                plugins.pushMove(new PluginInfo {manifest: clone(bundle.manifest), enabled: !disabled});
+            }
+        }
+        index += 1;
+    }
+    return Ok(plugins);
+}
+
+fn verifiedPlugin(source: &string): Result<InstalledPlugin, string> {
+    const bytes = readFileBounded(source, maxBundleBytes)?;
+    const bundle = inspectBundle(bytes)?;
+    validateModule(bundle.wasm, bundle.manifest.profile)?;
+    return Ok(new InstalledPlugin {manifest: clone(bundle.manifest), bytes: bytes});
+}
+
+export fn installPlugin(source: &string): Result<PluginManifest, string> {
+    const candidate = verifiedPlugin(source)?;
+    const root = directory()?;
+    ensureDirectory(root, 64)?;
+    const path = pluginPath(root, candidate.manifest.id)?;
+    if regularFile(path)? { return Err("A plug-in with this ID is already installed"); }
+    writeBytesAtomic(path, candidate.bytes, AtomicWriteMode.CreateNew)?;
+    return Ok(clone(candidate.manifest));
+}
+
+// Some legacy plug-ins use "1" and "1.2". Leave prerelease and build
+// identifiers intact. Unknown version schemes are still replaceable by hand.
+fn numericVersion(value: &string): string {
+    if indexOf(value, "-", 0) >= 0 || indexOf(value, "+", 0) >= 0 { return value; }
+    const dot = indexOf(value, ".", 0);
+    if dot < 0 { return value + ".0.0"; }
+    return indexOf(value, ".", dot + 1) < 0 ? value + ".0" : value;
+}
+
+export fn pluginUpgrade(installed: &string, candidate: &string): bool {
+    if installed == "" || candidate == "" || candidate == installed { return false; }
+    const current = match parseVersion(numericVersion(installed)) {
+        Ok(v) => v, Err(_) => { return false; },
+    };
+    const next = match parseVersion(numericVersion(candidate)) {
+        Ok(v) => v, Err(_) => { return false; },
+    };
+    return compareVersions(next, current) > 0;
+}
+
+export struct PluginReplacement {
+    example: BundledExample;
+    installedVersion: string;
+    private sourceDigest: string;
+    private installedDigest: string;
+}
+
+export enum ExampleSelection { Installed(PluginManifest), Present(PluginManifest), Confirm(PluginReplacement) }
+
+fn digest(bytes: &u8[]): string => encodeHex(sha256(bytes));
+
+fn selectedArchive(example: &BundledExample): Result<InstalledPlugin, string> {
+    const candidate = verifiedPlugin(example.path)?;
+    if candidate.manifest.id != example.id || candidate.manifest.name != example.name || candidate.manifest.version != example.version {
+        return Err(tr("Состав примеров изменился. Откройте список заново."));
+    }
+    return Ok(candidate);
+}
+
+export fn selectBundledPlugin(example: &BundledExample): Result<ExampleSelection, string> {
+    const candidate = selectedArchive(example)?;
+    const root = directory()?;
+    ensureDirectory(root, 64)?;
+    const path = pluginPath(root, example.id)?;
+    if !regularFile(path)? {
+        match writeBytesAtomic(path, candidate.bytes, AtomicWriteMode.CreateNew) {
+            Ok(_) => { return Ok(ExampleSelection.Installed(clone(candidate.manifest))); },
+            Err(error) => { if !regularFile(path)? { return Err(error); } },
+        }
+    }
+    const original = readFileBounded(path, maxBundleBytes)?;
+    const current = inspectBundle(original)?;
+    if current.manifest.id != example.id { return Err("Installed plug-in ID does not match its filename"); }
+    if current.manifest.version == example.version { return Ok(ExampleSelection.Present(clone(current.manifest))); }
+    return Ok(ExampleSelection.Confirm(new PluginReplacement {example: clone<BundledExample>(example),
+        installedVersion: current.manifest.version, sourceDigest: digest(candidate.bytes), installedDigest: digest(original)}));
+}
+
+export fn replaceBundledPlugin(selection: &PluginReplacement): Result<PluginManifest, string> {
+    const candidate = selectedArchive(selection.example)?;
+    if digest(candidate.bytes) != selection.sourceDigest { return Err(tr("Файл примера изменился. Откройте список заново.")); }
+    const root = directory()?;
+    const path = pluginPath(root, selection.example.id)?;
+    return withCatalogLock(root, ():Result<PluginManifest, string> => {
+        if !regularFile(path)? { return Err(tr("Плагин уже удалён. Откройте список заново.")); }
+        const original = readFileBounded(path, maxBundleBytes)?;
+        if digest(original) != selection.installedDigest { return Err(tr("Установленный плагин изменился. Выберите пример заново.")); }
+        writeBytesAtomic(path, candidate.bytes, AtomicWriteMode.Replace)?;
+        return Ok(clone(candidate.manifest));
+    });
+}
+
+export fn installedBundle(id: &string): Result<InstalledPlugin, string> {
+    const root = directory()?;
+    const path = pluginPath(root, id)?;
+    if !regularFile(path)? { return Err("Plug-in is absent from the catalog"); }
+    if regularFile(flagPath(root, id)?)? { return Err("Plug-in is disabled"); }
+    const bytes = readFileBounded(path, maxBundleBytes)?;
+    const bundle = inspectBundle(bytes)?;
+    if bundle.manifest.id != id { return Err("Installed plug-in ID does not match its filename"); }
+    return Ok(new InstalledPlugin {manifest: clone(bundle.manifest), bytes: bytes});
+}
+
+export fn setPluginEnabled(id: &string, enabled: bool): Result<null, string> {
+    const root = directory()?;
+    if !regularFile(pluginPath(root, id)?)? { return Err("Plug-in is absent from the catalog"); }
+    const disabled = flagPath(root, id)?;
+    const hasFlag = regularFile(disabled)?;
+    if enabled && hasFlag {
+        removeFile(disabled)?;
+    } else if !enabled && !hasFlag {
+        writeBytesAtomic(disabled, [u8(0)], AtomicWriteMode.CreateNew)?;
+    }
+    return Ok(null);
+}
+
+export fn removePlugin(id: &string): Result<null, string> {
+    const root = directory()?;
+    const path = pluginPath(root, id)?;
+    if !directoryPresent(root)? { return Err("Plug-in is absent from the catalog"); }
+    return withCatalogLock(root, ():Result<null, string> => {
+        if !regularFile(path)? { return Err("Plug-in is absent from the catalog"); }
+        // Enablement is an independent preference keyed by ID and survives reinstall.
+        removeFile(path)?;
+        return Ok(null);
+    });
+}
+
+export fn pluginDestination(id: &string): Result<string, string> {
+    const root = directory()?;
+    ensureDirectory(root, 64)?;
+    return pluginPath(root, id);
+}

@@ -1,0 +1,58 @@
+import {FileKind, FileMetadata, metadata, readFileBounded, readFileRangeSupported} from "std/fs";
+import {toString} from "std/text";
+import {FitsHduOffset, maximumFileBytes, scanFitsFileHdus, scanFitsHdus} from "./fits";
+import {FitsChecksumStatus, verifyFitsHduChecksumParts} from "./fits_checksum_core";
+
+export {FitsChecksumStatus} from "./fits_checksum_core";
+
+export struct FitsHduChecksumReport {
+    index: int;
+    name: string;
+    data: FitsChecksumStatus;
+    header: FitsChecksumStatus;
+}
+
+fn verifyAtOffsets(bytes: &u8[], path: &string, offsets: &FitsHduOffset[]): Result<FitsHduChecksumReport[], string> {
+    let reports: FitsHduChecksumReport[] = [];
+    reports.reserve(offsets.length);
+    for (let i = 0; i < offsets.length; i += 1) {
+        const unit = &offsets[i];
+        const location = "FITS HDU " + toString(unit.index) + " (\"" + unit.name + "\")";
+        match verifyFitsHduChecksumParts(bytes, path, unit.headerStart, unit.dataOffset, unit.nextOffset) {
+            Ok(status) => {
+                reports.pushMove(new FitsHduChecksumReport {
+                    index: unit.index, name: unit.name, data: status.data, header: status.header,
+                });
+            },
+            Err(error) => { return Err(location + ": " + error); },
+        };
+    }
+    return Ok(reports);
+}
+
+export fn verifyFitsChecksums(bytes: &u8[]): Result<FitsHduChecksumReport[], string> {
+    const offsets = scanFitsHdus(bytes)?;
+    return verifyAtOffsets(bytes, "", offsets);
+}
+
+fn snapshot(path: &string): Result<FileMetadata, string> {
+    return match metadata(path)? {
+        value: FileMetadata => value.kind == FileKind.File ? Ok(value) : Err("FITS input must be a regular file"),
+        null => Err("FITS input file does not exist"),
+    };
+}
+
+export fn verifyFitsFile(path: &string): Result<FitsHduChecksumReport[], string> {
+    if !readFileRangeSupported() {
+        const bytes = readFileBounded(path, maximumFileBytes)?;
+        return verifyFitsChecksums(bytes);
+    }
+    const before = snapshot(path)?;
+    const offsets = scanFitsFileHdus(path)?;
+    const reports = verifyAtOffsets([], path, offsets)?;
+    const after = snapshot(path)?;
+    if before.size != after.size || before.modifiedSeconds != after.modifiedSeconds {
+        return Err("FITS input changed during checksum verification");
+    }
+    return Ok(reports);
+}

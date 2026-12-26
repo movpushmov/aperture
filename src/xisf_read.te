@@ -1,0 +1,383 @@
+import {XmlDocument, XmlElement, XmlLimits, XmlNode, parseBytesBounded} from "std/data/xml";
+import {decodeBase64, decodeHex} from "std/encoding";
+import {FileKind, FileMetadata, metadata, readFileRange} from "std/fs";
+import {isFinite} from "std/math";
+import {clone} from "std/memory";
+import {TextBuilder, codeUnitAt, slice, split, toString} from "std/text";
+import {Image, float32FromBits, float64FromBits, maximumSamples, missingSample, sampleCount} from "./image";
+import {validateXisfChecksum, verifyXisfChecksum} from "./xisf_checksum";
+import {decompressXisfBlock, validateXisfCompression} from "./xisf_compression";
+import {xisfCards} from "./xisf_read_metadata";
+import {parseXisfFiniteFloat, parseXisfUnsigned} from "./xisf_numbers";
+
+const signatureLength = 16;
+const maximumHeaderBytes = 16777216;
+const maximumBlockBytes = 805306368;
+const maximumPosition = 2147483647;
+const xisfNamespace = "http://www.pixinsight.com/xisf";
+
+// The index is the zero-based ordinal among the root's Image elements.
+export struct XisfFrame {
+    index: int;
+    name: string;
+    width: int;
+    height: int;
+    channels: int;
+    sampleFormat: string;
+}
+
+struct XisfFile {
+    stamp: FileMetadata;
+    firstBlock: int;
+    document: XmlDocument;
+}
+
+struct XisfBlock {
+    offset: int = 0;
+    size: int | null = null;
+    dataIndex: int = -1;
+    encoding: string = "";
+    compression: string | null = null;
+    subblocks: string | null = null;
+    checksum: string | null = null;
+}
+
+struct XisfImageInfo {
+    frame: XisfFrame;
+    block: XisfBlock;
+    count: int;
+    stride: int;
+    bigEndian: bool;
+    interleaved: bool;
+    floating: bool;
+    black: float;
+    white: float;
+}
+
+fn snapshot(path: &string): Result<FileMetadata, string> {
+    return match metadata(path)? {
+        file: FileMetadata => file.kind == FileKind.File ? Ok(file) : Err("XISF input must be a regular file"),
+        null => Err("XISF input file does not exist"),
+    };
+}
+
+fn verifySnapshot(path: &string, before: &FileMetadata): Result<null, string> {
+    const after = snapshot(path)?;
+    if after.size != before.size || after.modifiedSeconds != before.modifiedSeconds {
+        return Err("XISF input changed while being read");
+    }
+    return Ok(null);
+}
+
+fn readExact(path: &string, offset: int, length: int): Result<u8[], string> {
+    const bytes = readFileRange(path, offset, length)?;
+    if bytes.length != length { return Err("XISF input is truncated"); }
+    return Ok(bytes);
+}
+
+fn orderedBits(bytes: &u8[], offset: int, stride: int, bigEndian: bool): u64 {
+    let bits = u64(0);
+    let index = 0;
+    while index < stride {
+        const byteIndex = bigEndian ? index : stride - 1 - index;
+        bits = (bits << 8) | u64(bytes[offset + byteIndex]);
+        index += 1;
+    }
+    return bits;
+}
+
+fn openXisf(path: &string): Result<XisfFile, string> {
+    const stamp = snapshot(path)?;
+    if stamp.size < i64(signatureLength) { return Err("XISF file signature is truncated"); }
+    const signature = readExact(path, 0, signatureLength)?;
+    if orderedBits(signature, 0, 8, true) != u64(0x5849534630313030) {
+        return Err("Expected a monolithic XISF0100 file");
+    }
+    if orderedBits(signature, 12, 4, false) != u64(0) {
+        return Err("XISF signature has a nonzero reserved field");
+    }
+    const xmlSize = orderedBits(signature, 8, 4, false);
+    if xmlSize == u64(0) || xmlSize > u64(maximumHeaderBytes) || xmlSize > u64(stamp.size - i64(signatureLength)) {
+        return Err("XISF XML header length is invalid or exceeds the byte limit");
+    }
+    const xml = readExact(path, signatureLength, int(xmlSize))?;
+    const limits = new XmlLimits {maxBytes: maximumHeaderBytes};
+    match parseBytesBounded(xml, limits) {
+        Err(error) => { return Err("Invalid XISF XML at line " + toString(error.line) + ": " + error.message); },
+        Ok(document) => {
+            if document.root.localName != "xisf" || (document.root.namespaceUri != "" && document.root.namespaceUri != xisfNamespace)
+                || (document.root.findAttribute("version") ?? "") != "1.0" {
+                return Err("Expected an XISF 1.0 XML root element");
+            }
+            return Ok(new XisfFile {stamp: stamp, firstBlock: signatureLength + int(xmlSize), document: document});
+        },
+    };
+}
+
+fn sampleStride(format: &string): Result<int, string> {
+    if format == "UInt8" { return Ok(1); }
+    if format == "UInt16" { return Ok(2); }
+    if format == "UInt32" || format == "Float32" { return Ok(4); }
+    if format == "UInt64" || format == "Float64" { return Ok(8); }
+    return Err("Unsupported XISF sample format " + format);
+}
+
+fn integerWhite(stride: int): float {
+    return match stride {
+        1 => 255.0,
+        2 => 65535.0,
+        4 => 4294967295.0,
+        _ => 18446744073709551615.0,
+    };
+}
+
+fn readBlockAttributes(element: &XmlElement, block: &mut XisfBlock, expected: int): Result<null, string> {
+    block.compression = element.findAttribute("compression");
+    block.subblocks = element.findAttribute("subblocks");
+    const checksum = element.findAttribute("checksum");
+    if checksum != null {
+        if block.checksum != null { return Err("XISF embedded data has multiple checksum declarations"); }
+        block.checksum = checksum;
+    }
+    if block.checksum != null { validateXisfChecksum(block.checksum ?? "")?; }
+    if block.compression == null {
+        if block.subblocks != null { return Err("XISF subblocks require compression"); }
+        if block.size != null && (block.size ?? 0) != expected { return Err("XISF attachment length does not match its image geometry"); }
+        return Ok(null);
+    }
+    return validateXisfCompression(block.compression ?? "", block.subblocks, block.size, expected);
+}
+
+fn textEncoding(encoding: &string): Result<string, string> {
+    if encoding == "base64" || encoding == "hex" { return Ok(clone(encoding)); }
+    return Err("Unsupported XISF data encoding " + encoding);
+}
+
+fn describeBlock(file: &XisfFile, element: &XmlElement, expected: int): Result<XisfBlock, string> {
+    const location = element.findAttribute("location") ?? "";
+    let block = new XisfBlock {};
+    if location == "embedded" {
+        if element.findAttribute("compression") != null || element.findAttribute("subblocks") != null {
+            return Err("XISF embedded compression attributes belong to the Data element");
+        }
+        block.checksum = element.findAttribute("checksum");
+        let index = 0;
+        while index < element.children.length {
+            match &element.children[index] {
+                XmlNode.Element(data) => {
+                    if data.localName == "Data" && data.namespaceUri == element.namespaceUri {
+                        if block.dataIndex >= 0 { return Err("XISF image has multiple embedded Data elements"); }
+                        block.dataIndex = index;
+                        block.encoding = textEncoding(data.findAttribute("encoding") ?? "")?;
+                        readBlockAttributes(data, &mut block, expected)?;
+                    }
+                },
+                _ => {},
+            };
+            index += 1;
+        }
+        if block.dataIndex < 0 { return Err("XISF image has no embedded Data element"); }
+        return Ok(block);
+    }
+    const fields = split(location, ":");
+    if fields.length == 3 && fields[0] == "attachment" {
+        const offset = parseXisfUnsigned(fields[1], u64(file.stamp.size))?;
+        if offset > u64(maximumPosition) { return Err("XISF attachment exceeds the range reader's position limit"); }
+        block.offset = int(offset);
+        block.size = int(parseXisfUnsigned(fields[2], u64(maximumBlockBytes))?);
+        const length = block.size ?? 0;
+        if block.offset < file.firstBlock || length <= 0 || i64(length) > file.stamp.size - i64(block.offset) {
+            return Err("XISF attachment is outside the file's data region");
+        }
+    } else if fields.length == 2 && fields[0] == "inline" {
+        block.encoding = textEncoding(fields[1])?;
+    } else {
+        return Err(location == "" ? "XISF image has no data location" : "Unsupported XISF image data location " + location);
+    }
+    readBlockAttributes(element, &mut block, expected)?;
+    return Ok(block);
+}
+
+fn describeImage(file: &XisfFile, element: &XmlElement, index: int): Result<XisfImageInfo, string> {
+    const axes = split(element.findAttribute("geometry") ?? "", ":");
+    if axes.length != 3 { return Err("Expected two-dimensional XISF image geometry"); }
+    const width = int(parseXisfUnsigned(axes[0], u64(maximumSamples))?);
+    const height = int(parseXisfUnsigned(axes[1], u64(maximumSamples))?);
+    const channels = int(parseXisfUnsigned(axes[2], u64(maximumSamples))?);
+    const count = sampleCount(width, height, channels)?;
+    const color = element.findAttribute("colorSpace") ?? "Gray";
+    if (color != "Gray" || channels != 1) && (color != "RGB" || channels != 3) {
+        return Err("Unsupported XISF color space or channel layout " + color);
+    }
+    const format = element.findAttribute("sampleFormat") ?? "";
+    const stride = sampleStride(format)?;
+    const floating = format == "Float32" || format == "Float64";
+    const storage = element.findAttribute("pixelStorage") ?? "Planar";
+    if storage != "Planar" && storage != "Normal" { return Err("Unsupported XISF pixel storage " + storage); }
+    const byteOrder = element.findAttribute("byteOrder") ?? "little";
+    if byteOrder != "big" && byteOrder != "little" { return Err("Unsupported XISF byte order " + byteOrder); }
+    let black = 0.0;
+    let white = floating ? 1.0 : integerWhite(stride);
+    match element.findAttribute("bounds") {
+        bounds: string => {
+            const limits = split(bounds, ":");
+            if limits.length != 2 { return Err("Invalid XISF sample bounds"); }
+            black = parseXisfFiniteFloat(limits[0], "XISF sample bound")?;
+            white = parseXisfFiniteFloat(limits[1], "XISF sample bound")?;
+            if white <= black { return Err("XISF sample bounds must increase"); }
+        },
+        null => {},
+    };
+    const block = describeBlock(file, element, count * stride)?;
+    const name = element.findAttribute("id") ?? "Image " + toString(index + 1);
+    return Ok(new XisfImageInfo {
+        frame: new XisfFrame {index: index, name: name, width: width, height: height, channels: channels, sampleFormat: format},
+        block: block, count: count, stride: stride, bigEndian: byteOrder == "big", interleaved: storage == "Normal",
+        floating: floating, black: black, white: white,
+    });
+}
+
+fn appendEncoded(builder: &mut TextBuilder, value: &string): Result<null, string> {
+    let index = 0;
+    while index < value.length {
+        const unit = codeUnitAt(value, index)?;
+        if unit != 9 && unit != 10 && unit != 13 && unit != 32 { builder.appendUnit(u16(unit)); }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+fn decodeTextBlock(element: &XmlElement, encoding: &string): Result<u8[], string> {
+    let builder = TextBuilder.make();
+    for (let index = 0; index < element.children.length; index += 1) {
+        match &element.children[index] {
+            XmlNode.Text(value) => { appendEncoded(&mut builder, value)?; },
+            XmlNode.CData(value) => { appendEncoded(&mut builder, value)?; },
+            XmlNode.Element(_) => { return Err("XISF encoded data contains an XML child element"); },
+            _ => {},
+        };
+    }
+    const encoded = builder.finish();
+    return encoding == "base64" ? decodeBase64(encoded) : decodeHex(encoded);
+}
+
+fn readStoredBlock(path: &string, element: &XmlElement, block: &XisfBlock): Result<u8[], string> {
+    if block.offset > 0 { return readExact(path, block.offset, block.size ?? 0); }
+    if block.dataIndex < 0 { return decodeTextBlock(element, block.encoding); }
+    return match &element.children[block.dataIndex] {
+        XmlNode.Element(data) => decodeTextBlock(data, block.encoding),
+        _ => Err("XISF embedded data is missing"),
+    };
+}
+
+fn sampleValue(info: &XisfImageInfo, bits: u64): float {
+    if info.floating {
+        return info.stride == 4 ? float(float32FromBits(u32(bits))) : float64FromBits(bits);
+    }
+    const value = float(bits);
+    const span = info.white - info.black;
+    if isFinite(span) { return (value - info.black) / span; }
+    return (value * 0.5 - info.black * 0.5) / (info.white * 0.5 - info.black * 0.5);
+}
+
+fn decodePixels(bytes: &u8[], info: &XisfImageInfo): Result<f32[], string> {
+    if bytes.length != info.count * info.stride { return Err("XISF pixel bytes do not match image geometry"); }
+    const plane = info.frame.width * info.frame.height;
+    let samples: f32[] = [];
+    samples.reserve(info.count);
+    const step = (info.interleaved ? info.frame.channels : 1) * info.stride;
+    for (let channel = 0; channel < info.frame.channels; channel += 1) {
+        let source = (info.interleaved ? channel : channel * plane) * info.stride;
+        for (let index = 0; index < plane; index += 1) {
+            const bits = orderedBits(bytes, source, info.stride, info.bigEndian);
+            const value = sampleValue(info, bits);
+            if !isFinite(value) && info.floating { samples.push(missingSample()); }
+            else {
+                const sample = f32(value);
+                if !isFinite(sample) { return Err("XISF sample exceeds the Float32 working range"); }
+                samples.push(sample);
+            }
+            source += step;
+        }
+    }
+    return Ok(samples);
+}
+
+fn readImage(path: &string, file: &XisfFile, element: &XmlElement, info: &XisfImageInfo): Result<Image, string> {
+    const cards = xisfCards(file.document.root, element)?;
+    let bytes = readStoredBlock(path, element, info.block)?;
+    verifySnapshot(path, file.stamp)?;
+    if info.block.checksum != null { verifyXisfChecksum(bytes, info.block.checksum ?? "")?; }
+    if info.block.compression != null {
+        bytes = decompressXisfBlock(bytes, info.block.compression ?? "", info.block.subblocks, info.count * info.stride)?;
+    }
+    const samples = decodePixels(bytes, info)?;
+    return Ok(new Image {width: info.frame.width, height: info.frame.height, channels: info.frame.channels, samples: samples, cards: cards});
+}
+
+fn isImage(element: &XmlElement, root: &XmlElement): bool =>
+    element.localName == "Image" && element.namespaceUri == root.namespaceUri;
+
+export fn listXisfImages(path: &string): Result<XisfFrame[], string> {
+    const file = openXisf(path)?;
+    let images: XisfFrame[] = [];
+    let index = 0;
+    for (let child = 0; child < file.document.root.children.length; child += 1) {
+        match &file.document.root.children[child] {
+            XmlNode.Element(element) => {
+                if isImage(element, file.document.root) {
+                    match describeImage(file, element, index) {
+                        Ok(info) => { images.push(clone(info.frame)); },
+                        Err(_) => {},
+                    };
+                    index += 1;
+                }
+            },
+            _ => {},
+        };
+    }
+    verifySnapshot(path, file.stamp)?;
+    return Ok(images);
+}
+
+fn loadSelected(path: &string, selected: int | null): Result<Image, string> {
+    const file = openXisf(path)?;
+    const wanted = selected ?? -1;
+    let index = 0;
+    let firstError = "";
+    for (let child = 0; child < file.document.root.children.length; child += 1) {
+        match &file.document.root.children[child] {
+            XmlNode.Element(element) => {
+                if isImage(element, file.document.root) {
+                    if wanted < 0 || wanted == index {
+                        const label = "XISF image " + toString(index) + ": ";
+                        match describeImage(file, element, index) {
+                            Ok(info) => {
+                                return match readImage(path, file, element, info) {
+                                    Ok(image) => Ok(image),
+                                    Err(error) => Err(label + error),
+                                };
+                            },
+                            Err(error) => {
+                                if wanted == index { return Err(label + error); }
+                                if firstError == "" { firstError = label + error; }
+                            },
+                        };
+                    }
+                    index += 1;
+                }
+            },
+            _ => {},
+        };
+    }
+    if wanted >= 0 { return Err("XISF image index is out of range"); }
+    if firstError != "" { return Err(firstError); }
+    return Err("XISF file contains no supported images");
+}
+
+export fn loadXisf(path: &string): Result<Image, string> => loadSelected(path, null);
+
+export fn loadXisfImage(path: &string, index: int): Result<Image, string> {
+    if index < 0 { return Err("XISF image index must be nonnegative"); }
+    return loadSelected(path, index);
+}

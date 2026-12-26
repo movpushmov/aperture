@@ -1,0 +1,63 @@
+import {sort} from "std/collections";
+import {max, min} from "std/math";
+import {clone} from "std/memory";
+import {BackgroundKnot} from "./background_surface";
+
+struct PixelPoint { x: int; y: int; }
+export struct BackgroundDomain { left: PixelPoint[]; right: PixelPoint[]; }
+export struct BackgroundRow { first: float; last: float; y: float; }
+
+fn comparePoints(a: &PixelPoint, b: &PixelPoint): int {
+    if a.y != b.y { return a.y - b.y; }
+    return a.x - b.x;
+}
+
+fn extendChain(chain: &mut PixelPoint[], point: &PixelPoint, left: bool) {
+    while chain.length >= 2 {
+        const a = &chain[chain.length - 2];
+        const b = &chain[chain.length - 1];
+        const turn = float(b.y - a.y) * float(point.x - b.x) - float(b.x - a.x) * float(point.y - b.y);
+        if (left && turn > 0.0) || (!left && turn < 0.0) { break; }
+        chain.pop();
+    }
+    chain.push(clone(point));
+}
+
+// Each monotone chain gives a single x-intersection with an image row.
+export fn sampleDomain(knots: &BackgroundKnot[]): BackgroundDomain {
+    let points: PixelPoint[] = [];
+    for (let i = 0; i < knots.length; i += 1) { points.push(new PixelPoint {x: knots[i].x, y: knots[i].y}); }
+    sort(points, comparePoints);
+    let left: PixelPoint[] = [];
+    let right: PixelPoint[] = [];
+    let start = 0;
+    while start < points.length {
+        let end = start;
+        while end + 1 < points.length && points[end + 1].y == points[start].y { end += 1; }
+        extendChain(left, points[start], true);
+        extendChain(right, points[end], false);
+        start = end + 1;
+    }
+    return new BackgroundDomain {left: left, right: right};
+}
+
+fn intersection(chain: &PixelPoint[], row: int): float {
+    if chain.length == 1 { return float(chain[0].x); }
+    let lower = 0;
+    let upper = chain.length - 1;
+    while upper - lower > 1 {
+        const middle = lower + (upper - lower) / 2;
+        if chain[middle].y <= row { lower = middle; } else { upper = middle; }
+    }
+    const fraction = float(row - chain[lower].y) / float(chain[upper].y - chain[lower].y);
+    return float(chain[lower].x) + fraction * float(chain[upper].x - chain[lower].x);
+}
+
+export fn domainRow(domain: &BackgroundDomain, row: int, marginX: float, marginY: float): BackgroundRow {
+    const minY = domain.left[0].y;
+    const maxY = domain.left[domain.left.length - 1].y;
+    const supported = min(max(row, minY), maxY);
+    return new BackgroundRow {first: intersection(domain.left, supported) - marginX,
+        last: intersection(domain.right, supported) + marginX,
+        y: min(max(float(row), float(minY) - marginY), float(maxY) + marginY)};
+}

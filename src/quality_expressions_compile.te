@@ -1,0 +1,207 @@
+import {tr} from "./localization";
+import {isFinite} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {codeUnitAt, slice, toString} from "std/text";
+import {QBinary, QCall, QEInstruction, QEOp, QEProgram, qualityBinary, qualityCall, qualityConstant} from "./quality_expressions_ops";
+import {qualityProperty} from "./quality_expressions_values";
+
+enum Kind {End, Number, Name, Symbol}
+struct QEParser {
+    source:string;
+    cursor:int=0; pos:int=0; token:string=""; kind:Kind=Kind.End; number:float=0.0;
+    code:QEInstruction[]=[];
+}
+
+export fn expressionError(pos:int,message:&string):string => tr("Позиция ")+toString(pos+1)+". "+message;
+
+fn unit(text:&string,i:int):int {
+    if i>=text.length { return -1; }
+    return match codeUnitAt(text,i) {Ok(c)=>c,Err(_)=>-1};
+}
+fn digit(c:int):bool => c>=48 && c<=57;
+fn letter(c:int):bool => c>=65 && c<=90 || c>=97 && c<=122 || c==95;
+fn space(c:int):bool => c==32 || c==9 || c==10 || c==13 || c==11 || c==12;
+
+fn advance(p:&mut QEParser):Result<null,string> {
+    let i=p.cursor;
+    while i<p.source.length {
+        const c=unit(p.source,i);
+        if space(c) { i+=1; continue; }
+        if c!=47 { break; }
+        const after=unit(p.source,i+1);
+        if after==47 {
+            i+=2;
+            while i<p.source.length && unit(p.source,i)!=10 && unit(p.source,i)!=13 { i+=1; }
+        } else if after==42 {
+            const start=i;
+            i+=2;
+            while i+1<p.source.length && (unit(p.source,i)!=42 || unit(p.source,i+1)!=47) { i+=1; }
+            if i+1>=p.source.length { return Err(expressionError(start,tr("Незакрытый комментарий"))); }
+            i+=2;
+        } else { break; }
+    }
+    p.pos=i;
+    const c=unit(p.source,i);
+    if c<0 { p.kind=Kind.End; p.token=""; p.cursor=i; return Ok(null); }
+    const after=unit(p.source,i+1);
+    if digit(c) || c==46 && digit(after) {
+        while digit(unit(p.source,i)) { i+=1; }
+        let decimal=-1;
+        if unit(p.source,i)==46 {
+            decimal=i;
+            i+=1;
+            while digit(unit(p.source,i)) { i+=1; }
+        }
+        const endMantissa=i;
+        if unit(p.source,i)==69 || unit(p.source,i)==101 {
+            i+=1;
+            if unit(p.source,i)==43 || unit(p.source,i)==45 { i+=1; }
+            if !digit(unit(p.source,i)) { return Err(expressionError(i,tr("Нужны цифры в экспоненте"))); }
+            while digit(unit(p.source,i)) { i+=1; }
+        }
+        let literal=slice(p.source,p.pos,endMantissa);
+        if decimal==p.pos { literal="0"+literal; }
+        if decimal==endMantissa-1 { literal+="0"; }
+        literal+=slice(p.source,endMantissa,i);
+        p.number=match parse<float>(literal) {Ok(x)=>x,Err(_)=>{return Err(expressionError(p.pos,tr("Недопустимое число")));}};
+        if !isFinite(p.number) { return Err(expressionError(p.pos,tr("Числовой литерал за пределами Float64"))); }
+        p.kind=Kind.Number;
+    } else if letter(c) {
+        i+=1;
+        while letter(unit(p.source,i)) || digit(unit(p.source,i)) { i+=1; }
+        p.kind=Kind.Name;
+    } else {
+        i+=1;
+        if (c==61 || c==33) && after==61 {
+            i+=1;
+            if unit(p.source,i)==61 { i+=1; }
+        } else if c==62 && after==62 {
+            i+=1;
+            if unit(p.source,i)==62 { i+=1; }
+        } else if (c==60 || c==62) && after==61 || (c==60 || c==38 || c==124 || c==42 || c==43 || c==45) && after==c {
+            i+=1;
+        }
+        p.kind=Kind.Symbol;
+    }
+    p.token=slice(p.source,p.pos,i);
+    p.cursor=i;
+    return Ok(null);
+}
+
+fn expectToken(p:&mut QEParser, token:&string):Result<null,string> {
+    if p.token!=token { return Err(expressionError(p.pos,tr("Ожидается '")+token+"'")); }
+    return advance(p);
+}
+fn emit(p:&mut QEParser, instruction:QEInstruction):Result<int,string> {
+    if p.code.length>=1024 { return Err(expressionError(instruction.pos,tr("Превышен предел в 1024 операции"))); }
+    const index=p.code.length;
+    p.code.pushMove(instruction);
+    return Ok(index);
+}
+
+fn primary(p:&mut QEParser,depth:int):Result<bool,string> {
+    if depth>64 { return Err(expressionError(p.pos,tr("Вложенность выражения превышает 64"))); }
+    const pos=p.pos;
+    if p.kind==Kind.Number {
+        const value=p.number;
+        emit(p,new QEInstruction {op:QEOp.Number,pos:pos,value:value})?;
+        advance(p)?;
+        return Ok(false);
+    }
+    if p.token=="+" || p.token=="-" || p.token=="!" || p.token=="~" {
+        const op:QEOp=match p.token {"+"=>QEOp.Pos,"-"=>QEOp.Neg,"!"=>QEOp.Not,_=>QEOp.BitNot};
+        advance(p)?;
+        expression(p,12,depth+1)?;
+        emit(p,new QEInstruction {op:op,pos:pos})?;
+        return Ok(true);
+    }
+    if p.token=="(" {
+        advance(p)?;
+        expression(p,0,depth+1)?;
+        expectToken(p,")")?;
+        return Ok(false);
+    }
+    if p.kind!=Kind.Name { return Err(expressionError(pos,tr("Ожидалось число, имя измерения или скобка"))); }
+    let name=clone<string>(p.token);
+    advance(p)?;
+    if p.token=="." && (name=="Math" || name=="Number") {
+        advance(p)?;
+        if p.kind!=Kind.Name { return Err(expressionError(p.pos,tr("Ожидается имя числовой функции или константы"))); }
+        name+="."+p.token;
+        advance(p)?;
+    }
+    if p.token=="(" {
+        const target=qualityCall(name);
+        if target==null { return Err(expressionError(pos,tr("Неизвестная функция '")+name+"'")); }
+        advance(p)?;
+        let n=0;
+        if p.token!=")" {
+            while true {
+                if n>=32 { return Err(expressionError(p.pos,tr("У функции не более 32 аргументов"))); }
+                expression(p,0,depth+1)?;
+                n+=1;
+                if p.token!="," { break; }
+                advance(p)?;
+            }
+        }
+        if n<target.least || n>target.most { return Err(expressionError(pos,tr("Неверное число аргументов функции ")+name)); }
+        expectToken(p,")")?;
+        emit(p,new QEInstruction {op:QEOp.Call,pos:pos,arg:n,call:target})?;
+    } else if name=="true" || name=="false" {
+        emit(p,new QEInstruction {op:QEOp.Boolean,pos:pos,value:name=="true" ? 1.0 : 0.0})?;
+    } else {
+        const property=qualityProperty(name);
+        if property>=0 { emit(p,new QEInstruction {op:QEOp.Read,pos:pos,arg:property})?; }
+        else {
+            const value=qualityConstant(name);
+            if value==null { return Err(expressionError(pos,tr("Неизвестное измерение или константа '")+name+"'")); }
+            emit(p,new QEInstruction {op:QEOp.Number,pos:pos,value:value})?;
+        }
+    }
+    return Ok(false);
+}
+
+fn expression(p:&mut QEParser,minimum:int,depth:int):Result<null,string> {
+    let bareUnary=primary(p,depth)?;
+    while true {
+        const next=qualityBinary(p.token);
+        if next==null || next.level<minimum { break; }
+        const pos=p.pos;
+        if bareUnary && next.op==QEOp.Power {
+            return Err(expressionError(pos,tr("Заключите унарное выражение слева от ** в скобки")));
+        }
+        advance(p)?;
+        const shortCircuit=next.op==QEOp.And || next.op==QEOp.Or;
+        let branch=-1;
+        if shortCircuit { branch=emit(p,new QEInstruction {op:next.op,pos:pos})?; }
+        expression(p,next.op==QEOp.Power ? next.level : next.level+1,depth+1)?;
+        if shortCircuit { p.code[branch].arg=p.code.length; }
+        else { emit(p,new QEInstruction {op:next.op,pos:pos})?; }
+        bareUnary=false;
+    }
+    if minimum==0 && p.token=="?" {
+        const pos=p.pos;
+        advance(p)?;
+        const no=emit(p,new QEInstruction {op:QEOp.JumpFalse,pos:pos})?;
+        expression(p,0,depth+1)?;
+        expectToken(p,":")?;
+        const end=emit(p,new QEInstruction {op:QEOp.Jump,pos:pos})?;
+        p.code[no].arg=p.code.length;
+        expression(p,0,depth+1)?;
+        p.code[end].arg=p.code.length;
+    }
+    return Ok(null);
+}
+
+export fn compileQualityExpression(source:&string):Result<QEProgram,string> {
+    if source.length>4096 { return Err(expressionError(4096,tr("Выражение длиннее 4096 символов"))); }
+    let p=new QEParser {source:clone<string>(source)};
+    advance(p)?;
+    if p.kind!=Kind.End {
+        expression(p,0,0)?;
+        if p.token==";" { advance(p)?; }
+        if p.kind!=Kind.End { return Err(expressionError(p.pos,tr("Неожиданный токен '")+p.token+"'")); }
+    }
+    return Ok(new QEProgram {code:clone(p.code)});
+}

@@ -1,0 +1,187 @@
+import {tr} from "../localization";
+// Each workspace owns its processes. A running request has exclusive ownership
+// of its child until a complete reply is received. Cancellation retires that
+// process, so a stale reply can never be consumed by the next request.
+import {ownFuture, sleep} from "std/tasks";
+import {trim} from "std/text";
+import {executablePath} from "std/platform";
+import {captureWindowWorker} from "../worker_capture";
+
+export const liveFlag = "--aperture-live-worker";
+const failed = "Не удалось выполнить операцию графа";
+const timeout = 1800000;
+
+// Only a complete, atomically published report can stand in for a lost reply.
+// A worker with no progress can be retired once for a replayable graph.
+export struct JobWatch {
+    last: u64;
+    replayable: bool;
+    complete: bool = false;
+    replied: bool = false;
+}
+
+export fn stalled(job: &JobWatch, now: u64): bool {
+    if job.replied || now <= job.last { return false; }
+    const elapsed = now - job.last;
+    if job.complete { return elapsed > u64(2000000000); }
+    return job.replayable && elapsed > u64(180000000000);
+}
+
+export struct WorkerPool {
+    graph: WorkerLane;
+    draft: WorkerLane;
+    preview: WorkerLane;
+}
+
+export fn newWorkerPool(): WorkerPool =>
+    new WorkerPool {graph: newLane(), draft: newLane(), preview: newLane()};
+
+export fn stopWorkers(pool: &WorkerPool) {
+    closeLane(pool.graph);
+    closeLane(pool.draft);
+    closeLane(pool.preview);
+}
+
+@cfg(os == "windows") {
+    import {Child, poll, write as send, stopGroup, startWithOptions, tryWait} from "std/process";
+    import {Pointer, readUtf8, fromAddress, utf8 as cString, free} from "std/ffi";
+    import {share, clone, read, write} from "std/memory";
+    import {utf8, fromUtf8Lossy} from "std/text";
+    import {monotonicNanos} from "std/time";
+    import {batchJson, parseBatchJson} from "../batch_manifest";
+    import {reportFailure} from "../diagnostics";
+    import native fn nextJob(): Pointer from "aperture_compute.dll" as "ap_live_next";
+    import native fn reply(line: Pointer): int from "aperture_compute.dll" as "ap_live_reply";
+    import native fn poolEnabled(): int from "aperture_compute.dll" as "ap_live_enabled";
+
+    export struct WorkerLane {idle: Shared<Child | null>;}
+    fn newLane(): WorkerLane => new WorkerLane {idle: share<Child | null>(null)};
+
+    fn checkout(lane: &WorkerLane): Child | null {
+        return write(lane.idle, value => {
+            const child = clone(value);
+            value = null;
+            return child;
+        });
+    }
+
+    fn closeLane(lane: &WorkerLane) {
+        const child = checkout(lane);
+        if child != null { reportFailure(stopGroup(child)); }
+    }
+
+    export fn serve(perform: fn(&string[]): Result<null, string>, afterReply: fn(): void): int {
+        while true {
+            const line = unsafe nextJob();
+            if line.isNull() { return 0; }
+            const text = match unsafe readUtf8(line, 65536) { Ok(value) => value, Err(_) => { return 1; } };
+            const args = match parseBatchJson<string[]>(text) { Ok(value) => value, Err(_) => { return 1; } };
+            const message = match perform(args) { Ok(_) => "", Err(reason) => reason };
+            const result = match batchJson(message) { Ok(value) => value, Err(_) => { return 1; } };
+            const pointer = match cString(result) { Ok(value) => value.address(), Err(_) => { return 1; } };
+            const ok = unsafe reply(unsafe fromAddress(pointer));
+            unsafe free(unsafe fromAddress(pointer));
+            if ok == 0 { return 1; }
+            afterReply();
+        }
+        return 0;
+    }
+
+    fn acquire(lane: &WorkerLane, program: &string): Child | null {
+        const idle = checkout(lane);
+        if idle != null {
+            match tryWait(idle) {
+                Ok(status) => { if status == null { return idle; } },
+                Err(_) => {},
+            };
+            reportFailure(stopGroup(idle));
+        }
+        // The workspace directory of an individual job is deleted on completion.
+        // Only absolute request paths cross the pipe. Bind the entire child tree
+        // to the editor's job handle even if the editor exits unexpectedly.
+        return match startWithOptions(program, [liveFlag], "", [], false, true) {
+            Ok(child) => child,
+            Err(_) => null,
+        };
+    }
+
+    async fn exchange(lane: WorkerLane, child: Child, payload: u8[], watch: Shared<JobWatch> | null): Result<null, string> {
+        const returned = share(false);
+        defer { if !read(returned, value => value) { reportFailure(stopGroup(child)); } }
+        const start = monotonicNanos();
+        let offset = 0;
+        let data: u8[] = [];
+        while true {
+            if monotonicNanos() - start > u64(1800000000000) { return Err(tr("Превышено время ожидания операции")); }
+            if watch != null && read(watch, job => stalled(job, monotonicNanos())) {
+                if read(watch, job => job.complete) { return Ok(null); }
+                return Err(tr("Рабочий процесс не сообщает о ходе расчёта"));
+            }
+            if offset < payload.length {
+                const sent = send(child, payload, offset)?;
+                offset += sent;
+                if sent > 0 && offset < payload.length { continue; }
+            }
+            const chunk = poll(child)?;
+            for (let i = 0; i < chunk.output.length; i += 1) {
+                const byte = chunk.output[i];
+                if byte == u8(10) {
+                    if i + 1 != chunk.output.length || offset != payload.length { return Err(tr(failed)); }
+                    const error = parseBatchJson<string>(fromUtf8Lossy(data))?;
+                    if watch != null { write(watch, job => { job.replied = true; }); }
+                    const parked = write(lane.idle, value => {
+                        if value != null { return false; }
+                        value = clone(child);
+                        return true;
+                    });
+                    write(returned, value => { value = parked; });
+                    if error != "" { return Err(error); }
+                    return Ok(null);
+                }
+                if data.length >= 65535 { return Err(tr(failed)); }
+                data.push(byte);
+            }
+            if chunk.stdoutClosed || chunk.exitStatus != null { return Err(tr(failed)); }
+            await sleep(4);
+        }
+        return Err(tr(failed));
+    }
+
+    export async fn dispatchJob(lane: WorkerLane, args: string[], directory: string, watch: Shared<JobWatch> | null = null): Result<null, string> {
+        const program = executablePath()?;
+        if unsafe poolEnabled() != 0 {
+            const payload = utf8(batchJson(args)? + "\n")?;
+            if payload.length <= 65535 {
+                const child = acquire(lane, program);
+                if child != null {
+                    const outcome = await ownFuture(exchange(lane, child, payload, clone(watch)));
+                    match outcome {
+                        Ok(_) => { return Ok(null); },
+                        Err(reason) => {
+                            if watch == null || !read(watch, job => job.replayable && !job.replied) { return Err(reason); }
+                            // exchange retired the child before this single clean retry.
+                            if read(watch, job => job.complete) { return Ok(null); }
+                        },
+                    };
+                }
+            }
+        }
+        return await ownFuture(standalone(program, args, directory));
+    }
+} else {
+    export struct WorkerLane {enabled: bool = false;}
+    fn newLane(): WorkerLane => new WorkerLane {};
+    fn closeLane(lane: &WorkerLane) {}
+    export fn serve(perform: fn(&string[]): Result<null, string>, afterReply: fn(): void): int => 1;
+    export async fn dispatchJob(lane: WorkerLane, args: string[], directory: string, watch: Shared<JobWatch> | null = null): Result<null, string> =>
+        await ownFuture(standalone(executablePath()?, args, directory));
+}
+
+async fn standalone(program: string, args: string[], directory: string): Result<null, string> {
+    const result = (await ownFuture(captureWindowWorker(program, args, directory, timeout, 65536)))?;
+    if result.status != 0 {
+        const detail = trim(result.stderr);
+        return Err(detail == "" ? tr(failed) : detail);
+    }
+    return Ok(null);
+}

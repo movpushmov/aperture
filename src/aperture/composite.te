@@ -1,0 +1,149 @@
+import {tr} from "../localization";
+import {clone} from "std/memory";
+import {PixelPass, pixelPass, pointRecipe} from "./pixels";
+import {FLOAT32_MAX, absFloat, isFinite} from "std/math";
+import {cardKey} from "../fits";
+import {Image, missingSample, rowsTopDown, sampleCount, validateImage} from "../image";
+import {imagePorts, multiInput, portLabel} from "./graph";
+
+fn sample(value: float): Result<f32, string> {
+    if !isFinite(value) { return Ok(missingSample()); }
+    if absFloat(value) > float(FLOAT32_MAX) { return Err(tr("Результат выходит за диапазон Float32")); }
+    return Ok(f32(value));
+}
+
+import {RegistrationReference, prepareReference, registerAgainst} from "../registration";
+import {StackFrame} from "../processing";
+import {alignRegistrationFrame} from "../registration_plan_render";
+import {Interpolation} from "../spatial";
+
+fn referenceStars(image: &Image): Result<RegistrationReference, string> {
+    return match prepareReference(image) {
+        Ok(stars) => Ok(stars),
+        Err(_) => Err(tr("На опорном кадре нужны хотя бы четыре различимые звезды")),
+    };
+}
+
+fn aligned(stars: &RegistrationReference, cards: &string[], frame: &Image, method: Interpolation): Result<Image, string> {
+    const fit = match registerAgainst(stars, frame) {
+        Ok(value) => value,
+        Err(reason) => { return Err(tr("Не удалось совместить звёзды. Проверьте размеры, ориентацию и общие звёзды. ") + reason); },
+    };
+    return alignRegistrationFrame(new StackFrame {image: clone(frame), mapping: clone(fit.mapping)}, cards, method);
+}
+
+export fn combineImages(kind: &string, frames: &Image[], amount: float, connected: int = 15, mode: string = ""): Result<Image, string> {
+    if kind == "align" {
+        if frames.length != 2 { return Err(tr("Подключите опору и кадр")); }
+        return aligned(referenceStars(frames[0])?, frames[0].cards, frames[1],
+            mode == "nearest" ? Interpolation.Nearest : Interpolation.Bilinear);
+    }
+    if mode == "" || kind == "mix" { return mergePlanes(kind, frames, amount, connected); }
+
+    // Keep the port identity when LRGB has gaps. Detect the reference field once.
+    const ports = imagePorts(kind);
+    let anchor = -1;
+    let count = 0;
+    for (let i = 0; i < ports.length; i += 1) {
+        if kind == "lrgb-combine" && (connected & (1 << i)) == 0 { continue; }
+        if ports[i] == mode { anchor = count; }
+        count += 1;
+    }
+    if anchor < 0 || count != frames.length { return Err(tr("Подключите опорный канал ") + portLabel(mode)); }
+    if count == 1 { return mergePlanes(kind, frames, amount, connected); }
+    const reference = &frames[anchor];
+    const stars = referenceStars(reference)?;
+    let planes: Image[] = [];
+    for (let i = 0; i < frames.length; i += 1) {
+        if i == anchor { planes.pushMove(clone(reference)); }
+        else { planes.pushMove(aligned(stars, reference.cards, frames[i], Interpolation.Bilinear)?); }
+    }
+    return mergePlanes(kind, planes, amount, connected);
+}
+
+// Inputs are registered, plane-major images. Preserve the reference geometry
+// and WCS, without labelling the composite as a single filter or CFA mosaic.
+fn mergePlanes(kind: &string, frames: &Image[], amount: float, connected: int): Result<Image, string> {
+    const ports = imagePorts(kind);
+    // The bit positions are R, G, B, L. Compact arrays never renumber sparse ports.
+    let slots = [-1, -1, -1, -1];
+    let expected = 0;
+    for (let i = 0; i < ports.length; i += 1) {
+        if kind == "lrgb-combine" && (connected & (1 << i)) == 0 { continue; }
+        slots[i] = expected;
+        expected += 1;
+    }
+    if !multiInput(kind) || frames.length == 0 || frames.length != expected { return Err(tr("Проверьте число входов ноды")); }
+    if !isFinite(amount) || amount < 0.0 || amount > 1.0 { return Err(tr("Укажите долю от 0 до 1")); }
+    const base = &frames[0];
+    const mix = kind == "mix";
+    for (let i = 0; i < frames.length; i += 1) {
+        const frame = &frames[i];
+        validateImage(frame)?;
+        let index = 0;
+        while slots[index] != i { index += 1; }
+        const label = portLabel(ports[index]);
+        if !mix && frame.channels != 1 { return Err(tr("Для входа ") + label + tr(" нужен монохромный кадр")); }
+        if mix && frame.channels != base.channels { return Err(tr("Для смешивания нужны два моно или два RGB-кадра")); }
+        if frame.width != base.width || frame.height != base.height || rowsTopDown(frame) != rowsTopDown(base) {
+            return Err(tr("Вход ") + label + tr(" отличается размером или порядком строк. Сначала выровняйте кадры."));
+        }
+    }
+    const channels = mix ? base.channels : 3;
+    const count = sampleCount(base.width, base.height, channels)?;
+    let result = new Image {width: base.width, height: base.height, channels: channels, samples: []};
+    result.samples.reserve(count);
+    for (let j = 0; j < base.cards.length; j += 1) {
+        const key = cardKey(base.cards[j]);
+        if key != "FILTER" && key != "BAYERPAT" && key != "BAYOFFX" && key != "BAYOFFY" &&
+            key != "XBAYROFF" && key != "YBAYROFF" && key != "DATAMIN" && key != "DATAMAX" {
+            result.cards.push(base.cards[j]);
+        }
+    }
+    result.cards.push("HISTORY Aperture " + kind);
+    if mix {
+        if amount == 0.0 || amount == 1.0 {
+            result.samples.pushAll(frames[amount == 0.0 ? 0 : 1].samples);
+        } else {
+            if pointRecipe() == 4 && count <= 50000000 {
+                let pair = clone(base.samples);
+                pair.pushAll(frames[1].samples);
+                if pixelPass(PixelPass.Mix, pair, [amount]) {
+                    for (let i = 0; i < count; i += 1) { result.samples.push(pair[i]); }
+                    return Ok(result);
+                }
+            }
+            for (let i = 0; i < count; i += 1) {
+                result.samples.push(sample((1.0 - amount) * float(base.samples[i]) + amount * float(frames[1].samples[i]))?);
+            }
+        }
+        return Ok(result);
+    }
+    const n = base.width * base.height;
+    for (let c = 0; c < 3; c += 1) {
+        const index = slots[c] >= 0 ? slots[c] : slots[3];
+        if index >= 0 { result.samples.pushAll(frames[index].samples); }
+        else { for (let i = 0; i < n; i += 1) { result.samples.push(f32(0.0)); } }
+    }
+    if slots[3] >= 0 && amount != 0.0 && connected != 8 {
+        if pointRecipe() == 4 && n <= 25000000 {
+            let planes = clone(result.samples);
+            planes.pushAll(frames[slots[3]].samples);
+            if pixelPass(PixelPass.Luminance, planes, [amount]) {
+                for (let i = 0; i < count; i += 1) { result.samples[i] = planes[i]; }
+                return Ok(result);
+            }
+        }
+        // Replace linear Rec.709 luminance while preserving R-G and B-G.
+        for (let i = 0; i < n; i += 1) {
+            const r = float(result.samples[i]);
+            const g = float(result.samples[n + i]);
+            const b = float(result.samples[n * 2 + i]);
+            const correction = amount * (float(frames[slots[3]].samples[i]) - (0.2126 * r + 0.7152 * g + 0.0722 * b));
+            result.samples[i] = sample(r + correction)?;
+            result.samples[n + i] = sample(g + correction)?;
+            result.samples[n * 2 + i] = sample(b + correction)?;
+        }
+    }
+    return Ok(result);
+}

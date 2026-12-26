@@ -1,0 +1,61 @@
+import {QualitySource} from "./quality_report_types";
+
+export const maximumBatchFrames = 4096;
+
+export struct BatchInput {
+    path: string;
+    index: int | null = null;
+    role: string = "auto";
+    session: string = "";
+    filter: string = "";
+    target: string = "";
+    allImages: bool | null = null;
+}
+
+export struct BatchFrame {
+    source: QualitySource;
+    role: string;
+    session: string = "";
+    filter: string = "";
+    target: string = "";
+    exposure: float = -1.0;
+    cfa: string = "";
+    temperature: float | null = null;
+    camera: string = "";
+    readMode: string = "";
+    gain: float | null = null;
+    gainKind: string = "";
+    offset: float | null = null;
+    binX: int = 1;
+    binY: int = 1;
+    originX: int = 0;
+    originY: int = 0;
+    sensorSection: string = "";
+    dataSection: string = "";
+    optics: string = "";
+    rotation: float | null = null;
+}
+
+export struct BatchGroupingOptions {
+    bias: string = "optional";
+    dark: string = "optional";
+    flat: string = "optional";
+    sharedFlats: bool = false;
+    exposureTolerance: float = 0.1;
+    temperatureTolerance: float = 2.0;
+}
+
+export struct BatchFlatRoute {frame: int; bias: int[]; dark: int[];}
+
+export struct BatchRoute {light: int; bias: int[]; dark: int[]; flats: BatchFlatRoute[];}
+
+export struct BatchGroup {
+    id: string;
+    target: string;
+    filter: string;
+    referenceSet: string;
+    routes: int[];
+    complete: bool = true;
+}
+
+export struct BatchLayout {groups: BatchGroup[]; routes: BatchRoute[]; diagnostics: string[];}

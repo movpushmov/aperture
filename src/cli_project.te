@@ -1,0 +1,267 @@
+import {tr} from "./localization";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {print} from "std/io";
+import {clone, read, share} from "std/memory";
+import {fileName} from "std/path";
+import {parse} from "std/schema";
+import {toString} from "std/text";
+import {EditHistory, recordEdit, restoreCheckpoint} from "./edit_history";
+import {outputFormat, saveAstroImage} from "./formats";
+import {ImageNavigation, PreviewRect, ViewState, activeNavigation, createPreview, extractPreview, previewIndex,
+    reconcileViewState, removePreview, renamePreview, selectPreview, setActiveNavigation} from "./image_view_state";
+import {NamedImage, ViewMask, maskCompatible, validViewId} from "./image_views";
+import {loadFrameAt} from "./jobs";
+import {ProjectDocument, WorkspaceProject, closeProject, loadProject, saveProject} from "./project";
+import {RecipeStep, defaultMask, loadRecipe, referencedViews} from "./recipe";
+import {runRecipeFileRecording} from "./recipe_runner";
+import {parseViewOptions} from "./view_bindings";
+
+export const projectUsage =
+    "  yasip-cli project create OUTPUT ACTIVE --view ID IMAGE [--view-frame ID IMAGE INDEX ...]\n" +
+    "  yasip-cli project inspect INPUT\n  yasip-cli project extract OUTPUT INPUT ID [REVISION]\n" +
+    "  yasip-cli project apply OUTPUT INPUT ID RECIPE.json\n  yasip-cli project checkout OUTPUT INPUT ID REVISION\n" +
+    "  yasip-cli project mask OUTPUT INPUT ID MASK|--clear [normal|invert|off]\n" +
+    "  yasip-cli project preview list INPUT [ID]\n" +
+    "  yasip-cli project preview add OUTPUT INPUT ID NAME X Y WIDTH HEIGHT\n" +
+    "  yasip-cli project preview select OUTPUT INPUT ID NAME|--full\n" +
+    "  yasip-cli project preview rename OUTPUT INPUT ID NAME NEW_NAME\n" +
+    "  yasip-cli project preview remove OUTPUT INPUT ID NAME\n" +
+    "  yasip-cli project preview extract OUTPUT INPUT ID [NAME|--full]\n" +
+    "  yasip-cli project preview navigate OUTPUT INPUT ID fit|ZOOM [CENTER_X CENTER_Y]\n" +
+    "  yasip-cli project preview sync OUTPUT INPUT on|off\n" +
+    "    Rectangles use full-resolution pixels from the top-left corner. Centers use fractions from zero to one.";
+
+fn indexOfView(project: &WorkspaceProject, id: &string): Result<int, string> {
+    for (let i = 0; i < project.documents.length; i += 1) { if project.documents[i].id == id { return Ok(i); } }
+    return Err("Project has no image view " + id);
+}
+
+fn create(args: &string[]): Result<null, string> {
+    if args.length < 7 || !validViewId(args[3]) { return Err(projectUsage); }
+    const options = parseViewOptions(args, 4)?;
+    if options.start != args.length || options.bindings.length == 0 || options.targetId != "" || options.mask != null { return Err(projectUsage); }
+    let documents: ProjectDocument[] = [];
+    for (let i = 0; i < options.bindings.length; i += 1) {
+        const binding = &options.bindings[i];
+        const image = loadFrameAt(binding.path, binding.index)?;
+        const title = (fileName(binding.path)? ?? binding.id) + (binding.index == null ? "" : " [" + toString(binding.index ?? 0) + "]");
+        documents.pushMove(new ProjectDocument {id: binding.id, title: title, image: share(image), history: new EditHistory {}, linear: false, midtone: 0.22});
+    }
+    return saveProject(args[2], new WorkspaceProject {activeId: args[3], documents: documents}, AtomicWriteMode.CreateNew);
+}
+
+fn navigationText(value: &ImageNavigation): string =>
+    (value.zoom == 0.0 ? "fit" : toString(value.zoom) + "x") + "\tcenter=" + toString(value.centerX) + "," + toString(value.centerY);
+
+fn selectedPreview(state: &ViewState): string => state.selected == "" ? "full image" : state.selected;
+
+fn describe(project: &WorkspaceProject) {
+    print("Active view: " + project.activeId);
+    print("Synchronized navigation: " + (project.syncNavigation ? "on" : "off"));
+    for (let i = 0; i < project.documents.length; i += 1) {
+        const doc = &project.documents[i];
+        const shape = read(doc.image, image => toString(image.width) + "x" + toString(image.height) + "x" + toString(image.channels));
+        const count = doc.history.entries.length == 0 ? 1 : doc.history.entries.length;
+        let mask = doc.maskId ?? "";
+        if mask != "" { mask += doc.maskEnabled ? (doc.maskInverted ? " inverted" : " enabled") : " off"; }
+        print(doc.id + "\t" + shape + "\t" + toString(doc.history.cursor) + "/" + toString(count - 1) + "\t" + mask + "\t" + doc.title);
+        print("  Previews=" + toString(doc.viewState.previews.length) + "\tselected=" + selectedPreview(doc.viewState)
+            + "\t" + navigationText(activeNavigation(doc.viewState)));
+    }
+}
+
+fn extract(path: &string, doc: &ProjectDocument, revision: string | null): Result<null, string> {
+    if revision == null { return read(doc.image, image => saveAstroImage(path, image, outputFormat(path), AtomicWriteMode.CreateNew)); }
+    const index = match parse<int>(revision) { Ok(value) => value, Err(_) => { return Err("Invalid project revision number"); } };
+    if index == doc.history.cursor { return extract(path, doc, null); }
+    return saveAstroImage(path, restoreCheckpoint(doc.history, index)?, outputFormat(path), AtomicWriteMode.CreateNew);
+}
+
+fn updateMask(project: &mut WorkspaceProject, index: int, id: &string, mode: &string): Result<null, string> {
+    if mode != "normal" && mode != "invert" && mode != "off" { return Err("Select normal, invert or off for the project mask"); }
+    if id == "--clear" {
+        project.documents[index].maskId = null; project.documents[index].maskEnabled = false;
+        project.documents[index].maskInverted = false; project.documents[index].maskVisible = false;
+        return Ok(null);
+    }
+    const other = indexOfView(project, id)?;
+    if index == other { return Err("A view cannot serve as its own mask"); }
+    const target = clone(project.documents[index].image);
+    const mask = clone(project.documents[other].image);
+    if mode != "off" && !read(target, t => read(mask, m => maskCompatible(t, m))) { return Err("The target and mask are incompatible"); }
+    project.documents[index].maskId = id;
+    project.documents[index].maskEnabled = mode != "off";
+    project.documents[index].maskInverted = mode == "invert";
+    return Ok(null);
+}
+
+fn apply(project: &mut WorkspaceProject, index: int, recipe: &string): Result<null, string> {
+    const selected = &project.documents[index];
+    const active = selected.id;
+    const mask: ViewMask | null = selected.maskEnabled ? new ViewMask {id: selected.maskId ?? "", inverted: selected.maskInverted} : null;
+    const steps = defaultMask(loadRecipe(recipe)?, mask);
+    const ids = referencedViews(steps, active)?;
+    let views: NamedImage[] = [];
+    for (let i = 0; i < ids.length; i += 1) {
+        const other = indexOfView(project, ids[i])?;
+        if other == index { return Err("A view cannot serve as its own mask or external input"); }
+        views.pushMove(new NamedImage {id: ids[i], image: read(project.documents[other].image, image => clone(image))});
+    }
+    const before = clone(selected.image);
+    let executed: RecipeStep[] = [];
+    const result = share(runRecipeFileRecording(steps, read(before, image => clone(image)), views, active, executed)?);
+    recordEdit(project.documents[index].history, before, result, tr("Цепочка обработки"), executed, false)?;
+    project.documents[index].image = result;
+    updatePreviewBounds(project.documents[index]);
+    project.activeId = active;
+    return Ok(null);
+}
+
+fn reconcileMasks(project: &mut WorkspaceProject): Result<null, string> {
+    for (let i = 0; i < project.documents.length; i += 1) {
+        if !project.documents[i].maskEnabled { continue; }
+        const j = indexOfView(project, project.documents[i].maskId ?? "")?;
+        const t = clone(project.documents[i].image);
+        const m = clone(project.documents[j].image);
+        if !read(t, target => read(m, maskImage => maskCompatible(target, maskImage))) { project.documents[i].maskEnabled = false; }
+    }
+    return Ok(null);
+}
+
+fn checkout(project: &mut WorkspaceProject, index: int, value: &string): Result<null, string> {
+    const revision = match parse<int>(value) { Ok(n) => n, Err(_) => { return Err("Invalid project revision number"); } };
+    if revision != project.documents[index].history.cursor {
+        const pixels = restoreCheckpoint(project.documents[index].history, revision)?;
+        project.documents[index].image = share(pixels);
+        project.documents[index].history.cursor = revision;
+        updatePreviewBounds(project.documents[index]);
+    }
+    project.activeId = project.documents[index].id;
+    return Ok(null);
+}
+
+fn updatePreviewBounds(document: &mut ProjectDocument) {
+    const state = clone(document.viewState);
+    const next = read(document.image, image => reconcileViewState(state, image.width, image.height));
+    document.viewState = next;
+}
+
+fn describePreviews(project: &WorkspaceProject, document: &ProjectDocument) {
+    const state = &document.viewState;
+    print("View: " + document.id);
+    print("Selected: " + selectedPreview(state));
+    print("Synchronized navigation: " + (project.syncNavigation ? "on" : "off"));
+    print("--full\t" + navigationText(state.navigation));
+    for (let i = 0; i < state.previews.length; i += 1) {
+        const area = &state.previews[i];
+        const rect = &area.rect;
+        print(area.id + "\t" + toString(rect.x) + "," + toString(rect.y) + "\t"
+            + toString(rect.width) + "x" + toString(rect.height) + "\t" + navigationText(area.navigation));
+    }
+}
+
+fn parsePreviewNumber<T>(value: &string, name: &string): Result<T, string> {
+    return match parse<T>(value) { Ok(parsed) => Ok(parsed), Err(_) => Err("Invalid preview " + name) };
+}
+
+fn exportPreview(path: &string, document: &ProjectDocument, id: &string): Result<null, string> {
+    if id == "" || id == "--full" { return extract(path, document, null); }
+    const index = previewIndex(document.viewState, id);
+    if index < 0 { return Err("Unknown preview: " + id); }
+    const rect = clone(document.viewState.previews[index].rect);
+    const result = read(document.image, image => extractPreview(image, rect))?;
+    return saveAstroImage(path, result, outputFormat(path), AtomicWriteMode.CreateNew);
+}
+
+fn updatePreviewNavigation(project: &mut WorkspaceProject, index: int, args: &string[]): Result<null, string> {
+    const fit = args[6] == "fit";
+    let navigation = fit ? new ImageNavigation {} : activeNavigation(project.documents[index].viewState);
+    if !fit { navigation.zoom = parsePreviewNumber<float>(args[6], "zoom")?; }
+    if args.length == 9 {
+        navigation.centerX = parsePreviewNumber<float>(args[7], "center X")?;
+        navigation.centerY = parsePreviewNumber<float>(args[8], "center Y")?;
+    }
+    for (let i = 0; i < project.documents.length; i += 1) {
+        if i != index && !project.syncNavigation { continue; }
+        const next = setActiveNavigation(project.documents[i].viewState, navigation)?;
+        project.documents[i].viewState = next;
+    }
+    return Ok(null);
+}
+
+fn changedPreviews(document: &ProjectDocument, args: &string[]): Result<ViewState, string> {
+    const action = args[2];
+    const state = &document.viewState;
+    if action == "add" && args.length == 11 {
+        const rect = new PreviewRect {x: parsePreviewNumber<int>(args[7], "X")?, y: parsePreviewNumber<int>(args[8], "Y")?,
+            width: parsePreviewNumber<int>(args[9], "width")?, height: parsePreviewNumber<int>(args[10], "height")?};
+        return read(document.image, image => createPreview(state, args[6], rect, image.width, image.height));
+    }
+    if action == "rename" && args.length == 8 { return renamePreview(state, args[6], args[7]); }
+    if action == "remove" && args.length == 7 { return removePreview(state, args[6]); }
+    if action == "select" && args.length == 7 { return selectPreview(state, args[6] == "--full" ? "" : args[6]); }
+    return Err(projectUsage);
+}
+
+fn updatePreviews(project: &mut WorkspaceProject, index: int, args: &string[]): Result<null, string> {
+    const action = args[2];
+    if action == "navigate" && (args.length == 7 || args.length == 9) { return updatePreviewNavigation(project, index, args); }
+    const next = changedPreviews(project.documents[index], args)?;
+    project.documents[index].viewState = next;
+    if action == "select" { project.activeId = project.documents[index].id; }
+    return Ok(null);
+}
+
+fn previewCommand(args: &string[]): Result<null, string> {
+    if args.length < 4 { return Err(projectUsage); }
+    const action = args[2];
+    if action == "list" && args.length <= 5 {
+        const project = loadProject(args[3])?;
+        defer { closeProject(project); }
+        const index = indexOfView(project, args.length == 5 ? args[4] : project.activeId)?;
+        describePreviews(project, project.documents[index]);
+        return Ok(null);
+    }
+    if args.length < 6 { return Err(projectUsage); }
+    let project = loadProject(args[4])?;
+    defer { closeProject(project); }
+    if action == "sync" {
+        if args.length != 6 || (args[5] != "on" && args[5] != "off") { return Err(projectUsage); }
+        project.syncNavigation = args[5] == "on";
+    } else {
+        const index = indexOfView(project, args[5])?;
+        if action == "extract" && (args.length == 6 || args.length == 7) {
+            const doc = &project.documents[index];
+            return exportPreview(args[3], doc, args.length == 7 ? args[6] : doc.viewState.selected);
+        }
+        updatePreviews(project, index, args)?;
+    }
+    return saveProject(args[3], project, AtomicWriteMode.CreateNew);
+}
+
+export fn projectCommand(args: &string[]): Result<null, string> {
+    if args.length < 3 { return Err(projectUsage); }
+    const command = args[1];
+    if command == "create" { return create(args); }
+    if command == "preview" { return previewCommand(args); }
+    if command == "inspect" && args.length == 3 {
+        const project = loadProject(args[2])?;
+        defer { closeProject(project); }
+        describe(project);
+        return Ok(null);
+    }
+    if args.length < 5 { return Err(projectUsage); }
+    let project = loadProject(args[3])?;
+    defer { closeProject(project); }
+    const selected = indexOfView(project, args[4])?;
+    if command == "extract" && (args.length == 5 || args.length == 6) {
+        const revision: string | null = args.length == 6 ? args[5] : null;
+        return extract(args[2], project.documents[selected], revision);
+    }
+    if command == "apply" && args.length == 6 { apply(project, selected, args[5])?; }
+    else if command == "checkout" && args.length == 6 { checkout(project, selected, args[5])?; }
+    else if command == "mask" && (args.length == 6 || args.length == 7) { updateMask(project, selected, args[5], args.length == 7 ? args[6] : "normal")?; }
+    else { return Err(projectUsage); }
+    reconcileMasks(project)?;
+    return saveProject(args[2], project, AtomicWriteMode.CreateNew);
+}

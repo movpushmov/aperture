@@ -1,0 +1,23 @@
+export const paper: u32 = 0xff121316;
+export const surface: u32 = 0xff1b1c20;
+export const field: u32 = 0xff2b2d33;
+export const outline: u32 = 0xff33353c;
+export const ink: u32 = 0xffe6e7eb;
+export const muted: u32 = 0xffa0a4ae;
+export const accent: u32 = 0xff9fc4ff;
+export const blue: u32 = 0xff2966ca;
+export const tint: u32 = 0xff29384f;
+export const green: u32 = 0xff89c8ad;
+export const amber: u32 = 0xffedbd85;
+export const purple: u32 = 0xffb0a1d2;
+export const fault: u32 = 0xfff3a1a5;
+export const raised: u32 = 0xff24262b;
+export const header: u32 = 0xff191a1e;
+export const secondary: u32 = 0xffb9bdc8;
+export const activeWire: u32 = 0xff7faefa;
+export const sheet: u32 = 0xff202126;
+
+export fn portTint(port: &string): u32 => match port {
+    "r" => 0xffff9397, "g" => 0xff89d6aa, "b" => 0xff8db7ff, "l" => 0xffebe6d3,
+    "mask" => purple, "second" => amber, _ => accent,
+};

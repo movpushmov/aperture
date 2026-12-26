@@ -1,0 +1,504 @@
+import {XmlAttribute, XmlDocument, XmlError, XmlNode, XmlWriteOptions,
+    attribute, document, element, textNode, write} from "std/data/xml";
+import {appendBytes, canonicalize, readFileRange, removeFile, writeBytes} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {Map} from "std/maps";
+import {isFinite} from "std/math";
+import {clone, read} from "std/memory";
+import {join} from "std/path";
+import {TextBuilder, codeUnitAt, indexOf, slice, toString, trim, trimEnd, utf8} from "std/text";
+import {TimeZone, ZonedDateTime} from "std/time";
+import {BayerPattern, shiftBayerPattern, storedBayerPattern} from "./debayer";
+import {cardKey} from "./fits";
+import {Image, float32Bits, missingSample, rowsTopDown, validateImage} from "./image";
+import {LiveImage, validViewId} from "./image_views";
+import {PixelTransform, transformedCards} from "./wcs_geometry";
+import {XisfHasher} from "./xisf_checksum";
+import {XisfBlockEncoder, XisfCompression, xisfCompressionName} from "./xisf_compression";
+import {formatXisfImageWeight, xisfImageWeight, xisfImageWeightId, xisfWeightCardKey} from "./xisf_image_weight";
+import {validXisfFitsKeyword} from "./xisf_read_metadata";
+export {XisfCompression} from "./xisf_compression";
+
+const attachmentAlignment = 4096;
+const signatureSize = 16;
+const maximumHeaderBytes = 16777216;
+const maximumFileBytes = i64(2147483647);
+const compressionSubblockBytes = 4194304;
+const copyChunkBytes = 262144;
+const xisfNamespace = "http://www.pixinsight.com/xisf";
+
+export struct XisfWriteOptions {
+    compression: XisfCompression = XisfCompression.None;
+    level: int | null = null;
+    shuffle: bool = true;
+    checksum: string | null = null;
+    // Older single-image callers selected zlib with a boolean.
+    zlib: bool = false;
+}
+
+struct OutputMetadata {
+    cards: string[];
+    bayer: string | null;
+    weight: float | null;
+    lower: float;
+    upper: float;
+    flipRows: bool;
+}
+
+struct Attachment {
+    length: int;
+    compression: string | null = null;
+    subblocks: string | null = null;
+    checksum: string | null = null;
+}
+
+struct OutputFrame {
+    id: string | null;
+    width: int;
+    height: int;
+    channels: int;
+    metadata: OutputMetadata;
+    attachment: Attachment;
+}
+
+struct FrameSink {
+    file: string | null = null;
+    parts: u8[][] = [];
+}
+
+fn xmlResult<T>(result: Result<T, XmlError>): Result<T, string> =>
+    match result { Ok(value) => Ok(value), Err(error) => Err("Cannot write XISF XML header: " + error.message) };
+
+fn attr(name: &string, value: &string): Result<XmlAttribute, string> => xmlResult(attribute(name, value));
+
+fn tag(name: &string, attributes: &XmlAttribute[], children: &XmlNode[]): Result<XmlNode, string> =>
+    Ok(XmlNode.Element(xmlResult(element(name, attributes, children))?));
+
+fn xmlKeyword(name: &string, value: &string, comment: &string): Result<XmlNode, string> =>
+    tag("FITSKeyword", [attr("name", name)?, attr("value", value)?, attr("comment", comment)?], []);
+
+fn sourceKeyword(card: &string, name: &string): Result<XmlNode, string> {
+    if name == "COMMENT" || name == "HISTORY" || slice(card, 8, 10) != "= " {
+        return xmlKeyword(name, "", trimEnd(slice(card, 8, card.length)));
+    }
+    let quoted = false;
+    let slash = card.length;
+    for (let at = 10; at < card.length; at += 1) {
+        const unit = codeUnitAt(card, at)?;
+        if unit == 39 { quoted = !quoted; }
+        if unit == 47 && !quoted { slash = at; break; }
+    }
+    const value = trim(slice(card, 10, slash));
+    const comment = slash < card.length ? trim(slice(card, slash + 1, card.length)) : "";
+    return xmlKeyword(name, &value, &comment);
+}
+
+fn bayerName(pattern: BayerPattern): string => match pattern {
+    BayerPattern.Rggb => "RGGB",
+    BayerPattern.Bggr => "BGGR",
+    BayerPattern.Grbg => "GRBG",
+    BayerPattern.Gbrg => "GBRG",
+};
+
+fn outputBayerPattern(image: &Image, flipRows: bool): Result<string | null, string> {
+    if image.channels != 1 { return Ok(null); }
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(&image.cards[i]) == "BAYERPAT" {
+            const pattern = storedBayerPattern(image)?;
+            const shifted = shiftBayerPattern(pattern, 0, flipRows ? image.height - 1 : 0);
+            return Ok(bayerName(shifted));
+        }
+    }
+    return Ok(null);
+}
+
+fn outputMetadata(image: &Image): Result<OutputMetadata, string> {
+    const weight = xisfImageWeight(image)?;
+    const flipRows = !rowsTopDown(image);
+    const mapping = flipRows ? new PixelTransform {scaleY: -1.0, offsetY: float(image.height - 1)}
+        : new PixelTransform {};
+    const cards = transformedCards(image, image.width, image.height, &mapping, false)?;
+    const bayer = outputBayerPattern(image, flipRows)?;
+    // Keep the conventional 0:1 bounds for normalized data. Extend them for
+    // physical samples outside that range while retaining every Float32 value.
+    let lower = 0.0;
+    let upper = 1.0;
+    for (let i = 0; i < image.samples.length; i += 1) {
+        const value = float(image.samples[i]);
+        if isFinite(value) {
+            if value < lower { lower = value; }
+            if value > upper { upper = value; }
+        }
+    }
+    return Ok(new OutputMetadata {cards: cards, bayer: bayer, weight: weight, lower: lower, upper: upper, flipRows: flipRows});
+}
+
+fn imageMetadata(metadata: &OutputMetadata): Result<XmlNode[], string> {
+    let nodes: XmlNode[] = [];
+    for (let i = 0; i < metadata.cards.length; i += 1) {
+        const card = &metadata.cards[i];
+        const key = cardKey(card);
+        if !validXisfFitsKeyword(&key) || key == "ROWORDER" || key == "END" || key == xisfWeightCardKey { continue; }
+        if metadata.bayer != null && (key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF") { continue; }
+        nodes.pushMove(sourceKeyword(card, &key)?);
+    }
+    const weight = metadata.weight;
+    if weight != null { nodes.pushMove(metadataProperty(xisfImageWeightId, "Float64", formatXisfImageWeight(weight)?)?); }
+    nodes.pushMove(xmlKeyword("ROWORDER", "'TOP-DOWN'", "")?);
+    const bayer = metadata.bayer;
+    if bayer != null {
+        nodes.pushMove(xmlKeyword("BAYERPAT", "'" + bayer + "'", "")?);
+        nodes.pushMove(tag("ColorFilterArray", [attr("pattern", &bayer)?, attr("width", "2")?, attr("height", "2")?], [])?);
+    }
+    return Ok(nodes);
+}
+
+fn metadataProperty(id: &string, typeName: &string, value: &string): Result<XmlNode, string> =>
+    tag("Property", [attr("id", id)?, attr("type", typeName)?, attr("value", value)?], []);
+
+fn textProperty(id: &string, value: &string): Result<XmlNode, string> =>
+    tag("Property", [attr("id", id)?, attr("type", "String")?], [textNode(value)]);
+
+fn fileMetadata(created: &string, frames: &OutputFrame[], level: int): Result<XmlNode, string> {
+    let properties: XmlNode[] = [];
+    properties.pushMove(metadataProperty("XISF:CreationTime", "TimePoint", created)?);
+    properties.pushMove(textProperty("XISF:CreatorApplication", "Aperture 0.1.0")?);
+    properties.pushMove(metadataProperty("XISF:BlockAlignmentSize", "UInt16", toString(attachmentAlignment))?);
+    let compression: string | null = null;
+    let checksum: string | null = null;
+    for (let i = 0; i < frames.length; i += 1) {
+        if compression == null { compression = frames[i].attachment.compression; }
+        if checksum == null { checksum = frames[i].attachment.checksum; }
+    }
+    if compression != null {
+        const algorithmEnd = indexOf(&compression, ":", 0);
+        properties.pushMove(textProperty("XISF:CompressionCodecs", slice(compression, 0, algorithmEnd))?);
+        properties.pushMove(metadataProperty("XISF:CompressionLevel", "Int32", toString(level))?);
+    }
+    if checksum != null {
+        properties.pushMove(textProperty("XISF:ChecksumAlgorithms", slice(checksum, 0, indexOf(&checksum, ":", 0)))?);
+    }
+    return tag("Metadata", [], &properties);
+}
+
+fn imageNode(frame: &OutputFrame, offset: int): Result<XmlNode, string> {
+    const metadata = &frame.metadata;
+    const attachment = &frame.attachment;
+    let attributes = [
+        attr("geometry", toString(frame.width) + ":" + toString(frame.height) + ":" + toString(frame.channels))?,
+        attr("sampleFormat", "Float32")?,
+        attr("bounds", toString(metadata.lower) + ":" + toString(metadata.upper))?,
+        attr("colorSpace", frame.channels == 1 ? "Gray" : "RGB")?,
+        attr("pixelStorage", "Planar")?,
+        attr("byteOrder", "little")?,
+        attr("location", "attachment:" + toString(offset) + ":" + toString(attachment.length))?,
+    ];
+    const id = frame.id;
+    if id != null { attributes.pushMove(attr("id", &id)?); }
+    const compression = attachment.compression;
+    if compression != null { attributes.pushMove(attr("compression", &compression)?); }
+    const subblocks = attachment.subblocks;
+    if subblocks != null { attributes.pushMove(attr("subblocks", &subblocks)?); }
+    const checksum = attachment.checksum;
+    if checksum != null { attributes.pushMove(attr("checksum", &checksum)?); }
+    const children = imageMetadata(metadata)?;
+    return tag("Image", &attributes, &children);
+}
+
+fn checkedFilePosition(position: i64): Result<int, string> {
+    if position > maximumFileBytes { return Err("XISF output exceeds the 2 GiB file range limit"); }
+    return Ok(int(position));
+}
+
+fn alignedPosition(position: i64): Result<int, string> {
+    const alignment = i64(attachmentAlignment);
+    return checkedFilePosition((position + alignment - i64(1)) / alignment * alignment);
+}
+
+fn createHeader(frames: &OutputFrame[], firstOffset: int, level: int, created: &string): Result<XmlDocument, string> {
+    let children: XmlNode[] = [];
+    let end = i64(firstOffset);
+    for (let i = 0; i < frames.length; i += 1) {
+        const offset = alignedPosition(end)?;
+        end = i64(offset) + i64(frames[i].attachment.length);
+        checkedFilePosition(end)?;
+        children.pushMove(imageNode(&frames[i], offset)?);
+    }
+    children.pushMove(fileMetadata(created, frames, level)?);
+    const root = xmlResult(element("xisf", [
+        attr("version", "1.0")?,
+        attr("xmlns", xisfNamespace)?,
+        attr("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance")?,
+        attr("xsi:schemaLocation", xisfNamespace + " http://pixinsight.com/xisf/xisf-1.0.xsd")?,
+    ], &children))?;
+    return Ok(document(&root));
+}
+
+fn appendWord(output: &mut u8[], word: u32) {
+    output.push(u8(word & u32(255)));
+    output.push(u8((word >> 8) & u32(255)));
+    output.push(u8((word >> 16) & u32(255)));
+    output.push(u8((word >> 24) & u32(255)));
+}
+
+fn pixelBits(image: &Image, ordinal: int, flipRows: bool): u32 {
+    let index = ordinal;
+    if flipRows {
+        const row = ordinal / image.width % image.height;
+        index += (image.height - 1 - 2 * row) * image.width;
+    }
+    const value = image.samples[index];
+    return float32Bits(isFinite(value) ? value : missingSample());
+}
+
+fn pixelChunk(image: &Image, offset: int, length: int, flipRows: bool, shuffled: bool): u8[] {
+    let bytes: u8[] = [];
+    bytes.reserve(length);
+    const end = offset + length;
+    if !shuffled {
+        for (let i = offset / 4; i < end / 4; i += 1) { appendWord(&mut bytes, pixelBits(image, i, flipRows)); }
+        return bytes;
+    }
+    // Offsets here refer to one byte shuffle of the entire planar image.
+    // A compression subblock can start or end partway through a byte lane.
+    const samples = image.samples.length;
+    let at = offset;
+    while at < end {
+        const lane = at / samples;
+        const start = lane * samples;
+        const stop = start + samples < end ? start + samples : end;
+        for (; at < stop; at += 1) {
+            const word = pixelBits(image, at - start, flipRows);
+            bytes.push(u8((word >> (lane * 8)) & u32(255)));
+        }
+    }
+    return bytes;
+}
+
+fn filePrefix(frames: &OutputFrame[], level: int): Result<u8[], string> {
+    const utc = ZonedDateTime.now(TimeZone.utc())?;
+    const created = utc.localDateTime().toISO() + "Z";
+    const settings = new XmlWriteOptions {indent: true, maxOutputBytes: maximumHeaderBytes};
+    let offset = attachmentAlignment;
+    while true {
+        const header = createHeader(frames, offset, level, &created)?;
+        const xml = utf8(xmlResult(write(&header, &settings))?)?;
+        const aligned = alignedPosition(i64(signatureSize + xml.length))?;
+        if offset != aligned {
+            offset = aligned;
+            continue;
+        }
+        let output: u8[] = [u8(88), u8(73), u8(83), u8(70), u8(48), u8(49), u8(48), u8(48)];
+        output.reserve(offset);
+        appendWord(output, u32(xml.length));
+        appendWord(output, u32(0));
+        for (let i = 0; i < xml.length; i += 1) { output.push(xml[i]); }
+        while output.length < offset { output.push(u8(0)); }
+        return Ok(output);
+    }
+    return Err("Cannot align the XISF data block");
+}
+
+fn appendPart(sink: &mut FrameSink, bytes: u8[]): Result<null, string> {
+    const file = sink.file;
+    if file == null { sink.parts.pushMove(bytes); }
+    else { appendBytes(&file, &bytes)?; }
+    return Ok(null);
+}
+
+fn resetSink(sink: &mut FrameSink): Result<null, string> {
+    const file = sink.file;
+    if file == null { sink.parts = []; }
+    else { writeBytes(&file, [])?; }
+    return Ok(null);
+}
+
+fn writePayload(image: &Image, flipRows: bool, codec: XisfCompression, options: &XisfWriteOptions,
+    encoder: &XisfBlockEncoder, sink: &mut FrameSink): Result<Attachment, string> {
+    const compress = codec != XisfCompression.None;
+    const shuffled = compress && options.shuffle && image.samples.length > 1;
+    const checksum = options.checksum;
+    let hasher: XisfHasher | null = null;
+    if checksum != null { hasher = XisfHasher.make(&checksum)?; }
+    const length = image.samples.length * 4;
+    let stored = 0;
+    let descriptions = TextBuilder.make();
+    let offset = 0;
+    while offset < length {
+        const size = length - offset < compressionSubblockBytes ? length - offset : compressionSubblockBytes;
+        const raw = pixelChunk(image, offset, size, flipRows, shuffled);
+        const compressed = compress ? encoder.encode(&raw)? : null;
+        const bytes = compressed ?? raw;
+        if compress && length > compressionSubblockBytes {
+            if offset > 0 { descriptions.append(":"); }
+            descriptions.append(toString(bytes.length) + "," + toString(size));
+        }
+        stored += bytes.length;
+        offset += size;
+        match &mut hasher {
+            active: XisfHasher => { active.update(&bytes)?; },
+            null => {},
+        }
+        appendPart(sink, bytes)?;
+    }
+    let digest: string | null = null;
+    match &mut hasher {
+        active: XisfHasher => { digest = active.finish()?; },
+        null => {},
+    }
+    if stored == length { return Ok(new Attachment {length: stored, checksum: digest}); }
+    let compression = xisfCompressionName(codec);
+    if shuffled { compression += "+sh"; }
+    compression += ":" + toString(length);
+    if shuffled { compression += ":4"; }
+    const subblocks: string | null = length > compressionSubblockBytes ? descriptions.finish() : null;
+    return Ok(new Attachment {length: stored, compression: compression, subblocks: subblocks, checksum: digest});
+}
+
+fn effectiveCodec(options: &XisfWriteOptions): XisfCompression {
+    if options.compression == XisfCompression.None && options.zlib { return XisfCompression.Zlib; }
+    return options.compression;
+}
+
+fn prepareFrame(image: &Image, id: string | null, options: &XisfWriteOptions,
+    encoder: &XisfBlockEncoder, sink: &mut FrameSink): Result<OutputFrame, string> {
+    validateImage(image)?;
+    const metadata = outputMetadata(image)?;
+    const codec = effectiveCodec(options);
+    let attachment = writePayload(image, metadata.flipRows, codec, options, encoder, sink)?;
+    if codec != XisfCompression.None && attachment.compression == null && options.shuffle && image.samples.length > 1 {
+        // Every candidate subblock retained its input bytes, so the block
+        // has no compression attribute and must be written in pixel order.
+        resetSink(sink)?;
+        attachment = writePayload(image, metadata.flipRows, XisfCompression.None, options, encoder, sink)?;
+    }
+    return Ok(new OutputFrame {id: id, width: image.width, height: image.height, channels: image.channels,
+        metadata: metadata, attachment: attachment});
+}
+
+export fn encodeXisfWithOptions(image: &Image, options: &XisfWriteOptions): Result<u8[], string> {
+    const encoder = XisfBlockEncoder.open(effectiveCodec(options), options.level)?;
+    defer { encoder.close(); }
+    let sink = new FrameSink {};
+    const frame = prepareFrame(image, null, options, &encoder, &mut sink)?;
+    const length = frame.attachment.length;
+    let output = filePrefix([frame], encoder.level)?;
+    const capacity = output.length + length;
+    output.reserve(capacity);
+    for (let i = 0; i < sink.parts.length; i += 1) {
+        for (let at = 0; at < sink.parts[i].length; at += 1) { output.push(sink.parts[i][at]); }
+        sink.parts[i] = [];
+    }
+    return Ok(output);
+}
+
+export fn encodeXisf(image: &Image): Result<u8[], string> =>
+    encodeXisfWithOptions(image, new XisfWriteOptions {});
+
+fn stagedBlockPath(directory: &string, ordinal: int): Result<string, string> =>
+    join(directory, "image-" + toString(ordinal) + ".block");
+
+fn stageFrame(image: &Image, id: string | null, directory: &string, ordinal: int,
+    options: &XisfWriteOptions, encoder: &XisfBlockEncoder): Result<OutputFrame, string> {
+    let sink = new FrameSink {file: stagedBlockPath(directory, ordinal)?};
+    return prepareFrame(image, id, options, encoder, &mut sink);
+}
+
+fn appendStagedBlock(destination: &string, source: &string, length: int): Result<null, string> {
+    let offset = 0;
+    while offset < length {
+        const size = length - offset < copyChunkBytes ? length - offset : copyChunkBytes;
+        const bytes = readFileRange(source, offset, size)?;
+        if bytes.length != size { return Err("XISF temporary attachment has an unexpected length"); }
+        appendBytes(destination, &bytes)?;
+        offset += size;
+    }
+    return Ok(null);
+}
+
+fn publishFrames(path: &string, mode: AtomicWriteMode, directory: &string,
+    frames: &OutputFrame[], level: int, verify: fn(): Result<null, string>): Result<null, string> {
+    const destination = join(directory, "assembled.xisf")?;
+    const prefix = filePrefix(frames, level)?;
+    writeBytes(&destination, &prefix)?;
+    let end = prefix.length;
+    for (let i = 0; i < frames.length; i += 1) {
+        const offset = alignedPosition(i64(end))?;
+        if offset > end {
+            let padding: u8[] = [];
+            padding.reserve(offset - end);
+            for (let at = end; at < offset; at += 1) { padding.push(u8(0)); }
+            appendBytes(&destination, &padding)?;
+        }
+        const block = stagedBlockPath(directory, i)?;
+        const length = frames[i].attachment.length;
+        appendStagedBlock(&destination, &block, length)?;
+        const cleanup = removeFile(&block);
+        end = checkedFilePosition(i64(offset) + i64(length))?;
+    }
+    verify()?;
+    copyFileAtomic(path, &destination, end, mode)?;
+    return Ok(null);
+}
+
+export fn saveXisfWithOptions(path: &string, image: &Image, mode: AtomicWriteMode,
+    options: &XisfWriteOptions): Result<null, string> {
+    const encoder = XisfBlockEncoder.open(effectiveCodec(options), options.level)?;
+    defer { encoder.close(); }
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-xisf-"})?;
+    defer { const cleanup = temporary.cleanup(); }
+    const directory = canonicalize(temporary.path())?;
+    const frame = stageFrame(image, null, &directory, 0, options, &encoder)?;
+    return publishFrames(path, mode, &directory, [frame], encoder.level, () => Ok(null));
+}
+
+export fn saveXisf(path: &string, image: &Image, mode: AtomicWriteMode): Result<null, string> =>
+    saveXisfWithOptions(path, image, mode, new XisfWriteOptions {});
+
+fn saveXisfFrames(path: &string, ids: &string[], mode: AtomicWriteMode, options: &XisfWriteOptions,
+    stage: fn(int, &string, &string, &XisfWriteOptions, &XisfBlockEncoder): Result<OutputFrame, string>,
+    verify: fn(): Result<null, string>): Result<null, string> {
+    if ids.length == 0 { return Err("Choose at least one XISF image"); }
+    let used = Map<string, bool>.make();
+    for (let i = 0; i < ids.length; i += 1) {
+        const id = ids[i];
+        if !validViewId(&id) { return Err("Invalid XISF image ID " + id); }
+        if used.has(&id) { return Err("Duplicate XISF image ID " + id); }
+        used.set(id, true);
+    }
+    const encoder = XisfBlockEncoder.open(effectiveCodec(options), options.level)?;
+    defer { encoder.close(); }
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-xisf-"})?;
+    defer { const cleanup = temporary.cleanup(); }
+    const directory = canonicalize(temporary.path())?;
+    let planned: OutputFrame[] = [];
+    let end = i64(attachmentAlignment);
+    for (let i = 0; i < ids.length; i += 1) {
+        const frame = stage(i, ids[i], directory, options, encoder)?;
+        const offset = alignedPosition(end)?;
+        end = i64(offset) + i64(frame.attachment.length);
+        checkedFilePosition(end)?;
+        planned.pushMove(frame);
+    }
+    return publishFrames(path, mode, &directory, &planned, encoder.level, verify);
+}
+
+export fn saveXisfSetWithOptions(path: &string, frames: &LiveImage[], mode: AtomicWriteMode,
+    options: &XisfWriteOptions): Result<null, string> {
+    let ids: string[] = [];
+    for (let i = 0; i < frames.length; i += 1) { ids.push(frames[i].id); }
+    const sources = clone(frames);
+    return saveXisfFrames(path, ids, mode, options,
+        (index, id, directory, settings, encoder) =>
+            read(sources[index].image, image => stageFrame(image, id, directory, index, settings, encoder)),
+        () => Ok(null));
+}
+
+export fn saveXisfSourceWithOptions(path: &string, ids: &string[], mode: AtomicWriteMode, options: &XisfWriteOptions,
+    load: fn(int): Result<Image, string>, verify: fn(): Result<null, string>): Result<null, string> {
+    return saveXisfFrames(path, ids, mode, options, (index, id, directory, settings, encoder) => {
+        const image = load(index)?;
+        return stageFrame(image, id, directory, index, settings, encoder);
+    }, verify);
+}

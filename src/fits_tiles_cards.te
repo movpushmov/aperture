@@ -1,0 +1,75 @@
+import {parse} from "std/schema";
+import {codeUnitAt, endsWith, indexOf, replaceAll, slice, startsWith, trim, trimEnd} from "std/text";
+
+export fn fitsCardKey(card: &string): string => trim(slice(card, 0, 8));
+
+fn valueField(card: &string): string {
+    const field = slice(card, 10, card.length);
+    const slash = indexOf(field, "/", 0);
+    return slash >= 0 ? trim(slice(field, 0, slash)) : trim(field);
+}
+
+export fn decimalDigit(text: &string, position: int): bool {
+    if position >= text.length { return false; }
+    return match codeUnitAt(text, position) { Ok(unit) => unit >= 48 && unit <= 57, Err(_) => false };
+}
+
+export fn number<T>(card: &string, key: &string, real: bool = false): Result<T, string> {
+    if slice(card, 8, 10) != "= " { return Err("Missing FITS value for " + key); }
+    const field = valueField(card);
+    const negative = startsWith(field, "-");
+    let begin = negative || startsWith(field, "+") ? 1 : 0;
+    // FITS permits leading zeros. The standard number parser expects a
+    // single leading zero and digits on both sides of a decimal point.
+    while slice(field, begin, begin + 1) == "0" && decimalDigit(field, begin + 1) { begin += 1; }
+    let spelling = slice(field, begin, field.length);
+    if !decimalDigit(spelling, 0) && !(real && startsWith(spelling, ".") && decimalDigit(spelling, 1)) {
+        return Err("Invalid FITS value for " + key);
+    }
+    if real {
+        spelling = replaceAll(replaceAll(spelling, "D", "E"), "d", "e");
+        if startsWith(spelling, ".") { spelling = "0" + spelling; }
+        if endsWith(spelling, ".") { spelling += "0"; }
+        spelling = replaceAll(replaceAll(spelling, ".E", ".0E"), ".e", ".0e");
+    } else {
+        for (let i = 1; i < spelling.length; i += 1) {
+            if !decimalDigit(spelling, i) { return Err("Invalid FITS integer for " + key); }
+        }
+    }
+    return match parse<T>((negative ? "-" : "") + spelling) {
+        Ok(value) => Ok(value),
+        Err(_) => Err("Invalid FITS value for " + key),
+    };
+}
+
+export fn logical(card: &string, key: &string): Result<bool, string> {
+    if slice(card, 8, 10) == "= " {
+        const value = valueField(card);
+        if value == "T" { return Ok(true); }
+        if value == "F" { return Ok(false); }
+    }
+    return Err("Invalid FITS logical value for " + key);
+}
+
+export fn quotedValue(card: &string, key: &string): Result<string, string> {
+    const field = trim(slice(card, 10, card.length));
+    if slice(card, 8, 10) != "= " || slice(field, 0, 1) != "'" {
+        return Err("Invalid FITS string value for " + key);
+    }
+    let start = 1;
+    let value = "";
+    while start < field.length {
+        const quote = indexOf(field, "'", start);
+        if quote < 0 { break; }
+        value += slice(field, start, quote);
+        if quote + 1 < field.length && slice(field, quote + 1, quote + 2) == "'" {
+            value += "'";
+            start = quote + 2;
+        } else {
+            const suffix = trim(slice(field, quote + 1, field.length));
+            if suffix == "" || slice(suffix, 0, 1) == "/" { return Ok(trimEnd(value)); }
+            break;
+        }
+    }
+    return Err("Invalid FITS string value for " + key);
+}

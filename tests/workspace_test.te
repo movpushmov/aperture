@@ -1,0 +1,196 @@
+import gainModule from "./fixtures/linear-gain.wasm" with {type: "bytes"};
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {fromUtf8, indexOf, utf8} from "std/text";
+import {ProcessStep} from "../src/recipe";
+import {ModuleProfile, admitModule} from "../src/plugins/admission";
+import {loadBundle} from "../src/plugins/bundle";
+import {transformWorkspace, validateModule} from "../src/plugins/wasm_engine";
+import {LayoutMode, RegionOperation, Widget, WidgetKind, WindowDimensions, WindowPatch, WindowPosition,
+    WorkspaceEvent, WorkspaceHistory, WorkspaceInput, WorkspacePointer, WorkspaceRegion, WorkspaceReply,
+    decodeWorkspaceReply, encodeWorkspaceRequest, encodeWorkspaceRequestForApi} from "../src/plugins/workspace";
+
+fn decode(value: &string): Result<WorkspaceReply, string> => decodeWorkspaceReply(utf8(value)?, 2);
+fn decodeV4(value: &string): Result<WorkspaceReply, string> => decodeWorkspaceReply(utf8(value)?, 4);
+fn decodeV3(value: &string): Result<WorkspaceReply, string> => decodeWorkspaceReply(utf8(value)?, 3);
+
+test "workspace supports nested layouts, native slots and window dimensions" {
+    const reply = decode("{\"mode\":\"replace\",\"window\":{\"title\":\"Стек\",\"width\":920,\"height\":650},"
+        + "\"layout\":{\"kind\":\"column\",\"style\":{\"background\":\"#26343b\",\"padding\":8},\"children\":["
+        + "{\"kind\":\"preview\",\"key\":1},"
+        + "{\"kind\":\"slider\",\"key\":2,\"text\":\"Усиление\",\"action\":\"gain\",\"min\":0.25,\"max\":4,\"value\":1.5}]}}")?;
+    expect(reply.mode == LayoutMode.Replace).toBe(true);
+    expect(reply.window.title ?? "").toBe("Стек");
+    const width = match &reply.window.dimensions { size: WindowDimensions => size.width, null => 0 };
+    expect(width).toBe(920);
+    const layout = match &reply.layout { widget: Widget => clone(widget), null => { return Err("Missing layout"); } };
+    expect(layout.style.background ?? u32(0)).toBe(u32(0xff26343b));
+    expect(layout.children.length).toBe(2);
+    expect(layout.children[0].kind == WidgetKind.Preview).toBe(true);
+    expect(layout.children[1].value).toBe(1.5);
+}
+
+test "workspace rejects ambiguous keys and unknown host operations" {
+    const repeated = "{\"mode\":\"replace\",\"layout\":{\"kind\":\"row\",\"children\":["
+        + "{\"kind\":\"button\",\"key\":1,\"text\":\"A\",\"action\":\"act\"},"
+        + "{\"kind\":\"preview\",\"key\":1}]}}";
+    const unknown = "{\"mode\":\"append\",\"layout\":{\"kind\":\"button\",\"key\":1,\"text\":\"A\",\"command\":\"exec\"}}";
+    expect(decode(repeated)).toBeErr();
+    expect(decode(unknown)).toBeErr();
+}
+
+test "API 4 process buttons run validated built-in commands and describe the undo cursor" {
+    const button = "{\"mode\":\"append\",\"layout\":{\"kind\":\"button\",\"key\":1,\"text\":\"Stretch\",\"run\":{\"process\":\"histogram\",\"parameters\":[\"rgb\",\"0\",\"0.23\",\"1\"]}}}";
+    const reply = decodeWorkspaceReply(utf8(button)?, 4)?;
+    expect(reply.layout != null).toBe(true);
+    expect(decodeWorkspaceReply(utf8(button)?, 2)).toBeErr();
+    expect(decodeV3(button)).toBeErr();
+    const conflict = "{\"mode\":\"append\",\"layout\":{\"kind\":\"button\",\"key\":2,\"text\":\"Both\",\"command\":\"undo\",\"run\":{\"process\":\"flip-y\"}}}";
+    const invalid = "{\"mode\":\"append\",\"layout\":{\"kind\":\"button\",\"key\":1,\"text\":\"Crop\",\"run\":{\"process\":\"crop\",\"parameters\":[\"0\"]}}}";
+    const misleading = "{\"mode\":\"append\",\"layout\":{\"kind\":\"text\",\"text\":\"Plot\",\"run\":{\"process\":\"flip-x\"}}}";
+    expect(decodeWorkspaceReply(utf8(conflict)?, 4)).toBeErr();
+    expect(decodeWorkspaceReply(utf8(invalid)?, 4)).toBeErr();
+    expect(decodeWorkspaceReply(utf8(misleading)?, 4)).toBeErr();
+    const context = fromUtf8(encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Document,
+        history: new WorkspaceHistory {revision: 1, revisions: 3}})?)?;
+    expect(indexOf(context, "\"canUndo\":true", 0) >= 0).toBe(true);
+    expect(indexOf(context, "\"canRedo\":true", 0) >= 0).toBe(true);
+}
+
+test "workspace text fields and custom drawing require valid API 4 widget routes" {
+    const input = "{\"mode\":\"append\",\"layout\":{\"kind\":\"input\",\"key\":1,\"text\":\"Object\",\"action\":\"name\",\"value\":\"M42\"}}";
+    expect(decodeV4(input)).toBeOk();
+    expect(decode(input)).toBeErr();
+    expect(decodeV3(input)).toBeErr();
+    expect(decodeV4("{\"mode\":\"append\",\"layout\":{\"kind\":\"input\",\"key\":1,\"text\":\"Object\"}}")).toBeErr();
+    expect(decodeV4("{\"mode\":\"append\",\"layout\":{\"kind\":\"canvas\",\"key\":2,\"text\":\"Plot\",\"commands\":[]}}")).toBeOk();
+    expect(decodeV4("{\"mode\":\"append\",\"layout\":{\"kind\":\"canvas\",\"key\":2,\"text\":\"Plot\"}}")).toBeErr();
+    expect(decodeV4("{\"mode\":\"append\",\"layout\":{\"kind\":\"text\",\"text\":\"Wrong\",\"commands\":[]}}")).toBeErr();
+}
+
+test "previous workspace releases receive their original request schema" {
+    const event = new WorkspaceInput {event: WorkspaceEvent.Document, history: new WorkspaceHistory {revision: 1, revisions: 3},
+        pointer: new WorkspacePointer {x: 0.2, y: 0.8, modifiers: 0}};
+    const old = fromUtf8(encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Document})?)?;
+    expect(fromUtf8(encodeWorkspaceRequestForApi(event, 2)?)?).toBe(old);
+    expect(fromUtf8(encodeWorkspaceRequestForApi(event, 3)?)?).toBe(old);
+    expect(indexOf(fromUtf8(encodeWorkspaceRequestForApi(event, 4)?)?, "\"pointer\"", 0) >= 0).toBe(true);
+}
+
+test "workspace rejects malformed mutations before publishing" {
+    const halfSize = "{\"mode\":\"append\",\"window\":{\"width\":1200},\"layout\":{\"kind\":\"spacer\"}}";
+    const malformed = "{\"mode\":\"append\",\"layout\":{\"kind\":\"slider\",\"key\":1,\"text\":\"Gain\","
+        + "\"action\":\"gain\",\"min\":0,\"max\":1,\"value\":2}}";
+    expect(decode(halfSize)).toBeErr();
+    expect(decode(malformed)).toBeErr();
+    expect(admitModule(gainModule, ModuleProfile.Workspace)).toBeErr();
+}
+
+test "API 3 can change native regions and the workspace surface without adding a band" {
+    const reply = decodeV3("{\"mode\":\"append\",\"surface\":{\"padding\":0,\"recoveryBar\":false},"
+        + "\"regions\":[{\"region\":\"toolbar\",\"operation\":\"prepend\","
+        + "\"layout\":{\"kind\":\"button\",\"key\":1,\"text\":\"Studio\",\"action\":\"studio\"}},"
+        + "{\"region\":\"status\",\"operation\":\"replace\","
+        + "\"layout\":{\"kind\":\"toggle\",\"key\":2,\"text\":\"Inspect\",\"action\":\"inspect\",\"value\":true}}]}")?;
+    expect(reply.layout == null).toBe(true);
+    expect(reply.surface.padding ?? -1.0).toBe(0.0);
+    expect(reply.surface.recoveryBar).toBe(false);
+    expect(reply.regions.length).toBe(2);
+    expect(reply.regions[0].region == WorkspaceRegion.Toolbar).toBe(true);
+    expect(reply.regions[0].operation == RegionOperation.Prepend).toBe(true);
+    expect(reply.regions[1].layout.checked).toBe(true);
+}
+
+test "API 3 validates mutations across the whole interface and gates them on the manifest version" {
+    const sharedKey = "{\"mode\":\"append\",\"layout\":{\"kind\":\"preview\",\"key\":1},"
+        + "\"regions\":[{\"region\":\"preview\",\"operation\":\"replace\",\"layout\":{\"kind\":\"preview\",\"key\":1}}]}";
+    const repeated = "{\"mode\":\"append\",\"regions\":[{\"region\":\"status\",\"operation\":\"append\","
+        + "\"layout\":{\"kind\":\"status\"}},{\"region\":\"status\",\"operation\":\"replace\",\"layout\":{\"kind\":\"status\"}}]}";
+    const invalidPosition = "{\"mode\":\"append\",\"window\":{\"position\":{\"x\":1.1,\"y\":0}}}";
+    const v3Surface = "{\"mode\":\"replace\",\"surface\":{\"recoveryBar\":false},\"layout\":{\"kind\":\"spacer\"}}";
+    expect(decodeV3(sharedKey)).toBeErr();
+    expect(decodeV3(repeated)).toBeErr();
+    expect(decodeV3(invalidPosition)).toBeErr();
+    expect(decode(v3Surface)).toBeErr();
+    expect(decodeV3(v3Surface)).toBeOk();
+}
+
+test "window changes merge before one idle tick without clearing omitted properties" {
+    const before = decodeV3("{\"mode\":\"append\",\"window\":{\"title\":\"Studio\",\"resizable\":false,"
+        + "\"position\":{\"x\":1,\"y\":0.5}}}")?;
+    const after = decodeV3("{\"mode\":\"append\",\"window\":{\"titleVisible\":false,\"width\":900,\"height\":600}}")?;
+    const merged = before.window.then(after.window);
+    expect(merged.title ?? "").toBe("Studio");
+    expect(merged.resizable ?? true).toBe(false);
+    expect(merged.titleVisible ?? true).toBe(false);
+    const y = match &merged.position { position: WindowPosition => position.y, null => -1.0 };
+    expect(y).toBe(0.5);
+    expect(merged.then(new WindowPatch {}).isEmpty()).toBe(false);
+}
+
+@cfg(os == "macos") {
+    test "a WASM canvas click changes a native operation and a submitted Unicode note survives document events" {
+        const bundle = loadBundle("examples/curve-workspace/curve-workspace.yasip-plugin")?;
+        const mount = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Mount})?;
+        const first = decodeWorkspaceReply(transformWorkspace(bundle.wasm, mount, bundle.manifest.profile, false)?, bundle.manifest.api)?;
+        expect(first.state).toBe("230|");
+        const note = "Hα · \"Орион\" / M42";
+        const typed = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Change, action: "note", value: note, state: first.state})?;
+        const second = decodeWorkspaceReply(transformWorkspace(bundle.wasm, typed, bundle.manifest.profile, false)?, bundle.manifest.api)?;
+        expect(second.state).toBe("230|" + note);
+        const tap = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Action, action: "point", state: second.state,
+            pointer: new WorkspacePointer {x: 0.375, y: 0.55, modifiers: 0}})?;
+        const third = decodeWorkspaceReply(transformWorkspace(bundle.wasm, tap, bundle.manifest.profile, false)?, bundle.manifest.api)?;
+        expect(third.window.title ?? "").toBe("MTF · 0.375");
+        const refresh = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Document, state: third.state})?;
+        const fourth = decodeWorkspaceReply(transformWorkspace(bundle.wasm, refresh, bundle.manifest.profile, false)?, bundle.manifest.api)?;
+        expect(fourth.state).toBe("375|" + note);
+        match &fourth.layout {
+            tree: Widget => {
+                const editor = &tree.children[1].children[1].children;
+                expect(editor[0].kind == WidgetKind.Canvas).toBe(true);
+                expect(editor[2].kind == WidgetKind.Input).toBe(true);
+                expect(editor[2].inputValue).toBe(note);
+                match &tree.children[0].children[1].run {
+                    step: ProcessStep => { expect(step.command).toBe("histogram"); expect(step.parameters[2]).toBe("0.375"); },
+                    null => { expect(true).toBe(false); },
+                };
+            },
+            null => { expect(true).toBe(false); },
+        };
+    }
+    test "WASM bundle changes layout from an action and retains its workspace state" {
+        const bundle = loadBundle("examples/workspace-toolbox/workspace-toolbox.yasip-plugin")?;
+        expect(bundle.manifest.profile == ModuleProfile.ImageWorkspace).toBe(true);
+        validateModule(bundle.wasm, bundle.manifest.profile)?;
+        const mount = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Mount})?;
+        const initial = decodeWorkspaceReply(transformWorkspace(bundle.wasm, mount, bundle.manifest.profile, false)?, 2)?;
+        expect(initial.mode == LayoutMode.Append).toBe(true);
+        expect(initial.state).toBe("panel");
+        const click = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Action, action: "expand", state: initial.state})?;
+        const expanded = decodeWorkspaceReply(transformWorkspace(bundle.wasm, click, bundle.manifest.profile, false)?, 2)?;
+        expect(expanded.mode == LayoutMode.Replace).toBe(true);
+        expect(expanded.state).toBe("lab");
+        const next = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Document, state: expanded.state})?;
+        const redrawn = decodeWorkspaceReply(transformWorkspace(bundle.wasm, next, bundle.manifest.profile, false)?, 2)?;
+        expect(redrawn.mode == LayoutMode.Replace).toBe(true);
+    }
+
+    test "API 4 WASM example changes from a native toolbar button to a custom window and reacts to a toggle" {
+        const bundle = loadBundle("examples/workbench-designer/workbench-designer.yasip-plugin")?;
+        expect(bundle.manifest.api).toBe(4);
+        expect(bundle.manifest.profile == ModuleProfile.Workspace).toBe(true);
+        const mount = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Mount})?;
+        const dock = decodeWorkspaceReply(transformWorkspace(bundle.wasm, mount, bundle.manifest.profile, false)?, bundle.manifest.api)?;
+        expect(dock.regions.length).toBe(2);
+        const click = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Action, action: "studio", state: dock.state})?;
+        const studio = decodeWorkspaceReply(transformWorkspace(bundle.wasm, click, bundle.manifest.profile, false)?, bundle.manifest.api)?;
+        expect(studio.mode == LayoutMode.Replace).toBe(true);
+        expect(studio.surface.recoveryBar).toBe(false);
+        expect(studio.window.resizable ?? true).toBe(false);
+        const inspect = encodeWorkspaceRequest(new WorkspaceInput {event: WorkspaceEvent.Change, action: "inspector",
+            value: true, state: studio.state})?;
+        const inspected = decodeWorkspaceReply(transformWorkspace(bundle.wasm, inspect, bundle.manifest.profile, false)?, bundle.manifest.api)?;
+        expect(inspected.state).toBe("studio-inspector");
+    }
+}

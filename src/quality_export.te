@@ -1,0 +1,46 @@
+import {canonicalize} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {clone, read, share, write} from "std/memory";
+import {endsWith, toLowerCase, toString} from "std/text";
+import {Image} from "./image";
+import {beginQualityRead, readQualityFrame, verifyQualityRead} from "./quality_report";
+import {validateQualityReport} from "./quality_report_json";
+import {QualityFrame, QualityReport} from "./quality_report_types";
+import {setSubframeWeight} from "./xisf_image_weight";
+import {XisfWriteOptions, saveXisfSourceWithOptions} from "./xisf_write";
+
+export fn exportQualityXisf(path: &string, report: &QualityReport, row: int | null, mode: AtomicWriteMode): Result<null, string> {
+    if !endsWith(toLowerCase(path), ".xisf") { return Err("Choose an .xisf export destination"); }
+    validateQualityReport(report)?;
+    match canonicalize(path) {
+        Ok(destination) => {
+            for (let i = 0; i < report.frames.length; i += 1) {
+                if destination == report.frames[i].source.path { return Err("Choose a destination outside the source images"); }
+            }
+        },
+        Err(_) => {},
+    };
+    let selected = clone(report);
+    let ids: string[] = [];
+    if row != null {
+        if row < 0 || row >= report.frames.length || !report.frames[row].accepted {
+            return Err("The export row must identify an accepted frame in original report order");
+        }
+        const one: QualityFrame[] = [clone(report.frames[row])];
+        selected.frames = one;
+        selected.reference = 0;
+        ids.push("Frame_" + toString(row + 1));
+    } else {
+        for (let i = 0; i < report.frames.length; i += 1) {
+            if report.frames[i].accepted { ids.push("Frame_" + toString(i + 1)); }
+        }
+    }
+    const opened = beginQualityRead(selected)?;
+    const weights = clone(opened.selection.weights);
+    const session = share(opened);
+    return saveXisfSourceWithOptions(path, ids, mode, new XisfWriteOptions {}, (index: int): Result<Image, string> => {
+        let image = write(session, source => readQualityFrame(source, index))?;
+        setSubframeWeight(image, weights[index])?;
+        return Ok(image);
+    }, () => read(session, source => verifyQualityRead(source)));
+}

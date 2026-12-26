@@ -1,0 +1,146 @@
+import {tr} from "../localization";
+import {absFloat, isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {validateImage, Image} from "../image";
+
+@cfg(os == "windows") {
+    import native fn expm1Native(x: float): float from "ucrtbase" as "expm1";
+    import native fn log1pNative(x: float): float from "ucrtbase" as "log1p";
+    import native fn expNative(x: float): float from "ucrtbase" as "exp";
+} else {
+    import native fn expm1Native(x: float): float from "m" as "expm1";
+    import native fn log1pNative(x: float): float from "m" as "log1p";
+    import native fn expNative(x: float): float from "m" as "exp";
+}
+
+// Stored D is the UI's logarithmic stretch factor, ln(1 + D).
+export struct GhsSettings {
+    strength: float = 2.0;
+    intensity: float = 0.0;
+    symmetry: float = 0.0;
+    low: float = 0.0;
+    high: float = 1.0;
+    inverse: bool = false;
+    channel: string = "rgb";
+}
+
+export fn validGhs(s: &GhsSettings): bool =>
+    isFinite(s.strength) && s.strength >= 0.0 && s.strength <= 20.0 &&
+    isFinite(s.intensity) && s.intensity >= -5.0 && s.intensity <= 15.0 &&
+    isFinite(s.low) && isFinite(s.symmetry) && isFinite(s.high) &&
+    0.0 <= s.low && s.low <= s.symmetry && s.symmetry <= s.high && s.high <= 1.0 &&
+    (s.channel == "rgb" || s.channel == "r" || s.channel == "g" || s.channel == "b" || s.channel == "lum");
+
+struct Wing {radius: float; value: float; slope: float; extent: float;}
+export struct GhsMap {
+    private d: float;
+    private b: float;
+    private center: float;
+    private left: Wing;
+    private right: Wing;
+    private scale: float;
+    private inverse: bool;
+}
+
+// Unit slope at the symmetry point for every branch. The common scale
+// cancels in the final normalization. log1p/expm1 avoid cancellation.
+fn base(x: float, d: float, b: float): float {
+    if d == 0.0 || x == 0.0 { return x; }
+    const u = d * x;
+    if b == -1.0 { return unsafe log1pNative(u) / d; }
+    if b == 0.0 { return -unsafe expm1Native(-u) / d; }
+    if b == 1.0 { return x / (1.0 + u); }
+    if b < 0.0 {
+        const t = unsafe log1pNative(-b * u) / b;
+        return -unsafe expm1Native((b + 1.0) * t) / (d * (b + 1.0));
+    }
+    return -unsafe expm1Native(-unsafe log1pNative(b * u) / b) / d;
+}
+
+fn wing(radius: float, length: float, d: float, b: float): Wing {
+    const value = base(radius, d, b);
+    let exponent = -d * radius;
+    if b < 0.0 { exponent = unsafe log1pNative(-b * d * radius) / b; }
+    if b > 0.0 { exponent = -(1.0 + b) * (unsafe log1pNative(b * d * radius) / b); }
+    const slope = unsafe expNative(exponent);
+    return new Wing {radius: radius, value: value, slope: slope, extent: value + slope * (length - radius)};
+}
+
+export fn ghsMap(s: &GhsSettings): Result<GhsMap, string> {
+    if !validGhs(s) { return Err(tr("Проверьте GHS. Требуется 0 ≤ LP ≤ SP ≤ HP ≤ 1")); }
+    const d = unsafe expm1Native(s.strength);
+    const left = wing(s.symmetry - s.low, s.symmetry, d, s.intensity);
+    const right = wing(s.high - s.symmetry, 1.0 - s.symmetry, d, s.intensity);
+    const scale = left.extent + right.extent;
+    if !isFinite(scale) || scale <= 0.0 { return Err(tr("Вырожденный диапазон GHS")); }
+    return Ok(new GhsMap {d: d, b: s.intensity, center: s.symmetry, scale: scale,
+        inverse: s.inverse, left: left, right: right});
+}
+
+fn distance(x: float, side: &Wing, map: &GhsMap): float {
+    const d = map.d;
+    const b = map.b;
+    if !map.inverse {
+        if x >= side.radius { return side.value + (x - side.radius) * side.slope; }
+        return base(x, d, b);
+    }
+    if x >= side.value {
+        if side.slope == 0.0 { return side.radius; }
+        return side.radius + (x - side.value) / side.slope;
+    }
+    const u = d * x;
+    if b == -1.0 { return unsafe expm1Native(u) / d; }
+    if b == 0.0 { return -unsafe log1pNative(-u) / d; }
+    if b == 1.0 { return x / (1.0 - u); }
+    if b < 0.0 {
+        const t = unsafe log1pNative(-(b + 1.0) * u) / (b + 1.0);
+        return -unsafe expm1Native(b * t) / (b * d);
+    }
+    return unsafe expm1Native(-b * unsafe log1pNative(-u)) / (b * d);
+}
+
+export fn ghsValue(map: &GhsMap, x: float): float {
+    if !isFinite(x) || map.d == 0.0 { return x; }
+    if x <= 0.0 { return 0.0; }
+    if x >= 1.0 { return 1.0; }
+    const signed = map.inverse ? x * map.scale - map.left.extent : x - map.center;
+    const delta = signed < 0.0 ? -distance(-signed, map.left, map) : distance(signed, map.right, map);
+    const result = map.inverse ? map.center + delta : (delta + map.left.extent) / map.scale;
+    return max(0.0, min(1.0, result));
+}
+
+export fn applyGhs(image: &Image, settings: &GhsSettings): Result<Image,string> {
+    validateImage(image)?;
+    const map = ghsMap(settings)?;
+    const n = image.width * image.height;
+    const channel = &settings.channel;
+    if image.channels == 1 && channel != "rgb" && channel != "lum" { return Err(tr("Для выбора канала нужен кадр RGB")); }
+    let output = clone(image);
+    if settings.strength == 0.0 { return Ok(output); }
+    if channel == "lum" && image.channels == 3 {
+        for (let i = 0; i < n; i += 1) {
+            const r = float(image.samples[i]);
+            const g = float(image.samples[n + i]);
+            const b = float(image.samples[2 * n + i]);
+            const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if !isFinite(y) || y <= 0.0 { continue; }
+            const gain = ghsValue(map, y) / y;
+            const factor = min(gain, 1.0 / max(r, max(g, b)));
+            output.samples[i] = f32(r * factor);
+            output.samples[i + n] = f32(g * factor);
+            output.samples[i + 2 * n] = f32(b * factor);
+        }
+    } else {
+        const start = channel == "g" ? n : channel == "b" ? n * 2 : 0;
+        const end = channel == "rgb" ? image.samples.length : start + n;
+        for (let i = start; i < end; i += 1) {
+            output.samples[i] = f32(ghsValue(map, float(image.samples[i])));
+        }
+    }
+    output.cards.push("HISTORY Aperture GHS " + channel + (settings.inverse ? " inverse" : " forward"));
+    output.cards.push("HISTORY ln(D+1)=" + toString(settings.strength) + " b=" + toString(settings.intensity));
+    output.cards.push("HISTORY LP=" + toString(settings.low) + " SP=" + toString(settings.symmetry));
+    output.cards.push("HISTORY HP=" + toString(settings.high));
+    return Ok(output);
+}

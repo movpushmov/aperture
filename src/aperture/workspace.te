@@ -1,0 +1,893 @@
+import {extensionLabel, tr} from "../localization";
+import {nodeLabel, graphLabel, projectLabel} from "./graph";
+import {resetEditor} from "std/ui/forms";
+import {signalTools} from "./signal_tools";
+import {fileDialog, importGraph, openShelf, shelfView, startFile} from "./files_view";
+import {extensionsDialog, settingsView} from "./settings";
+import {enabled, dependency, preferences} from "./extensions";
+import {authorView, trackAuthorDrag} from "./author_view";
+import {openAuthor, leavePage} from "./author";
+import {max, min} from "std/math";
+import {clone, read} from "std/memory";
+import {fileName} from "std/path";
+import {indexOf, toLowerCase, toString, trim} from "std/text";
+import {Align, Button, Column, Custom, Dialog, Event, EventKind, Font, Node, Overflow, Popup, Row, Scroll, ScrollAxis, Text, TextInput,
+    UiPoint, UiRenderer, WindowSize, path, rect, styledText, withClip} from "std/ui";
+import {documentDialogs} from "../file_panels";
+import {currentTheme, withTheme} from "std/ui/theme";
+import {supportsImage} from "../plugins/admission";
+import {BatchArtifact} from "../batch_cache";
+import {builtInProcesses} from "../processes";
+import {ViewportPointer} from "../viewport_geometry";
+import {portTint, header, raised, sheet, accent, amber, blue, fault, field, green, ink, muted, outline, paper, secondary, surface, tint} from "./appearance";
+import {trackGraphSockets, grid, changeGraphZoom, navigateGraph, graphCanvas, nodeSummary, zoomLabel} from "./canvas";
+import {ToolDemo, toolDemoHeight, toolDemoView} from "./demo";
+import {shownResult} from "./session";
+import {Socket, linkProblem, socketName} from "./wiring";
+import {isImage, inputEdge, GraphNode, ProcessingGraph, apertureName, imagePorts, portLabel, nodeIndex, toolName} from "./graph";
+import {suggestedComposition, sourceLabelText, sourceName, sourceDisplay} from "./sources";
+import {inspectorPane} from "./inspector";
+import {panelMotion} from "./motion";
+import {rewireGraph, GraphFrameChoice, GraphMenu, GraphNavigation, GraphToolHover, GraphWorkspace, acceptFrames, installSources, activeGraph, activeGraphTab, addBuiltin,
+    addLibraryNode, addTool, addWasmNode, autoArrange, cancelGitImport, cancelGraphRun, chooseGraphProject, chooseGraphSource, chooseLocalNode,
+    status, dialogStatus, openGraphSource, chooseSaveGraph, hideToolHint, commitCodeNode, commitGroupNode, createGraphProject, createTransferTarget, importFromGit, nodePreview, runGraph, selectGraphNode,
+    savePreferences, showCodeEditor, showToolHint, showLibrary, switchGraph, switchProject, toggleGraphMenu, toolDemoFor} from "./session";
+import {panelShadow, iconButton, rule, action, bar, caption, fieldEditor, gap, glyph, iconAction, iconPath, menuItem, spacer} from "./widgets";
+
+const toolbarHeight = 60.0;
+const projectRowHeight = 36.0;
+
+export struct GraphHost {
+    pointer: ViewportPointer;
+    plugins: fn(): void;
+    editor: fn(string): void;
+    batch: fn(): void;
+    decorate: fn(string, Node[], float, float): Node[] = (_region, original, _width, _height) => original;
+    extension: bool = false;
+}
+
+fn close(session: &GraphWorkspace) {
+    hideToolHint(session);
+    if session.modal.value == "git" { cancelGitImport(session); }
+    if session.studio.page.value == "import" { session.studio.page.value = ""; session.studio.graph.value = null; }
+    session.studio.pending.value = null;
+    session.modal.value = "";
+    session.retryFrame.value = null;
+    session.channels.value = [];
+}
+
+fn dialogPadding(kind: &string): float {
+    if kind == "export-image" || kind == "export-project" || kind == "save-project" || kind == "save-template" ||
+        kind == "import-graph" || kind == "export-graph" || kind == "export-node" || kind == "apply-graph" ||
+        kind == "install" || kind == "transfer" { return 24.0; }
+    return 16.0;
+}
+
+fn withDialog(session: &GraphWorkspace, modal: &string, width: float, children: Node[]): Node {
+    const target = clone(session);
+    const flow = modal == "export-image" || modal == "save-project" || modal == "export-project" || modal == "export-graph" || modal == "apply-graph" || modal == "import-graph" || modal == "export-node";
+    const card = (new Column {width: width, gap: modal == "install" ? 19.0 : flow ? 16.0 : 14.0, radius: 22.0, padding: dialogPadding(modal),
+        background: u32(0), drawBackground: c => panelShadow(c, 22.0, sheet, true), children: children}).render();
+    return (new Dialog {key: 610400, open: true, width: width, padding: 0.0, margin: 14.0,
+        background: u32(0), borderWidth: 0.0, dim: 0xaa06070a,
+        onDismiss: () => close(target), children: [panelMotion("graph-dialog", modal, card, modal == "replace-plugin")]}).render();
+}
+
+fn navigation(session: &GraphWorkspace, width: float, height: float): Node {
+    const target = clone(session);
+    const buttons = [
+        iconButton(610123, tr("Уменьшить"), "minus", 34.0, () => changeGraphZoom(target, width, height, 0.8)),
+        (new Custom {key: 610126, label: tr("Масштаб графа"), width: 44.0, height: 18.0,
+            drawResult: c => {
+                styledText(zoomLabel(target, width, height), c.x, c.y + 1.0, c.width, 13.0, ink, 0, 1, Align.Center);
+                return Ok(null);
+            }}).render(),
+        iconButton(610124, tr("Увеличить"), "plus", 34.0, () => changeGraphZoom(target, width, height, 1.25)),
+        (new Column {width: 1.0, height: 18.0, background: outline}).render(),
+        iconButton(610120, tr("Вписать граф"), "fit", 34.0, () => { navigateGraph(target, new GraphNavigation {}); }, 17.0),
+        (new Button {key: 610121, value: tr("Фокус на ноде"), width: 34.0, height: 32.0, radius: 9.0, padding: 0.0,
+            background: session.focused.get() ? tint : u32(0), onClick: () => {
+                navigateGraph(target, target.focused.get() ? new GraphNavigation {} : new GraphNavigation {zoom: 1.25, focus: true});
+            }, drawContent: c => {
+                path(iconPath("focus"), c.x + 8.5, c.y + 7.5, 0.71, u32(0), target.focused.get() ? accent : secondary, 1.55);
+                return Ok(null);
+            }}).render(),
+        iconButton(610122, tr("Автораскладка"), "layout", 34.0, () => autoArrange(target)),
+    ];
+    return (new Dialog {key: 610125, modal: false, open: true, anchorPoint: new UiPoint {x: 16.0, y: height + toolbarHeight - 66.0},
+        width: 245.0, padding: 5.0, radius: 14.0, background: raised, border: outline, borderWidth: 1.0,
+        children: [bar(buttons, 3.0)]}).render();
+}
+
+fn statusLabel(session: &GraphWorkspace, width: float): Node {
+    const busy = session.currentTask.value != null;
+    const report = session.report.value;
+    let message = session.notice.value;
+    if busy {
+        message = tr("Пересчёт графа…");
+        if report != null && !report.complete && report.total > report.reused {
+            const total = report.total - report.reused;
+            const active = min(total, report.finished - report.reused + 1);
+            message = tr("Пересчёт ") + toString(active) + tr(" из ") + toString(total) + tr(" · в кэше ") + toString(report.reused);
+        }
+    }
+    if !busy && session.previewTask.value != null && report != null && report.complete &&
+        (message == "" || indexOf(message, tr("Пересчитано"), 0) == 0 || indexOf(message, tr("В кэше · "), 0) >= 0) {
+        message = tr("Подготовка превью…");
+    }
+    if !busy && session.focused.get() && (message == "" || indexOf(message, tr("Автораскладка"), 0) == 0) { message = tr("Фокус на ноде"); }
+    if message == "" && report != null { message = tr("В кэше · ") + toString(report.finished); }
+    if message == "" { return spacer(); }
+    const available = min(340.0, min(width, float(message.length) * 6.8 + 4.0));
+    return (new Row {width: available + 25.0, gap: 8.0, align: Align.Center, children: [
+        glyph(busy ? "clock" : message == tr("Фокус на ноде") ? "focus" : "cache", 17.0, busy ? amber : muted),
+        (new Text {value: message, size: 13.0, color: busy ? amber : muted, width: available, maxLines: 1, align: Align.Start}).render()
+    ]}).render();
+}
+
+fn command(key: u64, label: &string, width: float, session: &GraphWorkspace, perform: fn(): void): Node {
+    const menu = clone(session.menu);
+    const name = clone(label);
+    const symbol = iconPath(key == 610003 || key == 610456 ? "save" : key == 610460 ? "package" :
+        key == 610461 || key == 610010 ? "layout" : key == 610462 || key == 610002 ? "folder" :
+        key == 610464 ? "load" : key == 610007 ? "copy" : key == 610004 ? "plugin" :
+        key == 610008 ? "cache" : key == 610011 ? "custom" : "source");
+    return (new Button {key: key, value: label, height: 31.0, width: width, padding: 0.0, radius: 7.0,
+        background: u32(0), color: ink, onClick: () => { menu.value = GraphMenu.Closed; perform(); },
+        drawContent: c => {
+            path(symbol, c.x + 9.0, c.y + 7.0, 0.71, u32(0), muted, 1.5);
+            styledText(name, c.x + 36.0, c.y + 7.0, c.width - 40.0, 13.0, ink, 0, 1);
+            return Ok(null);
+        }}).render();
+}
+
+fn commandGroup(title: &string, entries: Node[]): Node {
+    let rows = [(new Row {height: 22.0, gap: 0.0, align: Align.Center, children: [
+        (new Row {width: 9.0}).render(), caption(title, 11.0, muted, true),
+    ]}).render()];
+    rows.pushAll(entries);
+    return (new Column {gap: 1.0, children: rows}).render();
+}
+
+fn commandList(session: &GraphWorkspace, host: &GraphHost, width: float, height: float): Node {
+    const target = clone(session);
+    const processing = session.currentTask.value != null;
+    const record = shownResult(session, activeGraph(session).selected);
+    let path = "";
+    if record != null {
+        match &record.artifact { item: BatchArtifact => { path = item.path; }, null => {}, };
+    }
+    const openPath = path;
+    const editor = clone(host.editor);
+    const more = session.menu.value == GraphMenu.More;
+    const menuHeight: float = min(more ? 366.0 : 340.0, max(40.0, height - toolbarHeight - 24.0));
+    return (new Scroll {key: more ? u64(610021) : u64(610013), width: width, height: menuHeight,
+        gap: 5.0, padding: 0.0, children: more ? [
+            menuItem(610019, tr("‹    Файл"), width, () => { target.menu.value = GraphMenu.Commands; }), rule(width),
+            commandGroup(tr("Рабочая область"), [
+                command(610456, tr("Сохранить проект как…"), width, session, () => startFile(target, "save-project")),
+                command(610010, tr("Графы проекта…"), width, session, () => { target.modal.value = "graphs"; }),
+                command(610011, tr("Список нод…"), width, session, () => { target.modal.value = "nodes"; }),
+                command(610008, processing ? tr("Остановить пересчёт") : tr("Пересчитать граф"), width, session, () => {
+                    if processing { cancelGraphRun(target); target.notice.value = tr("Пересчёт остановлен"); }
+                    else { runGraph(target, 0); }
+                }),
+            ]),
+            commandGroup(tr("Инструменты"), [
+                command(610005, tr("Редактор кадра"), width, session, () => editor(openPath)),
+                command(610006, tr("Пакетная обработка…"), width, session, clone(host.batch)),
+                command(610004, tr("Плагины…"), width, session, () => preferences(target, 4)),
+            ]),
+        ] : [
+            command(610002, tr("Добавить исходники FITS/XISF…"), width, session, () => chooseGraphSource(target, false, 0)),
+            command(610003, tr("Сохранить проект"), width, session, () => {
+                if activeGraphTab(target).path != "" { chooseSaveGraph(target, false); }
+                else { startFile(target, "save-project"); }
+            }),
+            command(610460, tr("Экспорт проекта…"), width, session, () => startFile(target, "export-project")),
+            command(610461, tr("Экспорт графа…"), width, session, () => startFile(target, "export-graph")),
+            rule(width),
+            command(610462, tr("Библиотека графов…"), width, session, () => openShelf(target)),
+            command(610463, tr("Сохранить граф в библиотеку…"), width, session, () => startFile(target, "save-template")),
+            command(610464, tr("Импорт графа…"), width, session, () => importGraph(target)),
+            command(610007, tr("Перенести граф в проект…"), width, session, () => {
+                target.studio.inputFile.value = "";
+                target.transferTarget.value = -1;
+                resetEditor(target.projectName);
+                target.modal.value = "transfer";
+            }),
+            rule(width),
+            menuItem(610020, tr("Ещё…"), width, () => { target.menu.value = GraphMenu.More; }),
+        ]}).render();
+}
+
+fn projectTrigger(title: &string, width: float, open: bool, press: fn(): void): Node {
+    const label = clone(title);
+    const arrowWidth = 16.0;
+    return (new Button {key: 610014, value: label + "  ⌄", width: width,
+        height: 32.0, padding: 7.0, radius: 8.0, focusColor: muted,
+        background: open ? field : u32(0), onClick: press, drawContent: canvas => {
+            const titleWidth = canvas.width - arrowWidth;
+            if !styledText(label, canvas.x, canvas.y, titleWidth, 14.0, ink, 0, 1, Align.Start) ||
+                !styledText("⌄", canvas.x + titleWidth, canvas.y, arrowWidth, 12.5, muted, 0, 1, Align.Center) {
+                return Err(tr("Не удалось отрисовать название проекта"));
+            }
+            return Ok(null);
+        }}).render();
+}
+
+fn projectMenuRow(key: u64, title: &string, width: float, symbol: &string, selected: bool, press: fn(): void): Node {
+    const label = clone(title);
+    const shape = symbol == "" ? "" : iconPath(symbol);
+    const labelColor = selected ? accent : ink;
+    const iconColor = selected ? accent : muted;
+    const labelInset = 24.0;
+    return (new Button {key: key, value: label, width: width, height: projectRowHeight, padding: 8.0, radius: 6.0,
+        background: selected ? tint : u32(0), focusColor: muted, onClick: press, drawContent: canvas => {
+            if shape != "" && !path(shape, canvas.x + 1.0, canvas.y + (canvas.height - 14.0) * 0.5,
+                14.0 / 24.0, u32(0), iconColor, 1.7) { return Err(tr("Не удалось отрисовать значок проекта")); }
+            if !styledText(label, canvas.x + labelInset, canvas.y, canvas.width - labelInset, 14.0, labelColor,
+                0, 1, Align.Start) { return Err(tr("Не удалось отрисовать пункт меню проекта")); }
+            return Ok(null);
+        }}).render();
+}
+
+fn projectOptions(session: &GraphWorkspace, width: float, height: float): Node[] {
+    const target = clone(session);
+    const book = session.book.value;
+    let items: Node[] = [];
+    for (let i = 0; i < book.projects.length; i += 1) {
+        const index = i;
+        const active = i == book.active;
+        const owner = &book.projects[i];
+        items.pushMove(projectMenuRow(u64(610420) + u64(i), projectLabel(owner.project.title) + (owner.dirty ? " •" : ""), width,
+            active ? "check" : "", active, () => {
+                if active { target.menu.value = GraphMenu.Closed; }
+                else { switchProject(target, index); }
+            }));
+    }
+    const listHeight: float = min(min(224.0, max(projectRowHeight, height - toolbarHeight - 112.0)),
+        float(items.length) * (projectRowHeight + 2.0) - 2.0);
+    return [
+        (new Scroll {key: 610419, width: width, height: listHeight, gap: 2.0, padding: 0.0, children: items}).render(),
+        (new Column {width: width, height: 1.0, background: outline}).render(),
+        projectMenuRow(610452, tr("Создать проект…"), width, "plus", false, () => {
+            target.menu.value = GraphMenu.Closed;
+            resetEditor(target.projectName);
+            target.notice.value = "";
+            target.modal.value = "new-project";
+        }),
+        projectMenuRow(610455, tr("Открыть проект…"), width, "folder", false, () => {
+            target.menu.value = GraphMenu.Closed;
+            chooseGraphProject(target);
+        }),
+    ];
+}
+
+fn projectPicker(session: &GraphWorkspace, width: float, height: float, allowed: bool): Node {
+    const target = clone(session);
+    const label = match session.book.read<string>(book => {
+        const owner = &book.projects[book.active];
+        return projectLabel(owner.project.title) + (owner.dirty ? " •" : "");
+    }) {
+        Ok(title) => title,
+        Err(error) => { panic(error); },
+    };
+    const triggerWidth: float = min(min(236.0, max(126.0, float(label.length) * 8.2 + 28.0)), max(126.0, width - 244.0));
+    const open = allowed && session.menu.value == GraphMenu.Projects;
+    return (new Popup {key: 610015, open: open, width: triggerWidth, popupWidth: 248.0,
+        padding: 8.0, gap: 4.0, radius: 14.0, offset: 8.0, background: u32(0xff26282d), border: outline, borderWidth: 1.0,
+        dismissLabel: tr("Закрыть список проектов"), captureWheel: true,
+        onDismiss: () => { target.menu.value = GraphMenu.Closed; },
+        children: [projectTrigger(label, triggerWidth, open, () => toggleGraphMenu(target, GraphMenu.Projects))],
+        content: open ? projectOptions(session, 232.0, height) : [],
+    }).render();
+}
+
+fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &ProcessingGraph, width: float, height: float, allowMenu: bool): Node {
+    const target = clone(session);
+    const open = allowMenu && (session.menu.value == GraphMenu.Commands || session.menu.value == GraphMenu.More);
+    const menu = (new Popup {key: 610012, open: open, width: 59.0, popupWidth: 286.0,
+        padding: 7.0, radius: 14.0, offset: 8.0, background: 0xff26282d, border: outline, borderWidth: 1.0,
+        dismissLabel: tr("Закрыть меню приложения"), captureWheel: true,
+        onDismiss: () => { target.menu.value = GraphMenu.Closed; },
+        children: [(new Button {key: 610001, value: tr("Файл"), width: 59.0, height: 32.0, size: 14.0,
+            color: ink, background: open ? field : u32(0), padding: 6.0, radius: 8.0, align: Align.Center,
+            onClick: () => { if open { target.menu.value = GraphMenu.Closed; } else { toggleGraphMenu(target, GraphMenu.Commands); } }}).render()],
+        content: open ? [commandList(session, host, 272.0, height)] : [],
+    }).render();
+    let content = [
+        (new Row {width: 1.0}).render(), glyph("aperture", 24.0),
+        (new Text {value: tr(apertureName), size: 16.0, color: ink, width: 78.0, maxLines: 1}).render(),
+        (new Column {width: 1.0, height: 20.0, background: outline}).render(), menu,
+        projectPicker(session, width, height, allowMenu),
+    ];
+    if graph.nodes.length > 0 && width > 790.0 {
+        content.pushMove((new Text {value: "/", width: 8.0, size: 16.0, color: muted}).render());
+        content.pushMove((new Column {width: min(220.0, width * 0.17), children: [(new Button {key: 610016, value: graphLabel(graph.title), width: min(220.0, width * 0.17), height: 32.0,
+            color: muted, size: 14.0, background: u32(0), padding: 4.0, align: Align.Start,
+            onClick: () => { target.modal.value = "graphs"; }}).render()]}).render());
+    }
+    content.pushMove(spacer());
+    if width > 890.0 { content.pushMove(statusLabel(session, min(430.0, width - 795.0))); }
+    content.pushMove(iconButton(610017, tr("Настройки"), "settings", 36.0, () => {
+        preferences(target, 0);
+    }, 21.0));
+    content.pushMove((new Row {width: 1.0}).render());
+    const toolbarWidth = max(width, host.extension ? 1050.0 : 525.0);
+    const row = (new Row {padding: 12.0, height: toolbarHeight, width: toolbarWidth, gap: 11.0,
+        align: Align.Center, background: header, children: host.decorate("toolbar", content, width, toolbarHeight)}).render();
+    return width >= toolbarWidth ? row : (new Scroll {key: 610009, axis: ScrollAxis.Horizontal,
+        width: width, height: toolbarHeight, background: header, children: [row]}).render();
+}
+
+const railTools = ["background", "stretch", "curves", "remove-stars", "detail", "library"];
+
+fn railKey(index: int): u64 => u64(610130) + u64(index);
+fn railTitle(kind: &string): string => kind == "library" ? tr("Библиотека нод") : tr(toolName(kind));
+
+const railLeft = 16.0;
+const railWidth = 54.0;
+
+export fn trackGraphToolHover(session: &GraphWorkspace, renderer: &UiRenderer, event: &Event) {
+    if event.kind == EventKind.Scroll || event.kind == EventKind.Draw ||
+        event.kind == EventKind.Frame || event.kind == EventKind.Idle { return; }
+    if session.studio.page.value == "author" { trackAuthorDrag(session, renderer, event); return; }
+    if event.kind == EventKind.PointerMove && read(session.drag, drag => drag.mode != "") {
+        // The captured canvas owns this gesture. Do not hit-test the rail
+        // and re-project all sockets again for each sample.
+        hideToolHint(session);
+        return;
+    }
+    const free = session.studio.page.value == "" && session.modal.value == "" && session.menu.value == GraphMenu.Closed;
+    if event.kind == EventKind.PointerMove || event.kind == EventKind.PointerDown || event.kind == EventKind.Focus ||
+        event.kind == EventKind.PointerCancel || event.kind == EventKind.Resized {
+        const canvas = free && (event.key == 610100 || (event.key == 0 && renderer.pointerCaptureAt(event.x, event.y) == 610100));
+        trackGraphSockets(session, event, canvas);
+        if session.link.value.start.id != 0 { hideToolHint(session); return; }
+    }
+    const hint = session.hoveredTool.value;
+    if hint != null && session.studio.prefs.value.hints && (event.kind == EventKind.PointerMove || event.kind == EventKind.PointerDown) &&
+        event.x >= hint.anchor.x - 19.0 && event.x < hint.anchor.x + 272.0 && event.y >= hint.anchor.y &&
+        event.y < hint.anchor.y + (hint.kind == "library" ? 136.0 : 266.0) { return; }
+    if event.kind == EventKind.PointerMove && event.key == 0 && free {
+        if event.x < railLeft || event.x >= railLeft + railWidth {
+            hideToolHint(session);
+            return;
+        }
+        for (let i = 0; i < railTools.length; i += 1) {
+            const box = renderer.visibleButtonBounds(railKey(i));
+            if box != null && event.x >= box.x && event.x < box.x + box.width &&
+                event.y >= box.y && event.y < box.y + box.height {
+                showToolHint(session, new GraphToolHover {kind: railTools[i],
+                    anchor: new UiPoint {x: box.x + box.width + 19.0, y: max(toolbarHeight, box.y - 31.0)}});
+                return;
+            }
+        }
+        hideToolHint(session);
+    } else if event.kind == EventKind.PointerDown || event.kind == EventKind.Resized ||
+        (event.kind == EventKind.Focus && event.key == 0 && event.code == 0) {
+        hideToolHint(session);
+    }
+}
+
+fn rail(session: &GraphWorkspace, height: float, current: &string): Node {
+    const target = clone(session);
+    let buttons: Node[] = [];
+    const hovered = session.hoveredTool.value?.kind ?? "";
+    const reduced = session.reducedMotion.value || !session.studio.prefs.value.motion;
+    for (let i = 0; i < railTools.length; i += 1) {
+        const kind = railTools[i];
+        if kind == "library" { buttons.pushMove(rule(40.0)); }
+        buttons.pushMove(iconAction(railKey(i), railTitle(kind), kind, current == kind, hovered == kind,
+            session.railMotion, reduced, () => {
+            if kind == "library" { showLibrary(target); } else { addTool(target, kind); }
+        }));
+    }
+    return (new Dialog {key: 610138, modal: false, open: true,
+        anchorPoint: new UiPoint {x: railLeft, y: toolbarHeight + max(0.0, (height - 277.0) * 0.5) - 4.0},
+        width: railWidth, padding: 7.0, gap: 4.0, radius: 18.0, background: raised, border: outline, borderWidth: 1.0,
+        children: buttons}).render();
+}
+
+fn emptyCanvas(session: &GraphWorkspace, width: float, height: float): Node {
+    const target = clone(session);
+    const style = session.studio.prefs.value.grid;
+    return (new Custom {key: 610137, label: tr("Холст"), width: width, height: height,
+        drawResult: canvas => withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => {
+            grid(canvas, style);
+            return Ok(null);
+        })}).render();
+}
+
+fn sourceButton(session: &GraphWorkspace, width: float, height: float): Node {
+    const target = clone(session);
+    const w = min(240.0, width - 32.0);
+    return (new Dialog {key: 610139, open: true, modal: false, width: w, padding: 0.0,
+        anchorPoint: new UiPoint {x: (width - w) * 0.5 - 4.0, y: toolbarHeight + height * 0.5 - 25.0},
+        background: u32(0), borderWidth: 0.0, children: [
+        (new Button {key: 610136, value: tr("Добавить исходный кадр"), width: w, height: 42.0,
+            size: 14.0, radius: 10.0, padding: 10.0, align: Align.Center,
+            color: u32(0xffffffff), background: blue, onClick: () => chooseGraphSource(target, false)}).render(),
+    ]}).render();
+}
+
+fn graphBody(session: &GraphWorkspace, host: &GraphHost, graph: &ProcessingGraph, width: float, height: float): Node {
+    const status = host.decorate("status", [], width, 44.0);
+    const h = height - (status.length > 0 ? 44.0 : 0.0);
+    const empty = graph.nodes.length == 0;
+    const area = empty ? emptyCanvas(session, width, h) : graphCanvas(session, host.pointer, width, h);
+    let rows = [(new Column {width: width, height: h, gap: 0.0, overflow: Overflow.Hidden,
+        children: host.decorate("preview", [area], width, h)}).render()];
+    if status.length > 0 { rows.pushMove((new Row {width: width, height: 44.0, background: header, children: status}).render()); }
+    const compare = session.compare.value;
+    const selection = nodeIndex(graph, compare.mode == "off" ? graph.selected : compare.b);
+    const kind = selection < 0 ? "" : graph.nodes[selection].kind;
+    rows.pushMove(rail(session, h, kind));
+    rows.pushMove(empty ? sourceButton(session, width, h) : navigation(session, width, h));
+    return (new Column {width: width, height: height, gap: 0.0, background: paper, children: rows}).render();
+}
+
+fn divider(session: &GraphWorkspace, width: float, height: float): Node {
+    const target = clone(session);
+    const dragging = session.studio.resizing.value;
+    return (new Custom {key: 610018, width: 12.0, height: height, capturePointer: true, label: tr("Изменить ширину превью"),
+        drawResult: canvas => {
+            rect(canvas.x + 6.0, canvas.y, 6.0, canvas.height, 0.0, surface);
+            rect(canvas.x + 5.5, canvas.y, 1.0, canvas.height, 0.0, outline);
+            rect(canvas.x + 4.0, canvas.y + (canvas.height - 36.0) * 0.5, 4.0, 36.0, 2.0, dragging ? accent : u32(0xff686c76));
+            return Ok(null);
+        }, handle: (event, canvas) => {
+            if event.kind == EventKind.PointerDown { target.studio.resizing.value = true; return true; }
+            if !target.studio.resizing.value { return false; }
+            if event.kind == EventKind.PointerMove {
+                target.studio.prefs.value.width = max(270.0, min(width - 352.0, width - event.x - 6.0));
+                return true;
+            }
+            if event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel {
+                target.studio.resizing.value = false; savePreferences(target); return true;
+            }
+            return false;
+        }}).render();
+}
+
+fn dialogActions(session: &GraphWorkspace, children: Node[]): Node {
+    const target = clone(session);
+    let row: Node[] = [action(610401, tr("Закрыть"), 85.0, () => close(target)), spacer()];
+    row.pushAll(children);
+    return bar(row);
+}
+
+fn scrollDialog(key: u64, width: float, height: float, children: Node[]): Node =>
+    (new Scroll {key: key, width: width, height: height, gap: 5.0, padding: 0.0, children: children}).render();
+
+fn newProjectDialog(session: &GraphWorkspace, width: float): Node[] {
+    const target = clone(session);
+    return [caption(tr("Новый проект"), 19.0, ink, true),
+        fieldEditor(610453, tr("Название нового проекта"), session.projectName, width, tr("Туманность Ориона")),
+        dialogActions(session, [action(610454, tr("Создать проект"), 122.0, () => createGraphProject(target, true), true)])];
+}
+
+fn graphList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
+    const target = clone(session);
+    const owner = activeGraphTab(session);
+    let items: Node[] = [];
+    for (let i = 0; i < owner.project.graphs.length; i += 1) {
+        const index = i;
+        items.pushMove(action(u64(610460) + u64(i), graphLabel(owner.project.graphs[i].title), width,
+            () => switchGraph(target, index), false, i == owner.project.active));
+    }
+    return [caption(tr("Графы проекта"), 19.0, ink, true),
+        scrollDialog(610459, width, min(size.height * 0.35, float(items.length) * 39.0), items),
+        fieldEditor(610493, tr("Название графа"), session.projectName, width, tr("Проявка M42")),
+        dialogActions(session, [action(610494, tr("Создать граф"), 129.0, () => createGraphProject(target, false), true)])];
+}
+
+fn nodesList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
+    const target = clone(session);
+    const graph = activeGraph(session);
+    let items: Node[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const id = graph.nodes[i].id;
+        items.pushMove(action(u64(610800) + u64(i), nodeLabel(graph.nodes[i]) + " · " + nodeSummary(graph.nodes[i]), width,
+            () => { selectGraphNode(target, id); close(target); }, false, id == graph.selected));
+    }
+    if items.length == 0 { items.pushMove(caption(tr("Добавьте исходник"), 13.0, muted)); }
+    return [caption(tr("Ноды графа"), 19.0, ink, true),
+        scrollDialog(610499, width, min(size.height * 0.5, max(40.0, float(items.length) * 39.0)), items),
+        dialogActions(session, [action(610500, tr("Добавить ноду"), 127.0, () => showLibrary(target), true)])];
+}
+
+fn libraryList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
+    const target = clone(session);
+    const library = session.library.value;
+    const plugins = session.plugins.value;
+    const query = toLowerCase(trim(session.studio.query.value.text()));
+    let rows: Node[] = [];
+    let first = true;
+    if indexOf(tr("добавить исходники каналы кадры fits xisf source"), query, 0) >= 0 {
+        rows.pushMove(bar([glyph("source", 17.0, accent), menuItem(618204, tr("Добавить исходники…"), width - 30.0, () => {
+            close(target);
+            chooseGraphSource(target, false, 0);
+        })]));
+    }
+    const multi = ["rgb-combine", "lrgb-combine", "mix", "align", "snr"];
+    for (let i = 0; i < multi.length; i += 1) {
+        const kind = multi[i];
+        if indexOf(toLowerCase(tr(toolName(kind)) + " " + kind + (kind == "snr" ? tr(" сложение стек stack интеграция шум") : kind == "align" ? tr(" опорный кадр регистрация звезды staralignment") : tr(" каналы объединение ") + (kind == "lrgb-combine" ? "lrgbcombination" : "rgbcombination"))), query, 0) < 0 { continue; }
+        if first { rows.pushMove(caption(tr("Несколько входов"))); first = false; }
+        rows.pushMove(bar([glyph(kind, 17.0, accent), menuItem(u64(684230) + u64(i), tr(toolName(kind)), width - 30.0,
+            () => addTool(target, kind))]));
+    }
+    first = true;
+    for (let i = 0; i < min(512, plugins.length); i += 1) {
+        const plugin = &plugins[i];
+        if !plugin.enabled || !supportsImage(plugin.manifest.profile) || dependency(library, plugin.manifest.id) { continue; }
+        const id = plugin.manifest.id;
+        if indexOf(toLowerCase(extensionLabel(plugin.manifest.id, plugin.manifest.name) + " " + id), query, 0) < 0 { continue; }
+        if first { rows.pushMove(caption(tr("Плагины"))); first = false; }
+        const fresh = session.studio.freshPlugin.value == id;
+        let item = [glyph("plugin", 17.0), menuItem(u64(667000) + u64(i), extensionLabel(plugin.manifest.id, plugin.manifest.name), width - (fresh ? 91.0 : 30.0), () => {
+            if target.studio.freshPlugin.value == id { target.studio.freshPlugin.value = ""; }
+            addWasmNode(target, id);
+        }, fresh)];
+        if fresh { item.pushMove(caption(tr("Новая"), 12.0, accent)); }
+        rows.pushMove(bar(item));
+    }
+    first = true;
+    for (let i = 0; i < min(512, library.length); i += 1) {
+        if !enabled(plugins, library[i].pluginId) { continue; }
+        const entry = clone(library[i]);
+        if indexOf(toLowerCase(extensionLabel(entry.definition.id, entry.definition.name) + " " + entry.definition.id), query, 0) < 0 { continue; }
+        if first { rows.pushMove(caption(tr("Мои ноды"))); first = false; }
+        rows.pushMove(bar([glyph("custom", 17.0), menuItem(u64(666000) + u64(i), extensionLabel(entry.definition.id, entry.definition.name), width - 30.0, () => addLibraryNode(target, entry))]));
+    }
+    const tools = ["remove-stars", "background", "stretch", "curves", "star-mask", "detail",
+        "deconvolution", "denoise", "soften-mask", "range-mask", "ghs"];
+    first = true;
+    for (let i = 0; i < tools.length; i += 1) {
+        const kind = tools[i];
+        if indexOf(toLowerCase(tr(toolName(kind)) + " " + kind + (kind == "curves" ? " ct curves transformation" : kind == "stretch" ? " ht histogram transformation" : kind == "remove-stars" ? " removestars star_mask background" : "")), query, 0) < 0 { continue; }
+        if first { rows.pushMove(caption(tr("Инструменты"))); first = false; }
+        rows.pushMove(bar([glyph(kind, 17.0, muted), menuItem(u64(611000) + u64(i), tr(toolName(kind)), width - 30.0, () => addTool(target, kind))]));
+    }
+    first = true;
+    let category = "";
+    const entries = signalTools;
+    for (let i = 0; i < entries.length; i += 1) {
+        const item = &entries[i];
+        const kind = item.kind;
+        if indexOf(toLowerCase(tr(item.title) + " " + tr(item.category) + " " + item.title + " " + item.search + " " + kind), query, 0) < 0 { continue; }
+        if category != item.category { rows.pushMove(caption(item.category)); category = item.category; }
+        rows.pushMove(bar([glyph(kind, 17.0, item.mask ? u32(0xffb0a1d2) : accent),
+            menuItem(u64(611100) + u64(i), tr(item.title), width - 30.0, () => addTool(target, kind))]));
+    }
+    const builtins = builtInProcesses();
+    for (let i = 0; i < builtins.length; i += 1) {
+        const choice = clone(builtins[i]);
+        if indexOf(toLowerCase(tr(choice.name) + " " + choice.name + " " + choice.command), query, 0) < 0 { continue; }
+        if first { rows.pushMove(caption(tr("Штатные процессы"))); first = false; }
+        rows.pushMove(bar([glyph("builtin", 17.0, muted), menuItem(u64(611250) + u64(i), tr(choice.name), width - 30.0, () => addBuiltin(target, choice))]));
+    }
+    if rows.length == 0 { rows.pushMove(caption(tr("Ноды не найдены"))); }
+    rows.pushMove(rule(width));
+    rows.pushMove(menuItem(610511, tr("Группа операций…"), width, () => {
+        resetEditor(target.nodeName); resetEditor(target.nodeId); target.modal.value = "group";
+    }));
+    rows.pushMove(menuItem(610517, "PixelMath", width, () => showCodeEditor(target, false)));
+    rows.pushMove(menuItem(610518, tr("Создать пак…"), width, () => {
+        target.studio.picked.value = []; target.notice.value = ""; target.modal.value = "pack";
+    }));
+    return [bar([(new Text {value: tr("Библиотека нод"), width: width - 43.0, size: 15.0, color: ink, bold: true}).render(), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target), 15.0)]),
+        (new TextInput {key: 610515, label: tr("Поиск нод"), placeholder: tr("Поиск нод"), model: clone(session.studio.query),
+            width: width, padding: 10.0, radius: 9.0, color: ink, background: field}).render(),
+        scrollDialog(610513, width, max(90.0, min(size.height - 288.0, 194.0)), rows),
+        bar([menuItem(610512, "GitHub…", 94.0, () => { target.modal.value = "git"; }), spacer(),
+            menuItem(610514, tr("Из файла…"), 96.0, () => chooseLocalNode(target))]),
+        action(610510, tr("+  Создать ноду"), width, () => openAuthor(target, 1), false, true)];
+}
+
+fn authoring(session: &GraphWorkspace, width: float, group: bool): Node[] {
+    const target = clone(session);
+    const title = group ? tr("Группа операций") : tr("Своя нода");
+    let rows: Node[] = [caption(title, 19.0, ink, true),
+        fieldEditor(610520, tr("Название"), session.nodeName, width, tr("Мягкая проявка")),
+        fieldEditor(610521, tr("Идентификатор"), session.nodeId, width, "local.soft-stretch")];
+    if group {
+        rows.pushMove(caption(tr("Сохраните цепочку до выбранной ноды. Начало можно отметить кнопкой «В A». Параметр последней операции будет доступен снаружи."),
+            13.0, muted, false, 4));
+    } else {
+        rows.pushMove(fieldEditor(610522, tr("Код PixelMath"), session.expression, width, "$T * amount", true));
+        rows.pushMove(caption(tr("$T — входной кадр, amount — параметр ноды, Mask — подключённая маска."), 12.0, muted, false, 2));
+    }
+    rows.pushMove(dialogActions(session, [
+        action(610523, group ? tr("Сохранить в библиотеку") : tr("Сохранить и добавить"), 168.0,
+            () => { if group { commitGroupNode(target); } else { commitCodeNode(target); } }, true),
+    ]));
+    return rows;
+}
+
+fn gitDialog(session: &GraphWorkspace, width: float): Node[] {
+    const target = clone(session);
+    const pending = session.importTask.value != null;
+    return [caption(tr("Установка с GitHub"), 19.0, ink, true),
+        fieldEditor(610530, tr("Репозиторий GitHub, URL или локальный путь"), session.gitAddress, width, tr("https://github.com/организация/нода.git")),
+        fieldEditor(610531, tr("SHA коммита"), session.gitCommit, width, tr("По умолчанию HEAD")),
+        caption(tr("В корне репозитория · .apack, .anode, .aplugin или aperture-node.json"), 12.0, muted, false, 2),
+        dialogActions(session, [action(610532, pending ? tr("Остановить") : tr("Проверить состав"), 178.0,
+            () => { if pending { cancelGitImport(target); } else { importFromGit(target); } }, true)])];
+}
+
+fn transferDialog(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
+    const target = clone(session);
+    const book = session.book.value;
+    const selected = session.transferTarget.value;
+    let projects: Node[] = [];
+    for (let i = 0; i < book.projects.length; i += 1) {
+        if i == book.active { continue; }
+        const index = i;
+        projects.pushMove(action(u64(610540) + u64(i), projectLabel(book.projects[i].project.title), width,
+            () => {
+                target.transferTarget.value = index;
+                const project = clone(target.book.value.projects[index].project);
+                const nodes = &project.graphs[project.active].nodes;
+                let path = "";
+                for (let j = 0; j < nodes.length; j += 1) { if nodes[j].kind == "source" { path = nodes[j].path; break; } }
+                target.studio.inputFile.value = path;
+            }, false, i == selected));
+    }
+    let body: Node[] = [caption(tr("Перенести граф"), 19.0, ink, true),
+        caption(tr("Копия включает связи, параметры и выбранную точку предпросмотра."), 13.0, muted, false, 2)];
+    if projects.length == 0 {
+        body.pushMove(fieldEditor(610578, tr("Новый целевой проект"), session.projectName, width, tr("Орион · тестовый стек")));
+        body.pushMove(action(610576, tr("Создать целевой проект"), width, () => createTransferTarget(target)));
+    } else {
+        body.pushMove(caption(tr("Целевой проект"), 12.0));
+        body.pushMove(scrollDialog(610575, width, min(size.height * 0.36, float(projects.length) * 39.0), projects));
+    }
+    if selected >= 0 {
+        const path = session.studio.inputFile.value;
+        const name = match fileName(path) { Ok(text) => text ?? "", Err(_) => "" };
+        body.pushMove(caption(tr("Снимок")));
+        body.pushMove(action(610579, name == "" ? tr("Выбрать FITS или XISF…") : name, width, () => {
+            dialogStatus(target, documentDialogs().withOpenFile(value => { target.studio.inputFile.value = value; return Ok(null); }));
+        }));
+        body.pushMove(dialogActions(session, [action(610577, tr("Копировать граф"), 154.0, () => {
+            if path == "" { chooseGraphSource(target, true, 0); }
+            else { status(target, openGraphSource(target, path, true)); }
+        }, true)]));
+    } else { body.pushMove(dialogActions(session, [])); }
+    return body;
+}
+
+fn outputDialog(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
+    const target = clone(session);
+    const graph = activeGraph(session);
+    const site = session.picker.value;
+    const current = inputEdge(graph, site.id, site.port, site.lane);
+    let rows: Node[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        const id = node.id;
+        const active = current != null && current.from == id;
+        if !isImage(node) || (!active && linkProblem(graph, new Socket {id: id}, site, true) != "") { continue; }
+        const label = node.kind == "source" ? sourceDisplay(node) : nodeLabel(node) + "  ·  #" + toString(id);
+        const key = u64(675000 + rows.length);
+        rows.pushMove(menuItem(key, label, width - 12.0, () => {
+            target.modal.value = "";
+            if !active { rewireGraph(target, id, site.id, site.port, 0, 0, true); }
+        }, active));
+    }
+    if rows.length == 0 { rows.pushMove(caption(tr("Нет совместимых выходов. Добавьте исходник или ноду."), 13.0, muted, false, 3)); }
+    return [caption(tr("Подключить · ") + socketName(graph, site), 18.0, ink, true),
+        scrollDialog(618228, width, max(68.0, min(size.height * 0.50, 34.0 * float(rows.length))), rows),
+        dialogActions(session, [])];
+}
+
+fn framesDialog(session: &GraphWorkspace, size: &WindowSize, width: float, picker: &GraphFrameChoice): Node[] {
+    const target = clone(session);
+    let rows: Node[] = [];
+    for (let i = 0; i < picker.frames.length; i += 1) {
+        const frame = &picker.frames[i];
+        const index = i;
+        rows.pushMove(action(u64(612000) + u64(i), frame.name + " · " + toString(frame.width) + " × " + toString(frame.height),
+            width, () => status(target, acceptFrames(target, index))));
+    }
+    let actions: Node[] = [];
+    if !picker.transfer && picker.replaceId == 0 && session.studio.page.value == "" {
+        actions.pushMove(action(618208, tr("Добавить все кадры"), 165.0, () => status(target, acceptFrames(target, -1)), true));
+    }
+    return [caption(tr("Выбрать кадр FITS или XISF"), 19.0, ink, true), caption(sourceName(picker.path)),
+        scrollDialog(610582, width, min(size.height * 0.46, float(rows.length) * 39.0), rows), dialogActions(session, actions)];
+}
+
+fn swapChannels(session: &GraphWorkspace, i: int, j: int) {
+    let items = session.channels.value;
+    if i < 0 || j < 0 || i >= items.length || j >= items.length { return; }
+    const saved = clone(items[i]);
+    items[i] = clone(items[j]);
+    items[j] = saved;
+    session.channels.value = items;
+}
+
+fn channelsDialog(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
+    const target = clone(session);
+    const items = session.channels.value;
+    const kind = suggestedComposition(items);
+    const ports = kind == "" ? imagePorts("snr", items.length) : imagePorts(kind);
+    let rows: Node[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+        const index = i;
+        const label = portLabel(ports[i]);
+        const labelWidth = kind == "" ? 40.0 : 22.0;
+        const remaining = max(45.0, width - labelWidth - 92.0);
+        let row = [(new Text {value: label, size: 14.0, bold: true, width: labelWidth, color: portTint(ports[i])}).render(),
+            (new Text {value: sourceLabelText(items[i]), size: 14.0, width: remaining, maxLines: 1, color: ink}).render(), spacer()];
+        if i > 0 { row.pushMove(iconButton(u64(690000 + i * 2), tr("Вверх"), "up", 30.0, () => swapChannels(target, index, index - 1))); }
+        if i + 1 < items.length { row.pushMove(iconButton(u64(690001 + i * 2), tr("Вниз"), "down", 30.0, () => swapChannels(target, index, index + 1))); }
+        rows.pushMove(bar(row));
+    }
+    const stack = action(684218, tr("Усреднить по SNR²"), width, () => status(target, installSources(target, target.channels.value, true, 0, true)), kind == "");
+    if kind == "" {
+        return [bar([caption(tr("Импорт кадров"), 19.0, ink, true), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target))]),
+            caption(tr("Для общей сцены можно выровнять звёзды по первому кадру и сложить серию. Порядок можно менять."), 13.0, muted, false, 3),
+            scrollDialog(618220, width, min(max(44.0, size.height - 310.0), 36.0 * float(items.length)), rows),
+            action(618221, tr("Только исходники"), width, () => status(target, installSources(target, target.channels.value, false, 0))), stack];
+    }
+    let reference = [action(684210, tr("Нет"), (width + 6.0) / float(ports.length + 1) - 6.0,
+        () => { target.referenceChannel.value = ""; }, false, session.referenceChannel.value == "")];
+    for (let i = 0; i < ports.length; i += 1) {
+        const port = ports[i];
+        reference.pushMove(action(u64(684211) + u64(i), portLabel(port), (width + 6.0) / float(ports.length + 1) - 6.0,
+            () => { target.referenceChannel.value = port; }, false, session.referenceChannel.value == port));
+    }
+    return [bar([caption(tr(toolName(kind)), 19.0, ink, true), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target))]),
+        caption(tr("Проверьте порядок каналов. Если звёзды смещены, выберите опорный канал."), 13.0, muted, false, 3),
+        scrollDialog(618220, width, min(max(44.0, size.height - 310.0), 36.0 * float(items.length)), rows),
+        caption(tr("Опора для сборки каналов"), 13.0, ink, true), bar(reference),
+        bar([action(618221, tr("Только исходники"), (width - 8.0) * 0.5, () => status(target, installSources(target, target.channels.value, false, 0))),
+            action(618222, kind == "rgb-combine" ? tr("Собрать RGB") : tr("Собрать LRGB"), (width - 8.0) * 0.5,
+                () => status(target, installSources(target, target.channels.value, true, 0)), true)], 8.0), stack];
+}
+
+fn toolDetails(kind: &string): string => match kind {
+    "background" => tr("Выравнивает фон и убирает засветку."),
+    "snr" => tr("Общие области фона и сигнала, выравнивание по звёздам и веса SNR²."),
+    "ghs" => tr("Гиперболическое растяжение с защитой теней и светов."),
+    "stretch" => tr("Тени, полутона, света и границы диапазона по каналам."),
+    "curves" => tr("Контраст, насыщенность и цветовой баланс по кривым."),
+    "star-mask" => tr("Строит маску звёзд."),
+    "remove-stars" => tr("Возвращает маску звёзд и фон отдельными изображениями."),
+    "detail" => tr("Подчёркивает мелкие детали."),
+    "library" => tr("Штатные операции, собственные ноды, Git-пакеты и WASM-плагины."),
+    _ => "",
+};
+
+fn toolTooltip(session: &GraphWorkspace, hover: &GraphToolHover, width: float): Node {
+    const target = clone(session);
+    const kind = hover.kind;
+    const mediaWidth = width - 32.0;
+    let rows: Node[] = [bar([(new Text {value: railTitle(kind), width: mediaWidth - 36.0, size: 15.0, color: ink, bold: true}).render(), spacer(),
+        iconButton(610594, tr("Скрыть подсказку"), "close", 20.0, () => hideToolHint(target), 14.0)]),
+        caption(toolDetails(kind), 12.5, muted, false, 2)];
+    if kind != "library" {
+        const before = nodePreview(session, activeGraph(session).selected);
+        const after = session.toolPreview.value;
+        let demo = toolDemoFor(session, hover.kind);
+        if before != null && after != null {
+            demo = new ToolDemo {kind: hover.kind, width: before.info.sourceWidth, height: before.info.sourceHeight,
+                before: clone(before.raster), after: clone(after.raster)};
+        }
+        const media = match demo {
+            image: ToolDemo => toolDemoView(image, mediaWidth, hover.started, session.reducedMotion.value || !session.studio.prefs.value.motion),
+            null => (new Column {width: mediaWidth, height: toolDemoHeight, padding: 12.0, radius: 8.0,
+                background: paper, children: [caption(tr("Демонстрация недоступна"), 11.5)]}).render(),
+        };
+        rows.pushMove(media);
+        const cell = (mediaWidth - 8.0) * 0.5;
+        rows.pushMove(bar([(new Text {value: tr("До"), width: cell, size: 11.5, align: Align.Center, color: muted}).render(),
+            (new Text {value: tr("После"), width: cell, size: 11.5, align: Align.Center, color: muted}).render()], 8.0));
+    }
+    rows.pushMove(action(610595, kind == "library" ? tr("Открыть библиотеку") : tr("Добавить"), mediaWidth, () => {
+        hideToolHint(target);
+        if kind == "library" { showLibrary(target); } else { addTool(target, kind); }
+    }, false, true));
+    const card = (new Column {width: width, padding: 16.0, gap: 8.0, radius: 18.0,
+        drawBackground: c => panelShadow(c, 18.0, raised, false), children: rows}).render();
+    return (new Dialog {key: 610590, open: true, modal: false, anchorPoint: clone(hover.anchor),
+        width: width, padding: 0.0, margin: 12.0, background: u32(0), borderWidth: 0.0,
+        children: [panelMotion("graph-tool-hint", hover.kind, card)]}).render();
+}
+
+fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string): Node {
+    const library = modal == "library";
+    if library || modal == "selection" || modal == "result" {
+        const target = clone(session);
+        const cardWidth = min(size.width - 24.0, library ? 288.0 : modal == "result" ? 220.0 : 264.0);
+        const pad = library ? 14.0 : 8.0;
+        const usable = cardWidth - pad * 2.0;
+        let items = library ? libraryList(session, size, usable) : fileDialog(session, modal, usable);
+        if library && session.notice.value != "" { items.pushMove(caption(session.notice.value, 12.0, accent, false, 3)); }
+        const card = (new Column {width: cardWidth, gap: library ? 9.0 : 4.0, radius: 16.0, padding: pad,
+            drawBackground: c => panelShadow(c, 16.0, raised, false), children: items}).render();
+        const anchor = new UiPoint {x: library ? 86.0 : session.studio.menuX.value,
+            y: library ? max(toolbarHeight, size.height * 0.5 - 174.0) : session.studio.menuY.value};
+        return (new Dialog {key: 610400, open: true, width: cardWidth, anchorPoint: anchor,
+            padding: 0.0, margin: 12.0, dim: u32(0), background: u32(0), borderWidth: 0.0,
+            onDismiss: () => close(target), children: [panelMotion("graph-dialog", modal, card, modal == "replace-plugin")]}).render();
+    }
+    const ideal = match modal {
+        "export-image" => 800.0, "export-node" => 514.0, "export-graph" => 514.0, "import-graph" => 514.0,
+        "apply-graph" => 514.0, "save-project" => 452.0, "export-project" => 480.0, "transfer" => 420.0,
+        "new-project" => 360.0, "code" => 540.0, "git" => 540.0, "install" => 452.0, "pack" => 540.0,
+        _ => 472.0,
+    };
+    const width = min(max(235.0, size.width - 40.0), ideal);
+    const inside = width - 2.0 * dialogPadding(modal);
+    let body: Node[] = match modal {
+        "new-project" => newProjectDialog(session, inside),
+        "graphs" => graphList(session, size, inside),
+        "nodes" => nodesList(session, size, inside),
+        "code" => authoring(session, inside, false),
+        "group" => authoring(session, inside, true),
+        "install" => extensionsDialog(session, modal, inside, size.height),
+        "pack" => extensionsDialog(session, modal, inside, size.height),
+        "replace-plugin" => extensionsDialog(session, modal, inside, size.height),
+        "git" => gitDialog(session, inside),
+        "transfer" => transferDialog(session, size, inside),
+        "pick-output" => outputDialog(session, size, inside),
+        "channels" => channelsDialog(session, size, inside),
+        "frames" => match session.retryFrame.value {
+            picker: GraphFrameChoice => framesDialog(session, size, inside, picker),
+            null => [dialogActions(session, [])],
+        },
+        _ => fileDialog(session, modal, inside),
+    };
+    const notice = session.notice.value;
+    if notice != "" { body.pushMove(caption(notice, 12.0, accent, false, 3)); }
+    return withDialog(session, modal, width, body);
+}
+
+export fn graphWorkspaceView(session: &GraphWorkspace, host: &GraphHost, size: &WindowSize, allowDialog: bool): Node {
+    let theme = currentTheme();
+    theme.motion.reduced = session.reducedMotion.value || !session.studio.prefs.value.motion;
+    return withTheme(theme, () => renderGraphWorkspace(session, host, size, allowDialog));
+}
+
+fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &WindowSize, allowDialog: bool): Node {
+    const width = max(400.0, size.width);
+    const height = max(310.0, size.height);
+    const prefs = session.studio.prefs.value;
+    const compare = session.compare.value.mode != "off" && session.tab.value == 0;
+    const standard = compare ? max(400.0, min(680.0, width * 0.4)) : max(320.0, min(520.0, width * 0.294));
+    const right = max(232.0, min(width - 352.0, prefs.width > 0.0 ? prefs.width : standard));
+    if session.studio.page.value == "author" { return authorView(session, width, height); }
+    if session.studio.page.value == "settings" || session.studio.page.value == "shelf" {
+        let panels = [session.studio.page.value == "shelf" ? shelfView(session, width, height) : settingsView(session, width, height, clone(host.plugins))];
+        if allowDialog && session.modal.value != "" { panels.pushMove(workspaceDialog(session, size, session.modal.value)); }
+        return (new Column {width: width, height: height, gap: 0.0, children: panels}).render();
+    }
+    const pageHeight = height - toolbarHeight;
+    const modal = session.modal.value;
+    const allowMenu = allowDialog && modal == "";
+    const graph = activeGraph(session);
+    const inspector: Node[] = graph.nodes.length == 0 ? [] : [inspectorPane(session, right, pageHeight, allowMenu)];
+    const side = host.decorate("inspector", inspector, right, pageHeight);
+    const sideWidth = side.length == 0 ? 0.0 : right + 12.0;
+    let page = [graphBody(session, host, graph, width - sideWidth, pageHeight)];
+    if side.length > 0 {
+        page.pushMove(divider(session, width, pageHeight));
+        page.pushMove((new Column {width: right, height: pageHeight, overflow: Overflow.Hidden, background: surface,
+            children: side}).render());
+    }
+    let rows: Node[] = [
+        toolbar(session, host, graph, width, size.height, allowMenu),
+        (new Row {width: width, height: pageHeight, gap: 0.0, background: paper, children: page}).render(),
+    ];
+    if allowDialog {
+        const hover = session.hoveredTool.value;
+        if modal != "" { rows.pushMove(workspaceDialog(session, size, modal)); }
+        else if hover != null && prefs.hints && session.menu.value == GraphMenu.Closed { rows.pushMove(toolTooltip(session, hover, 272.0)); }
+    }
+    return (new Column {width: width, height: height, gap: 0.0, background: paper, children: rows}).render();
+}

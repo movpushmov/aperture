@@ -1,0 +1,74 @@
+import {exists, writeBytes} from "std/fs";
+import {share} from "std/memory";
+import {expect} from "std/testing";
+import {EditHistory, appliedSteps, closeHistory, recordEdit, restoreCheckpoint} from "../src/edit_history";
+import {Image, float32Bits, float32FromBits} from "../src/image";
+import {ProcessStep, RecipeStep, decodeRecipe, encodeRecipe} from "../src/recipe";
+
+fn failed<T>(value: Result<T, string>): bool => match value { Ok(_) => false, Err(_) => true };
+
+fn frame(value: f32): Shared<Image> => share(new Image {width: 4, height: 1, channels: 1,
+    samples: [value, float32FromBits(u32(0x80000000)), float32FromBits(u32(0x7fcabcde)), f32(2.75)],
+    cards: ["BUNIT   = 'adu'", "COMMENT first", "COMMENT second"]});
+fn steps(command: string): RecipeStep[] => [RecipeStep.Process(new ProcessStep {command: command})];
+
+test "undo and redo retain ordered cards and the bits of every Float32 sample" {
+    let history = new EditHistory {};
+    defer { closeHistory(history); }
+    const a = frame(f32(-0.125)); const b = frame(f32(0.25)); const c = frame(f32(1.75));
+    recordEdit(history, a, b, "B", steps("flip-y"), false)?;
+    recordEdit(history, b, c, "C", steps("flip-x"), false)?;
+    expect(history.cursor).toBe(2);
+    const old = restoreCheckpoint(history, 0)?;
+    expect(old.samples[0]).toBe(f32(-0.125));
+    expect(float32Bits(old.samples[1])).toBe(u32(0x80000000));
+    expect(float32Bits(old.samples[2])).toBe(u32(0x7fcabcde));
+    expect(old.cards[2]).toBe("COMMENT second");
+    history.cursor = 1;
+    expect(restoreCheckpoint(history, history.cursor)?.samples[0]).toBe(f32(0.25));
+    expect(appliedSteps(history).length).toBe(1);
+    history.cursor = 2;
+    expect(restoreCheckpoint(history, history.cursor)?.samples[0]).toBe(f32(1.75));
+    const last = history.entries[2].file.path();
+    history.cursor = 1;
+    const invalid = share(new Image {width: 2, height: 1, channels: 1, samples: []});
+    expect(failed(recordEdit(history, b, invalid, "bad", [], false))).toBe(true);
+    expect(history.cursor).toBe(1); expect(exists(last)?).toBe(true);
+    recordEdit(history, b, frame(f32(3.0)), "D", steps("rotate180"), false)?;
+    expect(exists(last)?).toBe(false); expect(history.entries.length).toBe(3);
+    expect(restoreCheckpoint(history, 2)?.samples[0]).toBe(f32(3.0));
+    expect(appliedSteps(history).length).toBe(2);
+    const path = history.entries[0].file.path();
+    writeBytes(path, [u8(1)])?;
+    expect(failed(restoreCheckpoint(history, 0))).toBe(true);
+    expect(history.cursor).toBe(2);
+    closeHistory(history); expect(exists(path)?).toBe(false);
+}
+
+test "checkpoint reads multiple blocks and preserves independent geometry" {
+    let samples: f32[] = [];
+    for (let i = 0; i < 65540; i += 1) { samples.push(f32(i)); }
+    const image = share(new Image {width: 65540, height: 1, channels: 1, samples: samples});
+    let history = new EditHistory {};
+    defer { closeHistory(history); }
+    recordEdit(history, image, frame(f32(2.0)), "Crop", steps("rotate90"), false)?;
+    const restored = restoreCheckpoint(history, 0)?;
+    expect(restored.width).toBe(65540); expect(restored.samples[65539]).toBe(f32(65539));
+    expect(restoreCheckpoint(history, 1)?.width).toBe(4);
+    closeHistory(history);
+}
+
+test "recipes round trip validated process parameters and optional WASM version pins" {
+    const digest = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    const record = "{\"version\":1,\"steps\":[{\"process\":\"crop\",\"parameters\":[\"0\",\"1\",\"2\",\"3\"]},{\"plugin\":\"linear-gain\",\"value\":1.25,\"moduleSha256\":\"" + digest + "\"}]}";
+    const decoded = decodeRecipe(record)?;
+    const again = decodeRecipe(encodeRecipe(decoded)?)?;
+    expect(again.length).toBe(2);
+    match &again[0] { RecipeStep.Process(process) => { expect(process.parameters[1]).toBe("1"); }, _ => expect(false).toBe(true) };
+    match &again[1] { RecipeStep.Plugin(plugin) => { expect(plugin.moduleSha256 ?? "").toBe(digest); }, _ => expect(false).toBe(true) };
+    expect(failed(decodeRecipe("{\"version\":1,\"version\":1,\"steps\":[]}"))).toBe(true);
+    expect(failed(decodeRecipe("{\"version\":1,\"steps\":[{\"process\":\"missing\"}]}"))).toBe(true);
+    expect(failed(decodeRecipe("{\"version\":1,\"steps\":[{\"process\":\"crop\",\"parameters\":[2]}]}"))).toBe(true);
+    expect(failed(decodeRecipe("{\"version\":1,\"steps\":[{\"plugin\":\"linear-gain\",\"moduleSha256\":\"bad\"}]}"))).toBe(true);
+    expect(failed(decodeRecipe("{\"version\":1,\"steps\":[{\"process\":\"flip-x\",\"plugin\":\"linear-gain\"}]}"))).toBe(true);
+}

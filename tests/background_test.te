@@ -1,0 +1,220 @@
+import {absFloat, isFinite} from "std/math";
+import {expect} from "std/testing";
+import {trim} from "std/text";
+import {BackgroundSettings, applyBackground, parseBackground} from "../src/background";
+import {decodeFits, encodeFits} from "../src/fits";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+
+fn close(value: f32, expected: float, tolerance: float) {
+    expect(absFloat(float(value) - expected) <= tolerance).toBe(true);
+}
+
+fn gradient(x: int, y: int, channel: int): float {
+    return 0.07 + 0.021 * float(channel) + 0.0013 * float(x) + 0.0007 * float(y);
+}
+
+fn gradientImage(width: int, height: int, channels: int): Image {
+    let samples: f32[] = [];
+    for (let channel = 0; channel < channels; channel += 1) {
+        for (let y = 0; y < height; y += 1) {
+            for (let x = 0; x < width; x += 1) { samples.push(f32(gradient(x, y, channel))); }
+        }
+    }
+    return new Image {width: width, height: height, channels: channels, samples: samples,
+        cards: ["CTYPE1  = 'RA---TAN'", "CRPIX1  =             45.125", "BUNIT   = 'adu'", "ROWORDER= 'TOP-DOWN'"]};
+}
+
+test "default sky subtraction flattens a Float32 gradient and preserves its per-plane pedestal" {
+    const image = gradientImage(65, 65, 3);
+    const settings = parseBackground(["background", "out", "in"], 3)?;
+    const flat = applyBackground(image, settings)?;
+    for (let c = 0; c < 3; c += 1) {
+        close(flat.samples[c * 4225], gradient(32, 32, c), 3.0e-7);
+        close(flat.samples[c * 4225 + 2101], gradient(32, 32, c), 3.0e-7);
+        close(flat.samples[c * 4225 + 4224], gradient(32, 32, c), 3.0e-7);
+    }
+    expect(flat.cards[0]).toBe(image.cards[0]);
+    expect(flat.cards[1]).toBe(image.cards[1]);
+    expect(flat.cards[2]).toBe(image.cards[2]);
+    expect(flat.cards[3]).toBe(image.cards[3]);
+    expect(flat.samples.length).toBe(image.samples.length);
+}
+
+test "automatic samples reject stars and a bright nebula on a sloping linear stack" {
+    let image = gradientImage(97, 85, 1);
+    // The nebula fills several entire sampling patches. Single-pixel
+    // stars include a high-leverage corner and central field locations.
+    for (let y = 27; y <= 42; y += 1) {
+        for (let x = 34; x <= 52; x += 1) {
+            image.samples[y * 97 + x] = f32(gradient(x, y, 0) + 0.23);
+        }
+    }
+    const stars = [0, 13 * 97 + 14, 36 * 97 + 68, 71 * 97 + 82];
+    for (let i = 0; i < stars.length; i += 1) { image.samples[stars[i]] = f32(3.0); }
+    image.samples[555] = float32FromBits(u32(0x7fc01234));
+    const surface = parseBackground(["model", "plane"], 0)?;
+    const model = applyBackground(image, surface)?;
+    close(model.samples[0], gradient(0, 0, 0), 3.0e-6);
+    close(model.samples[36 * 97 + 40], gradient(40, 36, 0), 3.0e-6);
+    close(model.samples[84 * 97 + 96], gradient(96, 84, 0), 3.0e-6);
+    expect(float32Bits(model.samples[555])).toBe(u32(0x7fc01234));
+    const subtract = parseBackground(["subtract", "plane", "8", "auto", "raw"], 0)?;
+    const residual = applyBackground(image, subtract)?;
+    close(residual.samples[0], 3.0 - gradient(0, 0, 0), 3.0e-6);
+    close(residual.samples[36 * 97 + 40], 0.23, 3.0e-6);
+    close(residual.samples[1 * 97 + 67], 0.0, 3.0e-6);
+    expect(float32Bits(residual.samples[555])).toBe(u32(0x7fc01234));
+    expect(float32Bits(image.samples[555])).toBe(u32(0x7fc01234));
+    const readback = decodeFits(encodeFits(model)?)?;
+    expect(trim(readback.cards[0])).toBe(model.cards[0]);
+    expect(trim(readback.cards[1])).toBe(model.cards[1]);
+    expect(isFinite(readback.samples[555])).toBe(false);
+}
+
+fn curved(x: int, y: int, cubic: bool): float {
+    const u = float(x) / 18.0 - 1.0;
+    const v = float(y) / 12.0 - 1.0;
+    const quad = -0.2 + 0.13 * u - 0.07 * v + 0.06 * u * u + 0.09 * u * v - 0.03 * v * v;
+    if !cubic { return quad; }
+    return quad + 0.12 * u * u * u - 0.15 * u * u * v + 0.06 * u * v * v + 0.21 * v * v * v;
+}
+
+test "quadratic and cubic models recover known mixed partials on a rectangular detector" {
+    const names = ["quadratic", "cubic"];
+    for (let order = 0; order < names.length; order += 1) {
+        let image = gradientImage(37, 25, 1);
+        for (let y = 0; y < 25; y += 1) {
+            for (let x = 0; x < 37; x += 1) { image.samples[y * 37 + x] = f32(curved(x, y, order == 1)); }
+        }
+        const settings = parseBackground(["model", names[order], "7", "0"], 0)?;
+        const model = applyBackground(image, settings)?;
+        for (let y = 0; y < 25; y += 1) {
+            for (let x = 0; x < 37; x += 1) { close(model.samples[y * 37 + x], curved(x, y, order == 1), 9.0e-8); }
+        }
+    }
+}
+
+test "raw division returns a unitless flat, preserve division retains each channel's sky level" {
+    let image = gradientImage(21, 21, 3);
+    for (let c = 0; c < 3; c += 1) { image.samples[c * 441 + 27] = f32(gradient(6, 1, c) * 1.375); }
+    const corners = "0,0;20,0;0,20;20,20";
+    const raw = applyBackground(image, parseBackground(["divide", "plane", "8", "0", "raw", corners], 0)?)?;
+    const keep = applyBackground(image, parseBackground(["divide", "plane", "8", "0", "preserve", corners], 0)?)?;
+    for (let c = 0; c < 3; c += 1) {
+        close(raw.samples[c * 441 + 150], 1.0, 3.0e-7);
+        close(raw.samples[c * 441 + 27], 1.375, 3.0e-7);
+        close(keep.samples[c * 441 + 150], gradient(10, 10, c), 3.0e-7);
+        close(keep.samples[c * 441 + 27], gradient(10, 10, c) * 1.375, 3.0e-7);
+    }
+    expect(raw.cards[3]).toBe("BUNIT   = '1       '");
+    expect(keep.cards[2]).toBe("BUNIT   = 'adu'");
+}
+
+test "manual samples constrain the fitted footprint outside the convex hull" {
+    const image = gradientImage(41, 41, 1);
+    const triangle = "10,10;30,10;20,30";
+    const settings = parseBackground(["model", "plane", "8", "0", "raw", triangle], 0)?;
+    const model = applyBackground(image, settings)?;
+    close(model.samples[0], gradient(10, 10, 0), 3.0e-7);
+    close(model.samples[20 * 41 + 2], gradient(15, 20, 0), 3.0e-7);
+    close(model.samples[20 * 41 + 32], gradient(25, 20, 0), 3.0e-7);
+    close(model.samples[40 * 41 + 40], gradient(20, 30, 0), 3.0e-7);
+    close(model.samples[14 * 41 + 14], gradient(14, 14, 0), 3.0e-7);
+}
+
+fn splineFrame(side: int): Image {
+    let image = gradientImage(side, side, 1);
+    const end = side - 1;
+    image.samples[0] = f32(0.25);
+    image.samples[end] = f32(0.25);
+    image.samples[end * side] = f32(0.25);
+    image.samples[end * side + end] = f32(0.25);
+    image.samples[(end / 2) * side + end / 2] = f32(1.0);
+    return image;
+}
+
+test "thin-plate interpolation matches the closed-form symmetric five-control solution away from knots" {
+    const image = splineFrame(41);
+    const controls = "0,0;0,40;40,0;40,40;20,20";
+    const model = applyBackground(image, parseBackground(["model", "thin-plate", "8", "0", "raw", controls], 0)?)?;
+    // With corners at (±1,±1) and a central control, moment constraints
+    // give radial weights a,a,a,a,-4a with a=-0.75/(12 ln 2), offset 1.25.
+    close(model.samples[20 * 41 + 20], 1.0, 2.0e-7);
+    close(model.samples[40 * 41], 0.25, 2.0e-7);
+    close(model.samples[5 * 41 + 20], 0.6723354448353763, 2.0e-7);
+    close(model.samples[13 * 41 + 7], 0.6742217455285109, 2.0e-7);
+    close(model.samples[18 * 41 + 40], 0.5207924386459784, 2.0e-7);
+    close(model.samples[38 * 41 + 3], 0.3524710215222139, 2.0e-7);
+}
+
+test "automatic thin-plate leave-one-out rejection removes an isolated contaminated control" {
+    let image = gradientImage(61, 61, 1);
+    image.samples[30 * 61 + 30] = f32(1.8);
+    const settings = parseBackground(["model", "thin-plate", "7", "0"], 0)?;
+    const model = applyBackground(image, settings)?;
+    close(model.samples[30 * 61 + 30], gradient(30, 30, 0), 2.0e-6);
+    close(model.samples[14 * 61 + 22], gradient(22, 14, 0), 2.0e-6);
+    close(model.samples[60 * 61 + 60], gradient(60, 60, 0), 2.0e-6);
+}
+
+test "large-frame spline sampling preserves off-grid knots and resolves the known smooth field" {
+    let image = splineFrame(601);
+    const controls = "0,0;0,600;600,0;600,600;300,300";
+    image.samples[599] = float32FromBits(u32(0x7fc01234));
+    const model = applyBackground(image, parseBackground(["model", "thin-plate", "8", "0", "raw", controls], 0)?)?;
+    close(model.samples[300 * 601 + 300], 1.0, 2.0e-7);
+    close(model.samples[75 * 601 + 300], 0.6723354448353763, 0.00012);
+    close(model.samples[195 * 601 + 105], 0.6742217455285109, 0.00012);
+    close(model.samples[270 * 601 + 600], 0.5207924386459784, 0.00012);
+    expect(float32Bits(model.samples[599])).toBe(u32(0x7fc01234));
+}
+
+test "background parsing validates integer limits, choices, coordinates, selectivity and duplicate samples" {
+    expect(parseBackground([], -1)).toBeErr();
+    expect(parseBackground([], 1)).toBeErr();
+    expect(parseBackground(["x", "x", "x", "x", "x", "x", "x"], 0)).toBeErr();
+    expect(parseBackground(["warp"], 0)).toBeErr();
+    expect(parseBackground(["model", "radial"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "1"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "33"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "8", "-1"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "8", "33"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "8", "2", "true"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "8", "2", "raw", ""], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "8", "2", "raw", "1,2;1,2"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "8", "2", "raw", "1,2;"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "8", "2", "raw", "1,2.5"], 0)).toBeErr();
+    expect(parseBackground(["model", "plane", "8", "2", "raw", "-1,2"], 0)).toBeErr();
+}
+
+test "unidentifiable fits, empty or nonpositive sky and Float32 overflow fail without mutating the input" {
+    let image = gradientImage(33, 33, 1);
+    const outside = parseBackground(["model", "plane", "8", "0", "raw", "34,0;0,0;0,1"], 0)?;
+    expect(applyBackground(image, outside)).toBeErr();
+    const collinear = "0,0;8,8;16,16;32,32";
+    const plane = parseBackground(["model", "plane", "8", "0", "raw", collinear], 0)?;
+    const spline = parseBackground(["model", "thin-plate", "8", "0", "raw", collinear], 0)?;
+    expect(applyBackground(image, plane)).toBeErr();
+    expect(applyBackground(image, spline)).toBeErr();
+    const insufficient = parseBackground(["model", "cubic", "3", "0"], 0)?;
+    expect(applyBackground(image, insufficient)).toBeErr();
+    const huge = parseBackground(["model", "thin-plate", "17", "0"], 0)?;
+    expect(applyBackground(image, huge)).toBeErr();
+    let tiny = new Image {width: 2, height: 1, channels: 1, samples: [missingSample(), missingSample()]};
+    const constant = parseBackground(["model", "constant"], 0)?;
+    expect(applyBackground(tiny, constant)).toBeErr();
+    tiny.samples[0] = f32(0.0);
+    const div = parseBackground(["divide", "constant", "8", "0", "raw"], 0)?;
+    expect(applyBackground(tiny, div)).toBeErr();
+    tiny.samples[0] = f32(3.0e-38);
+    const ratio = applyBackground(tiny, div)?;
+    close(ratio.samples[0], 1.0, 1.0e-7);
+    expect(isFinite(ratio.samples[1])).toBe(false);
+    tiny.samples[0] = f32(-3.0e38);
+    tiny.samples[1] = f32(3.0e38);
+    const overflow = parseBackground(["subtract", "constant", "8", "0", "raw", "0,0"], 0)?;
+    expect(applyBackground(tiny, overflow)).toBeErr();
+    expect(float(tiny.samples[1]) > 2.9e38).toBe(true);
+    const bad = new BackgroundSettings {radius: 47};
+    expect(applyBackground(tiny, bad)).toBeErr();
+}

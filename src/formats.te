@@ -1,0 +1,104 @@
+import {tr} from "./localization";
+import {FileKind, FileMetadata, canonicalize, metadata, readFileRange, readFileRangeSupported} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {toString} from "std/text";
+import {listFitsImages, listFitsImagesForSet, loadFits, loadFitsImage} from "./fits";
+import {ExportKind, ExportSettings, exportKind, writeExportImage} from "./format_export";
+import {Image} from "./image";
+import {listXisfImages, loadXisf, loadXisfImage} from "./xisf_read";
+
+export enum AstroFormat { Fits, Xisf }
+
+export struct AstroFrame {
+    index: int;
+    name: string;
+    width: int;
+    height: int;
+    channels: int;
+    sampleFormat: string;
+}
+
+export struct AstroSource {
+    path: string;
+    format: AstroFormat;
+}
+
+export fn AstroSource.snapshot(self: &Self): Result<FileMetadata,string> {
+    return match metadata(self.path)? {
+        value: FileMetadata => value.kind == FileKind.File ? Ok(value) : Err("Expected a regular image file"),
+        null => Err("Image file no longer exists"),
+    };
+}
+
+export fn AstroSource.verifySnapshot(self: &Self, before: &FileMetadata): Result<null,string> {
+    const after = self.snapshot()?;
+    if before.size != after.size || before.modifiedSeconds != after.modifiedSeconds { return Err("Image file changed while loading its frames"); }
+    return Ok(null);
+}
+
+export fn outputFormat(path: &string): AstroFormat =>
+    exportKind(path) == ExportKind.Xisf ? AstroFormat.Xisf : AstroFormat.Fits;
+
+export fn astroFormatName(format: AstroFormat): string => format == AstroFormat.Fits ? "FITS" : "XISF";
+
+fn detectFormat(path: &string): Result<AstroFormat, string> {
+    if !readFileRangeSupported() { return Ok(outputFormat(path)); }
+    const signature = readFileRange(path, 0, 8)?;
+    const xisf: u8[] = [88, 73, 83, 70, 48, 49, 48, 48];
+    if signature.length == xisf.length {
+        let index = 0;
+        while index < xisf.length && signature[index] == xisf[index] { index += 1; }
+        if index == xisf.length { return Ok(AstroFormat.Xisf); }
+    }
+    return Ok(AstroFormat.Fits);
+}
+
+export fn astroSource(path: &string): Result<AstroSource, string> {
+    const target = canonicalize(path)?;
+    const format = detectFormat(target)?;
+    return Ok(new AstroSource {path: target, format: format});
+}
+
+fn collectImages(source: &AstroSource, strictSet: bool): Result<AstroFrame[], string> {
+    let images: AstroFrame[] = [];
+    if source.format == AstroFormat.Xisf {
+        const frames = listXisfImages(source.path)?;
+        for (let i = 0; i < frames.length; i += 1) {
+            const frame = &frames[i];
+            images.pushMove(new AstroFrame {index: frame.index, name: frame.name, width: frame.width,
+                height: frame.height, channels: frame.channels, sampleFormat: frame.sampleFormat});
+        }
+    } else {
+        const frames = (strictSet ? listFitsImagesForSet(source.path) : listFitsImages(source.path))?;
+        for (let i = 0; i < frames.length; i += 1) {
+            const frame = &frames[i];
+            images.pushMove(new AstroFrame {index: frame.index, name: frame.name, width: frame.width,
+                height: frame.height, channels: frame.channels, sampleFormat: "BITPIX=" + toString(frame.bitpix)});
+        }
+    }
+    return Ok(images);
+}
+
+export fn AstroSource.images(self: &Self): Result<AstroFrame[], string> => collectImages(self,false);
+export fn AstroSource.imagesForSet(self: &Self): Result<AstroFrame[], string> => collectImages(self,true);
+
+export fn AstroSource.load(self: &Self, index: int | null): Result<Image, string> {
+    if self.format == AstroFormat.Xisf {
+        return index == null ? loadXisf(self.path) : loadXisfImage(self.path, index);
+    }
+    return index == null ? loadFits(self.path) : loadFitsImage(self.path, index);
+}
+
+export fn AstroSource.loadFrame(self: &Self, frame: &AstroFrame): Result<Image, string> {
+    const image = self.load(frame.index)?;
+    if image.width != frame.width || image.height != frame.height || image.channels != frame.channels {
+        return Err(tr("Размеры кадра изменились. Откройте файл заново."));
+    }
+    return Ok(image);
+}
+
+export fn saveAstroImage(path: &string, image: &Image, format: AstroFormat, mode: AtomicWriteMode): Result<null, string> {
+    const kind: ExportKind = format == AstroFormat.Xisf ? ExportKind.Xisf :
+        (exportKind(path) == ExportKind.TiledFits ? ExportKind.TiledFits : ExportKind.Fits);
+    return writeExportImage(path, image, mode, new ExportSettings {kind:kind});
+}

@@ -1,0 +1,22 @@
+import {tr} from "../localization";
+import {Pointer, fromAddress, nullPointer, free, utf16} from "std/ffi";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {utf8, toLowerCase} from "std/text";
+
+import native fn createMutex(attrs: Pointer, owned: int, name: Pointer): Pointer from "kernel32.dll" as "CreateMutexW";
+import native fn waitMutex(handle: Pointer, millis: int): u32 from "kernel32.dll" as "WaitForSingleObject";
+import native fn releaseMutex(handle: Pointer): int from "kernel32.dll" as "ReleaseMutex";
+import native fn closeMutex(handle: Pointer): int from "kernel32.dll" as "CloseHandle";
+
+export fn withCatalogLock<T>(directory: &string, action: &fn():Result<T, string>): Result<T, string> {
+    const key = utf16("Local\\Aperture-" + encodeHex(sha256(utf8(toLowerCase(directory))?)))?.address();
+    defer { unsafe free(unsafe fromAddress(key)); }
+    const lock = (unsafe createMutex(nullPointer(), 0, unsafe fromAddress(key))).address();
+    if lock == 0 { return Err(tr("Не удалось заблокировать каталог плагинов")); }
+    defer { const ignored = unsafe closeMutex(unsafe fromAddress(lock)); }
+    const code = unsafe waitMutex(unsafe fromAddress(lock), 0);
+    if code != u32(0) && code != u32(128) { return Err(tr("Каталог изменяется в другом процессе. Повторите выбор.")); }
+    defer { const released = unsafe releaseMutex(unsafe fromAddress(lock)); }
+    return action();
+}

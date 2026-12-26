@@ -1,0 +1,45 @@
+import {expect} from "std/testing";
+import {documentId, fileStem} from "../src/documents_ids";
+import {maskCoverage, tintMask} from "../src/documents_overlay";
+import {Image, missingSample} from "../src/image";
+import {validViewId} from "../src/image_views";
+import {PreviewImage} from "../src/tone";
+
+test "document IDs are stable ASCII identities, including duplicate names, HDUs and non-Latin filenames" {
+    expect(fileStem("M31 stack.FITS.FZ")).toBe("M31 stack");
+    expect(documentId("M31 stack", [])).toBe("M31_stack");
+    expect(documentId("M31 stack", ["M31_stack", "M31_stack_2"])).toBe("M31_stack_3");
+    expect(documentId("123 exp", [])).toBe("Image_123_exp");
+    expect(documentId("кадр", [])).toBe("Image");
+    expect(documentId("M31 stack_SCI#2", [])).toBe("M31_stack_SCI_2");
+    let longName = "";
+    for (let i = 0; i < 300; i += 1) { longName += "A"; }
+    const first = documentId(longName, []);
+    const second = documentId(longName, [first]);
+    expect(validViewId(first) && validViewId(second) && first != second).toBe(true);
+}
+
+test "mask overlay tints the display at zero, half and full weight and respects inversion" {
+    const mask = new Image {width: 3, height: 1, channels: 1, samples: [f32(0), f32(0.5), f32(1)]};
+    const coverage = maskCoverage(mask, true, 1024, false)?;
+    expect(coverage).toEqual([f32(1), f32(0.5), f32(0)]);
+    expect(maskCoverage(mask, true, 1024, true)?).toEqual([f32(0), f32(0.5), f32(1)]);
+    let preview = new PreviewImage {width: 3, height: 1, rgba: [u8(100), u8(100), u8(100), u8(255),
+        u8(100), u8(100), u8(100), u8(255), u8(100), u8(100), u8(100), u8(255)]};
+    tintMask(preview, coverage)?;
+    expect(preview.rgba).toEqual([u8(197), u8(38), u8(38), u8(255), u8(148), u8(69), u8(69), u8(255),
+        u8(100), u8(100), u8(100), u8(255)]);
+}
+
+test "mask overlay aligns opposite row orders including partial reduction cells, clips weights and protects NaNs" {
+    const vertical = new Image {width: 1, height: 3, channels: 1, samples: [f32(-2.0), f32(0.5), f32(2.0)],
+        cards: ["ROWORDER= 'TOP-DOWN'"]};
+    expect(maskCoverage(vertical, false, 2, false)?).toEqual([f32(1), f32(0.25)]);
+    expect(maskCoverage(vertical, false, 2, true)?).toEqual([f32(0), f32(0.75)]);
+    const colour = new Image {width: 2, height: 1, channels: 3,
+        samples: [f32(1), missingSample(), f32(0), f32(1), f32(0.5), f32(1)]};
+    expect(maskCoverage(colour, true, 8, false)?).toEqual([f32(0.5), f32(1.0 / 3.0)]);
+    expect(maskCoverage(colour, true, 8, true)?).toEqual([f32(0.5), f32(1)]);
+    const black = new Image {width: 2, height: 1, channels: 1, samples: [f32(0), f32(0)]};
+    expect(maskCoverage(black, true, 8, false)?).toEqual([f32(1), f32(1)]);
+}

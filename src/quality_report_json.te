@@ -1,0 +1,243 @@
+import {decodeHex} from "std/encoding";
+import {Json, JsonEntry, integer, parse, real, stringify} from "std/json";
+import {isFinite} from "std/math";
+import {isFullyQualified} from "std/path";
+import {indexOf, toLowerCase, trim} from "std/text";
+import {bayerPatternName, parseBayerPattern} from "./debayer";
+import {FrameMetrics} from "./frame_analysis";
+import {sampleCount} from "./image";
+import {jsonValue, stringField} from "./plugins/bundle";
+import {QualityFrame, QualityReport, QualitySource, QualityThresholds, maximumQualityExpressionLength} from "./quality_report_types";
+import {validateQualityThresholds} from "./quality_selection";
+
+const reportKind = "YASIP Frame Quality";
+export const maximumQualityFrames = 4096;
+export const maximumQualityReportBytes = 16 * 1024 * 1024;
+export const maximumQualityError = 2048;
+export const maximumQualityPath = 4096;
+
+export fn normalizeQualityCfa(value: &string): Result<string, string> {
+    const mode = toLowerCase(trim(value));
+    return mode == "auto" || mode == "none" ? Ok(mode) : Ok(bayerPatternName(parseBayerPattern(value)?));
+}
+
+export fn validateQualitySource(source: &QualitySource, requireGeometry: bool = true): Result<null, string> {
+    if source.path == "" || source.path.length > maximumQualityPath || indexOf(source.path, "\u0000", 0) >= 0
+        || source.index < -1 || source.byteCount < 0 {
+        return Err("Invalid quality source path, image index, or byte count");
+    }
+    const hasIdentity = source.byteCount > 0;
+    const hasShape = source.width != 0 || source.height != 0 || source.channels != 0;
+    if !hasIdentity {
+        if requireGeometry || hasShape || source.format != "" || source.sha256 != "" || source.topDown {
+            return Err("Unresolved quality sources cannot claim a fingerprint or geometry");
+        }
+        return Ok(null);
+    }
+    if !isFullyQualified(source.path)? || (source.format != "FITS" && source.format != "XISF")
+        || source.sha256.length != 64 || source.sha256 != toLowerCase(source.sha256) {
+        return Err("A bound quality source requires an absolute path, format, and lowercase SHA-256");
+    }
+    decodeHex(source.sha256)?;
+    if hasShape {
+        if source.index < 0 { return Err("Quality source image geometry requires a physical image index"); }
+        sampleCount(source.width, source.height, source.channels)?;
+    } else if requireGeometry || source.topDown {
+        return Err("Quality source image geometry is missing");
+    }
+    return Ok(null);
+}
+
+fn finiteMetric(value: float | null): bool => value == null || isFinite(value);
+fn nonnegativeMetric(value: float | null): bool => value == null || (isFinite(value) && value >= 0.0);
+
+export fn validateQualityMetrics(metrics: &FrameMetrics): Result<null, string> {
+    if metrics.stars < 0 || metrics.stars > 4096 || !finiteMetric(metrics.fwhm)
+        || !nonnegativeMetric(metrics.eccentricity) || !nonnegativeMetric(metrics.noise)
+        || !finiteMetric(metrics.background) || !nonnegativeMetric(metrics.gradient) || !nonnegativeMetric(metrics.snr) {
+        return Err("Invalid frame-quality metric");
+    }
+    if (metrics.fwhm ?? 1.0) <= 0.0 || (metrics.eccentricity ?? 0.0) > 1.0 {
+        return Err("Frame FWHM must be positive and eccentricity must be in [0,1]");
+    }
+    return Ok(null);
+}
+
+export fn validateQualityReport(report: &QualityReport): Result<null, string> {
+    if report.frames.length == 0 || report.frames.length > maximumQualityFrames {
+        return Err("A quality report requires between 1 and 4096 input frames");
+    }
+    if normalizeQualityCfa(report.cfa)? != report.cfa { return Err("The quality report CFA mode must use its canonical name"); }
+    if !validExpressionText(report.approval) || !validExpressionText(report.weighting) {
+        return Err("Invalid saved frame-quality expression");
+    }
+    match &report.thresholds {
+        limits: QualityThresholds => { validateQualityThresholds(limits)?; },
+        null => {},
+    };
+    let accepted = 0;
+    for (let i = 0; i < report.frames.length; i += 1) {
+        const frame = &report.frames[i];
+        if !isFinite(frame.weight) || frame.weight < 0.0 || frame.weight > 1000000.0 || (frame.accepted && frame.weight == 0.0) {
+            return Err("Quality weights must be finite and at most 1000000. Accepted frames require positive weights.");
+        }
+        if frame.reason.length > maximumQualityError || indexOf(frame.reason, "\u0000", 0) >= 0 ||
+            (frame.accepted && frame.reason != "") {
+            return Err("Invalid frame rejection reason");
+        }
+        match &frame.metrics {
+            metrics: FrameMetrics => {
+                if frame.error != "" { return Err("A measured quality frame cannot contain an error"); }
+                validateQualitySource(frame.source)?;
+                validateQualityMetrics(metrics)?;
+            },
+            null => {
+                if frame.accepted || frame.locked || frame.reason != "" || frame.error == "" || frame.error.length > maximumQualityError
+                    || indexOf(frame.error, "\u0000", 0) >= 0 {
+                    return Err("A failed quality frame requires an error and cannot be accepted");
+                }
+                validateQualitySource(frame.source, false)?;
+            },
+        };
+        if frame.accepted { accepted += 1; }
+    }
+    if (accepted == 0 && report.reference != -1) || (accepted > 0 && (report.reference < 0
+        || report.reference >= report.frames.length || !report.frames[report.reference].accepted)) {
+        return Err("The quality reference must be an accepted frame in original report order");
+    }
+    return Ok(null);
+}
+
+fn validExpressionText(expression: &string): bool =>
+    expression.length <= maximumQualityExpressionLength && indexOf(expression, "\u0000", 0) < 0;
+
+fn entry(key: &string, value: Json): JsonEntry => new JsonEntry {key: key, value: value};
+fn realOrNull(value: float | null): Result<Json, string> => value == null ? Ok(Json.Null) : real(value);
+
+fn encodeThresholds(limits: &QualityThresholds): Result<Json, string> => Ok(Json.Object([
+    entry("minStars", integer(limits.minStars)),
+    entry("maxFwhm", realOrNull(limits.maxFwhm)?),
+    entry("maxEccentricity", realOrNull(limits.maxEccentricity)?),
+    entry("maxNoise", realOrNull(limits.maxNoise)?),
+    entry("maxBackground", realOrNull(limits.maxBackground)?),
+    entry("maxGradient", realOrNull(limits.maxGradient)?),
+    entry("minSnr", realOrNull(limits.minSnr)?),
+    entry("weighted", Json.Boolean(limits.weighted))]));
+
+fn encodeMetrics(metrics: &FrameMetrics): Result<Json, string> => Ok(Json.Object([
+    entry("stars", integer(metrics.stars)), entry("fwhm", realOrNull(metrics.fwhm)?),
+    entry("eccentricity", realOrNull(metrics.eccentricity)?), entry("noise", realOrNull(metrics.noise)?),
+    entry("background", realOrNull(metrics.background)?), entry("gradient", realOrNull(metrics.gradient)?),
+    entry("snr", realOrNull(metrics.snr)?)]));
+
+fn encodeFrame(frame: &QualityFrame, withSelection: bool): Result<Json, string> {
+    const source = &frame.source;
+    const layout = Json.Object([entry("width", integer(source.width)), entry("height", integer(source.height)),
+        entry("channels", integer(source.channels)), entry("topDown", Json.Boolean(source.topDown))]);
+    const input = Json.Object([entry("path", Json.String(source.path)), entry("index", integer(source.index)),
+        entry("format", Json.String(source.format)), entry("bytes", integer(source.byteCount)),
+        entry("sha256", Json.String(source.sha256)), entry("layout", layout)]);
+    const metrics = match &frame.metrics { value: FrameMetrics => encodeMetrics(value)?, null => Json.Null, };
+    let fields = [entry("source", input), entry("metrics", metrics), entry("error", Json.String(frame.error)),
+        entry("accepted", Json.Boolean(frame.accepted)), entry("weight", real(frame.weight)?)];
+    if withSelection {
+        fields.pushMove(entry("locked", Json.Boolean(frame.locked)));
+        fields.pushMove(entry("reason", Json.String(frame.reason)));
+    }
+    return Ok(Json.Object(fields));
+}
+
+export fn qualityReportHasSelection(report: &QualityReport): bool {
+    if report.approval != "" || report.weighting != "" || report.thresholds != null { return true; }
+    for (let i = 0; i < report.frames.length; i += 1) {
+        const frame = &report.frames[i];
+        if frame.locked || frame.reason != "" || frame.weight == 0.0 { return true; }
+    }
+    return false;
+}
+
+export fn encodeQualityReport(report: &QualityReport): Result<string, string> {
+    validateQualityReport(report)?;
+    const withSelection = qualityReportHasSelection(report);
+    let frames: Json[] = [];
+    for (let i = 0; i < report.frames.length; i += 1) { frames.pushMove(encodeFrame(report.frames[i], withSelection)?); }
+    let fields = [entry("kind", Json.String(reportKind)), entry("version", integer(withSelection ? 2 : 1)),
+        entry("reference", integer(report.reference)), entry("cfa", Json.String(report.cfa)), entry("frames", Json.Array(frames))];
+    if withSelection {
+        const limits = match &report.thresholds {
+            thresholds: QualityThresholds => encodeThresholds(thresholds)?, null => Json.Null,
+        };
+        fields.pushMove(entry("thresholds", limits));
+        fields.pushMove(entry("approval", Json.String(report.approval)));
+        fields.pushMove(entry("weighting", Json.String(report.weighting)));
+    }
+    return stringify(Json.Object(fields));
+}
+
+fn fields(value: &Json, allowed: &string[]): Result<null, string> =>
+    match value.checkRecordKeys(allowed) { Ok(_) => Ok(null), Err(error) => Err(error.message), };
+fn field(value: &Json, key: &string): Result<Json, string> => jsonValue(value.get(key));
+fn intField(value: &Json, key: &string): Result<int, string> => jsonValue(field(value, key)?.asInt());
+fn boolField(value: &Json, key: &string): Result<bool, string> => jsonValue(field(value, key)?.asBool());
+
+fn optionalMetric(value: &Json, key: &string): Result<float | null, string> {
+    const item = field(value, key)?;
+    return match &item { Json.Null => Ok(null), _ => Ok(jsonValue(item.asFloat())?), };
+}
+
+fn decodeMetrics(value: &Json): Result<FrameMetrics, string> {
+    fields(value, ["stars", "fwhm", "eccentricity", "noise", "background", "gradient", "snr"])?;
+    return Ok(new FrameMetrics {stars: intField(value, "stars")?, fwhm: optionalMetric(value, "fwhm")?,
+        eccentricity: optionalMetric(value, "eccentricity")?, noise: optionalMetric(value, "noise")?,
+        background: optionalMetric(value, "background")?, gradient: optionalMetric(value, "gradient")?, snr: optionalMetric(value, "snr")?});
+}
+
+fn decodeThresholds(value: &Json): Result<QualityThresholds | null, string> {
+    match &value { Json.Null => { return Ok(null); }, _ => {}, };
+    fields(value, ["minStars", "maxFwhm", "maxEccentricity", "maxNoise", "maxBackground", "maxGradient", "minSnr", "weighted"])?;
+    return Ok(new QualityThresholds {minStars: intField(value, "minStars")?,
+        maxFwhm: optionalMetric(value, "maxFwhm")?, maxEccentricity: optionalMetric(value, "maxEccentricity")?,
+        maxNoise: optionalMetric(value, "maxNoise")?, maxBackground: optionalMetric(value, "maxBackground")?,
+        maxGradient: optionalMetric(value, "maxGradient")?, minSnr: optionalMetric(value, "minSnr")?, weighted: boolField(value, "weighted")?});
+}
+
+fn decodeFrame(value: &Json, withSelection: bool): Result<QualityFrame, string> {
+    fields(value, withSelection ? ["source", "metrics", "error", "accepted", "weight", "locked", "reason"] :
+        ["source", "metrics", "error", "accepted", "weight"])?;
+    const source = field(value, "source")?;
+    const layout = field(source, "layout")?;
+    fields(source, ["path", "index", "format", "bytes", "sha256", "layout"])?;
+    fields(layout, ["width", "height", "channels", "topDown"])?;
+    const measure = field(value, "metrics")?;
+    const metrics: FrameMetrics | null = match &measure { Json.Null => null, _ => decodeMetrics(measure)?, };
+    const weight = jsonValue(field(value, "weight")?.asFloat())?;
+    if !withSelection && weight == 0.0 { return Err("Version 1 quality reports require positive weights"); }
+    return Ok(new QualityFrame {source: new QualitySource {path: stringField(source, "path")?, index: intField(source, "index")?,
+        format: stringField(source, "format")?, byteCount: intField(source, "bytes")?, sha256: stringField(source, "sha256")?,
+        width: intField(layout, "width")?, height: intField(layout, "height")?, channels: intField(layout, "channels")?,
+        topDown: boolField(layout, "topDown")?}, metrics: metrics, error: stringField(value, "error")?,
+        accepted: boolField(value, "accepted")?, weight: weight, locked: withSelection && boolField(value, "locked")?,
+        reason: withSelection ? stringField(value, "reason")? : ""});
+}
+
+export fn decodeQualityReport(text: &string): Result<QualityReport, string> {
+    if text.length > maximumQualityReportBytes { return Err("Quality report exceeds 16 MiB"); }
+    const root = parse(text)?;
+    const version = intField(root, "version")?;
+    if stringField(root, "kind")? != reportKind || (version != 1 && version != 2) {
+        return Err("Unsupported quality report kind or version");
+    }
+    const withSelection = version == 2;
+    fields(root, withSelection ? ["kind", "version", "reference", "cfa", "frames", "thresholds", "approval", "weighting"] :
+        ["kind", "version", "reference", "cfa", "frames"])?;
+    const values = jsonValue(field(root, "frames")?.asArray())?;
+    if values.length == 0 || values.length > maximumQualityFrames { return Err("Quality report frame count is outside the supported range"); }
+    let frames: QualityFrame[] = [];
+    for (let i = 0; i < values.length; i += 1) { frames.pushMove(decodeFrame(values[i], withSelection)?); }
+    const report = new QualityReport {frames: frames, cfa: stringField(root, "cfa")?, reference: intField(root, "reference")?,
+        thresholds: withSelection ? decodeThresholds(field(root, "thresholds")?)? : null,
+        approval: withSelection ? stringField(root, "approval")? : "",
+        weighting: withSelection ? stringField(root, "weighting")? : ""};
+    validateQualityReport(report)?;
+    return Ok(report);
+}

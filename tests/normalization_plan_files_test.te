@@ -1,0 +1,172 @@
+import {encodeHex} from "std/encoding";
+import {canonicalize, metadata, readBytes, writeBytes} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {absFloat} from "std/math";
+import {clone, share} from "std/memory";
+import {join} from "std/path";
+import {parse} from "std/schema";
+import {expect} from "std/testing";
+import {indexOf, padEnd, slice, trim} from "std/text";
+import {normalizationCommand} from "../src/cli_normalization";
+import {cardKey, loadFits} from "../src/fits";
+import {saveFitsSet} from "../src/fits_write";
+import {astroSource} from "../src/formats";
+import {Image, float32Bits, float32FromBits, rowsTopDown} from "../src/image";
+import {LiveImage} from "../src/image_views";
+import {loadNormalizationPlan, loadNormalizedFrames, loadNormalizedFramesFrom, normalizationInputImage} from "../src/normalization_plan";
+import {RegistrationInput, RegistrationPlan, createRegistrationPlan, saveRegistrationPlan} from "../src/registration_plan";
+import {XisfWriteOptions, saveXisfSetWithOptions} from "../src/xisf_write";
+
+const width = 74;
+const height = 66;
+const dx = 2;
+const dy = 2;
+const phasesGain = [1.25, 0.8, 1.6, 0.72];
+const phasesOffset = [-0.14, 0.24, 0.56, -0.21];
+
+fn fitsCard(key: &string, value: &string): string => padEnd(key, 8) + "= " + value;
+
+fn keyword(image: &Image, key: &string): string {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(image.cards[i]) == key { return image.cards[i]; }
+    }
+    return "";
+}
+
+fn numericCard(image: &Image, key: &string): Result<float, string> {
+    const text = slice(keyword(image, key), 10, 80);
+    const end = indexOf(text, "/", 0);
+    return match parse<float>(trim(end < 0 ? text : slice(text, 0, end))) {
+        Ok(value) => Ok(value), Err(_) => Err("Missing numeric FITS keyword " + key),
+    };
+}
+
+fn checkError<T>(result: Result<T, string>, part: &string): bool =>
+    match result { Err(error) => indexOf(error, part, 0) >= 0, Ok(_) => false };
+
+fn signal(x: int, y: int): float => 3.0 + float(((x + 13) * 73 + (y + 7) * 41 + x * y) % 317) * 0.019;
+
+fn exposure(moving: bool): Image {
+    let samples: f32[] = [];
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            const phase = (y & 1) * 2 + (x & 1);
+            const value = moving ? (signal(x - dx, y - dy) - phasesOffset[phase]) / phasesGain[phase] : signal(x, y);
+            samples.push(f32(value));
+        }
+    }
+    if !moving { samples[0] = float32FromBits(u32(0x80000000)); }
+    return new Image {width: width, height: height, channels: 1, samples: samples,
+        cards: [fitsCard("ROWORDER", "'TOP-DOWN'"), fitsCard("BAYERPAT", "'RGGB'"), fitsCard("BUNIT", "'adu'"),
+            fitsCard("CTYPE1", "'RA---TAN'"), fitsCard("CTYPE2", "'DEC--TAN'"),
+            fitsCard("CRPIX1", moving ? "9" : "37.5"), fitsCard("CRPIX2", moving ? "9" : "31.25"),
+            fitsCard("CRVAL1", "83.0"), fitsCard("CRVAL2", "-6.25"),
+            fitsCard("CD1_1", "0.000125"), fitsCard("CD2_2", "0.000125")]};
+}
+
+fn createFixtures(fits: &string, xisf: &string): Result<RegistrationPlan, string> {
+    const reference = share(exposure(false));
+    const moving = share(exposure(true));
+    saveFitsSet(fits, [new LiveImage {id: "Decoy", image: clone(moving)}, new LiveImage {id: "Reference", image: clone(reference)}],
+        AtomicWriteMode.CreateNew, true)?;
+    saveXisfSetWithOptions(xisf, [new LiveImage {id: "Decoy", image: clone(reference)}, new LiveImage {id: "Moving", image: clone(moving)}],
+        AtomicWriteMode.CreateNew, new XisfWriteOptions {})?;
+    const ref = createRegistrationPlan([new RegistrationInput {path: fits, index: 2}])?;
+    const target = createRegistrationPlan([new RegistrationInput {path: xisf, index: 1, weight: 1.5}])?;
+    let record = clone(target.frames[0]);
+    record.mapping.offsetX = float(dx);
+    record.mapping.offsetY = float(dy);
+    record.matched = 12;
+    return Ok(new RegistrationPlan {frames: [clone(ref.frames[0]), record], cfa: "auto"});
+}
+
+fn verifyMaps(path: &string): Result<null, string> {
+    const source = astroSource(path)?;
+    const frames = source.imagesForSet()?;
+    expect(frames.length).toBe(8);
+    const gainNames = ["Gain_R_00", "Gain_G_10", "Gain_G_01", "Gain_B_11"];
+    for (let phase = 0; phase < 4; phase += 1) {
+        const gain = source.load(frames[phase * 2].index)?;
+        const offset = source.load(frames[phase * 2 + 1].index)?;
+        expect(frames[phase * 2].name).toBe(gainNames[phase]);
+        expect(gain.width).toBe(5);
+        expect(gain.height).toBe(4);
+        expect(gain.channels).toBe(1);
+        expect(absFloat(float(gain.samples[12]) - phasesGain[phase]) < 0.0001).toBe(true);
+        expect(absFloat(float(offset.samples[12]) - phasesOffset[phase]) < 0.001).toBe(true);
+        expect(absFloat(numericCard(gain, "CRPIX1")? - 3.0) < 0.000001).toBe(true);
+        expect(absFloat(numericCard(gain, "CD1_1")? - (73.0 / 4.0) * 0.000125) < 0.000001).toBe(true);
+        expect(numericCard(offset, "CFAX")?).toBe(float(phase % 2));
+        expect(numericCard(offset, "CFAY")?).toBe(float(phase / 2));
+        expect(keyword(gain, "BAYERPAT")).toBe("");
+        expect(rowsTopDown(gain)).toBe(true);
+    }
+    return Ok(null);
+}
+
+test "Normalization CLI binds FITS and XISF physical images, preserves geometry, and exports separate Bayer model grids" {
+    const directory = createDirectory(new TempOptions {prefix: "yasip-normalization-plan-"})?;
+    defer { const _ = directory.cleanup(); }
+    const root = canonicalize(directory.path())?;
+    const fits = join(root, "reference.fits")?;
+    const xisf = join(root, "moving.xisf")?;
+    const registration = join(root, "registered.json")?;
+    const plan = join(root, "normalize.json")?;
+    const copied = join(root, "moved.json")?;
+    const applied = join(root, "normalized.fits")?;
+    const mapFits = join(root, "maps.fits")?;
+    const mapXisf = join(root, "maps.xisf")?;
+    const missing = join(root, "forbidden.fits")?;
+    const inputs = createFixtures(fits, xisf)?;
+    saveRegistrationPlan(registration, inputs, AtomicWriteMode.CreateNew)?;
+    normalizationCommand(["normalize", "create", plan, registration, "--spacing", "24"])?;
+    const bytes = readBytes(plan)?;
+    const duplicate = normalizationCommand(["normalize", "create", plan, registration, "--spacing", "24", "--cfa", "auto"]);
+    expect(match duplicate { Err(_) => true, Ok(_) => false, }).toBe(true);
+    expect(encodeHex(readBytes(plan)?)).toBe(encodeHex(bytes));
+    writeBytes(copied, bytes)?;
+    const saved = loadNormalizationPlan(copied)?;
+    expect(saved.cfa ?? "").toBe("auto");
+    expect(saved.registration.frames[0].index).toBe(2);
+    expect(saved.registration.frames[1].index).toBe(1);
+    expect(saved.models[0].planes).toBe(4);
+
+    const frames = loadNormalizedFrames(copied)?;
+    expect(frames[1].mapping.offsetX).toBe(float(dx));
+    expect(frames[1].mapping.offsetY).toBe(float(dy));
+    expect(frames[1].weight).toBe(1.5);
+    expect(float32Bits(frames[0].image.samples[0])).toBe(u32(0x80000000));
+    expect(numericCard(frames[1].image, "CRPIX1")?).toBe(9.0);
+    normalizationCommand(["normalize", "inspect", copied])?;
+    normalizationCommand(["normalize", "apply", applied, copied, "1"])?;
+    const read = loadFits(applied)?;
+    expect(numericCard(read, "CRPIX1")?).toBe(9.0);
+    expect(keyword(read, "BAYERPAT") != "").toBe(true);
+    for (let phase = 0; phase < 4; phase += 1) {
+        const x = 36 + phase % 2;
+        const y = 32 + phase / 2;
+        const index = y * width + x;
+        expect(absFloat(float(frames[1].image.samples[index]) - signal(x - dx, y - dy)) < 0.0001).toBe(true);
+        expect(float32Bits(read.samples[index])).toBe(float32Bits(frames[1].image.samples[index]));
+    }
+    normalizationCommand(["normalize", "maps", mapFits, copied, "1"])?;
+    normalizationCommand(["normalize", "maps", mapXisf, copied, "1"])?;
+    verifyMaps(mapFits)?;
+    verifyMaps(mapXisf)?;
+
+    let wrong = loadNormalizationPlan(copied)?;
+    wrong.registration.frames[0].topDown = false;
+    wrong.registration.frames[1].topDown = false;
+    wrong.models[0].topDown = false;
+    expect(checkError(loadNormalizedFramesFrom(wrong), "ROWORDER")).toBe(true);
+    let changed = readBytes(xisf)?;
+    const last = changed.length - 1;
+    changed[last] = u8(changed[last] ^ u8(1));
+    writeBytes(xisf, changed)?;
+    expect(checkError(loadNormalizedFrames(copied), "SHA-256")).toBe(true);
+    expect(checkError(normalizationCommand(["normalize", "maps", missing, copied, "1"]), "SHA-256")).toBe(true);
+    expect(metadata(missing)? == null).toBe(true);
+    const identity = normalizationInputImage(saved, 0)?;
+    expect(float32Bits(identity.samples[0])).toBe(u32(0x80000000));
+}

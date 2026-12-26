@@ -1,0 +1,6 @@
+// Large-radius local contrast with a soft limit on bright edges.
+export native fn process_sample(value: f32, mean: f32, peak: f32, luminance: f32, amount: f32): f32 {
+    const difference = luminance - mean;
+    const magnitude = difference < 0.0 ? -difference : difference;
+    return value + amount * difference / (f32(1.0) + f32(4.0) * magnitude);
+}

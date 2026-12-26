@@ -1,0 +1,722 @@
+import {FileKind, FileMetadata, metadata, readFileBounded, readFileRange, readFileRangeSupported} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {endsWith, fromCodeUnits, padEnd, padStart, slice, toString, utf8} from "std/text";
+import {verifyFitsHduChecksums} from "./fits_checksum_core";
+import {FitsTiles, decodeFitsTiles, isSupportedTileCandidate, prepareFitsTiles, tileStorageCard, verifyFitsTileRows} from "./fits_tiles";
+import {fitsCardKey, logical, number, quotedValue} from "./fits_tiles_cards";
+import {restoreFitsName} from "./fits_write_names";
+import {Image, float32Bits, float32FromBits, float64FromBits, maximumSamples, missingSample, sampleCount, validateImage} from "./image";
+
+import {previewSize} from "./tone";
+
+// An edge of zero requests a full-resolution image. Return original bounds
+// separately so the worker can validate multiple inputs before combining.
+export struct FitsReadPlan {
+    edge: int = 0;
+    scale: int = 0;
+    sourceWidth: int = 0;
+    sourceHeight: int = 0;
+}
+
+export fn previewEdgeFor(plan: &mut FitsReadPlan, width: int, height: int): int {
+    plan.sourceWidth = width;
+    plan.sourceHeight = height;
+    return plan.scale == 0 ? plan.edge : max(1, min(plan.edge, max(width, height)) * plan.scale / 100);
+}
+
+const blockSize = 2880;
+const cardSize = 80;
+const maximumHeaderBytes = blockSize * 1024;
+const firstSupportedHdu = -1;
+export const maximumFileBytes = (2147483647 / blockSize) * blockSize;
+
+// Index is the physical HDU position, including skipped non-image extensions.
+export struct FitsFrame {
+    index: int;
+    name: string;
+    width: int;
+    height: int;
+    channels: int;
+    bitpix: int;
+}
+
+export struct FitsHduOffset {
+    index: int;
+    headerStart: int;
+    dataOffset: int;
+    nextOffset: int;
+    name: string;
+}
+
+struct Header {
+    frame: FitsFrame;
+    start: int;
+    scale: float = 1.0;
+    zero: float = 0.0;
+    blank: i64 | null = null;
+    dataOffset: int = 0;
+    dataBytes: int = 0;
+    nextOffset: int = 0;
+    unavailable: string = "";
+    compressed: bool = false;
+    tileCandidate: bool = false;
+    hasChecksum: bool = false;
+    tiles: FitsTiles | null = null;
+    cards: string[] = [];
+}
+
+fn paddedLength(length: int): int => int(((i64(length) + i64(blockSize - 1)) / i64(blockSize)) * i64(blockSize));
+
+export fn cardKey(card: &string): string => fitsCardKey(card);
+
+fn axisKeyword(key: &string): bool {
+    if key.length <= 5 || slice(key, 0, 5) != "NAXIS" { return false; }
+    return match parse<int>(slice(key, 5, key.length)) {
+        Ok(axis) => axis > 0 && key == "NAXIS" + toString(axis),
+        Err(_) => false,
+    };
+}
+
+export fn replacedCard(key: &string): bool =>
+    key == "SIMPLE" || key == "XTENSION" || key == "BITPIX" || key == "NAXIS" || axisKeyword(key)
+    || key == "EXTEND" || key == "END" || key == "BSCALE" || key == "BZERO" || key == "BLANK"
+    || key == "DATAMIN" || key == "DATAMAX" || key == "DATASUM" || key == "CHECKSUM"
+    || key == "GROUPS" || key == "PCOUNT" || key == "GCOUNT";
+
+fn readCard(bytes: &u8[], offset: int): Result<string, string> {
+    let codes: u16[] = [];
+    codes.reserve(cardSize);
+    let index = 0;
+    while index < cardSize {
+        const byte = bytes[offset + index];
+        if byte < 32 || byte > 126 { return Err("FITS header contains non-ASCII card data"); }
+        codes.push(u16(byte));
+        index += 1;
+    }
+    return Ok(fromCodeUnits(codes));
+}
+
+fn bytesPerSample(bitpix: int): Result<int, string> {
+    if bitpix == 8 { return Ok(1); }
+    if bitpix == 16 { return Ok(2); }
+    if bitpix == 32 || bitpix == -32 { return Ok(4); }
+    if bitpix == 64 || bitpix == -64 { return Ok(8); }
+    return Err("Unsupported FITS BITPIX " + toString(bitpix));
+}
+
+fn dataLength(axes: &i64[], firstAxis: int, parameters: i64, groups: i64, stride: int, remaining: int): Result<int, string> {
+    // FITS 4.0 uses (axis product + PCOUNT) * GCOUNT for extension
+    // data. A random-groups primary uses the same equation from NAXIS2.
+    const limit = i64(remaining / stride) / groups;
+    if parameters > limit { return Err("FITS HDU data is truncated or its dimensions exceed the file size"); }
+    let axis = firstAxis;
+    while axis < axes.length {
+        if axes[axis] == i64(0) { return Ok(int(parameters * groups) * stride); }
+        axis += 1;
+    }
+    let samples = firstAxis == axes.length ? i64(0) : i64(1);
+    axis = firstAxis;
+    while axis < axes.length {
+        if axes[axis] > (limit - parameters) / samples {
+            return Err("FITS HDU data is truncated or its dimensions exceed the file size");
+        }
+        samples *= axes[axis];
+        axis += 1;
+    }
+    return Ok(int((samples + parameters) * groups) * stride);
+}
+
+fn readHdu(bytes: &u8[], path: &string, size: int, start: int, index: int): Result<Header, string> {
+    const primary = index == 0;
+    let header = new Header {frame: new FitsFrame {
+        index: index, name: primary ? "Primary" : "IMAGE", width: 0, height: 0, channels: 0, bitpix: 0,
+    }, start: start};
+    let extension = "";
+    let axisCount = 0;
+    let axes: i64[] = [];
+    let parameters = i64(-1);
+    let groups = i64(-1);
+    let randomGroups = false;
+    let tableCards: string[] = [];
+    let continuedName = "";
+    let yasipId = "";
+    let block = start;
+    let foundEnd = false;
+    while block < size && block - start < maximumHeaderBytes && !foundEnd {
+        const part: u8[] = path == "" ? [] : readFileRange(path, block, blockSize)?;
+        if path != "" && part.length != blockSize { return Err("FITS header block is truncated"); }
+        let offset = 0;
+        while offset < blockSize {
+            const card = path == "" ? readCard(bytes, block + offset)? : readCard(part, offset)?;
+            const key = cardKey(card);
+            const position = (block - start + offset) / cardSize;
+            if position == 0 {
+                if primary {
+                    if key != "SIMPLE" || !logical(card, key)? { return Err("Expected a standard primary FITS header"); }
+                } else {
+                    if key != "XTENSION" { return Err("Expected XTENSION at the start of a FITS extension"); }
+                    extension = quotedValue(card, key)?;
+                    if extension == "" { return Err("Missing FITS extension type"); }
+                }
+            } else if position == 1 {
+                if key != "BITPIX" { return Err("Expected FITS BITPIX after the HDU identifier"); }
+                header.frame.bitpix = number<int>(card, key)?;
+            } else if position == 2 {
+                if key != "NAXIS" { return Err("Expected FITS NAXIS after BITPIX"); }
+                axisCount = number<int>(card, key)?;
+                if axisCount < 0 || axisCount > 999 { return Err("Invalid FITS NAXIS count"); }
+            } else if position < axisCount + 3 {
+                if key != "NAXIS" + toString(position - 2) { return Err("Missing or out-of-order FITS axis length"); }
+                const length = number<i64>(card, key)?;
+                if length < i64(0) { return Err("FITS axis length must be nonnegative"); }
+                axes.push(length);
+            } else if key == "END" {
+                const source: &u8[] = path == "" ? bytes : part;
+                const cardStart = path == "" ? block + offset : offset;
+                const blockEnd = cardStart - offset + blockSize;
+                let padding = cardStart + 8;
+                while padding < blockEnd {
+                    if source[padding] != u8(32) { return Err("Invalid FITS header padding after END"); }
+                    padding += 1;
+                }
+                foundEnd = true;
+                break;
+            } else {
+                if key == "SIMPLE" || key == "XTENSION" || key == "BITPIX" || key == "NAXIS" {
+                    return Err("Unexpected FITS structural keyword " + key);
+                }
+                if extension == "BINTABLE" && key != "" { tableCards.push(card); }
+                if key == "CHECKSUM" || key == "DATASUM" { header.hasChecksum = true; }
+                if key == "CONTINUE" && continuedName != "" {
+                    match quotedValue("CONTINUE= " + slice(card, 10, card.length), "CONTINUE") {
+                        Ok(part) => {
+                            if continuedName == "EXTNAME" && header.frame.name.length + part.length <= 1024 {
+                                const preceding = header.frame.name;
+                                header.frame.name = slice(preceding, 0, preceding.length - 1) + part;
+                            } else if continuedName == "YASIPID" && yasipId.length + part.length <= 129 {
+                                yasipId = slice(yasipId, 0, yasipId.length - 1) + part;
+                            } else {
+                                if continuedName == "YASIPID" { yasipId = ""; }
+                                continuedName = "";
+                            }
+                            if !endsWith(part, "&") { continuedName = ""; }
+                        },
+                        Err(_) => {
+                            if continuedName == "YASIPID" { yasipId = ""; }
+                            continuedName = "";
+                        },
+                    };
+                } else { continuedName = ""; }
+                match key {
+                    "PCOUNT" => {
+                        if parameters >= i64(0) { return Err("Duplicate FITS PCOUNT"); }
+                        parameters = number<i64>(card, key)?;
+                        if parameters < i64(0) { return Err("FITS PCOUNT must be nonnegative"); }
+                    },
+                    "GCOUNT" => {
+                        if groups >= i64(0) { return Err("Duplicate FITS GCOUNT"); }
+                        groups = number<i64>(card, key)?;
+                        if groups < i64(1) { return Err("FITS GCOUNT must be positive"); }
+                    },
+                    "GROUPS" => { if primary { randomGroups = logical(card, key)?; } },
+                    "ZIMAGE" => { if extension == "BINTABLE" { header.compressed = logical(card, key)?; } },
+                    "BSCALE" => { if primary || extension == "IMAGE" { header.scale = number<float>(card, key, true)?; } },
+                    "BZERO" => { if primary || extension == "IMAGE" { header.zero = number<float>(card, key, true)?; } },
+                    "BLANK" => { if primary || extension == "IMAGE" { header.blank = number<i64>(card, key)?; } },
+                    "EXTNAME" => {
+                        const name = quotedValue(card, key)?;
+                        if name != "" { header.frame.name = name; }
+                        if endsWith(name, "&") { continuedName = "EXTNAME"; }
+                        header.cards.push(card);
+                    },
+                    "YASIPID" => {
+                        match quotedValue(card, key) {
+                            Ok(name) => {
+                                yasipId = name;
+                                if endsWith(name, "&") { continuedName = "YASIPID"; }
+                            },
+                            Err(_) => {},
+                        };
+                        if primary || extension == "IMAGE" { header.cards.push(card); }
+                    },
+                    _ => {
+                        if axisKeyword(key) { return Err("Unexpected FITS axis length " + key); }
+                        if (primary || extension == "IMAGE") && key != "" && !replacedCard(key) {
+                            header.cards.push(card);
+                        }
+                    },
+                };
+            }
+            offset += cardSize;
+        }
+        block += blockSize;
+    }
+    if !foundEnd { return Err("FITS END card is missing or exceeds the header limit"); }
+    if yasipId != "" { header.frame.name = restoreFitsName(header.frame.name, yasipId); }
+    const stride = bytesPerSample(header.frame.bitpix)?;
+    if !primary || randomGroups {
+        if parameters == i64(-1) || groups == i64(-1) { return Err("FITS extension or random groups require PCOUNT and GCOUNT"); }
+    } else {
+        if parameters > i64(0) || groups > i64(1) { return Err("Invalid FITS primary image PCOUNT or GCOUNT"); }
+        parameters = i64(0);
+        groups = i64(1);
+    }
+    if randomGroups && (axisCount < 2 || axes[0] != i64(0)) {
+        return Err("FITS random groups require at least two axes and NAXIS1 = 0");
+    }
+    if extension == "IMAGE" && (parameters != i64(0) || groups != i64(1)) {
+        return Err("FITS IMAGE extensions require PCOUNT = 0 and GCOUNT = 1");
+    }
+    if (extension == "TABLE" || extension == "BINTABLE")
+        && (header.frame.bitpix != 8 || axisCount != 2 || groups != i64(1)
+            || (extension == "TABLE" && parameters != i64(0))) {
+        return Err("Invalid FITS table geometry in " + extension);
+    }
+    header.dataOffset = block;
+    header.dataBytes = dataLength(axes, randomGroups ? 1 : 0, parameters, groups, stride, size - block)?;
+    const padded = paddedLength(header.dataBytes);
+    if padded > size - block { return Err("FITS HDU data padding is truncated"); }
+    header.nextOffset = block + padded;
+    if header.compressed {
+        if axes[0] > i64(maximumFileBytes) || axes[1] > i64(maximumFileBytes) {
+            header.unavailable = "has oversized FITS tile table dimensions";
+            header.tileCandidate = isSupportedTileCandidate(tableCards);
+        } else {
+            match prepareFitsTiles(tableCards, int(axes[0]), int(axes[1]), header.dataBytes) {
+                Ok(tiles) => {
+                    header.frame.width = tiles.width;
+                    header.frame.height = tiles.height;
+                    header.frame.channels = tiles.channels;
+                    header.frame.bitpix = tiles.bitpix;
+                    header.tiles = tiles;
+                    header.tileCandidate = true;
+                    header.cards = [];
+                    for (let i = 0; i < tableCards.length; i += 1) {
+                        const key = cardKey(tableCards[i]);
+                        if !replacedCard(key) && !tileStorageCard(key) { header.cards.push(tableCards[i]); }
+                    }
+                },
+                Err(error) => {
+                    header.tileCandidate = isSupportedTileCandidate(tableCards);
+                    header.unavailable = "has invalid or unsupported FITS tile compression: " + error;
+                },
+            };
+        }
+    } else if randomGroups {
+        header.unavailable = "contains FITS random groups";
+    } else if !primary && extension != "IMAGE" {
+        header.unavailable = "is a " + extension + " extension";
+    } else if header.dataBytes == 0 {
+        header.unavailable = "has no image data";
+    } else if (axisCount != 2 && axisCount != 3)
+        || (axisCount == 3 && axes[2] != i64(1) && axes[2] != i64(3)) {
+        header.unavailable = "has an unsupported image shape. Expected one or three image planes";
+    } else if header.dataBytes / stride > maximumSamples {
+        header.unavailable = "exceeds the Float32 image sample limit";
+    } else {
+        if !isFinite(header.scale) || !isFinite(header.zero) { return Err("Invalid FITS pixel scaling"); }
+        header.frame.width = int(axes[0]);
+        header.frame.height = int(axes[1]);
+        header.frame.channels = axisCount == 3 ? int(axes[2]) : 1;
+    }
+    return Ok(header);
+}
+
+fn readBigEndian(bytes: &u8[], offset: int, length: int): u64 {
+    let bits: u64 = 0;
+    let index = 0;
+    while index < length {
+        bits = (bits << 8) | u64(bytes[offset + index]);
+        index += 1;
+    }
+    return bits;
+}
+
+fn integerValue(bits: u64, length: int): i64 {
+    if length == 1 { return i64(bits); }
+    const sign = u64(1) << (length * 8 - 1);
+    if (bits & sign) == u64(0) { return i64(bits); }
+    const mask = sign - u64(1);
+    return i64(-1) - i64((bits & mask) ^ mask);
+}
+
+fn pixelValue(header: &Header, bits: u64, length: int): float {
+    if header.frame.bitpix == -32 { return float(float32FromBits(u32(bits))); }
+    if header.frame.bitpix == -64 { return float64FromBits(bits); }
+    const integer = integerValue(bits, length);
+    match header.blank {
+        blank: i64 => { if integer == blank { return float(missingSample()); } },
+        null => {},
+    };
+    return float(integer);
+}
+
+fn decodePixels(bytes: &u8[], offset: int, header: &Header): Result<Image, string> {
+    if header.dataBytes > bytes.length - offset { return Err("FITS image data is truncated"); }
+    const count = sampleCount(header.frame.width, header.frame.height, header.frame.channels)?;
+    const stride = bytesPerSample(header.frame.bitpix)?;
+    let samples: f32[] = [];
+    samples.reserve(count);
+    let index = 0;
+    while index < count {
+        const bits = readBigEndian(bytes, offset + index * stride, stride);
+        if header.frame.bitpix == -32 && header.scale == 1.0 && header.zero == 0.0 {
+            const raw = u32(bits);
+            samples.push((raw & u32(0x7fffffff)) == u32(0x7f800000) ? missingSample() : float32FromBits(raw));
+            index += 1;
+            continue;
+        }
+        const value = pixelValue(header, bits, stride);
+        if isFinite(value) {
+            const scaled = header.scale == 1.0 && header.zero == 0.0 ? value : value * header.scale + header.zero;
+            const sample = f32(scaled);
+            if !isFinite(sample) { return Err("FITS sample exceeds the Float32 working range"); }
+            samples.push(sample);
+        } else {
+            samples.push(missingSample());
+        }
+        index += 1;
+    }
+    return Ok(new Image {
+        width: header.frame.width, height: header.frame.height, channels: header.frame.channels,
+        samples: samples, cards: clone(header.cards),
+    });
+}
+
+fn validateFileSize(size: i64): Result<int, string> {
+    if size > i64(maximumFileBytes) { return Err("FITS file exceeds the byte limit"); }
+    if size < i64(blockSize) || size % i64(blockSize) != i64(0) {
+        return Err("FITS file is truncated or missing complete 2880-byte block padding");
+    }
+    return Ok(int(size));
+}
+
+fn hduDescription(index: int): string => "FITS HDU " + toString(index);
+
+fn scanHdu(bytes: &u8[], path: &string, size: int, offset: int, index: int): Result<Header, string> {
+    return match readHdu(bytes, path, size, offset, index) {
+        Ok(header) => Ok(header),
+        Err(error) => Err(hduDescription(index) + ": " + error),
+    };
+}
+
+fn imageAvailability(bytes: &u8[], path: &string, header: &Header): Result<string, string> {
+    if header.unavailable != "" { return Ok(header.unavailable); }
+    match &header.tiles {
+        tiles: FitsTiles => {
+            const table: u8[] = path == "" ? [] : readFileRange(path, header.dataOffset, tiles.tableBytes)?;
+            const result = path == "" ? verifyFitsTileRows(bytes, header.dataOffset, tiles, false)
+                : verifyFitsTileRows(table, 0, tiles, false);
+            match result {
+                Err(error) => { return Ok("has invalid FITS tile descriptors: " + error); },
+                Ok(_) => {},
+            };
+        },
+        null => {},
+    };
+    return Ok("");
+}
+
+fn selectHdu(bytes: &u8[], path: &string, size: int, selected: int): Result<Header, string> {
+    let offset = 0;
+    let index = 0;
+    let compressed = "";
+    let skippedImage = "";
+    while offset < size {
+        const header = scanHdu(bytes, path, size, offset, index)?;
+        if selected == firstSupportedHdu || selected == index {
+            const unavailable = imageAvailability(bytes, path, header)?;
+            if unavailable == "" { return Ok(header); }
+            if selected == index { return Err(hduDescription(index) + " " + unavailable); }
+            if header.compressed && compressed == "" { compressed = hduDescription(index) + " " + unavailable; }
+            if index == 0 && header.dataBytes > 0 { skippedImage = hduDescription(index) + " " + unavailable; }
+        }
+        offset = header.nextOffset;
+        index += 1;
+    }
+    if selected != firstSupportedHdu { return Err("FITS HDU index is out of range"); }
+    if compressed != "" { return Err(compressed); }
+    if skippedImage != "" { return Err(skippedImage); }
+    return Err("FITS file contains no supported image HDUs");
+}
+
+fn listHdus(bytes: &u8[], path: &string, size: int, strict: bool): Result<FitsFrame[], string> {
+    let images: FitsFrame[] = [];
+    let offset = 0;
+    let index = 0;
+    while offset < size {
+        const header = scanHdu(bytes, path, size, offset, index)?;
+        const unavailable = imageAvailability(bytes, path, header)?;
+        if unavailable == "" { images.push(clone(header.frame)); }
+        else if strict && header.tileCandidate {
+            return Err(hduDescription(index) + " (" + header.frame.name + "): " + unavailable);
+        }
+        offset = header.nextOffset;
+        index += 1;
+    }
+    return Ok(images);
+}
+
+fn scanOffsets(bytes: &u8[], path: &string, size: int): Result<FitsHduOffset[], string> {
+    let offsets: FitsHduOffset[] = [];
+    let start = 0;
+    while start < size {
+        const index = offsets.length;
+        const header = scanHdu(bytes, path, size, start, index)?;
+        offsets.push(new FitsHduOffset {index: index, headerStart: start, dataOffset: header.dataOffset,
+            nextOffset: header.nextOffset, name: header.frame.name});
+        start = header.nextOffset;
+    }
+    return Ok(offsets);
+}
+
+export fn scanFitsHdus(bytes: &u8[]): Result<FitsHduOffset[], string> =>
+    scanOffsets(bytes, "", validateFileSize(i64(bytes.length))?);
+
+fn fileSnapshot(path: &string): Result<FileMetadata, string> {
+    return match metadata(path)? {
+        value: FileMetadata => value.kind == FileKind.File ? Ok(value) : Err("FITS input must be a regular file"),
+        null => Err("FITS input file does not exist"),
+    };
+}
+
+fn verifyFileSnapshot(path: &string, before: &FileMetadata): Result<null, string> {
+    const after = fileSnapshot(path)?;
+    if after.size != before.size || after.modifiedSeconds != before.modifiedSeconds {
+        return Err("FITS input changed while being read");
+    }
+    return Ok(null);
+}
+
+fn listFitsFileImages(path: &string, strict: bool): Result<FitsFrame[], string> {
+    if !readFileRangeSupported() {
+        const bytes = readFileBounded(path, maximumFileBytes)?;
+        return listHdus(bytes, "", validateFileSize(i64(bytes.length))?, strict);
+    }
+    const before = fileSnapshot(path)?;
+    const size = validateFileSize(before.size)?;
+    const images = listHdus([], path, size, strict)?;
+    verifyFileSnapshot(path, before)?;
+    return Ok(images);
+}
+
+export fn listFitsImages(path: &string): Result<FitsFrame[], string> => listFitsFileImages(path, false);
+
+export fn listFitsImagesForSet(path: &string): Result<FitsFrame[], string> => listFitsFileImages(path, true);
+
+export fn scanFitsFileHdus(path: &string): Result<FitsHduOffset[], string> {
+    if !readFileRangeSupported() { return scanFitsHdus(readFileBounded(path, maximumFileBytes)?); }
+    const before = fileSnapshot(path)?;
+    const offsets = scanOffsets([], path, validateFileSize(before.size)?)?;
+    verifyFileSnapshot(path, before)?;
+    return Ok(offsets);
+}
+
+fn decodeSelectedHdu(bytes: &u8[], header: &Header): Result<Image, string> {
+    if header.hasChecksum {
+        match verifyFitsHduChecksums(bytes, header.start, header.dataOffset, header.nextOffset) {
+            Ok(_) => {},
+            Err(error) => { return Err(hduDescription(header.frame.index) + " (" + header.frame.name + "): " + error); },
+        };
+    }
+    return match &header.tiles {
+        tiles: FitsTiles => match decodeFitsTiles(bytes, header.dataOffset, header.nextOffset, tiles) {
+            Ok(samples) => Ok(new Image {width: tiles.width, height: tiles.height, channels: tiles.channels,
+                samples: samples, cards: clone(header.cards)}),
+            Err(error) => Err(hduDescription(header.frame.index) + " (" + header.frame.name + "): " + error),
+        },
+        null => decodePixels(bytes, header.dataOffset, header),
+    };
+}
+
+fn decodeFitsSelected(bytes: &u8[], selected: int): Result<Image, string> {
+    const size = validateFileSize(i64(bytes.length))?;
+    const header = selectHdu(bytes, "", size, selected)?;
+    return decodeSelectedHdu(bytes, header);
+}
+
+export fn decodeFits(bytes: &u8[]): Result<Image, string> => decodeFitsSelected(bytes, firstSupportedHdu);
+
+export fn decodeFitsImage(bytes: &u8[], index: int): Result<Image, string> {
+    if index < 0 { return Err("FITS HDU index must be nonnegative"); }
+    return decodeFitsSelected(bytes, index);
+}
+
+@cfg(os == "windows") {
+    import {Pointer, free, fromAddress, readBytes, utf16, bytes as packedBytes, nullPointer} from "std/ffi";
+    import {canonicalize} from "std/fs";
+    import {decodeHex} from "std/encoding";
+    import {addressOf, allocate, sizeOf} from "std/raw";
+    import native fn readPacked(path: Pointer, data: Pointer, length: int, size: int, offset: int, digest: Pointer): int
+        from "aperture_compute.dll" as "ap_fits_read";
+    import native fn unpackPlane(out: Pointer, count: int, data: Pointer, length: int, offset: int,
+        width: int, height: int, channels: int, cols: int, rows: int, step: int): int
+        from "aperture_compute.dll" as "ap_fits_unpack";
+
+    fn plainFloat(header: &Header): bool =>
+        !header.compressed && !header.hasChecksum && header.frame.bitpix == -32 &&
+        header.scale == 1.0 && header.zero == 0.0 && header.unavailable == "";
+
+    fn unpackImage(header: &Header, data: u64, length: int, offset: int, edge: int = 0,
+        fit: bool = false): Result<Image, string> {
+        const frame = &header.frame;
+        const original = sampleCount(frame.width, frame.height, frame.channels)?;
+        if original * 4 != header.dataBytes { return Err("FITS sample size does not match its dimensions"); }
+        if edge < 0 || edge > 4096 { return Err("Invalid preview edge"); }
+        const size = previewSize(frame.width, frame.height, edge == 0 ? max(frame.width, frame.height) : edge, fit);
+        const count = sampleCount(size.width, size.height, frame.channels)?;
+        let samples: f32[] = [];
+        samples.reserve(count);
+        for (let i = 0; i < count; i += 1) { samples.push(f32(0.0)); }
+        // Live elements, no writes beyond the length and no resize until the synchronous call returns.
+        const first = (unsafe addressOf(samples[0])).address();
+        if (unsafe addressOf(samples[count - 1])).address() != first + u64(count - 1) * 8 ||
+            unsafe unpackPlane(unsafe fromAddress(first), count, unsafe fromAddress(data), length, offset,
+                frame.width, frame.height, frame.channels, size.width, size.height, size.step) != 1 {
+            return Err("Invalid FITS Float32 plane");
+        }
+        return Ok(new Image {width: size.width, height: size.height, channels: frame.channels,
+            samples: samples, cards: clone(header.cards)});
+    }
+
+    fn fastPlane(path: &string, size: int, header: &Header): Result<Image | null, string> {
+        if !plainFloat(header) || unsafe sizeOf<f32>() != 8 { return Ok(null); }
+        const length = header.dataBytes;
+        const data = (unsafe allocate(u64(length))).address();
+        if data == 0 { return Err("Cannot allocate FITS plane"); }
+        defer { unsafe free(unsafe fromAddress(data)); }
+        const name = utf16(path)?.address();
+        defer { unsafe free(unsafe fromAddress(name)); }
+        if unsafe readPacked(unsafe fromAddress(name), unsafe fromAddress(data), length, size,
+            header.dataOffset, nullPointer()) != 1 { return Ok(null); }
+        return Ok(unpackImage(header, data, length, 0)?);
+    }
+
+    // Parse only the header bytes from the same buffer that passed the digest check.
+    // Unusual HDUs and compressed or checksummed inputs keep their original readers.
+    export fn verifiedFloatFits(path: &string, size: int, digest: &string, plan: &mut FitsReadPlan): Result<Image | null, string> {
+        if unsafe sizeOf<f32>() != 8 || size < blockSize || size % blockSize != 0 ||
+            size > maximumHeaderBytes + paddedLength(maximumSamples * 4) { return Ok(null); }
+        if canonicalize(path)? != path { return Err("Unexpected batch artifact link"); }
+        const expected = decodeHex(digest)?;
+        if expected.length != 32 { return Err("Invalid batch digest"); }
+        const name = utf16(path)?.address();
+        defer { unsafe free(unsafe fromAddress(name)); }
+        const hash = packedBytes(expected).address();
+        defer { unsafe free(unsafe fromAddress(hash)); }
+        const data = (unsafe allocate(u64(size))).address();
+        if data == 0 { return Err("Cannot allocate FITS buffer"); }
+        defer { unsafe free(unsafe fromAddress(data)); }
+        const length = unsafe readPacked(unsafe fromAddress(name), unsafe fromAddress(data), size, size, 0,
+            unsafe fromAddress(hash));
+        if length <= 0 || length > size { return Err("Batch artifact changed before use: " + path); }
+        const bytes = unsafe readBytes(unsafe fromAddress(data), length)?;
+        const header = scanHdu(bytes, "", size, 0, 0)?;
+        if !plainFloat(header) || header.dataOffset != length { return Ok(null); }
+        const edge = previewEdgeFor(plan, header.frame.width, header.frame.height);
+        return Ok(unpackImage(header, data, size, length, edge, plan.scale != 0)?);
+    }
+} else {
+    fn fastPlane(path: &string, size: int, header: &Header): Result<Image | null, string> => Ok(null);
+    export fn verifiedFloatFits(path: &string, size: int, digest: &string, plan: &mut FitsReadPlan): Result<Image | null, string> => Ok(null);
+}
+
+fn loadSelectedFits(path: &string, selected: int): Result<Image, string> {
+    if !readFileRangeSupported() {
+        const bytes = readFileBounded(path, maximumFileBytes)?;
+        return decodeFitsSelected(bytes, selected);
+    }
+    const before = fileSnapshot(path)?;
+    const size = validateFileSize(before.size)?;
+    const header = selectHdu([], path, size, selected)?;
+    if header.compressed || header.hasChecksum {
+        const length = header.nextOffset - header.start;
+        const hdu = readFileRange(path, header.start, length)?;
+        verifyFileSnapshot(path, before)?;
+        if hdu.length != length { return Err("FITS selected HDU is truncated"); }
+        const local = scanHdu(hdu, "", length, 0, header.frame.index)?;
+        if local.nextOffset != length || local.unavailable != "" { return Err("FITS selected HDU changed while being read"); }
+        return decodeSelectedHdu(hdu, local);
+    }
+    const direct = fastPlane(path, size, header)?;
+    if direct != null {
+        verifyFileSnapshot(path, before)?;
+        return Ok(direct);
+    }
+    const raster = readFileRange(path, header.dataOffset, header.dataBytes)?;
+    verifyFileSnapshot(path, before)?;
+    return decodePixels(raster, 0, header);
+}
+
+export fn loadFits(path: &string): Result<Image, string> => loadSelectedFits(path, firstSupportedHdu);
+
+export fn loadFitsImage(path: &string, index: int): Result<Image, string> {
+    if index < 0 { return Err("FITS HDU index must be nonnegative"); }
+    return loadSelectedFits(path, index);
+}
+
+fn numericCard(key: &string, value: &string): string => padEnd(key, 8) + "= " + padStart(value, 20);
+
+export fn appendCard(output: &mut u8[], card: &string): Result<null, string> {
+    if card.length > cardSize { return Err("FITS card exceeds 80 characters"); }
+    const bytes = utf8(padEnd(card, cardSize))?;
+    if bytes.length != cardSize { return Err("FITS card is not ASCII"); }
+    let index = 0;
+    while index < cardSize {
+        const byte = bytes[index];
+        if byte < 32 || byte > 126 { return Err("FITS card contains invalid ASCII"); }
+        output.push(byte);
+        index += 1;
+    }
+    return Ok(null);
+}
+
+export fn fitsHeader(image: &Image, reserveRaster: bool = false): Result<u8[], string> {
+    const count = validateImage(image)?;
+    if image.cards.length >= maximumHeaderBytes / cardSize - 8 {
+        return Err("FITS output header exceeds its size limit");
+    }
+    let output: u8[] = [];
+    output.reserve(paddedLength((image.cards.length + 6) * cardSize) + (reserveRaster ? paddedLength(count * 4) : 0));
+    appendCard(output, numericCard("SIMPLE", "T"))?;
+    appendCard(output, numericCard("BITPIX", "-32"))?;
+    appendCard(output, numericCard("NAXIS", image.channels == 1 ? "2" : "3"))?;
+    appendCard(output, numericCard("NAXIS1", toString(image.width)))?;
+    appendCard(output, numericCard("NAXIS2", toString(image.height)))?;
+    if image.channels == 3 { appendCard(output, numericCard("NAXIS3", "3"))?; }
+    let cardIndex = 0;
+    while cardIndex < image.cards.length {
+        const card = image.cards[cardIndex];
+        if !replacedCard(cardKey(card)) { appendCard(output, card)?; }
+        cardIndex += 1;
+    }
+    appendCard(output, "END")?;
+    while output.length % blockSize != 0 { output.push(u8(32)); }
+    return Ok(output);
+}
+
+export fn encodeFits(image: &Image): Result<u8[], string> {
+    let output = fitsHeader(image, true)?;
+    const count = image.samples.length;
+    let index = 0;
+    while index < count {
+        const original = float32Bits(image.samples[index]);
+        const bits = (original & u32(0x7fffffff)) == u32(0x7f800000) ? u32(0x7fc00000) : original;
+        output.push(u8((bits >> 24) & u32(255)));
+        output.push(u8((bits >> 16) & u32(255)));
+        output.push(u8((bits >> 8) & u32(255)));
+        output.push(u8(bits & u32(255)));
+        index += 1;
+    }
+    while output.length % blockSize != 0 { output.push(u8(0)); }
+    return Ok(output);
+}
+
+export fn saveFits(path: &string, image: &Image, mode: AtomicWriteMode): Result<null, string> {
+    const bytes = encodeFits(image)?;
+    writeBytesAtomic(path, bytes, mode)?;
+    return Ok(null);
+}

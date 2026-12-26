@@ -1,0 +1,672 @@
+import {extensionLabel, extensionParameter, tr, languageOption, languageSetting, languageLabel} from "../localization";
+import {applyLanguage} from "../system_language";
+import {LibraryNode} from "./library";
+import {resetEditor} from "std/ui/forms";
+import {reportFailure} from "../diagnostics";
+import {numberText} from "./values";
+import {apertureVersion} from "./version";
+import {checkForUpdates, chooseDirectory, computeDevice} from "./compute";
+import {fileName} from "std/path";
+import {min, max} from "std/math";
+import {clone} from "std/memory";
+import {indexOf, toLowerCase, toString, trim} from "std/text";
+import {Align, Button, Column, Node, Popup, Row, Scroll, ScrollAxis, Slider, Text, TextInput, RichText, TextSpan, rect} from "std/ui";
+import {supportsImage, supportsWorkspace} from "../plugins/admission";
+import {PluginInfo, pluginUpgrade} from "../plugins/catalog";
+import {BundledExample} from "../plugins/examples";
+import {accent, activeWire, blue, field, green, header, ink, muted, outline, paper, raised, secondary, surface, tint} from "./appearance";
+import {leavePage} from "./author";
+import {demoPair} from "./demo";
+import {updateUsage, openExample, acceptDelivery, catalogInstall, confirmUpdate, dependency, enabled, exportPicked, pick, preferences, selected, togglePlugin} from "./extensions";
+import {panelMotion} from "./motion";
+import {packageLabel} from "./packages";
+import {GraphWorkspace, toolDemoFor, chooseLocalNode, clearGraphCache, savePreferences, status} from "./session";
+import {action, bar, caption, checkOption, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
+
+const names = ["Основные", "Вычисления", "Кэш", "Интерфейс", "Плагины"];
+const symbols = ["settings", "layout", "cache", "focus", "plugin"];
+
+fn switchButton(key: u64, title: &string, on: bool, press: fn(): void): Node =>
+    (new Button {key: key, value: title, width: 32.0, height: 18.0, padding: 0.0, radius: 9.0, background: on ? blue : u32(0xff41434b),
+        onClick: press, drawContent: canvas => {
+            rect(canvas.x + (on ? 16.0 : 2.0), canvas.y + 2.0, 14.0, 14.0, 7.0, u32(0xfff7f8fa));
+            return Ok(null);
+        }}).render();
+
+fn entry(width: float, title: &string, note: &string, control: Node): Node {
+    let labels = [caption(title, 15.0, ink)];
+    if note != "" { labels.pushMove(caption(note, 13.0, muted, false, 2)); }
+    return (new Column {width: width, gap: 0.0, children: [
+        (new Row {width: width, height: note == "" ? 62.0 : 69.0, align: Align.Center, gap: 8.0,
+            children: [(new Column {flex: 1.0, gap: 4.0, children: labels}).render(), control]}).render(), rule(width)
+    ]}).render();
+}
+
+fn toggle(s: &GraphWorkspace, key: u64, w: float, label: &string, note: &string, on: bool): Node {
+    const target = clone(s);
+    return entry(w, label, note, switchButton(key, label, on, () => {
+        reportFailure(target.studio.prefs.update(p => {
+            if key == 650010 { p.reopen = !p.reopen; }
+            if key == 650011 { p.autoSave = !p.autoSave; }
+            if key == 650042 { p.disk = !p.disk; }
+            if key == 650043 { p.livePreview = !p.livePreview; }
+            if key == 650014 { p.reuse = !p.reuse; }
+            if key == 650015 { p.minimap = !p.minimap; }
+            if key == 650016 { p.highlight = !p.highlight; }
+            if key == 650017 { p.hints = !p.hints; }
+            if key == 650018 { p.motion = !p.motion; }
+            if key == 650019 { p.rememberWidth = !p.rememberWidth; }
+        }));
+        savePreferences(target);
+    }));
+}
+
+export fn nextFormat(value: &string): string => match value {
+    "FITS" => "XISF", "XISF" => "TIFF", "TIFF" => "PNG", "PNG" => "JPEG", _ => "FITS",
+};
+
+fn optionLabel(key: u64, value: int, gpu: &string): string {
+    if key == 650059 { return languageLabel(value); }
+    if key == 650039 { return [tr("Все плагины"), tr("Включённые"), tr("Отключённые")][value]; }
+    if key == 650050 {
+        if value == 0 { return tr("Авто · ") + (gpu == "" ? "CPU" : gpu); }
+        return value == 1 ? "CPU" : gpu;
+    }
+    if key == 650051 { return value == 0 ? tr("Автоматически") : toString(value); }
+    if key == 650053 || key == 650056 { return toString(value) + "%"; }
+    if key == 650055 { return value == 0 ? tr("Никогда") : tr("Через ") + toString(value) + tr(" дней"); }
+    if key == 650012 { return toString(value) + tr(" мин"); }
+    if key == 650020 { return toString(value) + tr(" бит на канал"); }
+    if key == 650013 { return ["FITS", "XISF", "TIFF", "PNG", "JPEG"][value]; }
+    return toString(value) + tr(" ГБ");
+}
+
+fn choice(s: &GraphWorkspace, key: u64, label: &string, value: int, choices: &int[], gpu: string = ""): Node {
+    const target = clone(s);
+    const open = s.studio.dropdown.value == key;
+    let menu: Node[] = [];
+    if open {
+        for (let i = 0; i < choices.length; i += 1) {
+            const selectedValue = choices[i];
+            const text = optionLabel(key, selectedValue, gpu);
+            menu.pushMove(menuItem(u64(659000) + u64(i), text, key == 650020 || key == 650059 ? 181.0 : 160.0, () => {
+                target.studio.dropdown.value = u64(0);
+                if key == 650039 { target.studio.installedFilter.value = selectedValue; return; }
+                if key == 650059 {
+                    applyLanguage(languageSetting(selectedValue));
+                    target.notice.value = "";
+                }
+                reportFailure(target.studio.prefs.update(p => {
+                    if key == 650059 { p.language = languageSetting(selectedValue); }
+                    if key == 650012 { p.interval = selectedValue; }
+                    if key == 650013 { p.format = text; }
+                    if key == 650020 { p.depth = selectedValue; }
+                    if key == 650050 { p.backend = selectedValue; }
+                    if key == 650051 { p.threads = selectedValue; }
+                    if key == 650053 { p.previewScale = selectedValue; }
+                    if key == 650055 { p.retention = selectedValue; }
+                    if key == 650056 { p.uiScale = selectedValue; }
+                }));
+                savePreferences(target);
+                if key == 650055 { updateUsage(target); }
+            }, value == selectedValue));
+        }
+    }
+    const trigger = key == 650059 || key == 650020 ? 195.0 : key == 650039 ? 147.0 : key == 650051 ? 150.0 : key == 650055 ? 144.0 : key == 650050 ? 126.0 : 102.0;
+    return (new Popup {key: key + 8500, open: open, width: trigger, popupWidth: key == 650020 || key == 650059 ? 195.0 : 174.0, padding: 7.0, gap: 2.0,
+        radius: 11.0, offset: 5.0, background: raised, border: outline, borderWidth: 1.0,
+        dismissLabel: tr("Закрыть список"), captureWheel: true, onDismiss: () => { target.studio.dropdown.value = u64(0); },
+        children: [action(key, label + "    ⌄", trigger, () => { target.studio.dropdown.value = open ? u64(0) : key; }, false, open)],
+        content: menu}).render();
+}
+
+fn limitControl(s: &GraphWorkspace, cache: bool, limit: int): Node {
+    const target = clone(s);
+    const values = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+    let tick = 0;
+    for (let i = 0; i < values.length; i += 1) {
+        if values[i] <= limit { tick = i; }
+    }
+    return (new Row {width: 238.0, gap: 6.0, align: Align.Center, children: [
+        (new Slider {key: cache ? u64(650054) : u64(650052), label: cache ? tr("Максимальный объём") : tr("Лимит памяти"),
+            min: 0.0, max: cache ? 10.0 : 8.0, step: 1.0, width: 180.0, value: float(tick),
+            accent: accent, track: field, onChange: v => {
+                const gigabytes = values[int(v)];
+                reportFailure(target.studio.prefs.update(p => { if cache { p.quotaGB = gigabytes; } else { p.memoryGB = gigabytes; } }));
+            }, onCommit: _ => { savePreferences(target); if cache { updateUsage(target); } }}).render(),
+        (new Text {width: 52.0, value: toString(limit) + tr(" ГБ"), size: 13.0, align: Align.End, color: secondary}).render(),
+    ]}).render();
+}
+
+fn byteLabel(size: i64): string {
+    const bytes = float(size);
+    if size < 1024 { return toString(size) + tr(" Б"); }
+    if size < 1048576 { return toString(int(bytes / 1024.0)) + tr(" КБ"); }
+    if size < 1073741824 { return numberText(float(int(bytes / 104857.6)) / 10.0) + tr(" МБ"); }
+    return numberText(float(int(bytes / 107374182.4)) / 10.0) + tr(" ГБ");
+}
+
+fn options(s: &GraphWorkspace, w: float, section: int): Node[] {
+    const target = clone(s);
+    const p = s.studio.prefs.value;
+    let rows = [caption(tr(names[section]), 22.0, ink), gap(33.0)];
+    if section == 0 {
+        const folder = match fileName(p.projectFolder) { Ok(label) => label ?? "", Err(_) => "" };
+        rows.pushAll([entry(w, tr("Апертура ") + apertureVersion, tr("Обновления из GitHub Releases"),
+            action(650058, tr("Проверить обновления"), 195.0, () => {
+                match checkForUpdates() {
+                    Ok(_) => {},
+                    Err(error) => { target.notice.value = error; },
+                }
+            })),
+            entry(w, tr("Язык интерфейса"), "", choice(s, 650059, languageLabel(languageOption(p.language)),
+                languageOption(p.language), [0, 1, 2])),
+            gap(23.0), caption(tr("Проекты")),
+            toggle(s, 650010, w, tr("Открывать последний проект"), tr("При запуске приложения"), p.reopen),
+            entry(w, tr("Папка проектов"), "", action(650057, folder == "" ? tr("Выбрать папку…") : folder, 185.0, () => {
+                const start = target.studio.prefs.value.projectFolder;
+                match chooseDirectory(start) {
+                    Ok(path) => {
+                        if path != "" { target.studio.prefs.value.projectFolder = path; savePreferences(target); }
+                    },
+                    Err(error) => { target.notice.value = error; },
+                };
+            })),
+            toggle(s, 650011, w, tr("Автосохранение"), tr("Сохранять правки в текущем проекте"), p.autoSave),
+            entry(w, tr("Интервал"), "", choice(s, 650012, toString(p.interval) + tr(" мин"), p.interval, [1, 5, 10, 15, 30])),
+            gap(29.0), caption(tr("Экспорт изображения")),
+            entry(w, tr("Формат по умолчанию"), "", choice(s, 650013, p.format, p.format == "FITS" ? 0 : p.format == "XISF" ? 1 :
+                p.format == "TIFF" ? 2 : p.format == "PNG" ? 3 : 4, [0, 1, 2, 3, 4])),
+            entry(w, tr("Разрядность TIFF"), "", choice(s, 650020, toString(p.depth) + tr(" бит на канал"), p.depth, [8, 16])),
+            entry(w, tr("Цветовой профиль"), "", (new Text {value: "sRGB", width: 170.0, size: 14.0, align: Align.End, color: ink}).render())]);
+    } else if section == 1 {
+        const device = computeDevice();
+        const available = device.label != "";
+        const selectedMode = p.backend == 2 && !available ? 0 : p.backend;
+        const backend = optionLabel(650050, selectedMode, device.label);
+        const note = tr("Пространственные фильтры") + (device.detail == "" ? "" : " · " + device.detail);
+        rows.pushAll([caption(tr("Обработка")), entry(w, tr("Рабочая точность"), tr("Для всех этапов графа"), (new Text {value: "Float32", width: 170.0, size: 15.0, align: Align.End, color: accent}).render()),
+            entry(w, tr("Ускорение"), note, choice(s, 650050, backend, selectedMode, available ? [0, 1, 2] : [0, 1], device.label)),
+            entry(w, tr("Потоки процессора"), "", choice(s, 650051, p.threads == 0 ? tr("Автоматически") : toString(p.threads),
+                p.threads, [0, 1, 2, 4, 8, 12, 16])),
+            entry(w, tr("Лимит памяти"), "", limitControl(s, false, p.memoryGB)),
+            gap(29.0), caption(tr("Пересчёт графа")),
+            toggle(s, 650014, w, tr("Только зависимые ноды"), tr("После правки обновлять ноду и все следующие за ней ветки"), p.reuse),
+            toggle(s, 650043, w, tr("Превью при изменении параметров"), "", p.livePreview),
+            entry(w, tr("Масштаб быстрого превью"), "", choice(s, 650053, toString(p.previewScale) + "%", p.previewScale, [25, 50, 75, 100]))]);
+    } else if section == 2 {
+        const usage = s.studio.usage.value;
+        const previews = s.previews.value;
+        let previewSize: i64 = 0;
+        for (let i = 0; i < previews.length; i += 1) {
+            const info = &previews[i].image.info;
+            previewSize += i64(info.width * info.height * 4);
+        }
+        const full = float(p.quotaGB) * 1073741824.0;
+        const size = usage.bytes;
+        const main = size - usage.masks;
+        const amount = byteLabel(size);
+        const imageWidth = main == 0 ? 0.0 : max(2.0, float(main) / full * (w - 6.0));
+        const maskWidth = usage.masks == 0 ? 0.0 : max(2.0, float(usage.masks) / full * (w - 6.0));
+        rows.pushAll([bar([caption(amount, 29.0, ink), caption(tr("из ") + toString(p.quotaGB) + tr(" ГБ"), 15.0)]), gap(14.0),
+            (new Row {width: w, height: 10.0, radius: 5.0, gap: 0.0, background: field, children: [
+                (new Row {width: imageWidth, height: 10.0, background: blue}).render(),
+                (new Row {width: maskWidth, height: 10.0, background: u32(0xffab88ef)}).render()]}).render(),
+            gap(17.0), bar([caption(tr("●  Ноды · ") + byteLabel(main), 13.0, accent), caption(tr("●  Маски · ") + byteLabel(usage.masks), 13.0, u32(0xffbb9bfa)),
+                caption(tr("●  Превью в памяти · ") + byteLabel(previewSize), 13.0, green)], 17.0), gap(44.0), caption(tr("Хранилище")),
+            toggle(s, 650042, w, tr("Кэш на диске"), tr("Сохранять результаты между запусками"), p.disk),
+            entry(w, tr("Папка кэша"), "", (new Text {value: tr("Апертура / Cache"), width: 170.0, size: 14.0, align: Align.End, color: ink}).render()),
+            entry(w, tr("Максимальный объём"), "", limitControl(s, true, p.quotaGB)),
+            gap(29.0), caption(tr("Очистка")),
+            entry(w, tr("Удалять старые данные"), "", choice(s, 650055, p.retention == 0 ? tr("Никогда") : tr("Через ") + toString(p.retention) + tr(" дней"),
+                p.retention, [7, 14, 30, 60, 90, 0])),
+            entry(w, tr("Очистить кэш"), tr("Исходники и графы останутся в проектах"), action(650021, tr("Очистить ") + amount, 171.0, () => updateUsage(target, true)))]);
+    } else {
+        const styles = [tr("Нет"), tr("Точки"), tr("Линии")];
+        let grid: Node[] = [];
+        for (let i = 0; i < styles.length; i += 1) {
+            const value = i;
+            grid.pushMove(action(u64(650022) + u64(i), styles[i], 72.0, () => {
+                target.studio.prefs.value.grid = value; savePreferences(target);
+            }, false, p.grid == i));
+        }
+        rows.pushAll([caption(tr("Оформление")), entry(w, tr("Тема"), "", (new Text {value: tr("Тёмная"), width: 170.0, size: 14.0, align: Align.End, color: ink}).render()),
+            entry(w, tr("Масштаб интерфейса"), "", choice(s, 650056, toString(p.uiScale) + "%", p.uiScale, [85, 90, 100, 110, 125, 150])),
+            toggle(s, 650019, w, tr("Запоминать ширину панели превью"), "", p.rememberWidth),
+            toggle(s, 650018, w, tr("Анимации"), tr("Учитывают системное уменьшение движения"), p.motion),
+            gap(29.0), caption(tr("Холст")), entry(w, tr("Сетка"), "", bar(grid, 3.0)),
+            toggle(s, 650015, w, tr("Миникарта"), "", p.minimap),
+            toggle(s, 650016, w, tr("Подсветка зависимостей"), tr("Включая ветки масок"), p.highlight),
+            toggle(s, 650017, w, tr("Подсказки инструментов"), tr("Показывать пример до и после обработки"), p.hints)]);
+    }
+    return rows;
+}
+
+const categories = ["Все", "Детали", "Маски", "Цвет", "Анализ", "Интерфейс"];
+
+fn category(item: &BundledExample): int {
+    if item.ui { return 5; }
+    return match item.id {
+        "aperture.halo" => 2, "aperture.sho" => 3, "yasip.linear-gain" => 3,
+        "aperture.profile" => 4, _ => 1,
+    };
+}
+
+fn pluginInfo(id: &string): string => match id {
+    "aperture.micro" => tr("Выделяет мелкие детали в туманностях"),
+    "aperture.halo" => tr("Отделяет свечение вокруг ярких звёзд"),
+    "aperture.soft" => tr("Усиливает объём на крупных масштабах"),
+    "aperture.sho" => tr("Собирает цвет из каналов S II, Hα и O III"),
+    "aperture.profile" => tr("Показывает локальную резкость звёзд"),
+    "yasip.linear-gain" => tr("Умножает значения каналов на коэффициент"),
+    "yasip.curve-workspace" => tr("Добавляет интерактивную кривую растяжения"),
+    "yasip.window-layout" => tr("Меняет компоновку окна и панелей"),
+    "yasip.workbench-designer" => tr("Настраивает рабочую область наблюдений"),
+    "yasip.workspace-toolbox" => tr("Добавляет инструменты обработки и управления кадром"),
+    _ => id,
+};
+
+fn installedVersion(items: &PluginInfo[], id: &string): string {
+    for (let i = 0; i < items.length; i += 1) { if items[i].manifest.id == id { return items[i].manifest.version; } }
+    return "";
+}
+
+fn badge(group: int, size: float = 44.0): Node {
+    const symbols = ["plugin", "negative", "star-mask", "curves", "deconvolution", "plugin"];
+    const background: u32[] = [0xff263448, 0xff263448, 0xff353043, 0xff3d312b, 0xff263448, 0xff233936];
+    const color: u32[] = [0xff9fc4ff, 0xff9fc4ff, 0xffc9b9f3, 0xfff3bb95, 0xff9fc4ff, 0xff8ed1ba];
+    const iconSize = size >= 56.0 ? 32.0 : 26.0;
+    return (new Row {width: size, height: size, radius: size * 0.28, padding: (size - iconSize) * 0.5,
+        align: Align.Center, background: u32(background[group]), children: [glyph(symbols[group], iconSize, u32(color[group]))]}).render();
+}
+
+fn pluginAction(s: &GraphWorkspace, example: &BundledExample, index: int, version: &string, primary: bool = false, inlineWidth: float = 0.0): Node {
+    const busyWidth = inlineWidth > 0.0 ? inlineWidth : 154.0;
+    const upgrade = pluginUpgrade(version, example.version);
+    const replacing = s.notice.value == tr("Замена · ") + extensionLabel(example.id, example.name);
+    const updating = replacing || s.notice.value == tr("Обновление · ") + extensionLabel(example.id, example.name);
+    if s.importTask.value != null && (updating || s.notice.value == tr("Установка · ") + extensionLabel(example.id, example.name)) {
+        const label = replacing ? tr("Замена на ") + example.version : updating ? tr("Обновление до ") + example.version : tr("Установка…");
+        const busy = (new Column {width: busyWidth, gap: 6.0, children: [
+            caption(label, 13.0, accent),
+            (new Row {width: busyWidth, height: 3.0, radius: 1.5, background: tint, align: Align.Center, children: [
+                (new Row {width: 70.0, height: 3.0, radius: 1.5, background: blue}).render()]}).render()]}).render();
+        return !updating && s.studio.prefs.value.motion ? panelMotion("catalog-action", example.id, busy) : busy;
+    }
+    if version == example.version { return caption(tr("Установлен"), 13.0, green); }
+    const target = clone(s);
+    const item = clone(example);
+    const label = version == "" ? tr("Установить") : (upgrade ? tr("Обновить до ") : tr("Заменить на ")) + item.version;
+    return action(u64(651000) + u64(index), label, inlineWidth > 0.0 ? inlineWidth : version == "" ? 112.0 : 152.0, () => catalogInstall(target, item), primary, !primary);
+}
+
+fn details(s: &GraphWorkspace, w: float, installed: &PluginInfo[], example: &BundledExample, index: int, compact: bool): Node[] {
+    const target = clone(s);
+    const intro = bar([badge(category(example), 56.0), (new Column {gap: 4.0, children: [caption(extensionLabel(example.id, example.name), 22.0, ink),
+        caption(tr(categories[category(example)]) + tr("  ·  Версия ") + example.version)]}).render(), spacer(),
+        pluginAction(s, example, index, installedVersion(installed, example.id), true)], 16.0);
+    let rows = [(new Row {width: w, height: compact ? 28.0 : 40.0, gap: 4.0, align: Align.Start, children: [
+        iconButton(650038, s.studio.catalog.value ? tr("Назад в каталог") : tr("Назад к установленным"), "back", 28.0, () => openExample(target, -1), 16.0),
+        (new Button {key: 650068, value: s.studio.catalog.value ? tr("Каталог плагинов") : tr("Установленные плагины"), width: 173.0, height: 32.0, size: 13.0,
+            padding: 0.0, background: u32(0), color: secondary, onClick: () => openExample(target, -1)}).render(),
+    ]}).render()];
+    const description = match example.id {
+        "aperture.micro" => tr("Усиливает контраст мелких деталей. После растяжения помогает различить тонкие волокна туманности."),
+        "aperture.profile" => tr("Карта относительной высоты локальных максимумов над средним восьми соседних пикселей. Порог отсекает слабые пики."),
+        "aperture.sho" => tr("Подайте Hα, O III, S II в каналах R, G, B. На выходе каналы идут в порядке S II, Hα, O III."),
+        "aperture.halo" => tr("Создаёт маску свечения вокруг локальных максимумов выше порога. Яркие ядра остаются чёрными."),
+        _ => pluginInfo(example.id),
+    };
+    const measure: float = min(563.0, w);
+    rows.pushMove((new Column {width: w, gap: compact ? 12.0 : 16.0, children: [intro,
+        (new Column {width: measure, height: w < 480.0 ? 59.0 : 43.0, children: [
+            (new Text {value: description, width: measure, size: 14.0, color: secondary, maxLines: 3}).render()]}).render(),
+    ]}).render());
+    if !example.ui {
+        rows.pushMove(gap(compact ? 0.0 : 8.0));
+        const demo = toolDemoFor(s, example.id);
+        if demo != null {
+            rows.pushMove(panelMotion("catalog-demo", example.id, demoPair(demo, w)));
+            rows.pushMove(bar([caption("ESO / Igor Chekalin · CC BY 4.0", 11.5), spacer(), caption(tr("Пример обработки"), 11.5)]));
+        } else {
+            const waiting = s.importTask.value != null;
+            const cell = (w - 12.0) * 0.5;
+            const placeholder = (new Column {width: cell, height: cell * 0.96, background: header, radius: 14.0,
+                padding: 14.0, children: [caption(waiting ? tr("Обработка примера…") : tr("Предпросмотр недоступен"))]}).render();
+            rows.pushMove(bar([clone(placeholder), placeholder], 12.0));
+            rows.pushMove(gap(14.0));
+        }
+    }
+    rows.pushMove(gap(compact ? 0.0 : 8.0));
+    rows.pushMove(rule(w));
+    rows.pushMove(gap(compact ? 0.0 : 4.0));
+    let facts = [example.ui ? tr("Плагин интерфейса") : tr("В библиотеке нод")];
+    let values = [extensionLabel(example.id, example.name)];
+    if !example.ui { facts.push(tr("Вход и выход")); values.push("RGB  ·  Float32"); }
+    if example.label != "" { facts.push(tr("Параметр")); values.push(extensionParameter(example.id, example.label)); }
+    facts.push(tr("Модуль")); values.push("WASM  ·  API " + toString(example.api));
+    let columns: Node[] = [];
+    for (let i = 0; i < facts.length; i += 1) {
+        columns.pushMove((new Column {width: i == 0 ? w * 0.31 : w * 0.21, gap: 7.0, children: [
+            caption(facts[i], 13.0), caption(values[i], 14.0, ink, false, 2)]}).render());
+    }
+    rows.pushMove(bar(columns, 6.0));
+    return rows;
+}
+
+fn extensionMenu(s: &GraphWorkspace, key: u64, title: &string, file: &string, on: bool,
+    example: int, manage: fn(): void): Node {
+    const target = clone(s);
+    const open = s.studio.dropdown.value == key;
+    let items: Node[] = [];
+    if open {
+        const name = clone(file);
+        if example >= 0 {
+            items.pushMove(menuItem(key + 2, tr("Сведения в каталоге"), 192.0, () => {
+                target.studio.dropdown.value = u64(0);
+                openExample(target, example);
+            }));
+        }
+        if on {
+            items.pushMove(menuItem(key + 3, tr("Добавить в пак…"), 192.0, () => {
+                target.studio.dropdown.value = u64(0);
+                target.studio.picked.value = [name];
+                target.notice.value = "";
+                target.modal.value = "pack";
+            }));
+        }
+        items.pushMove(menuItem(key + 4, tr("Управление WASM…"), 192.0, () => {
+            target.studio.dropdown.value = u64(0);
+            manage();
+        }));
+    }
+    return (new Popup {key: key, open: open, width: 32.0, popupWidth: 206.0, padding: 7.0, gap: 2.0,
+        radius: 11.0, offset: 5.0, background: raised, border: outline, borderWidth: 1.0,
+        dismissLabel: tr("Закрыть действия расширения"), captureWheel: true,
+        onDismiss: () => { target.studio.dropdown.value = u64(0); },
+        children: [iconButton(key + 1, tr("Действия · ") + title, "more", 32.0,
+            () => { target.studio.dropdown.value = open ? u64(0) : key; }, 19.0)], content: items}).render();
+}
+
+// Keep the switch and actions aligned when an update appears or completes.
+fn installedRow(w: float, group: int, title: &string, version: &string, note: &string,
+    update: Node | null, toggle: Node, menu: Node): Node {
+    const detailsWidth = w - 58.0 - 76.0 - 12.0 - (update != null ? 158.0 : 0.0);
+    // Shape the entire line during layout. A pre-render width query can return
+    // zero while the first native frame is being prepared.
+    const label = version == "" ? caption(title, 15.0, ink) :
+        (new RichText {width: detailsWidth, size: 14.5, maxLines: 1, spans: [
+            new TextSpan {text: title, color: ink}, new TextSpan {text: "   " + version, color: muted}
+        ]}).render();
+    let fields = [badge(group), (new Row {width: 14.0}).render(),
+        (new Column {width: detailsWidth, gap: 5.0, children: [
+            label, caption(note, 13.0, muted, false, 2)]}).render(), (new Row {width: 12.0}).render()];
+    if update != null {
+        fields.pushMove(clone(update));
+        fields.pushMove((new Row {width: 20.0}).render());
+    }
+    fields.pushMove(toggle);
+    fields.pushMove((new Row {width: 12.0}).render());
+    fields.pushMove(menu);
+    return (new Row {width: w, height: 83.0, align: Align.Center, gap: 0.0, children: fields}).render();
+}
+
+fn pluginList(s: &GraphWorkspace, w: float, manage: fn(): void, examples: &BundledExample[],
+    installed: &PluginInfo[], nodes: &LibraryNode[]): Node[] {
+    const target = clone(s);
+    const a = &s.studio;
+    const catalog = a.catalog.value;
+    const query = toLowerCase(trim(a.query.value.text()));
+    const filterMode = a.installedFilter.value;
+    const searchWidth = catalog ? w : w - 158.0;
+    const search = (new Row {width: searchWidth, height: 36.0, padding: 9.0, radius: 10.0, gap: 9.0,
+        align: Align.Center, background: surface, children: [glyph("search", 16.0, muted),
+            (new TextInput {key: 650034, label: tr("Поиск плагинов"), placeholder: catalog ? tr("Поиск по каталогу") : tr("Поиск плагинов и нод"),
+                width: searchWidth - 44.0, size: 14.0, padding: 0.0, background: u32(0), focusColor: u32(0),
+                color: ink, placeholderColor: muted, model: clone(a.query)}).render()]}).render();
+    let rows = [bar([caption(tr("Плагины"), 23.0, ink), spacer(), action(650030, "GitHub…", 90.0, () => {
+            target.notice.value = ""; target.modal.value = "git";
+        }), action(650031, tr("Установить из файла"), 167.0, () => chooseLocalNode(target))]),
+        gap(catalog ? 9.0 : 5.0), bar([tabButton(650032, tr("Установленные"), 127.0, !catalog, () => {
+            target.studio.catalog.value = false; resetEditor(target.studio.query);
+        }), tabButton(650033, tr("Каталог"), 85.0, catalog, () => {
+            target.studio.catalog.value = true; resetEditor(target.studio.query);
+        })], 16.0), rule(w), gap(catalog ? 6.0 : 0.0),
+        catalog ? clone(search) : bar([search, choice(s, 650039, optionLabel(650039, filterMode, ""), filterMode, [0, 1, 2])], 11.0)];
+    let count = 0;
+    if catalog {
+        const active = a.filter.value;
+        let filters: Node[] = [];
+        for (let i = 0; i < categories.length; i += 1) {
+            const filter = i;
+            filters.pushMove((new Button {key: u64(650200) + u64(i), value: tr(categories[i]), width: i == 5 ? 93.0 : i == 0 ? 48.0 : 68.0,
+                height: 30.0, size: 13.0, padding: 4.0, radius: 9.0, align: Align.Center, color: active == i ? accent : muted,
+                background: active == i ? tint : u32(0), onClick: () => { target.studio.filter.value = filter; }}).render());
+        }
+        rows.pushMove(bar(filters));
+        const countIndex = rows.length;
+        if query != "" { rows.pushMove(spacer()); }
+        for (let i = 0; i < examples.length; i += 1) {
+            const item = &examples[i];
+            const group = category(item);
+            if active != 0 && group != active { continue; }
+            const info = pluginInfo(item.id);
+            if query != "" && indexOf(toLowerCase(extensionLabel(item.id, item.name) + " " + item.id + " " + info), query, 0) < 0 { continue; }
+            const index = i;
+            const textWidth = w > 590.0 ? w - 344.0 : w - 252.0;
+            rows.pushMove((new Row {width: w, height: 63.0, align: Align.Center, gap: 9.0, children: [
+                badge(group), (new Column {width: textWidth, gap: 0.0, children: [
+                    (new Button {key: u64(652000) + u64(i), value: extensionLabel(item.id, item.name), width: textWidth, padding: 0.0, height: 28.0,
+                        size: 15.0, color: ink, background: u32(0), align: Align.Start,
+                        onClick: () => openExample(target, index)}).render(), caption(info, 13.0, muted, false, 2),
+                ]}).render(), spacer(), (new Text {width: w > 590.0 ? 90.0 : 1.0, value: w > 590.0 ? tr(categories[group]) : "", size: 12.0, color: muted}).render(), pluginAction(s, item, i, installedVersion(installed, item.id)),
+            ]}).render());
+            rows.pushMove(rule(w)); count += 1;
+        }
+        if query != "" { rows[countIndex] = caption(tr("Найдено · ") + toString(count)); }
+    } else {
+        rows.pushMove(gap(4.0));
+        for (let i = 0; i < min(256, installed.length); i += 1) {
+            const item = &installed[i];
+            const id = item.manifest.id;
+            if dependency(nodes, id) || indexOf(toLowerCase(extensionLabel(item.manifest.id, item.manifest.name) + " " + id + " " + pluginInfo(id)), query, 0) < 0 { continue; }
+            const on = item.enabled;
+            if ((filterMode == 1 && !on) || (filterMode == 2 && on)) { continue; }
+            let update: Node | null = null;
+            let example = -1;
+            let group = supportsWorkspace(item.manifest.profile) ? 5 : item.manifest.mask ? 2 : 1;
+            for (let j = 0; j < examples.length; j += 1) {
+                if examples[j].id != id { continue; }
+                group = category(examples[j]);
+                example = j;
+                if pluginUpgrade(item.manifest.version, examples[j].version) {
+                    update = pluginAction(s, examples[j], j, item.manifest.version, false, 138.0);
+                }
+                break;
+            }
+            const name = extensionLabel(item.manifest.id, item.manifest.name);
+            rows.pushMove(installedRow(w, group, name, item.manifest.version, pluginInfo(id), update,
+                switchButton(u64(653000) + u64(i), name, on, () => togglePlugin(target, id, !on)),
+                extensionMenu(s, u64(670000) + u64(i) * 5, name, id + ".aplugin", on, example, clone(manage))));
+            rows.pushMove(rule(w));
+            count += 1;
+        }
+        for (let i = 0; i < min(256, nodes.length); i += 1) {
+            const node = &nodes[i];
+            const id = node.pluginId;
+            if indexOf(toLowerCase(extensionLabel(node.definition.id, node.definition.name) + " " + node.definition.id), query, 0) < 0 { continue; }
+            const on = enabled(installed, id);
+            if ((filterMode == 1 && !on) || (filterMode == 2 && on)) { continue; }
+            const kind = node.definition.kind == "group" ? tr("Конструктор") : node.definition.kind == "expression" ? "PixelMath" :
+                node.definition.teyra != "" ? "Teyra → WASM" : "WASM";
+            const name = extensionLabel(node.definition.id, node.definition.name);
+            const state = id == "" ? (new Text {width: 32.0, value: tr("Нода"), size: 12.0, color: muted}).render() :
+                switchButton(u64(654000) + u64(i), name, on, () => togglePlugin(target, id, !on));
+            rows.pushMove(installedRow(w, node.definition.mask ? 2 : 0, name, "", kind + "  ·  " + node.definition.id,
+                null, state, extensionMenu(s, u64(672000) + u64(i) * 5, name, node.definition.id + ".anode", on, -1, clone(manage))));
+            rows.pushMove(rule(w));
+            count += 1;
+        }
+    }
+    if count == 0 { rows.pushMove(caption(query != "" ? tr("Ничего не найдено") : catalog ? tr("Каталог пуст") : tr("Нет установленных расширений"), 14.0)); }
+    rows.pushMove(gap(12.0));
+    rows.pushMove(bar([action(650035, tr("Создать пак…"), 137.0, () => {
+        target.studio.picked.value = []; target.modal.value = "pack"; target.notice.value = "";
+    }), action(650036, tr("Управление WASM…"), 166.0, manage)]));
+    rows.pushMove(caption(tr("Включённые ноды появятся в библиотеке."), 13.0, muted, false, 2));
+    return rows;
+}
+
+fn settingsSidebar(s: &GraphWorkspace, sidebar: float, section: int, installed: &PluginInfo[], nodes: &LibraryNode[]): Node {
+    const target = clone(s);
+    let total = nodes.length;
+    for (let i = 0; i < installed.length; i += 1) {
+        if !dependency(nodes, installed[i].manifest.id) { total += 1; }
+    }
+    let nav: Node[] = [];
+    for (let i = 0; i < names.length; i += 1) {
+        const index = i;
+        if i == 4 { nav.pushMove(gap(8.0)); nav.pushMove(rule(sidebar)); nav.pushMove(gap(8.0)); }
+        const counted = i == 4 && total > 0;
+        let fields = [(new Row {width: 2.0}).render(), glyph(symbols[i], 19.0, section == i ? accent : muted),
+            (new Button {key: u64(650100) + u64(i), value: tr(names[i]), width: sidebar - (counted ? 90.0 : 60.0),
+                height: 32.0, padding: 4.0, color: section == i ? accent : secondary, align: Align.Start, size: 14.0,
+                background: u32(0), onClick: () => preferences(target, index)}).render()];
+        if counted {
+            fields.pushMove((new Text {value: toString(total), width: 27.0, size: 13.0,
+                align: Align.End, color: muted, maxLines: 1}).render());
+        }
+        nav.pushMove((new Row {width: sidebar, height: 44.0, padding: 6.0, gap: 6.0,
+            align: Align.Center, radius: 10.0, background: section == i ? u32(0xff212b3b) : u32(0), children: fields}).render());
+    }
+    return (new Column {width: sidebar, gap: 4.0, children: nav}).render();
+}
+
+fn settingsHeader(s: &GraphWorkspace, width: float): Node {
+    const target = clone(s);
+    return (
+        <Row align={Align.Center} background={header} gap={12.0} height={60.0} padding={14.0} width={width}>
+            <Row width={1.0} />
+            {glyph("aperture", 24.0)}
+            <Text color={ink} size={16.0} value={tr("Апертура")} width={78.0} />
+            <Text color={secondary} size={14.0} value={tr("│   Настройки")} width={152.0} />
+            {spacer()}
+            {iconButton(650001, tr("Закрыть настройки"), "close", 34.0, () => leavePage(target))}
+        </Row>
+    );
+}
+
+export fn settingsView(s: &GraphWorkspace, width: float, height: float, manage: fn(): void): Node {
+    const section = s.studio.section.value;
+    const w = max(802.0, width);
+    const h = height - 60.0;
+    const compact = w > 900.0 && height <= 825.0 && section == 4 && s.studio.catalog.value;
+    const top = compact ? 24.0 : min(68.0, max(36.0, height * 0.06));
+    const sidebar = w <= 1050.0 ? 196.0 : 244.0;
+    const inset = w <= 1050.0 ? 28.0 : max(48.0, (w - 1064.0) * 0.5);
+    const distance = w <= 1050.0 ? 40.0 : min(96.0, max(44.0, w * 0.06));
+    const body = min(720.0, w - inset * 2.0 - sidebar - distance - 8.0);
+    const installed = s.plugins.value;
+    const nodes = s.library.value;
+    const menu = settingsSidebar(s, sidebar, section, installed, nodes);
+    let rows: Node[] = [];
+    if section == 4 {
+        const focus = s.studio.detail.value;
+        const examples = s.studio.examples.value;
+        rows = focus >= 0 && focus < examples.length
+            ? details(s, body, installed, examples[focus], focus, compact)
+            : pluginList(s, body, manage, examples, installed, nodes);
+    } else {
+        rows = options(s, body, section);
+    }
+    if s.notice.value != "" && s.modal.value == "" { rows.pushMove(caption(s.notice.value, 13.0, accent, false, 4)); }
+    rows.pushMove(gap(28.0));
+    const panel = (new Column {width: body, gap: section == 4 ? 8.0 : 1.5, children: rows}).render();
+    const rev = toString(section) + "/" + toString(s.studio.detail.value) + (s.studio.catalog.value ? "c" : "");
+    const page = (new Column {width: w, height: height, gap: 0.0, background: paper, children: [
+        settingsHeader(s, w),
+        (new Scroll {key: u64(650002) + u64(section), width: w, height: h, padding: 0.0, gap: 0.0, children: [
+            gap(top), (new Row {width: w, gap: 0.0, align: Align.Start, children: [
+                (new Row {width: inset}).render(), menu, (new Row {width: distance}).render(),
+                panelMotion("settings", rev, panel),
+            ]}).render()]}).render(),
+    ]}).render();
+    if w <= width { return page; }
+    return (new Scroll {key: 650009, width: width, height: height, axis: ScrollAxis.Horizontal, padding: 0.0, children: [page]}).render();
+}
+
+fn fileToggle(s: &GraphWorkspace, name: &string, title: &string, w: float, key: u64): Node {
+    const target = clone(s);
+    const id = clone(name);
+    const on = selected(s.studio.picked.value, id);
+    return menuItem(key, (on ? "✓    " : "○    ") + title, w, () => pick(target, id), on);
+}
+
+export fn extensionsDialog(s: &GraphWorkspace, modal: &string, w: float, h: float): Node[] {
+    const target = clone(s);
+    const cancel = action(655000, tr("Отмена"), 90.0, () => { target.studio.pending.value = null; target.modal.value = ""; target.notice.value = ""; });
+    if modal == "replace-plugin" {
+        const proposal = s.studio.replacement.value;
+        if proposal == null { return [cancel]; }
+        const verb = pluginUpgrade(proposal.installedVersion, proposal.example.version) ? tr("Обновить") : tr("Заменить");
+        return [caption(verb + tr(" плагин"), 18.0, ink), caption(extensionLabel(proposal.example.id, proposal.example.name), 15.0, ink),
+            caption(proposal.installedVersion + "  →  " + proposal.example.version, 14.0, accent),
+            caption(tr("Графы с другой контрольной суммой модуля потребуют повторного добавления ноды."), 13.0, muted, false, 3),
+            bar([spacer(), cancel, action(655001, verb, 108.0, () => confirmUpdate(target), true)])];
+    }
+    let rows: Node[] = [];
+    if modal == "install" {
+        const plan = s.studio.pending.value;
+        if plan == null { return [cancel]; }
+        if plan.plugins.length == 1 && plan.nodes.length == 0 {
+            const plugin = &plan.plugins[0].manifest;
+            const ui = supportsWorkspace(plugin.profile);
+            const on = s.studio.enableAfterInstall.value;
+            return [bar([caption(tr("Установка плагина"), 19.0, ink), spacer(),
+                    iconButton(655010, tr("Закрыть"), "close", 28.0, () => { target.studio.pending.value = null; target.modal.value = ""; }, 16.0)]),
+                bar([badge(ui ? 5 : plugin.mask ? 2 : 3), (new Column {gap: 6.0, children: [
+                    caption(extensionLabel(plugin.id, plugin.name), 16.0, ink), caption(plugin.id + " · " + plugin.version)]}).render()], 14.0),
+                rule(w), caption(pluginInfo(plugin.id), 14.0, secondary, false, 3),
+                bar([caption(tr("Вход")), spacer(), caption(ui ? tr("Рабочая область") : plugin.id == "aperture.sho" ? "Hα, O III, S II  ·  Float32" : tr("Кадр  ·  Float32"), 14.0, secondary)]),
+                bar([caption(tr("Выход")), spacer(), caption(ui ? tr("Интерфейс") : plugin.mask ? tr("Маска  ·  Float32") : plugin.id == "aperture.sho" ? "RGB  ·  Float32" : tr("Кадр  ·  Float32"), 14.0, secondary)]),
+                bar([caption(tr("Тип")), spacer(), caption(ui ? tr("Плагин интерфейса") : tr("Нода WASM"), 14.0, ink)]),
+                rule(w), bar([glyph("check", 15.0, green), caption(tr("Совместим с API ") + (ui ? tr("интерфейса") : tr("нод")) + " v" + toString(plugin.api), 13.0, secondary)], 9.0),
+                checkOption(655011, tr("Включить после установки"), w, on,
+                    () => { target.studio.enableAfterInstall.value = !on; }),
+                bar([spacer(), cancel, action(655003, tr("Установить"), 120.0, () => acceptDelivery(target), true)])];
+        }
+        for (let i = 0; i < plan.nodes.length; i += 1) {
+            const node = &plan.nodes[i];
+            rows.pushMove(bar([glyph("custom", 18.0), caption(extensionLabel(node.definition.id, node.definition.name), 14.0, ink), spacer(), caption(tr("Нода · ") + node.definition.kind)]));
+        }
+        for (let i = 0; i < plan.plugins.length; i += 1) {
+            const plugin = &plan.plugins[i].manifest;
+            const capability = supportsWorkspace(plugin.profile) ? tr("Интерфейс") : tr("Изображение");
+            rows.pushMove(bar([glyph("plugin", 18.0), caption(extensionLabel(plugin.id, plugin.name), 14.0, ink), spacer(), caption(capability + " · WASM · API " + toString(plugin.api))]));
+        }
+        if plan.revision != "" { rows.pushMove(caption(plan.origin + " · " + plan.revision, 12.0, muted, false, 4)); }
+        return [caption(tr("Установка расширений"), 19.0, ink), caption(packageLabel(plan), 15.0, ink), rule(w),
+            (new Scroll {key: 655002, width: w, height: min(h * 0.43, 46.0 * float(rows.length) + 12.0), padding: 0.0, gap: 14.0, children: rows}).render(),
+            caption(tr("✓   Проверка совместимости пройдена"), 13.0, green),
+            bar([spacer(), cancel, action(655003, tr("Установить"), 120.0, () => acceptDelivery(target), true)])];
+    }
+    const nodes = s.library.value;
+    const plugins = s.plugins.value;
+    for (let i = 0; i < min(512, nodes.length); i += 1) {
+        if !enabled(plugins, nodes[i].pluginId) { continue; }
+        rows.pushMove(fileToggle(s, nodes[i].definition.id + ".anode", extensionLabel(nodes[i].definition.id, nodes[i].definition.name) + tr("    ·    Нода"), w, u64(656000) + u64(i)));
+    }
+    for (let i = 0; i < min(512, plugins.length); i += 1) {
+        if !plugins[i].enabled || dependency(nodes, plugins[i].manifest.id) { continue; }
+        const p = &plugins[i].manifest;
+        rows.pushMove(fileToggle(s, p.id + ".aplugin", extensionLabel(p.id, p.name) + tr("    ·    Плагин"), w, u64(657000) + u64(i)));
+    }
+    if rows.length == 0 { rows.pushMove(caption(tr("Для экспорта установите и включите ноду или плагин."))); }
+    const count = s.studio.picked.value.length;
+    let buttons = [cancel, spacer()];
+    if count == 1 { buttons.pushMove(action(655004, tr("Отдельный файл"), 135.0, () => status(target, exportPicked(target, true)))); }
+    if count != 0 { buttons.pushMove(action(655005, tr("Собрать .apack"), 134.0, () => status(target, exportPicked(target, false)), true)); }
+    return [caption(tr("Создать пак"), 19.0, ink), caption(tr("Выбрано · ") + toString(count) + tr("     В ноды уже включены их WASM-модули."), 13.0, muted, false, 2),
+        (new Scroll {key: 655006, width: w, height: min(h * 0.48, 37.0 * float(rows.length)), gap: 5.0, padding: 0.0, children: rows}).render(),
+        bar(buttons)];
+}

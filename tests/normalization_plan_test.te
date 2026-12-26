@@ -1,0 +1,74 @@
+import {replaceAll, indexOf} from "std/text";
+import {expect} from "std/testing";
+import {Similarity} from "../src/geometry";
+import {NormalizationMode, NormalizationModel} from "../src/local_normalization";
+import {NormalizationPlan, decodeNormalizationPlan, encodeNormalizationPlan, validateNormalizationPlan} from "../src/normalization_plan";
+import {RegistrationPlan, RegistrationPlanFrame} from "../src/registration_plan";
+
+const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn layout(path: &string, index: int, dx: float): RegistrationPlanFrame {
+    return new RegistrationPlanFrame {path: path, index: index, format: "FITS", byteCount: 5760, sha256: sha,
+        width: 19, height: 17, channels: 1, topDown: false, matched: index == 0 ? 0 : 8,
+        mapping: new Similarity {offsetX: dx}};
+}
+
+fn plan(): NormalizationPlan {
+    const dx = 1.1234567890123457;
+    const registration = new RegistrationPlan {frames: [layout("/observing/ref.fits", 0, 0.0), layout("/observing/lights.fits", 3, dx)]};
+    let gains: float[] = [];
+    let offsets: float[] = [];
+    let support: int[] = [];
+    for (let i = 0; i < 12; i += 1) {
+        gains.push(0.8765432109876543 + float(i) / 31.0);
+        offsets.push(-2.123456789012345 + float(i) / 29.0);
+        support.push(i == 0 ? 0 : 8 + i);
+    }
+    const model = new NormalizationModel {referenceWidth: 19, referenceHeight: 17, width: 19, height: 17,
+        channels: 1, topDown: false, columns: 4, rows: 3, planes: 1, mapping: new Similarity {offsetX: dx},
+        gains: gains, offsets: offsets, support: support};
+    return new NormalizationPlan {registration: registration, spacing: 8, models: [model]};
+}
+
+fn hasError<T>(result: Result<T, string>, message: &string): bool => match result {
+    Err(error) => indexOf(error, message, 0) >= 0, Ok(_) => false,
+};
+
+test "Normalization plan preserves exact Float64 grids, physical indices, support and mapping" {
+    const initial = plan();
+    const text = encodeNormalizationPlan(initial)?;
+    const loaded = decodeNormalizationPlan(text)?;
+    expect(loaded.registration.frames[1].index).toBe(3);
+    expect(loaded.registration.frames[1].sha256).toBe(sha);
+    expect(loaded.models[0].mapping.offsetX).toBe(initial.models[0].mapping.offsetX);
+    expect(loaded.models[0].columns).toBe(4);
+    expect(loaded.models[0].rows).toBe(3);
+    for (let i = 0; i < 12; i += 1) {
+        expect(loaded.models[0].gains[i]).toBe(initial.models[0].gains[i]);
+        expect(loaded.models[0].offsets[i]).toBe(initial.models[0].offsets[i]);
+        expect(loaded.models[0].support[i]).toBe(initial.models[0].support[i]);
+    }
+    expect(encodeNormalizationPlan(loaded)?).toBe(text);
+}
+
+test "Normalization plan rejects corrupt, mismatched, or mode-inconsistent models" {
+    let value = plan();
+    const text = encodeNormalizationPlan(value)?;
+    expect(hasError(decodeNormalizationPlan(replaceAll(text, "\"version\":1", "\"version\":2")), "version")).toBe(true);
+    expect(hasError(decodeNormalizationPlan(replaceAll(text, "\"mode\":", "\"mode\":\"affine\",\"mode\":")), "duplicate")).toBe(true);
+    expect(hasError(decodeNormalizationPlan(replaceAll(text, "\"columns\":4", "\"columns\":3")), "layout")).toBe(true);
+    expect(hasError(decodeNormalizationPlan(replaceAll(text, "\"frame\":1", "\"frame\":0")), "frame index")).toBe(true);
+    expect(hasError(decodeNormalizationPlan(replaceAll(text, "\"planes\":1", "\"planes\":1,\"mapping\":{}")), "unknown")).toBe(true);
+    expect(hasError(decodeNormalizationPlan(replaceAll(text, "\"nodes\":\"", "\"nodes\":\"x")), "payload length")).toBe(true);
+    value.models[0].mapping.offsetX = 0.25;
+    expect(hasError(validateNormalizationPlan(value), "mapping")).toBe(true);
+    value.models[0].mapping.offsetX = value.registration.frames[1].mapping.offsetX;
+    value.models[0].support[1] = 385;
+    expect(hasError(validateNormalizationPlan(value), "support")).toBe(true);
+    value.models[0].support[1] = 10;
+    value.mode = NormalizationMode.Offset;
+    expect(hasError(validateNormalizationPlan(value), "mode")).toBe(true);
+    value.mode = NormalizationMode.Affine;
+    value.models[0].gains[0] = 0.0;
+    expect(hasError(validateNormalizationPlan(value), "gain")).toBe(true);
+}

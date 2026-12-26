@@ -1,0 +1,238 @@
+import {clone, read, share} from "std/memory";
+import {Sha256} from "std/crypto/sha256_stream";
+import {decodeHex, encodeHex} from "std/encoding";
+import {canonicalize, createDirectory, FileKind, metadata, readFileBounded, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic, writeBytesAtomic, writeTextAtomic} from "std/fs/atomic";
+import {Map} from "std/maps";
+import {fileName, join} from "std/path";
+import {slice, toLowerCase, toString, utf8} from "std/text";
+import {batchJson, parseBatchJson} from "./batch_manifest";
+import {decodeFits, encodeFits, loadFits, verifiedFloatFits, fitsHeader, FitsReadPlan, previewEdgeFor} from "./fits";
+import {reducePreview} from "./tone";
+import {Image} from "./image";
+import {ImageAsset, digestBufferLimit, imageDigest, loadImageAsset} from "./registration_plan_assets";
+
+const recipeRevision = "YASIP batch recipes 1";
+const maximumRecipeBytes = 4096;
+
+export struct BatchCache { objects: string; recipes: string; }
+export struct BatchArtifact { path: string; sha256: string; bytes: int; reused: bool = false; }
+export struct RecipeRecord {version: int = 1; key: string; sha256: string; bytes: int; mask: bool = false;}
+
+export fn batchDigest(text: &string): Result<string, string> {
+    let hash = Sha256.make();
+    hash.update(utf8(text)?)?;
+    return Ok(encodeHex(hash.finish()?));
+}
+
+export fn batchRecipeKey(purpose: &string, inputs: &string[]): Result<string, string> {
+    return batchDigest(batchJson([recipeRevision, purpose, batchJson(inputs)?])?);
+}
+
+export fn digestName(text: &string): bool {
+    if text.length != 64 || toLowerCase(text) != text { return false; }
+    return match decodeHex(text) { Ok(_) => true, Err(_) => false, };
+}
+
+export fn ensureBatchDirectory(path: &string): Result<string, string> {
+    if metadata(path)? == null { createDirectory(path)?; }
+    const resolved = canonicalize(path)?;
+    const stamp = metadata(resolved)?;
+    if stamp == null || stamp.kind != FileKind.Directory { return Err("Choose a batch output directory"); }
+    return Ok(resolved);
+}
+
+export fn batchSubdirectory(parent: &string, name: &string): Result<string, string> {
+    const path = join(parent, name)?;
+    const resolved = ensureBatchDirectory(path)?;
+    if resolved != path { return Err("Batch directory must belong to the selected output: " + path); }
+    return Ok(resolved);
+}
+
+export fn openBatchCache(output: &string): Result<BatchCache, string> {
+    const root = batchSubdirectory(output, ".yasip-batch-cache")?;
+    return Ok(new BatchCache {objects: batchSubdirectory(root, "objects")?, recipes: batchSubdirectory(root, "recipes")?});
+}
+
+fn recipePath(cache: &BatchCache, key: &string): Result<string, string> {
+    if !digestName(key) { return Err("Invalid batch recipe key"); }
+    return join(cache.recipes, key + ".json");
+}
+
+fn imageArtifact(path: &string): Result<BatchArtifact, string> {
+    let memo = Map<string, ImageAsset>.make();
+    const asset = loadImageAsset(path, memo)?;
+    if asset.source.path != path { return Err("Batch artifact must be a local regular file: " + path); }
+    return Ok(new BatchArtifact {path: path, sha256: asset.sha256, bytes: int(asset.stamp.size)});
+}
+
+fn checkedRecipe(cache: &BatchCache, key: &string): Result<BatchArtifact, string> {
+    const path = recipePath(cache, key)?;
+    if canonicalize(path)? != path { return Err("Unexpected batch recipe link"); }
+    const record = parseBatchJson<RecipeRecord>(readFileTextBounded(path, maximumRecipeBytes)?)?;
+    if record.version != 1 || record.key != key || !digestName(record.sha256) || record.bytes <= 0 {
+        return Err("Malformed batch recipe");
+    }
+    let item = imageArtifact(join(cache.objects, record.sha256 + ".fits")?)?;
+    if item.sha256 != record.sha256 || item.bytes != record.bytes { return Err("Batch artifact checksum changed"); }
+    item.reused = true;
+    return Ok(item);
+}
+
+export fn reusedBatchArtifact(cache: &BatchCache, key: &string): BatchArtifact | null => match checkedRecipe(cache, key) {
+    Ok(item) => item, Err(_) => null,
+};
+
+// Encode once. Both caches get independent atomic files from the same
+// immutable bytes. A recipe only becomes visible after its object does.
+fn publishEncoded(cache: &BatchCache, key: &string, record: &RecipeRecord,
+    publish: fn(&string): Result<bool, string>): Result<BatchArtifact, string> {
+    const index = recipePath(cache, key)?;
+    const path = join(cache.objects, record.sha256 + ".fits")?;
+    const item = new BatchArtifact {path: path, sha256: record.sha256, bytes: record.bytes};
+    if metadata(path)? == null || !matchesArtifact(path, item) {
+        publish(path)?;
+    }
+    writeTextAtomic(index, batchJson(record)? + "\n", AtomicWriteMode.Replace)?;
+    return Ok(item);
+}
+
+fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRecord,
+    publish: fn(&string): Result<bool, string>): Result<BatchArtifact, string> {
+    const local = publishEncoded(cache, record.key, record, clone(publish))?;
+    if mirror != null {
+        // A disconnected shared volume must not lose the local result.
+        match publishEncoded(mirror, record.key, record, publish) { Ok(_) => {}, Err(_) => {} };
+    }
+    return Ok(local);
+}
+
+@cfg(os == "windows") {
+    import {Pointer, free, fromAddress, readBytes, utf16, bytes as packedBytes} from "std/ffi";
+    import {addressOf, allocate, sizeOf, copy} from "std/raw";
+    import native fn packFits(out: Pointer, size: int, samples: Pointer, count: int, offset: int, hash: Pointer): int
+        from "aperture_compute.dll" as "ap_fits_pack";
+    import native fn writePacked(name: Pointer, data: Pointer, length: int): int
+        from "aperture_compute.dll" as "ap_fits_publish";
+
+    fn encodePacked(image: &Image, header: &u8[], data: u64, size: int): Result<string, string> {
+        const prefix = packedBytes(header).address();
+        defer { unsafe free(unsafe fromAddress(prefix)); }
+        unsafe copy(unsafe fromAddress(data), unsafe fromAddress(prefix), u64(header.length));
+        const hash = (unsafe allocate(32)).address();
+        if hash == 0 { return Err("Cannot allocate FITS digest"); }
+        defer { unsafe free(unsafe fromAddress(hash)); }
+        // addressOf needs owned storage. No byte array proportional to the file
+        // is created and only the packed buffer survives during publication.
+        let pixels = clone(image.samples);
+        const first = (unsafe addressOf(pixels[0])).address();
+        if (unsafe addressOf(pixels[pixels.length - 1])).address() != first + u64(pixels.length - 1) * 8 ||
+            unsafe packFits(unsafe fromAddress(data), size, unsafe fromAddress(first), pixels.length,
+                header.length, unsafe fromAddress(hash)) != 1 { return Err("Cannot encode cached FITS"); }
+        return Ok(encodeHex(unsafe readBytes(unsafe fromAddress(hash), 32)?));
+    }
+
+    fn publishPacked(path: &string, data: u64, size: int): Result<bool, string> {
+        const name = utf16(path)?.address();
+        defer { unsafe free(unsafe fromAddress(name)); }
+        if unsafe writePacked(unsafe fromAddress(name), unsafe fromAddress(data), size) != 1 {
+            return Err("Cannot publish cached FITS: " + path);
+        }
+        return Ok(true);
+    }
+
+    fn storePacked(cache: &BatchCache, key: &string, image: &Image, mirror: &BatchCache | null,
+        mask: bool): Result<BatchArtifact | null, string> {
+        if unsafe sizeOf<f32>() != 8 { return Ok(null); }
+        const header = fitsHeader(image)?;
+        const size = header.length + (image.samples.length * 4 + 2879) / 2880 * 2880;
+        const data = (unsafe allocate(u64(size))).address();
+        if data == 0 { return Err("Cannot allocate cached FITS"); }
+        defer { unsafe free(unsafe fromAddress(data)); }
+        const record = new RecipeRecord {key: key, sha256: encodePacked(image, header, data, size)?, bytes: size, mask: mask};
+        return Ok(publishPair(cache, mirror, record, path => publishPacked(path, data, size))?);
+    }
+} else {
+    fn storePacked(cache: &BatchCache, key: &string, image: &Image, mirror: &BatchCache | null,
+        mask: bool): Result<BatchArtifact | null, string> => Ok(null);
+}
+
+export fn storeBatchImage(cache: &BatchCache, key: &string, image: &Image,
+    mirror: BatchCache | null = null, mask: bool = false): Result<BatchArtifact, string> {
+    if !digestName(key) { return Err("Invalid batch recipe key"); }
+    const fast = storePacked(cache, key, image, mirror, mask)?;
+    if fast != null { return Ok(fast); }
+    const buffer = share(encodeFits(image)?);
+    const record = new RecipeRecord {key: key, sha256: imageDigest(buffer)?, bytes: read(buffer, bytes => bytes.length), mask: mask};
+    return publishPair(cache, mirror, record, path => read(buffer, bytes => writeBytesAtomic(path, bytes, AtomicWriteMode.Replace)));
+}
+
+// Publish an immutable object before its recipe. A session never holds a
+// pointer into the shared cache, so another window may evict files safely.
+export fn mirrorArtifact(cache: &BatchCache, key: &string, item: &BatchArtifact, mask: bool): Result<BatchArtifact, string> {
+    const index = recipePath(cache, key)?;
+    if !digestName(item.sha256) { return Err("Invalid artifact digest"); }
+    const path = join(cache.objects, item.sha256 + ".fits")?;
+    if !matchesArtifact(path, item) {
+        copyFileAtomic(path, item.path, item.bytes, AtomicWriteMode.Replace)?;
+        if !matchesArtifact(path, item) { return Err("Artifact changed while copying"); }
+    }
+    const record = new RecipeRecord {key: key, sha256: item.sha256, bytes: item.bytes, mask: mask};
+    writeTextAtomic(index, batchJson(record)? + "\n", AtomicWriteMode.Replace)?;
+    return Ok(new BatchArtifact {path: path, sha256: item.sha256, bytes: item.bytes, reused: true});
+}
+
+export fn loadBatchArtifact(item: &BatchArtifact): Result<Image, string> {
+    let plan = new FitsReadPlan {};
+    return loadBatchFrame(item, plan);
+}
+
+export fn loadBatchFrame(item: &BatchArtifact, plan: &mut FitsReadPlan): Result<Image, string> {
+    const packed = verifiedFloatFits(item.path, item.bytes, item.sha256, plan)?;
+    if packed != null { return Ok(packed); }
+    if plan.edge == 0 { return loadStandardFrame(item); }
+    const image = loadStandardFrame(item)?;
+    const edge = previewEdgeFor(plan, image.width, image.height);
+    return reducePreview(image, edge, plan.scale != 0);
+}
+
+fn loadStandardFrame(item: &BatchArtifact): Result<Image, string> {
+    // Decode the exact bytes that were verified. Large inputs retain
+    // the bounded streaming reader rather than allocating another frame.
+    if item.bytes > 0 && item.bytes <= digestBufferLimit {
+        if canonicalize(item.path)? != item.path { return Err("Unexpected batch artifact link"); }
+        const bytes = readFileBounded(item.path, item.bytes)?;
+        if bytes.length != item.bytes { return Err("Batch artifact size changed: " + item.path); }
+        const buffer = share(bytes);
+        if imageDigest(buffer)? != item.sha256 { return Err("Batch artifact changed before use: " + item.path); }
+        return read(buffer, data => decodeFits(data));
+    }
+    const current = imageArtifact(item.path)?;
+    if current.sha256 != item.sha256 || current.bytes != item.bytes { return Err("Batch artifact changed before use: " + item.path); }
+    return loadFits(item.path);
+}
+
+fn matchesArtifact(path: &string, artifact: &BatchArtifact): bool => match imageArtifact(path) {
+    Ok(value) => value.sha256 == artifact.sha256 && value.bytes == artifact.bytes,
+    Err(_) => false,
+};
+
+export fn verifiedBatchOutput(path: &string, sha256: &string, bytes: int): bool =>
+    digestName(sha256) && bytes > 0 &&
+    matchesArtifact(path, new BatchArtifact {path: path, sha256: sha256, bytes: bytes});
+
+export fn publishBatchArtifact(directory: &string, name: &string, artifact: &BatchArtifact): Result<string, string> {
+    if (fileName(name)? ?? "") != name { return Err("Invalid batch result name"); }
+    let path = join(directory, name + ".fits")?;
+    if matchesArtifact(path, artifact) { return Ok(path); }
+    if metadata(path)? != null {
+        path = join(directory, name + "-" + slice(artifact.sha256, 0, 16) + ".fits")?;
+        if matchesArtifact(path, artifact) { return Ok(path); }
+    }
+    match copyFileAtomic(path, artifact.path, artifact.bytes, AtomicWriteMode.CreateNew) {
+        Ok(_) => {},
+        Err(error) => { if !matchesArtifact(path, artifact) { return Err(error); } },
+    };
+    if !matchesArtifact(path, artifact) { return Err("Published batch output checksum mismatch: " + path); }
+    return Ok(path);
+}

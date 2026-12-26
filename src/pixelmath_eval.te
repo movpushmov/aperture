@@ -1,0 +1,177 @@
+import {absFloat, ceil, floor, FLOAT_MAX, isFinite, isNaN, round, trunc} from "std/math";
+import {midtonesTransfer} from "./tone";
+import {PMOp} from "./pixelmath_ops";
+
+import native fn pm_sqrt(x: float): float from "m" as "sqrt";
+import native fn pm_exp(x: float): float from "m" as "exp";
+import native fn pm_log(x: float): float from "m" as "log";
+import native fn pm_log10(x: float): float from "m" as "log10";
+import native fn pm_log2(x: float): float from "m" as "log2";
+import native fn pm_sin(x: float): float from "m" as "sin";
+import native fn pm_cos(x: float): float from "m" as "cos";
+import native fn pm_tan(x: float): float from "m" as "tan";
+import native fn pm_asin(x: float): float from "m" as "asin";
+import native fn pm_acos(x: float): float from "m" as "acos";
+import native fn pm_atan(x: float): float from "m" as "atan";
+import native fn pm_sinh(x: float): float from "m" as "sinh";
+import native fn pm_cosh(x: float): float from "m" as "cosh";
+import native fn pm_tanh(x: float): float from "m" as "tanh";
+import native fn pm_asinh(x: float): float from "m" as "asinh";
+import native fn pm_acosh(x: float): float from "m" as "acosh";
+import native fn pm_atanh(x: float): float from "m" as "atanh";
+import native fn pm_pow(x: float, y: float): float from "m" as "pow";
+import native fn pm_atan2(x: float, y: float): float from "m" as "atan2";
+import native fn pm_fmod(x: float, y: float): float from "m" as "fmod";
+
+const epsilon: float = 2.220446049250313e-16;
+
+fn flag(value: bool): float => value ? 1.0 : 0.0;
+export fn pmSqrt(value: float): float => unsafe pm_sqrt(value);
+export const gaussianMadFactor: float = 1.4826;
+
+export fn pmClamp(value: float, low: float, high: float): float =>
+    value < low ? low : (value > high ? high : value);
+
+// Scaling the endpoints first also handles finite intervals wider than the
+// largest representable double. Endpoints remain exact.
+export fn pmUnit(value: float, low: float, high: float): float {
+    if value <= low { return 0.0; }
+    if value >= high { return 1.0; }
+    const span = high - low;
+    if isFinite(span) { return (value - low) / span; }
+    return (0.5 * value - 0.5 * low) / (0.5 * high - 0.5 * low);
+}
+
+fn bitOp(op: PMOp, left: float, right: float, invalid: float): float {
+    const a = trunc(left);
+    const b = trunc(right);
+    if !isFinite(a) || !isFinite(b) || a < -2147483648.0 || a > 2147483647.0 ||
+        b < -2147483648.0 || b > 2147483647.0 { return invalid; }
+    const x = int(a);
+    const y = int(b);
+    return match op {
+        PMOp.BitAnd => float(x & y),
+        PMOp.BitNand => float(~(x & y)),
+        PMOp.BitOr => float(x | y),
+        PMOp.BitNor => float(~(x | y)),
+        PMOp.BitXor => float(x ^ y),
+        _ => float(~(x ^ y))
+    };
+}
+
+fn reduce(op: PMOp, stack: &mut float[], base: int, n: int): float {
+    if op == PMOp.Mad {
+        const center = reduce(PMOp.Median, stack, base, n);
+        for (let i = 0; i < n; i += 1) { stack[base + i] = absFloat(stack[base + i] - center); }
+        return gaussianMadFactor * reduce(PMOp.Median, stack, base, n);
+    }
+    let value = stack[base];
+    let m2 = 0.0;
+    if op == PMOp.Modulus { value = absFloat(value); }
+    for (let i = 1; i < n; i += 1) {
+        const next = stack[base + i];
+        if op == PMOp.Minimum { if next < value { value = next; } }
+        else if op == PMOp.Maximum { if next > value { value = next; } }
+        else if op == PMOp.Modulus { value += absFloat(next); }
+        else if op == PMOp.Variance || op == PMOp.StdDev {
+            const delta = next - value;
+            value += delta / float(i + 1);
+            m2 += delta * (next - value);
+        }
+        else if op == PMOp.Median {
+            // At most 32 operands, held in the part of the evaluation stack
+            // consumed by this instruction. No per-pixel array or sort closure.
+            let j = i;
+            while j > 0 && stack[base + j - 1] > next {
+                stack[base + j] = stack[base + j - 1];
+                j -= 1;
+            }
+            stack[base + j] = next;
+        } else { value += next; }
+    }
+    if op == PMOp.Mean { return value / float(n); }
+    if op == PMOp.Variance || op == PMOp.StdDev {
+        const variance = n < 2 ? 0.0 : m2 / float(n - 1);
+        return op == PMOp.Variance ? variance : pmSqrt(variance);
+    }
+    if op == PMOp.Median {
+        const k = base + n / 2;
+        return n % 2 == 1 ? stack[k] : 0.5 * stack[k - 1] + 0.5 * stack[k];
+    }
+    return value;
+}
+
+export fn pmScalar(op: PMOp, stack: &mut float[], base: int, n: int, invalid: float): float {
+    const a = stack[base];
+    const b = n > 1 ? stack[base + 1] : 0.0;
+    const c = n > 2 ? stack[base + 2] : 0.0;
+    if op == PMOp.IsFinite { return flag(isFinite(a)); }
+    if op == PMOp.IsNan { return flag(isNaN(a)); }
+    if op == PMOp.LogicalAnd && (a == 0.0 || b == 0.0) { return 0.0; }
+    if op == PMOp.LogicalOr && (!isNaN(a) && a != 0.0 || !isNaN(b) && b != 0.0) { return 1.0; }
+    for (let i = 0; i < n; i += 1) { if isNaN(stack[base + i]) { return invalid; } }
+    return match op {
+        PMOp.Negate => -a,
+        PMOp.Complement => 1.0 - a,
+        PMOp.LogicalNot => flag(a == 0.0),
+        PMOp.Add => a + b,
+        PMOp.Subtract => a - b,
+        PMOp.Difference => absFloat(a - b),
+        PMOp.Multiply => a * b,
+        PMOp.Divide => absFloat(b) > epsilon ? a / b : FLOAT_MAX,
+        PMOp.Remainder => absFloat(b) > epsilon ? unsafe pm_fmod(a, b) : 0.0,
+        PMOp.Power => unsafe pm_pow(a, b),
+        PMOp.Less => flag(a < b),
+        PMOp.LessEqual => flag(a <= b),
+        PMOp.Greater => flag(a > b),
+        PMOp.GreaterEqual => flag(a >= b),
+        PMOp.Equal => flag(a == b),
+        PMOp.Unequal => flag(a != b),
+        PMOp.LogicalAnd => 1.0,
+        PMOp.LogicalOr => 0.0,
+        PMOp.BitAnd => bitOp(op, a, b, invalid),
+        PMOp.BitNand => bitOp(op, a, b, invalid),
+        PMOp.BitOr => bitOp(op, a, b, invalid),
+        PMOp.BitNor => bitOp(op, a, b, invalid),
+        PMOp.BitXor => bitOp(op, a, b, invalid),
+        PMOp.BitXnor => bitOp(op, a, b, invalid),
+        PMOp.Absolute => absFloat(a),
+        PMOp.Sqrt => unsafe pm_sqrt(a),
+        PMOp.Exp => unsafe pm_exp(a),
+        PMOp.Ln => unsafe pm_log(a),
+        PMOp.Log10 => unsafe pm_log10(a),
+        PMOp.Log2 => unsafe pm_log2(a),
+        PMOp.Sin => unsafe pm_sin(a),
+        PMOp.Cos => unsafe pm_cos(a),
+        PMOp.Tan => unsafe pm_tan(a),
+        PMOp.Asin => unsafe pm_asin(a),
+        PMOp.Acos => unsafe pm_acos(a),
+        PMOp.Sinh => unsafe pm_sinh(a),
+        PMOp.Cosh => unsafe pm_cosh(a),
+        PMOp.Tanh => unsafe pm_tanh(a),
+        PMOp.Asinh => unsafe pm_asinh(a),
+        PMOp.Acosh => unsafe pm_acosh(a),
+        PMOp.Atanh => unsafe pm_atanh(a),
+        PMOp.Atan => n == 1 ? unsafe pm_atan(a) : unsafe pm_atan2(a, b),
+        PMOp.Floor => floor(a),
+        PMOp.Ceil => ceil(a),
+        PMOp.Trunc => trunc(a),
+        PMOp.Round => {
+            if n == 1 { return round(a); }
+            if b < 0.0 || b > 15.0 || b != trunc(b) { return invalid; }
+            const factor = unsafe pm_pow(10.0, b);
+            const scaled = a * factor;
+            return isFinite(scaled) ? round(scaled) / factor : a;
+        },
+        PMOp.Frac => a - trunc(a),
+        PMOp.Sign => a < 0.0 ? -1.0 : (a > 0.0 ? 1.0 : 0.0),
+        PMOp.Mtf => a < 0.0 || a > 1.0 ? invalid : midtonesTransfer(b, a),
+        PMOp.Range => pmClamp(a, b, c),
+        PMOp.Rescale => {
+            const low = b < c ? b : c;
+            const high = b < c ? c : b;
+            return high - low <= epsilon ? 0.0 : pmUnit(a, low, high);
+        },
+        _ => reduce(op, stack, base, n)
+    };
+}

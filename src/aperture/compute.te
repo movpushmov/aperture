@@ -1,0 +1,199 @@
+import {tr, isEnglish} from "../localization";
+import {pointRecipe} from "./pixels";
+import {Pointer, free, fromAddress, readUtf8, utf8} from "std/ffi";
+import {join} from "std/path";
+import {loadF32, storeF32, storeF64} from "std/raw";
+import {appContents} from "./resources";
+
+export struct ComputeDevice {
+    label: string = "";
+    detail: string = "";
+}
+
+@cfg(os == "macos") {
+    import native fn openLibrary(path: Pointer, mode: int): Pointer from "c" as "dlopen";
+    import native fn closeLibrary(handle: Pointer): int from "c" as "dlclose";
+    import native fn findSymbol(handle: Pointer, name: Pointer): Pointer from "c" as "dlsym";
+    import native fn folder(fnAddress: Pointer, initial: Pointer): Pointer from "pointer";
+    import native fn control(fnAddress: Pointer, command: int, value: int, threads: int, memory: int): int from "pointer";
+    import native fn blur(fnAddress: Pointer, data: Pointer, w: int, h: int, weights: Pointer, count: int): int from "pointer";
+
+    fn library(): Result<u64, string> {
+        const path = utf8(join(appContents()?, "MacOS/libaperture_native.dylib")?)?.address();
+        defer { unsafe free(unsafe fromAddress(path)); }
+        // RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE keeps the worker's queue and
+        // memory monitor alive while balancing each open with a close.
+        const handle = (unsafe openLibrary(unsafe fromAddress(path), 134)).address();
+        if handle == 0 { return Err(tr("Встроенная библиотека вычислений недоступна")); }
+        return Ok(handle);
+    }
+
+    fn symbol(handle: u64, name: &string): Result<u64, string> {
+        const text = utf8(name)?.address();
+        defer { unsafe free(unsafe fromAddress(text)); }
+        const pointer = (unsafe findSymbol(unsafe fromAddress(handle), unsafe fromAddress(text))).address();
+        if pointer == 0 { return Err(tr("Не найдена функция ") + name); }
+        return Ok(pointer);
+    }
+
+    export fn chooseDirectory(initial: &string): Result<string, string> {
+        const handle = library()?;
+        defer { const ignored = unsafe closeLibrary(unsafe fromAddress(handle)); }
+        const fnAddress = symbol(handle, "aperture_folder")?;
+        const start = utf8(initial)?.address();
+        defer { unsafe free(unsafe fromAddress(start)); }
+        const path = (unsafe folder(unsafe fromAddress(fnAddress), unsafe fromAddress(start))).address();
+        if path == 0 { return Ok(""); }
+        defer { unsafe free(unsafe fromAddress(path)); }
+        return unsafe readUtf8(unsafe fromAddress(path), 4096);
+    }
+
+    fn configure(command: int, value: int, threads: int, memory: int): Result<int, string> {
+        const handle = library()?;
+        defer { const ignored = unsafe closeLibrary(unsafe fromAddress(handle)); }
+        const fnAddress = symbol(handle, "aperture_control")?;
+        if command == 1 {
+            const ignored = unsafe control(unsafe fromAddress(fnAddress), 5, isEnglish() ? 1 : 0, 0, 0);
+        }
+        return Ok(unsafe control(unsafe fromAddress(fnAddress), command, value, threads, memory));
+    }
+
+    fn runBlur(data: u64, width: int, height: int, table: u64, count: int): Result<int, string> {
+        const handle = library()?;
+        defer { const ignored = unsafe closeLibrary(unsafe fromAddress(handle)); }
+        const fnAddress = symbol(handle, "aperture_blur")?;
+        return Ok(unsafe blur(unsafe fromAddress(fnAddress), unsafe fromAddress(data), width, height,
+            unsafe fromAddress(table), count));
+    }
+} else {
+    @cfg(os == "windows") {
+        import {pickFolder} from "../file_panels";
+        import native fn updateApp(english: int): int from "aperture_desktop.dll" as "ap_update";
+        import native fn setWindowLanguage(english: int): int from "aperture_desktop.dll" as "ap_language";
+        import native fn scale(percent: int): int from "aperture_desktop.dll" as "ap_scale";
+        import native fn gpuStatus(): int from "aperture_compute.dll" as "ap_gpu_status";
+        import native fn gpuName(): Pointer from "aperture_compute.dll" as "ap_gpu_name";
+        import native fn setup(backend: int, threads: int): int from "aperture_compute.dll" as "ap_configure";
+        import native fn shutdownCompute(): void from "aperture_compute.dll" as "ap_finish";
+        import native fn frameLimit(gb: int): void from "aperture_compute.dll" as "ap_limit_frames";
+        import native fn workerMode(): int from "aperture_compute.dll" as "ap_compute_mode";
+        import native fn nativeBlur(data: Pointer, w: int, h: int, weights: Pointer, count: int): int
+            from "aperture_compute.dll" as "ap_blur";
+
+        fn configure(command: int, value: int, threads: int, memory: int): Result<int, string> {
+            if command == 3 { return Ok(unsafe updateApp(value)); }
+            if command == 4 { return Ok(unsafe setWindowLanguage(value)); }
+            if command == 1 { unsafe frameLimit(memory); return Ok(unsafe setup(value, threads)); }
+            return Ok(command == 2 && unsafe scale(value) == value ? 1 : 0);
+        }
+
+        fn runBlur(data: u64, width: int, height: int, table: u64, count: int): Result<int, string> =>
+            Ok(unsafe nativeBlur(unsafe fromAddress(data), width, height, unsafe fromAddress(table), count));
+
+        export fn chooseDirectory(initial: &string): Result<string, string> => pickFolder(initial);
+    } else {
+        @cfg(os == "linux") {
+            import native fn updateApp(english: int): int from "libaperture_desktop.so" as "ap_update";
+            import native fn setWindowLanguage(english: int): int from "libaperture_desktop.so" as "ap_language";
+            import native fn scale(percent: int): int from "libaperture_desktop.so" as "ap_scale";
+            import {pickFolder} from "../file_panels";
+            export fn chooseDirectory(initial: &string): Result<string, string> => pickFolder(initial);
+            fn configure(command: int, value: int, threads: int, memory: int): Result<int, string> {
+                if command == 3 { return Ok(unsafe updateApp(value)); }
+                if command == 4 { return Ok(unsafe setWindowLanguage(value)); }
+                return Ok(command == 2 && unsafe scale(value) == value ? 1 : 0);
+            }
+        } else {
+            export fn chooseDirectory(initial: &string): Result<string, string> => Err(tr("Выбор папки недоступен"));
+            fn configure(command: int, value: int, threads: int, memory: int): Result<int, string> => Ok(0);
+        }
+    }
+}
+
+@cfg(os == "macos" || os == "windows") {
+    import {allocate} from "std/raw";
+    fn accelerate(source: &f32[], width: int, height: int, weights: &float[]): Result<f32[], string> {
+        const bytes = u64(source.length) * 4;
+        const tableBytes = u64(weights.length) * 8;
+        const table = (unsafe allocate(tableBytes + bytes)).address();
+        if table == 0 { return Err(tr("Недостаточно памяти для фильтра")); }
+        defer { unsafe free(unsafe fromAddress(table)); }
+        const data = table + tableBytes;
+        for (let i = 0; i < weights.length; i += 1) {
+            unsafe storeF64(unsafe fromAddress(table + u64(i) * 8), weights[i]);
+        }
+        for (let i = 0; i < source.length; i += 1) {
+            unsafe storeF32(unsafe fromAddress(data + u64(i) * 4), source[i]);
+        }
+        const mode = runBlur(data, width, height, table, weights.length)?;
+        if mode == 0 { return Err(tr("Не удалось выполнить фильтр")); }
+        let result: f32[] = [];
+        result.reserve(source.length);
+        for (let i = 0; i < source.length; i += 1) {
+            result.push(unsafe loadF32(unsafe fromAddress(data + u64(i) * 4)));
+        }
+        return Ok(result);
+    }
+} else {
+    fn accelerate(source: &f32[], width: int, height: int, weights: &float[]): Result<f32[], string> => Err("CPU");
+}
+
+@cfg(os == "windows") {
+    export fn computeDevice(): ComputeDevice {
+        const status = unsafe gpuStatus();
+        if status <= 0 {
+            const reason = match status {
+                -1 => tr("Видеодрайвер недоступен"),
+                -2 => tr("Не удалось создать программу фильтра"),
+                -3 => tr("Видеокарта не прошла проверку фильтра"),
+                _ => tr("Нет доступной видеокарты с Vulkan, Direct3D 12 или 11"),
+            };
+            return new ComputeDevice {detail: reason};
+        }
+        const name = match unsafe readUtf8(unsafe gpuName(), 512) { Ok(text) => text, Err(_) => "GPU" };
+        return new ComputeDevice {label: "GPU", detail: name + (status == 1 ? " · Vulkan" : status == 2 ? " · Direct3D 12" : " · Direct3D 11")};
+    }
+
+    export fn finishWorker() { unsafe shutdownCompute(); }
+
+    // A driver failure can occur after a successful channel or iteration.
+    // Keep this mixed result out of both the CPU and GPU caches.
+    export fn filterRecipe(mode: int, kind: &string, masked: bool = false): int {
+        if mode != 3 { return mode; }
+        const point = masked || kind == "stretch" || kind == "curves" || kind == "green-cast" ||
+            kind == "red-blue" || kind == "saturation" || kind == "exposure" || kind == "negative" ||
+            kind == "pedestal" || kind == "mix" || kind == "lrgb-combine" || kind == "custom" ? pointRecipe() : 0;
+        if kind == "denoise" || kind == "chroma-denoise" || kind == "detail" || kind == "deconvolution"
+            || kind == "soften-mask" || kind == "high-pass" || kind == "custom" {
+            return unsafe workerMode() + point * 8;
+        }
+        return point * 8;
+    }
+} else {
+    export fn computeDevice(): ComputeDevice {
+        const available = match configure(0, 0, 0, 0) { Ok(mode) => mode != 0, Err(_) => false };
+        return new ComputeDevice {label: available ? "Metal" : ""};
+    }
+
+    export fn finishWorker() {}
+    export fn filterRecipe(mode: int, kind: &string, masked: bool = false): int => mode;
+}
+
+export fn checkForUpdates(): Result<null, string> {
+    if configure(3, isEnglish() ? 1 : 0, 0, 0)? != 1 { return Err(tr("Не удалось запустить проверку обновлений")); }
+    return Ok(null);
+}
+
+export fn localizeWindow(english: bool) {
+    const result = configure(4, english ? 1 : 0, 0, 0);
+    match result { Ok(_) => {}, Err(_) => {} };
+}
+
+export fn scaleWindow(percent: int): bool => match configure(2, percent, 0, 0) { Ok(code) => code == 1, Err(_) => false };
+export fn configureWorker(backend: int, threads: int, memory: int): Result<int, string> =>
+    configure(1, backend, threads, memory);
+
+export fn acceleratedBlur(source: &f32[], width: int, height: int, weights: &float[]): f32[] | null {
+    if width < 1 || height < 1 || i64(width) * i64(height) != i64(source.length) { return null; }
+    return match accelerate(source, width, height, weights) { Ok(pixels) => pixels, Err(_) => null };
+}

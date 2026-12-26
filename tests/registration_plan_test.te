@@ -1,0 +1,116 @@
+import {absFloat, isFinite} from "std/math";
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {indexOf, padEnd, replaceAll} from "std/text";
+import {cardKey} from "../src/fits";
+import {Similarity, isIdentity} from "../src/geometry";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+import {StackFrame} from "../src/processing";
+import {RegistrationPlan, RegistrationPlanFrame, decodeRegistrationPlan, encodeRegistrationPlan} from "../src/registration_plan";
+import {alignRegistrationFrame} from "../src/registration_plan_render";
+import {Interpolation} from "../src/spatial";
+
+fn card(key: &string, value: &string): string => padEnd(key, 8) + "= " + value;
+
+fn byKey(image: &Image, key: &string): string {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(image.cards[i]) == key { return image.cards[i]; }
+    }
+    return "";
+}
+
+fn historyHas(image: &Image, term: &string): bool {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(image.cards[i]) == "HISTORY" && indexOf(image.cards[i], term, 0) >= 0 { return true; }
+    }
+    return false;
+}
+
+test "A registration plan round-trips exact Float64 geometry and rejects invalid metadata" {
+    const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let plan = new RegistrationPlan {frames: [
+        new RegistrationPlanFrame {path: "/var/tmp/reference.fits", index: 2, format: "FITS", sha256: sha,
+            byteCount: 5760, width: 96, height: 80, channels: 1, topDown: true},
+        new RegistrationPlanFrame {path: "/var/tmp/moving.xisf", index: 1, format: "XISF", sha256: sha,
+            byteCount: 4712, width: 96, height: 80, channels: 1, topDown: true, weight: 1.0000000000000002,
+            mapping: new Similarity {real: 1.0000000000000002, imaginary: -0.017546678043215173,
+                offsetX: 4.234567891234561, offsetY: -2.062794316163171},
+            matched: 13, meanSquareError: 0.0004209348592123383}
+    ]};
+    const encoded = encodeRegistrationPlan(plan)?;
+    const restored = decodeRegistrationPlan(encoded)?;
+    expect(isIdentity(restored.frames[0].mapping)).toBe(true);
+    expect(restored.frames[0].index).toBe(2);
+    expect(restored.frames[1].index).toBe(1);
+    expect(restored.frames[1].weight).toBe(plan.frames[1].weight);
+    expect(restored.frames[1].mapping.real).toBe(plan.frames[1].mapping.real);
+    expect(restored.frames[1].mapping.imaginary).toBe(plan.frames[1].mapping.imaginary);
+    expect(restored.frames[1].mapping.offsetX).toBe(plan.frames[1].mapping.offsetX);
+    expect(restored.frames[1].mapping.offsetY).toBe(plan.frames[1].mapping.offsetY);
+    expect(restored.frames[1].meanSquareError).toBe(plan.frames[1].meanSquareError);
+    expect(decodeRegistrationPlan(replaceAll(encoded, "\"version\":1", "\"version\":9"))).toBeErr();
+    expect(decodeRegistrationPlan(replaceAll(encoded, "\"reference\":0", "\"reference\":0,\"reference\":0"))).toBeErr();
+    expect(decodeRegistrationPlan(replaceAll(encoded, "/var/tmp/moving.xisf", "../moving.xisf"))).toBeErr();
+    plan.frames[1].mapping.offsetY = 1.0e100;
+    expect(encodeRegistrationPlan(plan)).toBeErr();
+    plan.frames[1].mapping.offsetY = 0.0;
+    plan.frames[0].mapping.offsetX = 1.0;
+    expect(encodeRegistrationPlan(plan)).toBeErr();
+}
+
+test "Nearest and bilinear alignment use reference storage centers, mark absent data and retain the correct headers" {
+    const frame = new StackFrame {mapping: new Similarity {offsetX: 0.5, offsetY: 0.25}, image: new Image {
+        width: 4, height: 3, channels: 1, samples: [
+            f32(1), f32(2), missingSample(), f32(4), f32(11), f32(12), f32(13), f32(14),
+            f32(21), f32(22), f32(23), f32(24)],
+        cards: [card("CRPIX1", "999"), card("CD1_1", "0.5"), card("WCSNAMEA", "'Old'"),
+            card("ROWORDER", "'TOP-DOWN'"), card("BAYERPAT", "'RGGB'"), card("XBAYROFF", "1"),
+            card("DATE-OBS", "'2026-01-01T00:01:30'"), card("EXPTIME", "27.25"), card("TIMESYS", "'UTC'"),
+            card("TRIMSEC", "'[1:4,1:3]'"), card("FILTER", "'Ha'"), card("CHECKSUM", "'stale'")]
+    }};
+    const ref = [card("ROWORDER", "'TOP-DOWN'"), card("CTYPE1", "'RA---TAN-SIP'"),
+        card("CRPIX1", "2.25"), card("CRPIX1A", "2.125"), card("WCSNAMEA", "'Reference alt'"),
+        card("A_ORDER", "2"), card("A_0_2", "0.0004"), card("DATE-OBS", "'2020-01-01T00:00:00'")];
+    const nearest = alignRegistrationFrame(frame, ref, Interpolation.Nearest)?;
+    const linear = alignRegistrationFrame(frame, ref, Interpolation.Bilinear)?;
+    expect(nearest.samples[0]).toBe(f32(2.0));
+    expect(linear.samples[0]).toBe(f32(4.0));
+    expect(isFinite(nearest.samples[1]) || isFinite(linear.samples[1])).toBe(false);
+    expect(isFinite(linear.samples[3])).toBe(false);
+    expect(isFinite(linear.samples[8])).toBe(false);
+    expect(byKey(linear, "CRPIX1")).toBe(card("CRPIX1", "2.25"));
+    expect(byKey(linear, "CRPIX1A")).toBe(card("CRPIX1A", "2.125"));
+    expect(byKey(linear, "WCSNAMEA")).toBe(card("WCSNAMEA", "'Reference alt'"));
+    expect(byKey(linear, "A_0_2")).toBe(card("A_0_2", "0.0004"));
+    expect(byKey(linear, "CD1_1")).toBe("");
+    expect(byKey(linear, "DATE-OBS")).toBe(card("DATE-OBS", "'2026-01-01T00:01:30'"));
+    expect(byKey(linear, "EXPTIME")).toBe(card("EXPTIME", "27.25"));
+    expect(byKey(linear, "FILTER")).toBe(card("FILTER", "'Ha'"));
+    expect(byKey(linear, "BAYERPAT")).toBe("");
+    expect(byKey(linear, "XBAYROFF")).toBe("");
+    expect(byKey(linear, "TRIMSEC")).toBe("");
+    expect(byKey(linear, "CHECKSUM")).toBe("");
+    expect(historyHas(linear, "removed CFA metadata")).toBe(true);
+    expect(alignRegistrationFrame(frame, [card("CTYPE1", "'RA---TAB'")], Interpolation.Nearest)).toBeErr();
+}
+
+test "Identity alignment retains finite Float32 bits and CFA phase while mapping infinity to missing" {
+    const frame = new StackFrame {image: new Image {width: 2, height: 1, channels: 1,
+        samples: [float32FromBits(u32(0x80000000)), float32FromBits(u32(0x7f800000))],
+        cards: [card("BAYERPAT", "'RGGB'")]}};
+    const aligned = alignRegistrationFrame(frame, [], Interpolation.Bilinear)?;
+    expect(float32Bits(aligned.samples[0])).toBe(u32(0x80000000));
+    expect(isFinite(aligned.samples[1])).toBe(false);
+    expect(byKey(aligned, "BAYERPAT")).toBe(card("BAYERPAT", "'RGGB'"));
+}
+
+test "An integer origin and negative offset preserve nearest border support independently of bilinear" {
+    const frame = new StackFrame {mapping: new Similarity {offsetX: -0.25}, image: new Image {
+        width: 3, height: 1, channels: 1, samples: [f32(2), f32(8), f32(12)]}};
+    const a = alignRegistrationFrame(frame, [], Interpolation.Nearest)?;
+    const b = alignRegistrationFrame(frame, [], Interpolation.Bilinear)?;
+    expect(a.samples).toBe([f32(2), f32(8), f32(12)]);
+    expect(isFinite(b.samples[0])).toBe(false);
+    expect(absFloat(float(b.samples[1]) - 6.5) < 0.000001).toBe(true);
+    expect(absFloat(float(b.samples[2]) - 11.0) < 0.000001).toBe(true);
+}

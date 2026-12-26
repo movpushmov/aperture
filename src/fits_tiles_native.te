@@ -1,0 +1,184 @@
+import {Pointer, free, fromAddress, nullPointer, readUtf8, utf8} from "std/ffi";
+import {isFinite} from "std/math";
+import {isFullyQualified, join, parent} from "std/path";
+import {environment, executablePath} from "std/platform";
+import {copy, loadF64, loadU32, loadU64, release, storeF64, storeI32, storeU64, storeU8} from "std/raw";
+import {toString} from "std/text";
+import {float32FromBits, float64FromBits, missingSample} from "./image";
+
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+    import {codecHandle, closeLibrary, findSymbol} from "./native_codec";
+    import native fn nativeMalloc(size: u64): Pointer from "c" as "malloc";
+    import native fn readVersion(function: Pointer, output: Pointer): f32 from "pointer";
+    import native fn openMemory(function: Pointer, file: Pointer, name: Pointer, mode: int,
+        memory: Pointer, size: Pointer, delta: u64, resize: Pointer, status: Pointer): int from "pointer";
+    import native fn moveHdu(function: Pointer, file: Pointer, index: int, hduType: Pointer, status: Pointer): int from "pointer";
+    import native fn readImage(function: Pointer, file: Pointer, datatype: int, first: i64, count: i64,
+        nullValue: Pointer, output: Pointer, anyNull: Pointer, status: Pointer): int from "pointer";
+    import native fn closeFile(function: Pointer, file: Pointer, status: Pointer): int from "pointer";
+    import native fn statusText(function: Pointer, status: int, output: Pointer): void from "pointer";
+
+    export struct CfitsioLibrary {private handle: u64;}
+
+    @cfg(os == "macos") {
+        fn libraryName(): string => "libcfitsio.dylib";
+    }
+    @cfg(os == "windows") {
+        fn libraryName(): string => "Resources/Runtime/libcfitsio-10.dll";
+    }
+    @cfg(os == "linux") {
+        fn libraryName(): string => "Resources/Runtime/libcfitsio.so.10";
+    }
+
+    fn openPath(path: &string): Result<CfitsioLibrary, string> {
+        const handle = codecHandle(path)?;
+        if handle == u64(0) { return Err("Cannot load CFITSIO for tile-compressed FITS: " + path); }
+        const library = new CfitsioLibrary {handle: handle};
+        match checkVersion(library) {
+            Ok(_) => { return Ok(library); },
+            Err(error) => { library.close(); return Err(error); },
+        };
+    }
+
+    export fn CfitsioLibrary.open(): Result<Self, string> {
+        match environment("YASIP_CFITSIO_LIBRARY")? {
+            path: string => {
+                if !isFullyQualified(path)? { return Err("YASIP_CFITSIO_LIBRARY must be an absolute path"); }
+                return openPath(path);
+            },
+            null => {},
+        };
+        const directory = parent(executablePath()?)?;
+        if directory == null { return Err("Cannot locate the bundled CFITSIO library"); }
+        return openPath(join(directory, libraryName())?);
+    }
+
+    export fn CfitsioLibrary.close(self: &Self) {
+        const ignored = unsafe closeLibrary(unsafe fromAddress(self.handle));
+    }
+
+    export fn CfitsioLibrary.symbol(self: &Self, name: &string): Result<u64, string> {
+        const text = utf8(name)?.address();
+        defer { unsafe free(unsafe fromAddress(text)); }
+        const address = (unsafe findSymbol(unsafe fromAddress(self.handle), unsafe fromAddress(text))).address();
+        if address == u64(0) { return Err("Incompatible CFITSIO library: missing " + name); }
+        return Ok(address);
+    }
+
+    fn checkVersion(library: &CfitsioLibrary): Result<null, string> {
+        const function = library.symbol("ffvers")?;
+        const value = unsafe nativeMalloc(u64(4));
+        if value.isNull() { return Err("Cannot allocate CFITSIO version information"); }
+        const address = value.address();
+        defer { unsafe release(unsafe fromAddress(address)); }
+        const version = unsafe readVersion(unsafe fromAddress(function), value);
+        if !isFinite(version) || version < f32(4.07) { return Err("CFITSIO 4.7.0 or newer is required for tiled FITS"); }
+        return Ok(null);
+    }
+
+    fn nativeError(errorFunction: u64, status: int): string {
+        const text = unsafe nativeMalloc(u64(81));
+        if text.isNull() { return "CFITSIO status " + toString(status); }
+        const address = text.address();
+        defer { unsafe release(unsafe fromAddress(address)); }
+        unsafe statusText(unsafe fromAddress(errorFunction), status, text);
+        return match unsafe readUtf8(unsafe fromAddress(address), 81) {
+            Ok(message) => "CFITSIO: " + message,
+            Err(_) => "CFITSIO status " + toString(status),
+        };
+    }
+
+    fn finishFile(closeFunction: u64, file: u64, status: u64) {
+        unsafe storeI32(unsafe fromAddress(status), 0);
+        const ignored = unsafe closeFile(unsafe fromAddress(closeFunction), unsafe fromAddress(file), unsafe fromAddress(status));
+    }
+
+    export fn decodeFitsTilesNative(header: &string, bytes: &u8[], begin: int, end: int, count: int,
+        rawFloat32: bool, substituteNull: bool): Result<f32[], string> {
+        const library = CfitsioLibrary.open()?;
+        defer { library.close(); }
+        const open = library.symbol("ffomem")?;
+        const move = library.symbol("ffmahd")?;
+        const read = library.symbol("ffgpv")?;
+        const close = library.symbol("ffclos")?;
+        const error = library.symbol("ffgerr")?;
+        const text = utf8(header)?.address();
+        defer { unsafe free(unsafe fromAddress(text)); }
+        const label = utf8("yasip-tiles.fits")?.address();
+        defer { unsafe free(unsafe fromAddress(label)); }
+        const size = u64(header.length) + u64(end - begin);
+        const memory = unsafe nativeMalloc(size);
+        if memory.isNull() { return Err("Cannot allocate the input buffer for tile-compressed FITS"); }
+        const address = memory.address();
+        defer { unsafe release(unsafe fromAddress(address)); }
+        unsafe copy(memory, unsafe fromAddress(text), u64(header.length));
+        for (let at = begin; at < end; at += 1) {
+            unsafe storeU8(unsafe fromAddress(address + u64(header.length) + u64(at - begin)), bytes[at]);
+        }
+
+        // The memory driver retains these cells until the FITS handle closes.
+        const state = unsafe nativeMalloc(u64(40));
+        if state.isNull() { return Err("Cannot allocate CFITSIO state"); }
+        const cells = state.address();
+        defer { unsafe release(unsafe fromAddress(cells)); }
+        const status = cells + u64(24);
+        const flag = cells + u64(28);
+        const replacement = cells + u64(32);
+        unsafe storeU64(unsafe fromAddress(cells), u64(0));
+        unsafe storeU64(unsafe fromAddress(cells + u64(8)), address);
+        unsafe storeU64(unsafe fromAddress(cells + u64(16)), size);
+        unsafe storeU64(unsafe fromAddress(status), u64(0));
+        unsafe storeF64(unsafe fromAddress(replacement), float64FromBits(u64(0x7ff8000000000000)));
+        const opened = unsafe openMemory(unsafe fromAddress(open), state, unsafe fromAddress(label), 0,
+            unsafe fromAddress(cells + u64(8)), unsafe fromAddress(cells + u64(16)), u64(0), nullPointer(), unsafe fromAddress(status));
+        if opened != 0 { return Err(nativeError(error, opened)); }
+        const file = unsafe loadU64(unsafe fromAddress(cells));
+        defer { finishFile(close, file, status); }
+        const moved = unsafe moveHdu(unsafe fromAddress(move), unsafe fromAddress(file), 2, unsafe fromAddress(flag), unsafe fromAddress(status));
+        if moved != 0 { return Err(nativeError(error, moved)); }
+
+        const chunk = count < 65536 ? count : 65536;
+        const stride = rawFloat32 ? 4 : 8;
+        const output = unsafe nativeMalloc(u64(chunk * stride));
+        if output.isNull() { return Err("Cannot allocate the pixel buffer for tile-compressed FITS"); }
+        const destination = output.address();
+        defer { unsafe release(unsafe fromAddress(destination)); }
+        let samples: f32[] = [];
+        samples.reserve(count);
+        while samples.length < count {
+            const left = count - samples.length;
+            const length = left < chunk ? left : chunk;
+            // A zero null argument disables CFITSIO's underflow substitution,
+            // preserving exact IEEE samples in unquantized Float32 tiles.
+            const nullValue = substituteNull ? unsafe fromAddress(replacement) : nullPointer();
+            const decoded = unsafe readImage(unsafe fromAddress(read), unsafe fromAddress(file), rawFloat32 ? 42 : 82,
+                i64(samples.length + 1), i64(length), nullValue, unsafe fromAddress(destination),
+                unsafe fromAddress(flag), unsafe fromAddress(status));
+            if decoded != 0 { return Err(nativeError(error, decoded)); }
+            for (let i = 0; i < length; i += 1) {
+                const location = destination + u64(i * stride);
+                if rawFloat32 {
+                    const bits = unsafe loadU32(unsafe fromAddress(location));
+                    samples.push((bits & u32(0x7fffffff)) == u32(0x7f800000) ? missingSample() : float32FromBits(bits));
+                    continue;
+                }
+                const value = unsafe loadF64(unsafe fromAddress(location));
+                if !isFinite(value) { samples.push(missingSample()); }
+                else {
+                    const pixel = f32(value);
+                    if !isFinite(pixel) { return Err("FITS sample exceeds the Float32 working range"); }
+                    samples.push(pixel);
+                }
+            }
+        }
+        return Ok(samples);
+    }
+} else {
+    export struct CfitsioLibrary {}
+    export fn CfitsioLibrary.open(): Result<Self, string> => Err("CFITSIO is unavailable on this platform");
+    export fn CfitsioLibrary.close(self: &Self) {}
+    export fn CfitsioLibrary.symbol(self: &Self, name: &string): Result<u64, string> => Err("CFITSIO is unavailable on this platform");
+    export fn decodeFitsTilesNative(header: &string, bytes: &u8[], begin: int, end: int, count: int,
+        rawFloat32: bool, substituteNull: bool): Result<f32[], string> =>
+        Err("FITS tile compression requires CFITSIO on this platform");
+}

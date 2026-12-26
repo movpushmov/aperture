@@ -1,0 +1,161 @@
+import {absFloat, ceil, floor, max, min} from "std/math";
+import {Similarity, projectX, projectY, scaleSquared} from "./geometry";
+
+export struct DrizzleBox { left: int; top: int; right: int; bottom: int; }
+
+export struct DropTransform {
+    real: float;
+    imaginary: float;
+    offsetX: float;
+    offsetY: float;
+    origin: float;
+    edgeX: float;
+    edgeY: float;
+    extent: float;
+    axisAligned: bool;
+}
+
+// Output pixels occupy [x,x+1] × [y,y+1]. Invert the registered
+// reference-to-detector similarity and move the reference origin to an edge.
+export fn dropTransform(mapping: &Similarity, scale: int, drop: float): DropTransform {
+    const factor = float(scale) / scaleSquared(mapping);
+    const real = mapping.real * factor;
+    const imaginary = -mapping.imaginary * factor;
+    const half = drop * 0.5;
+    const edgeX = real * half;
+    const edgeY = imaginary * half;
+    return new DropTransform {real: real, imaginary: imaginary, offsetX: mapping.offsetX, offsetY: mapping.offsetY,
+        origin: float(scale) * 0.5, edgeX: edgeX, edgeY: edgeY, extent: absFloat(edgeX) + absFloat(edgeY),
+        axisAligned: mapping.real == 0.0 || mapping.imaginary == 0.0};
+}
+
+export fn dropCenterX(map: &DropTransform, x: int, y: int): float =>
+    map.real * (float(x) - map.offsetX) - map.imaginary * (float(y) - map.offsetY) + map.origin;
+
+export fn dropCenterY(map: &DropTransform, x: int, y: int): float =>
+    map.imaginary * (float(x) - map.offsetX) + map.real * (float(y) - map.offsetY) + map.origin;
+
+fn edgeWithin(value: float, limit: int): float => max(0.0, min(float(limit), value));
+
+fn sourceCenterAtLeast(value: float, limit: int): int => int(ceil(edgeWithin(value, limit)));
+
+fn sourceCenterAtMost(value: float, limit: int): int => int(floor(max(-1.0, min(float(limit - 1), value)))) + 1;
+
+export fn sourceBox(tile: &DrizzleBox, width: int, height: int, mapping: &Similarity, scale: int, drop: float): DrizzleBox {
+    const left = float(tile.left) / float(scale) - 0.5;
+    const right = float(tile.right) / float(scale) - 0.5;
+    const top = float(tile.top) / float(scale) - 0.5;
+    const bottom = float(tile.bottom) / float(scale) - 0.5;
+    // Bound every detector center whose drop can reach this tile. One
+    // conservative extra center avoids culling a footprint at a rounded edge.
+    const margin = drop * 0.5 + 1.0;
+    const x0 = projectX(mapping, left, top);
+    const x1 = projectX(mapping, right, top);
+    const x2 = projectX(mapping, right, bottom);
+    const x3 = projectX(mapping, left, bottom);
+    const y0 = projectY(mapping, left, top);
+    const y1 = projectY(mapping, right, top);
+    const y2 = projectY(mapping, right, bottom);
+    const y3 = projectY(mapping, left, bottom);
+    return new DrizzleBox {
+        left: sourceCenterAtLeast(min(min(x0, x1), min(x2, x3)) - margin, width),
+        top: sourceCenterAtLeast(min(min(y0, y1), min(y2, y3)) - margin, height),
+        right: sourceCenterAtMost(max(max(x0, x1), max(x2, x3)) + margin, width),
+        bottom: sourceCenterAtMost(max(max(y0, y1), max(y2, y3)) + margin, height),
+    };
+}
+
+fn withinTile(value: float, low: int, high: int): float => max(float(low), min(float(high), value));
+
+export fn dropBox(tile: &DrizzleBox, x: float, y: float, extent: float): DrizzleBox {
+    // Work in fractional coordinates before changing the footprint by the
+    // drop radius. Adding a small radius directly to a large detector
+    // coordinate can erase a real intersection at a pixel boundary.
+    const baseX = floor(x);
+    const baseY = floor(y);
+    const fracX = x - baseX;
+    const fracY = y - baseY;
+    return new DrizzleBox {left: int(withinTile(baseX + floor(fracX - extent), tile.left, tile.right)),
+        top: int(withinTile(baseY + floor(fracY - extent), tile.top, tile.bottom)),
+        right: int(withinTile(baseX + ceil(fracX + extent), tile.left, tile.right)),
+        bottom: int(withinTile(baseY + ceil(fracY + extent), tile.top, tile.bottom))};
+}
+
+struct Polygon {
+    x: float[12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    y: float[12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    count: int = 0;
+}
+
+fn append(polygon: &mut Polygon, x: float, y: float): void {
+    const index = polygon.count;
+    if index > 0 && polygon.x[index - 1] == x && polygon.y[index - 1] == y { return; }
+    polygon.x[index] = x;
+    polygon.y[index] = y;
+    polygon.count += 1;
+}
+
+fn boundaryDistance(x: float, y: float, alongX: bool, edge: float, keepHigher: bool): float {
+    const coordinate = alongX ? x : y;
+    return keepHigher ? coordinate - edge : edge - coordinate;
+}
+
+fn clip(polygon: &Polygon, alongX: bool, edge: float, keepHigher: bool): Polygon {
+    let result = new Polygon {};
+    if polygon.count == 0 { return result; }
+    let previous = polygon.count - 1;
+    let priorDistance = boundaryDistance(polygon.x[previous], polygon.y[previous], alongX, edge, keepHigher);
+    for (let index = 0; index < polygon.count; index += 1) {
+        const x = polygon.x[index];
+        const y = polygon.y[index];
+        const distance = boundaryDistance(x, y, alongX, edge, keepHigher);
+        if (distance >= 0.0) != (priorDistance >= 0.0) {
+            const portion = priorDistance / (priorDistance - distance);
+            const onX = alongX ? edge : polygon.x[previous] + (x - polygon.x[previous]) * portion;
+            const onY = alongX ? polygon.y[previous] + (y - polygon.y[previous]) * portion : edge;
+            append(result, onX, onY);
+        }
+        if distance >= 0.0 { append(result, x, y); }
+        previous = index;
+        priorDistance = distance;
+    }
+    return result;
+}
+
+fn polygonArea(polygon: &Polygon): float {
+    if polygon.count < 3 { return 0.0; }
+    // Shift the fan to its first vertex, avoiding cancellation for a small
+    // drop in a corner of the pixel. The clipped polygon is convex.
+    const originX = polygon.x[0];
+    const originY = polygon.y[0];
+    let twice = 0.0;
+    for (let i = 1; i < polygon.count - 1; i += 1) {
+        twice += (polygon.x[i] - originX) * (polygon.y[i + 1] - originY)
+            - (polygon.y[i] - originY) * (polygon.x[i + 1] - originX);
+    }
+    return min(1.0, absFloat(twice) * 0.5);
+}
+
+export fn overlapArea(drop: &DropTransform, centerX: float, centerY: float, x: int, y: int): float {
+    const cx = centerX - float(x);
+    const cy = centerY - float(y);
+    if drop.axisAligned {
+        const width = max(0.0, min(drop.extent, 1.0 - cx) - max(-drop.extent, -cx));
+        const height = max(0.0, min(drop.extent, 1.0 - cy) - max(-drop.extent, -cy));
+        return width * height;
+    }
+    // Keep the origin at the center of the drop and translate the clip
+    // boundaries. Tiny footprints then retain their projected vertices.
+    // The two sides of the drop are (a,b) and (-b,a).
+    const a = drop.edgeX;
+    const b = drop.edgeY;
+    let quad = new Polygon {};
+    append(quad, -a + b, -b - a);
+    append(quad, a + b, b - a);
+    append(quad, a - b, b + a);
+    append(quad, -a - b, -b + a);
+    const left = clip(quad, true, -cx, true);
+    const right = clip(left, true, 1.0 - cx, false);
+    const top = clip(right, false, -cy, true);
+    return polygonArea(clip(top, false, 1.0 - cy, false));
+}

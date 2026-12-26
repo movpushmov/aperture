@@ -1,0 +1,52 @@
+import {tr} from "./localization";
+import {includes} from "std/collections";
+import {clone, read, share} from "std/memory";
+import {Documents, OpenDocument, findDocument} from "./documents";
+import {Image} from "./image";
+import {LiveImage} from "./image_views";
+import {ImageNavigation, PreviewRect, activeNavigation, extractPreview, setActiveNavigation, validateNavigation} from "./image_view_state";
+
+export struct PreviewSources { image: Shared<Image>; views: LiveImage[]; }
+
+// Named images and masks with matching spatial geometry must refer to the same sky
+// region, including when their FITS rows are stored in opposite directions.
+export fn previewSources(source: &Shared<Image>, views: &LiveImage[], references: &string[], rect: &PreviewRect): Result<PreviewSources, string> {
+    const width = read(source, image => image.width);
+    const height = read(source, image => image.height);
+    const image = share(read(source, image => extractPreview(image, rect))?);
+    let cropped: LiveImage[] = [];
+    for (let i = 0; i < views.length; i += 1) {
+        const item = &views[i];
+        if !includes(references, item.id) { continue; }
+        const matched = read(item.image, other => other.width == width && other.height == height);
+        const pixels = matched ? share(read(item.image, other => extractPreview(other, rect))?) : clone(item.image);
+        cropped.pushMove(new LiveImage {id: item.id, image: pixels});
+    }
+    return Ok(new PreviewSources {image: image, views: cropped});
+}
+
+export fn navigateDocuments(book: &Documents, id: &string, nav: &ImageNavigation): Result<null, string> {
+    validateNavigation(nav)?;
+    const owner = match findDocument(book, id) { item: OpenDocument => item, null => { return Err(tr("Кадр уже закрыт")); }, };
+    if !book.syncNavigation {
+        owner.viewState.set(setActiveNavigation(owner.viewState.value, nav)?)?;
+        return Ok(null);
+    }
+    for (let i = 0; i < book.items.length; i += 1) {
+        const doc = &book.items[i];
+        doc.viewState.set(setActiveNavigation(doc.viewState.value, nav)?)?;
+    }
+    return Ok(null);
+}
+
+export fn inheritNavigation(book: &Documents, doc: &OpenDocument) {
+    if !book.syncNavigation { return; }
+    match findDocument(book, book.activeId) {
+        active: OpenDocument => {
+            match setActiveNavigation(doc.viewState.value, activeNavigation(active.viewState.value)) {
+                Ok(next) => { doc.viewState.value = next; }, Err(_) => {},
+            };
+        },
+        null => {},
+    };
+}

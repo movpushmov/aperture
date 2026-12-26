@@ -1,0 +1,211 @@
+import {tr} from "./localization";
+import {max, min} from "std/math";
+import {read, share} from "std/memory";
+import {toString} from "std/text";
+import {Canvas, Custom, Event, EventKind, Modifier, Node, UiRect, line, rect, strokeRect, text} from "std/ui";
+import {QualityColumn, QualityDistribution, QualityMark, QualityPlotPoint, QualitySeries, qualityBinCount, qualityBinNumber,
+    qualityColumnLabel, qualityColumnUnit, qualityDistribution, qualityDistributionFrame, qualityMetricAt, qualityMetricFraction,
+    qualityMetricText} from "./quality_plot_data";
+
+export enum QualityPlotMode { Table, Sequence, Distribution }
+export struct QualityPlotActions {select: fn(int):void; toggle: fn(int):void; lock: fn(int):void;}
+
+const background: u32 = 0xff121b23;
+const grid: u32 = 0xff2c3e4b;
+const trace: u32 = 0xff607a89;
+const muted: u32 = 0xffaabac6;
+const ink: u32 = 0xffe9f3f8;
+const accepted: u32 = 0xff78c7ba;
+const rejected: u32 = 0xffed9c90;
+const reference: u32 = 0xfff4cf77;
+
+export fn qualityPlotMetricLabel(column: QualityColumn): string {
+    const name = column == QualityColumn.Eccentricity ? tr("Эксцентриситет") : qualityColumnLabel(column);
+    const unit = qualityColumnUnit(column);
+    return unit == "" ? name : name + " · " + unit;
+}
+
+fn chartBounds(canvas: &Canvas): UiRect => new UiRect {x: canvas.x + 62.0, y: canvas.y + 32.0,
+    width: max(1.0, canvas.width - 80.0), height: max(1.0, canvas.height - 82.0)};
+
+fn indexX(series: &QualitySeries, box: &UiRect, index: int): float {
+    const count = series.window.count;
+    return box.x + box.width * (count <= 1 ? 0.5 : float(index - series.window.start) / float(count - 1));
+}
+
+fn pointY(series: &QualitySeries, box: &UiRect, value: float): float =>
+    box.y + box.height * (1.0 - qualityMetricFraction(series.low, series.high, value));
+
+fn yTick(box: &UiRect, fraction: float, caption: &string) {
+    const y = box.y + box.height * (1.0 - fraction);
+    if caption != "" { text(caption, box.x - 54.0, y - 7.0, 51.0, 10.0, muted); }
+    line(box.x, y, box.x + box.width, y, 1.0, grid);
+}
+
+fn xTick(box: &UiRect, fraction: float, caption: &string) {
+    const x = box.x + box.width * fraction;
+    const left = max(box.x - 14.0, min(box.x + box.width - 42.0, x - 12.0));
+    line(x, box.y + box.height, x, box.y + box.height + 4.0, 1.0, trace);
+    text(caption, left, box.y + box.height + 5.0, 56.0, 10.0, muted);
+}
+
+fn markPoint(x: float, y: float, point: &QualityPlotPoint, active: bool) {
+    if active { strokeRect(x - 7.0, y - 7.0, 14.0, 14.0, 7.0, 1.2, ink); }
+    match point.mark {
+        QualityMark.Accepted => { rect(x - 2.8, y - 2.8, 5.6, 5.6, 2.8, accepted); },
+        QualityMark.Rejected => {
+            line(x - 3.1, y - 3.1, x + 3.1, y + 3.1, 1.6, rejected);
+            line(x + 3.1, y - 3.1, x - 3.1, y + 3.1, 1.6, rejected);
+        },
+        QualityMark.Reference => {
+            line(x - 4.1, y, x, y - 4.1, 1.6, reference);
+            line(x, y - 4.1, x + 4.1, y, 1.6, reference);
+            line(x + 4.1, y, x, y + 4.1, 1.6, reference);
+            line(x, y + 4.1, x - 4.1, y, 1.6, reference);
+        },
+    };
+    if point.locked { line(x - 2.8, y - 8.3, x + 2.8, y - 8.3, 1.2, ink); }
+}
+
+fn drawSequence(series: &QualitySeries, box: &UiRect, selected: int) {
+    const low = qualityMetricText(series.low);
+    const high = qualityMetricText(series.high);
+    if series.low == series.high { yTick(box, 0.5, low); }
+    else {
+        const middle = qualityMetricText(qualityMetricAt(series.low, series.high, 0.5));
+        yTick(box, 0.0, low);
+        yTick(box, 0.5, middle == low || middle == high ? "" : middle);
+        yTick(box, 1.0, high == low ? "" : high);
+    }
+    const count = series.window.count;
+    const start = series.window.start;
+    if count == 1 { xTick(box, 0.5, toString(start + 1)); }
+    else {
+        xTick(box, 0.0, toString(start + 1));
+        if count > 2 && box.width > 118.0 { xTick(box, float((count - 1) / 2) / float(count - 1), toString(start + (count - 1) / 2 + 1)); }
+        xTick(box, 1.0, toString(start + count));
+    }
+    let previousIndex = -2;
+    let previousX = 0.0;
+    let previousY = 0.0;
+    let active = -1;
+    let ref = -1;
+    for (let i = 0; i < series.points.length; i += 1) {
+        const point = &series.points[i];
+        const x = indexX(series, box, point.index);
+        const y = pointY(series, box, point.value);
+        if point.index == previousIndex + 1 { line(previousX, previousY, x, y, 1.0, trace); }
+        previousIndex = point.index;
+        previousX = x;
+        previousY = y;
+    }
+    for (let i = 0; i < series.points.length; i += 1) {
+        const point = &series.points[i];
+        if point.index == selected { active = i; }
+        else if point.mark == QualityMark.Reference { ref = i; }
+        else { markPoint(indexX(series, box, point.index), pointY(series, box, point.value), point, false); }
+    }
+    if ref >= 0 {
+        const point = &series.points[ref];
+        markPoint(indexX(series, box, point.index), pointY(series, box, point.value), point, false);
+    }
+    if active >= 0 {
+        const point = &series.points[active];
+        markPoint(indexX(series, box, point.index), pointY(series, box, point.value), point, true);
+    }
+}
+
+fn barSegment(x: float, y: float, width: float, height: float, color: u32): float {
+    if height > 0.0 { rect(x, y - height, width, height, 0.0, color); }
+    return y - height;
+}
+
+fn drawDistribution(series: &QualitySeries, distribution: &QualityDistribution, box: &UiRect, selected: int) {
+    const peak = distribution.peak;
+    yTick(box, 0.0, "0");
+    if peak >= 2 { yTick(box, float(peak / 2) / float(peak), toString(peak / 2)); }
+    yTick(box, 1.0, toString(peak));
+    const low = qualityMetricText(series.low);
+    const high = qualityMetricText(series.high);
+    if series.low == series.high { xTick(box, 0.5, low); }
+    else {
+        xTick(box, 0.0, low);
+        const middle = qualityMetricText(qualityMetricAt(series.low, series.high, 0.5));
+        if middle != low && middle != high && box.width > 140.0 { xTick(box, 0.5, middle); }
+        if high != low { xTick(box, 1.0, high); }
+    }
+    const count = distribution.bins.length;
+    const slot = box.width / float(count);
+    const pad = min(slot * 0.18, 2.0);
+    const unit = box.height / float(peak);
+    const bottom = box.y + box.height;
+    let selectedBin = -1;
+    for (let i = 0; i < series.points.length; i += 1) {
+        const point = &series.points[i];
+        if point.index == selected { selectedBin = qualityBinNumber(qualityMetricFraction(series.low, series.high, point.value), count); break; }
+    }
+    for (let i = 0; i < count; i += 1) {
+        const bin = &distribution.bins[i];
+        if qualityBinCount(bin) == 0 { continue; }
+        const x = box.x + float(i) * slot + pad;
+        const width = slot - 2.0 * pad;
+        const y = barSegment(x, bottom, width, float(bin.accepted) * unit, accepted);
+        const middle = barSegment(x, y, width, float(bin.rejected) * unit, rejected);
+        const top = barSegment(x, middle, width, float(bin.reference) * unit, reference);
+        if i == selectedBin { strokeRect(x, top, width, bottom - top, 0.0, 1.4, ink); }
+    }
+}
+
+fn chartHit(series: &QualitySeries, box: &UiRect, event: &Event, selected: int): int {
+    let answer = -1;
+    let nearest = 64.0;
+    for (let i = 0; i < series.points.length; i += 1) {
+        const point = &series.points[i];
+        const dx = event.x - indexX(series, box, point.index);
+        const dy = event.y - pointY(series, box, point.value);
+        const distance = dx * dx + dy * dy;
+        if distance < nearest || (distance == nearest && (answer < 0 || point.index == selected)) {
+            answer = point.index;
+            nearest = distance;
+        }
+    }
+    return answer;
+}
+
+export fn qualityPlot(series: QualitySeries, mode: QualityPlotMode, metric: QualityColumn,
+    selected: int, width: float, height: float, actions: QualityPlotActions): Node {
+    const histogram = mode == QualityPlotMode.Distribution;
+    const display = qualityPlotMetricLabel(metric);
+    const distribution = share(histogram ? qualityDistribution(series) : new QualityDistribution {bins: []});
+    const plot = share(series);
+    const draw: fn(&Canvas):void = canvas => {
+        const box = chartBounds(canvas);
+        rect(canvas.x, canvas.y, canvas.width, canvas.height, 6.0, background);
+        text(histogram ? tr("Кадров") : display, canvas.x + 8.0, canvas.y + 7.0, canvas.width - 16.0, 12.0, ink);
+        text(histogram ? display : tr("Порядок кадров"), box.x, canvas.y + canvas.height - 19.0, box.width, 11.0, muted);
+        line(box.x, box.y, box.x, box.y + box.height, 1.0, trace);
+        line(box.x, box.y + box.height, box.x + box.width, box.y + box.height, 1.0, trace);
+        read(plot, data => {
+            if data.points.length == 0 { text(tr("Нет измерений"), box.x + 10.0, box.y + 0.3 * box.height, max(1.0, box.width - 12.0), 13.0, muted); }
+            else if histogram { read(distribution, bins => drawDistribution(data, bins, box, selected)); }
+            else { drawSequence(data, box, selected); }
+        });
+    };
+    const handle: fn(&Event,&Canvas):bool = (event, canvas) => {
+        if event.kind != EventKind.PointerDown || event.code != 0 { return false; }
+        const box = chartBounds(canvas);
+        let index = -1;
+        if histogram {
+            if event.x < box.x || event.x > box.x + box.width || event.y < box.y || event.y > box.y + box.height { return false; }
+            const fraction = (event.x - box.x) / box.width;
+            index = read(plot, data => read(distribution, bins => qualityDistributionFrame(data, bins.bins.length, fraction, selected)));
+        } else { index = read(plot, data => chartHit(data, box, event, selected)); }
+        if index < 0 { return false; }
+        if !histogram && (event.flags & Modifier.Alt) != 0 { actions.lock(index); }
+        else if !histogram && (event.flags & Modifier.Shift) != 0 { actions.toggle(index); }
+        else { actions.select(index); }
+        return true;
+    };
+    return Node.Custom(new Custom {key: 8350, label: histogram ? tr("Распределение · ") + display : tr("График по кадрам · ") + display,
+        width: width, height: height, flex: 0.0, draw: draw, handle: handle, capturePointer: true});
+}

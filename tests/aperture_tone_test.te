@@ -1,0 +1,127 @@
+import {expect} from "std/testing";
+import {absFloat, isFinite} from "std/math";
+import {clone} from "std/memory";
+import {store} from "std/reactivity";
+import {NodeSettings, GraphNode} from "../src/aperture/graph";
+import {batchJson, parseBatchJson} from "../src/batch_manifest";
+import {Image, missingSample} from "../src/image";
+import {CurvePoint} from "../src/intensity";
+import {runOperation} from "../src/aperture/operations";
+import {ToneLayer, flatChannel, originalLayer, validTone} from "../src/aperture/tone-map";
+import {applyTone} from "../src/aperture/tone-process";
+import {toneEditor, readToneNumbers, selectTone, resetToneEditor, startCurveDrag, dragTone, endToneDrag,
+    currentLayer, removePoint, resetLayers} from "../src/aperture/tone-state";
+import {tonePanel} from "../src/aperture/tone-panel";
+import {sampleBins, toneBins, autoClip} from "../src/aperture/tone-histogram";
+
+test "channel maps are editable, cancellable and round trip through project data" {
+    const draft = store(new NodeSettings {tones: []});
+    const edit = toneEditor(draft);
+    resetToneEditor(edit, "curves");
+    expect(tonePanel(edit, 288.0, [], []).length > 5).toBe(true);
+    startCurveDrag(edit, 0.35, 0.75, -1);
+    dragTone(edit, 0.42, 0.67);
+    endToneDrag(edit, false);
+    expect(currentLayer(edit).points[1].y).toBe(0.67);
+    startCurveDrag(edit, 0.42, 0.67, 1);
+    dragTone(edit, 0.9, 0.1);
+    endToneDrag(edit, true);
+    expect(currentLayer(edit).points[1].x).toBe(0.42);
+    selectTone(edit, "r");
+    startCurveDrag(edit, 0.4, 0.45, -1);
+    endToneDrag(edit, false);
+    const input = &edit.inputs[1];
+    input.value = "0,55";
+    readToneNumbers(edit)?;
+    const parsed = parseBatchJson<NodeSettings>(batchJson(draft.value)?)?;
+    const layers = clone(parsed.tones) ?? [];
+    expect(layers.length).toBe(2);
+    expect(layers[1].points[1].y).toBe(0.55);
+    removePoint(edit, 1);
+    expect(currentLayer(edit).points.length).toBe(2);
+    resetLayers(edit, false);
+    selectTone(edit, "rgb");
+    expect(currentLayer(edit).points.length).toBe(3);
+    resetLayers(edit, true);
+    expect(currentLayer(edit).points.length).toBe(2);
+}
+
+fn colors(): Image => new Image {width: 3, height: 1, channels: 3,
+    samples: [f32(0.15), f32(0.6), f32(0.9), f32(0.08), f32(0.5), f32(0.85), f32(0.07), f32(0.4), f32(0.8)], cards: []};
+
+fn band(channel: &string): ToneLayer => new ToneLayer {channel: clone(channel), method: "linear",
+    points: [new CurvePoint {x: 0.0, y: 0.5}, new CurvePoint {x: 0.25, y: 0.5},
+        new CurvePoint {x: 0.5, y: 1.0}, new CurvePoint {x: 0.75, y: 0.5}, new CurvePoint {x: 1.0, y: 0.5}]};
+
+test "saturation and white balance target midtones without altering shadows and highlights" {
+    const input = colors();
+    const sat = applyTone(input, "saturation", [band("sat")])?;
+    const shifted = applyTone(input, "red-blue", [band("rb")])?;
+    for (let i = 0; i < input.samples.length; i += 1) {
+        if i % 3 != 1 {
+            expect(sat.samples[i]).toBe(input.samples[i]);
+            expect(shifted.samples[i]).toBe(input.samples[i]);
+        }
+    }
+    expect(sat.samples[1] > input.samples[1]).toBe(true);
+    expect(sat.samples[7] < input.samples[7]).toBe(true);
+    expect(shifted.samples[1] > input.samples[1]).toBe(true);
+    expect(shifted.samples[4]).toBe(input.samples[4]);
+    expect(shifted.samples[7] < input.samples[7]).toBe(true);
+    const combined = applyTone(input, "curves", [band("rb"), band("gm"), band("sat")])?;
+    const reverse = applyTone(input, "curves", [band("sat"), band("gm"), band("rb")])?;
+    expect(combined.samples[4]).toBe(reverse.samples[4]);
+}
+
+test "levels preserve missing samples, support per-plane expansion and reject invalid domains" {
+    let input = colors();
+    input.samples[8] = missingSample();
+    let red = flatChannel("stretch", "r");
+    red.shadows = 0.2;
+    red.midtones = 0.25;
+    red.highlights = 0.8;
+    red.low = -0.5;
+    red.high = 1.5;
+    const out = applyTone(input, "stretch", [clone(red)])?;
+    expect(out.samples[0]).toBe(f32(0.25));
+    expect(out.samples[2]).toBe(f32(0.75));
+    expect(out.samples[4]).toBe(input.samples[4]);
+    expect(isFinite(float(out.samples[8]))).toBe(false);
+    expect(validTone("stretch", [clone(red), clone(red)])).toBe(false);
+    red.midtones = 0.0;
+    expect(applyTone(input, "stretch", [red])).toBeErr();
+    let invalid = band("rb");
+    invalid.points[1].x = 0.0;
+    expect(validTone("red-blue", [invalid])).toBe(false);
+    expect(validTone("denoise", [band("sat")])).toBe(false);
+    const bins = toneBins(sampleBins(input), "g");
+    expect(bins.length).toBe(256);
+    let adjusted = flatChannel("stretch", "g");
+    autoClip(adjusted, bins, true);
+    autoClip(adjusted, bins, false);
+    expect(adjusted.shadows > 0.07 && adjusted.highlights < 0.86).toBe(true);
+}
+
+test "all interpolation modes and color spaces survive a graph operation" {
+    const image = colors();
+    const axes = ["rgb", "r", "g", "b", "L", "a", "b*", "C", "H", "S"];
+    const methods = ["linear", "akima", "cubic", "pchip"];
+    for (let i = 0; i < axes.length; i += 1) {
+        let layer = band(axes[i]);
+        layer.method = methods[i % methods.length];
+        const node = new GraphNode {id: 1, title: "Test", kind: "curves", settings: new NodeSettings {tones: [layer]}};
+        const saved = parseBatchJson<GraphNode>(batchJson(node)?)?;
+        const result = runOperation(saved, image, [])?;
+        for (let j = 0; j < result.samples.length; j += 1) { expect(isFinite(float(result.samples[j]))).toBe(true); }
+    }
+    const kinds = ["stretch", "curves", "red-blue", "saturation"];
+    for (let i = 0; i < kinds.length; i += 1) {
+        const kind = kinds[i];
+        const old = new GraphNode {id: 1, title: "Old", kind: kind, settings: new NodeSettings {value: 0.62}};
+        const expected = runOperation(old, image, [])?;
+        const actual = applyTone(image, kind, [originalLayer(kind, 0.62)])?;
+        for (let j = 0; j < actual.samples.length; j += 1) {
+            expect(absFloat(float(actual.samples[j]) - float(expected.samples[j])) < 0.000001).toBe(true);
+        }
+    }
+}

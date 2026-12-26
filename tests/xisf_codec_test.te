@@ -1,0 +1,144 @@
+import {decodeHex, encodeHex} from "std/encoding";
+import {expect} from "std/testing";
+import {compressXisfZlib, decompressXisfBlock, validateXisfCompression} from "../src/xisf_compression";
+import {XisfHasher, validateXisfChecksum, verifyXisfChecksum, xisfChecksum} from "../src/xisf_checksum";
+
+const zlibFixture = "789c636064626618c52316b3b0b2b17370020013aa0328";
+const lz4Fixture = "4f000102030400ffea60040506070809";
+const zstdFixture = "28b52ffd6006018d000050000102030405060708090100f9ab8e08";
+
+fn isError<T>(value: Result<T, string>): bool => match value { Err(_) => true, Ok(_) => false };
+
+fn referencePixels(): u8[] {
+    let values: u8[] = [];
+    for (let at = 0; at < 512; at += 1) { values.push(u8(at % 4)); }
+    for (let at = 4; at < 10; at += 1) { values.push(u8(at)); }
+    return values;
+}
+
+fn matchesDecoded(stored: &string, codec: &string, expected: &u8[]): Result<bool, string> {
+    const bytes = decodeHex(stored)?;
+    const decoded = decompressXisfBlock(&bytes, codec, null, expected.length)?;
+    return Ok(encodeHex(&decoded) == encodeHex(expected));
+}
+
+test "XISF decodes independent zlib, raw LZ4, LZ4HC and Zstandard fixtures" {
+    // Generated independently with Python zlib, LZ4_compress_default,
+    // LZ4_compress_HC and ZSTD_compress.
+    const expected = referencePixels();
+    expect(matchesDecoded(zlibFixture, "zlib:518", &expected)?).toBe(true);
+    expect(matchesDecoded(lz4Fixture, "lz4:518", &expected)?).toBe(true);
+    expect(matchesDecoded(lz4Fixture, "lz4hc:518", &expected)?).toBe(true);
+    expect(matchesDecoded(zstdFixture, "zstd:518", &expected)?).toBe(true);
+}
+
+test "XISF unshuffles across compressed, raw and legacy expanded subblocks" {
+    const encoded = decodeHex("789c6360646266c08e01022f0028"
+        + "03000102030001020300010203002f5e8dbceb1f4e7dacdb0f3e6d"
+        + "789c9b73fa975e6ccfee5772be35ab6ff1d9e6cc3ef55337a67bd74b599fdb00cfb80e9a")?;
+    const decoded = decompressXisfBlock(&encoded, "zlib+sh:0x51:+2", "14,27:27,0o33:36,27", 81)?;
+    let expected: u8[] = [];
+    for (let i = 0; i < 40; i += 1) {
+        expected.push(u8(i % 4));
+        expected.push(u8(i * 47 % 251));
+    }
+    expected.push(u8(219));
+    expect(encodeHex(&decoded)).toBe(encodeHex(&expected));
+}
+
+test "XISF treats equal-size implicit subblocks as stored bytes before unshuffling" {
+    const stored = decodeHex("41424331323344")?;
+    const ordinary = decompressXisfBlock(&stored, "zstd:7", null, 7)?;
+    expect(encodeHex(&ordinary)).toBe("41424331323344");
+    const reversed = decompressXisfBlock(&stored, "lz4hc+sh:7:2", null, 7)?;
+    expect(encodeHex(&reversed)).toBe("41314232433344");
+    const noShuffle = decompressXisfBlock(&stored, "lz4+sh:7:99", null, 7)?;
+    expect(encodeHex(&noShuffle)).toBe("41424331323344");
+}
+
+test "XISF rejects incorrect sizes, truncated streams and additional compressed bytes" {
+    const zlib = decodeHex(zlibFixture)?;
+    const zlibWithSuffix = decodeHex(zlibFixture + "00")?;
+    const zstdMoreFrames = decodeHex(zstdFixture + zstdFixture)?;
+    const zstdTruncated = decodeHex("28b52ffd6006018d000050000102030405060708090100f9ab8e")?;
+    const zeroOffset = decodeHex("4f000102030000ffea60040506070809")?;
+    const truncatedMatch = decodeHex("4f000102030400ffff")?;
+    expect(isError(decompressXisfBlock(&zlib, "zlib:519", null, 519))).toBe(true);
+    expect(isError(decompressXisfBlock(&zlib, "zlib:517", null, 517))).toBe(true);
+    expect(isError(decompressXisfBlock(&zlibWithSuffix, "zlib:518", null, 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&zstdMoreFrames, "zstd:1036", null, 1036))).toBe(true);
+    expect(isError(decompressXisfBlock(&zstdTruncated, "zstd:518", null, 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&zeroOffset, "lz4:518", null, 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&truncatedMatch, "lz4:518", null, 518))).toBe(true);
+}
+
+test "XISF bounds sizes and checks subblock coverage before decoding" {
+    validateXisfCompression("zlib+sh:0b110010:2", "10,30:20,20", null, 50)?;
+    const encoded = decodeHex(zlibFixture)?;
+    expect(isError(decompressXisfBlock(&encoded, "unknown:518", null, 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&encoded, "zlib+sh:518:0", null, 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&encoded, "zlib+sh:518", null, 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&encoded, "zlib:518:4", null, 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&encoded, "zlib:518", "23,517", 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&encoded, "zlib:518", "22,518", 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&encoded, "zlib:518", "18446744073709551616,518", 518))).toBe(true);
+    expect(isError(decompressXisfBlock(&encoded, "zlib:805306369", null, 805306369))).toBe(true);
+}
+
+test "XISF writes a compressed zlib stream only on a size reduction" {
+    const expected = referencePixels();
+    const encoded = compressXisfZlib(&expected, 4)?;
+    const compression = encoded.compression;
+    if compression == null { return Err("Expected a smaller shuffled zlib block"); }
+    expect(compression).toBe("zlib+sh:518:4");
+    expect(encoded.bytes.length < expected.length).toBe(true);
+    const decoded = decompressXisfBlock(&encoded.bytes, &compression, null, expected.length)?;
+    expect(encodeHex(&decoded)).toBe(encodeHex(&expected));
+    const uncompressed = compressXisfZlib([u8(1), u8(2), u8(3), u8(4), u8(5)], 2)?;
+    expect(uncompressed.compression == null).toBe(true);
+    expect(encodeHex(&uncompressed.bytes)).toBe("0102030405");
+}
+
+test "XISF verifies every Revision 2 checksum algorithm against independent digest vectors" {
+    let bytes: u8[] = [];
+    for (let at = 0; at < 255; at += 1) { bytes.push(u8(at)); }
+    verifyXisfChecksum(&bytes, "sha1:fa2c27c443e60a0bcd8a1eb82d20fec20759c03e")?;
+    verifyXisfChecksum(&bytes, "sha256:3f8591112c6bbe5c963965954e293108b7208ed2af893e500d859368c654eabe")?;
+    verifyXisfChecksum(&bytes, "sha512:15025c9d135861ff5a549df0bfd6c398fd126613496d4e97627651e68b7b1f8040"
+        + "7f187d7978464f0f78bfeea787600faaebbe991eddb60671cd0ce874f0a744")?;
+    verifyXisfChecksum(&bytes, "sha3-256:ceb94e2e8bd45bbb4af2a3aaa05cc3f7bc010a6c68e242923ce3731a108df8e1")?;
+    verifyXisfChecksum(&bytes, "sha3-512:800d31cec315a30cf647df7736bc2a57df5b82cae0fce83edfed4b5f3c34a44d"
+        + "febe79d35d89439d8208d26b69a0a9d050f7d3966a03d77a7b1111772dbb9b69")?;
+    expect(xisfChecksum([], "sha3-256")?).toBe(
+        "sha3-256:a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
+}
+
+test "XISF checks digests against stored bytes and rejects malformed checksum attributes" {
+    const encoded = decodeHex(zlibFixture)?;
+    const checksum = xisfChecksum(&encoded, "sha1")?;
+    expect(checksum).toBe("sha-1:b329d6e34be824df859656b3ce56ad4b4c2f074e");
+    validateXisfChecksum(&checksum)?;
+    verifyXisfChecksum(&encoded, &checksum)?;
+    expect(isError(verifyXisfChecksum(referencePixels(), &checksum))).toBe(true);
+    expect(isError(validateXisfChecksum("md5:b329d6e34be824df859656b3ce56ad4b4"))).toBe(true);
+    expect(isError(validateXisfChecksum("sha-1:b329d6e34be824df859656b3ce56ad4b4c2f074z"))).toBe(true);
+    expect(isError(validateXisfChecksum("sha3-256:01234567"))).toBe(true);
+}
+
+test "XISF SHA-3 accepts updates across both sponge block sizes" {
+    let front: u8[] = [];
+    let back: u8[] = [];
+    for (let i = 0; i < 255; i += 1) {
+        if i < 73 { front.push(u8(i)); }
+        else { back.push(u8(i)); }
+    }
+    let shortHash = XisfHasher.make("sha3-256")?;
+    shortHash.update(&front)?;
+    shortHash.update(&back)?;
+    expect(shortHash.finish()?).toBe("sha3-256:ceb94e2e8bd45bbb4af2a3aaa05cc3f7bc010a6c68e242923ce3731a108df8e1");
+    let longHash = XisfHasher.make("sha3-512")?;
+    longHash.update(&front)?;
+    longHash.update(&back)?;
+    expect(longHash.finish()?).toBe("sha3-512:800d31cec315a30cf647df7736bc2a57df5b82cae0fce83edfed4b5f3c34a44d"
+        + "febe79d35d89439d8208d26b69a0a9d050f7d3966a03d77a7b1111772dbb9b69");
+}

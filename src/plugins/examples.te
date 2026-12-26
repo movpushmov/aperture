@@ -1,0 +1,64 @@
+import {tr} from "../localization";
+import {sort} from "std/collections";
+import {FileKind, canonicalize, metadata, readDirectory} from "std/fs";
+import {fileName, join, parent} from "std/path";
+import {executablePath} from "std/platform";
+import {endsWith} from "std/text";
+import {supportsWorkspace} from "./admission";
+import {extension, loadBundle} from "./bundle";
+
+@cfg(os == "windows" || os == "linux") { fn portableLayout(): bool => true; }
+else { fn portableLayout(): bool => false; }
+
+export struct BundledExample { path: string; id: string; name: string; version: string; ui: bool = false; label: string = ""; api: int = 1; }
+
+fn appendBundles(root: &string, nested: bool, items: &mut BundledExample[]): Result<null, string> {
+    const folder = metadata(root)?;
+    if folder == null { return Ok(null); }
+    if folder.kind != FileKind.Directory { return Err(tr("Путь к примерам не является папкой")); }
+    let names = readDirectory(root)?;
+    sort(names);
+    for (let i = 0; i < names.length; i += 1) {
+        const path = join(root, names[i])?;
+        const entry = metadata(path)?;
+        if entry == null { continue; }
+        if nested && entry.kind == FileKind.Directory {
+            appendBundles(path, false, items)?;
+        } else if entry.kind == FileKind.File && (endsWith(names[i], extension) || endsWith(names[i], ".aplugin")) {
+            const bundle = loadBundle(path)?;
+            for (let j = 0; j < items.length; j += 1) {
+                if items[j].id == bundle.manifest.id { return Err(tr("Повтор идентификатора примера «") + bundle.manifest.id + "»"); }
+            }
+            items.pushMove(new BundledExample {path: path, id: bundle.manifest.id,
+                name: bundle.manifest.name, version: bundle.manifest.version, ui: supportsWorkspace(bundle.manifest.profile),
+                api: bundle.manifest.api, label: bundle.manifest.parameter?.label ?? ""});
+        }
+    }
+    return Ok(null);
+}
+
+/// Installed applications use only their own signed Resources. A source
+/// checkout keeps each example archive alongside that example's source.
+export fn bundledExamplesAt(executable: &string, workdir: &string): Result<BundledExample[], string> {
+    const binary = parent(executable)? ?? "";
+    if portableLayout() {
+        let examples: BundledExample[] = [];
+        appendBundles(join(binary, "Resources/Examples")?, false, examples)?;
+        return Ok(examples);
+    }
+    const contents = parent(binary)? ?? "";
+    const application = parent(contents)? ?? "";
+    const isBundle = (fileName(binary)? ?? "") == "MacOS" && (fileName(contents)? ?? "") == "Contents" &&
+        endsWith(fileName(application)? ?? "", ".app");
+    const root = isBundle ? join(contents, "Resources/Examples")? : join(workdir, "examples")?;
+    let items: BundledExample[] = [];
+    appendBundles(root, !isBundle, items)?;
+    return Ok(items);
+}
+
+export fn bundledExamples(): Result<BundledExample[], string> {
+    const executable = executablePath()?;
+    // Keep discovery independent of the launch working directory for .app.
+    const workdir = match canonicalize(".") { Ok(path) => path, Err(_) => "." };
+    return bundledExamplesAt(executable, workdir);
+}

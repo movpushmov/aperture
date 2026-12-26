@@ -1,0 +1,10 @@
+import {WindowPatch} from "./plugins/workspace";
+
+export struct WindowRestore {}
+
+export fn reducedWindowMotion(): Result<bool, string> => Ok(false);
+
+export fn applyWindowPatch(_patch: &WindowPatch, _restore: &mut WindowRestore): Result<null, string> =>
+    Err("Window settings for WASM plug-ins are available on macOS");
+
+export fn restoreWindow(_restore: &mut WindowRestore): Result<null, string> => Ok(null);

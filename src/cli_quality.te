@@ -1,0 +1,196 @@
+import {AtomicWriteMode} from "std/fs/atomic";
+import {print} from "std/io";
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {toString} from "std/text";
+import {FrameAnalysisOptions, FrameMetrics, analyzeFrame} from "./frame_analysis";
+import {QualityInput, QualityReport, loadQualityReport, normalizeQualityCfa, saveQualityCsv, saveQualityReport, scanQuality}
+    from "./quality_report";
+import {createQualityRegistration} from "./quality_report_registration";
+import {QualityCriteria, applyQualityCriteria, savedQualityCriteria} from "./quality_criteria";
+import {exportQualityXisf} from "./quality_export";
+import {QualityThresholds} from "./quality_report_types";
+import {saveRegistrationPlan} from "./registration_plan";
+import {ImageAsset, loadImageAsset, readAssetImage, resolveAssetIndex, verifyAssetFingerprint} from "./registration_plan_assets";
+
+export const qualityUsage =
+    "  yasip-cli quality scan OUT [--cfa auto|none|PATTERN] --frame FILE [--index N] [--frame FILE ...]\n"
+    + "  yasip-cli quality inspect REPORT\n"
+    + "  yasip-cli quality csv OUT REPORT\n"
+    + "  yasip-cli quality select OUT REPORT [THRESHOLDS] [--approval EXPR] [--weighting EXPR]\n"
+    + "  yasip-cli quality registration OUT REPORT\n"
+    + "  yasip-cli quality export OUT.xisf REPORT [--row N]\n"
+    + "  yasip-cli quality psf INPUT [--index N] [--cfa auto|none|PATTERN]\n"
+    + "    Image indices start at zero and identify the physical FITS HDU or XISF image.\n"
+    + "    Thresholds: --min-stars N --max-fwhm PX --max-eccentricity N --max-noise N\n"
+    + "                --max-background N --max-gradient N --min-snr N\n"
+    + "                --uniform-weights | --automatic-weights, --reset-thresholds.";
+
+fn nonnegative(value: &string, label: &string): Result<int, string> => match parse<int>(value) {
+    Ok(number) => number >= 0 ? Ok(number) : Err(label + " cannot be negative"),
+    Err(_) => Err("Invalid " + label + " " + value),
+};
+
+fn threshold(value: &string, option: &string): Result<float, string> => match parse<float>(value) {
+    Ok(number) => Ok(number), Err(_) => Err("Invalid numeric value for " + option),
+};
+
+fn scanInputs(args: &string[], start: int): Result<QualityInput[], string> {
+    let inputs: QualityInput[] = [];
+    let i = start;
+    while i < args.length {
+        if args[i] != "--frame" || i + 1 >= args.length { return Err(qualityUsage); }
+        let input = new QualityInput {path: args[i + 1]};
+        i += 2;
+        if i < args.length && args[i] == "--index" {
+            if i + 1 >= args.length { return Err("Missing physical image index"); }
+            input.index = nonnegative(args[i + 1], "image index")?;
+            i += 2;
+        }
+        inputs.pushMove(input);
+    }
+    return Ok(inputs);
+}
+
+fn chosenCriteria(args: &string[], report: &QualityReport): Result<QualityCriteria, string> {
+    let criteria = savedQualityCriteria(report);
+    let options = clone(criteria.thresholds);
+    let seen = Map<string, bool>.make();
+    let fromDefaults = false;
+    let weightMode: bool | null = null;
+    // Reset precedes all overrides, independent of the argument order.
+    for (let at = 4; at < args.length; at += 1) {
+        const option = args[at];
+        if option == "--reset-thresholds" { fromDefaults = true; }
+        else if option != "--uniform-weights" && option != "--automatic-weights" { at += 1; }
+    }
+    if fromDefaults { options = new QualityThresholds {}; }
+    let i = 4;
+    while i < args.length {
+        const option = args[i];
+        if seen.get(option) != null { return Err("Repeated quality option " + option); }
+        seen.set(option, true);
+        if option == "--reset-thresholds" { i += 1; continue; }
+        if option == "--uniform-weights" || option == "--automatic-weights" {
+            if weightMode != null { return Err("Choose one automatic weight mode"); }
+            const automatic = option == "--automatic-weights";
+            weightMode = automatic;
+            options.weighted = automatic;
+            i += 1;
+            continue;
+        }
+        if i + 1 >= args.length { return Err("Missing value for " + option); }
+        const value = args[i + 1];
+        match option {
+            "--min-stars" => { options.minStars = nonnegative(value, "minimum star count")?; },
+            "--max-fwhm" => { options.maxFwhm = threshold(value, option)?; },
+            "--max-eccentricity" => { options.maxEccentricity = threshold(value, option)?; },
+            "--max-noise" => { options.maxNoise = threshold(value, option)?; },
+            "--max-background" => { options.maxBackground = threshold(value, option)?; },
+            "--max-gradient" => { options.maxGradient = threshold(value, option)?; },
+            "--min-snr" => { options.minSnr = threshold(value, option)?; },
+            "--approval" => { criteria.approval = value; },
+            "--weighting" => { criteria.weighting = value; },
+            _ => { return Err("Unknown quality option " + option); },
+        };
+        i += 2;
+    }
+    criteria.thresholds = options;
+    return Ok(criteria);
+}
+
+fn number(value: float | null): string => value == null ? "" : toString(value);
+
+fn describeMetrics(value: &FrameMetrics): string => toString(value.stars) + "\t" + number(value.fwhm) + "\t"
+    + number(value.eccentricity) + "\t" + number(value.noise) + "\t" + number(value.background) + "\t"
+    + number(value.gradient) + "\t" + number(value.snr);
+
+fn describe(report: &QualityReport) {
+    let accepted = 0;
+    let errors = 0;
+    for (let i = 0; i < report.frames.length; i += 1) {
+        if report.frames[i].accepted { accepted += 1; }
+        if report.frames[i].error != "" { errors += 1; }
+    }
+    print("Frames " + toString(report.frames.length) + " · accepted " + toString(accepted) + " · failed " + toString(errors)
+        + " · CFA " + report.cfa);
+    if report.approval != "" { print("Approval expression: " + report.approval); }
+    if report.weighting != "" { print("Weighting expression: " + report.weighting); }
+    print("ordinal\tstatus\tweight\tstars\tfwhm_px\teccentricity\tnoise\tbackground\tgradient\tsnr\tsource");
+    for (let i = 0; i < report.frames.length; i += 1) {
+        const frame = &report.frames[i];
+        const state = frame.error != "" ? "failed" : i == report.reference ? "reference" : frame.accepted ? "accepted" : "rejected";
+        const metrics = match &frame.metrics { value: FrameMetrics => describeMetrics(value), null => "\t\t\t\t\t\t", };
+        const source = &frame.source;
+        const physical = source.index < 0 ? "" : " [" + source.format + " " + toString(source.index) + "]";
+        print(toString(i) + "\t" + state + "\t" + toString(frame.weight) + "\t" + metrics + "\t" + source.path + physical);
+        if frame.error != "" { print("  " + frame.error); }
+        if frame.reason != "" { print("  " + frame.reason); }
+    }
+}
+
+fn psf(args: &string[]): Result<null, string> {
+    let index: int | null = null;
+    let cfa: string | null = null;
+    for (let i = 3; i < args.length; i += 2) {
+        const option = args[i];
+        if i + 1 >= args.length { return Err("Missing value for " + option); }
+        if option == "--index" && index == null { index = nonnegative(args[i + 1], "image index")?; }
+        else if option == "--cfa" && cfa == null { cfa = normalizeQualityCfa(args[i + 1])?; }
+        else { return Err("Unknown or repeated PSF option " + option); }
+    }
+    let assets = Map<string, ImageAsset>.make();
+    const asset = loadImageAsset(args[2], assets)?;
+    const selected = resolveAssetIndex(asset, index)?;
+    const analysis = analyzeFrame(readAssetImage(asset, selected)?, new FrameAnalysisOptions {cfa: cfa ?? "auto", maxStars: 128})?;
+    verifyAssetFingerprint(asset)?;
+    print("PSF fits for " + asset.source.path + " [" + toString(selected) + "]");
+    print("Coordinates are zero-based pixel centers measured from the top left. Angles are clockwise from +x.");
+    print("x_px\ty_px\tmajor_fwhm_px\tminor_fwhm_px\tangle_rad\tfwhm_px\teccentricity\tflux\tsnr");
+    for (let i = 0; i < analysis.objects.length; i += 1) {
+        const star = &analysis.objects[i];
+        print(toString(star.x) + "\t" + toString(star.y) + "\t" + toString(star.major) + "\t" + toString(star.minor)
+            + "\t" + toString(star.angle) + "\t" + toString(star.fwhm) + "\t" + toString(star.eccentricity) + "\t"
+            + toString(star.flux) + "\t" + number(star.snr));
+    }
+    return Ok(null);
+}
+
+export fn qualityCommand(args: &string[]): Result<null, string> {
+    if args.length >= 5 && args[1] == "scan" {
+        const guided = args[3] == "--cfa";
+        const report = scanQuality(scanInputs(args, guided ? 5 : 3)?, guided ? args[4] : "auto")?;
+        saveQualityReport(args[2], report, AtomicWriteMode.CreateNew)?;
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    if args.length == 3 && args[1] == "inspect" { describe(loadQualityReport(args[2])?); return Ok(null); }
+    if args.length == 4 && args[1] == "csv" {
+        saveQualityCsv(args[2], loadQualityReport(args[3])?, AtomicWriteMode.CreateNew)?;
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    if args.length >= 4 && args[1] == "select" {
+        const saved = loadQualityReport(args[3])?;
+        const report = applyQualityCriteria(saved, chosenCriteria(args, saved)?)?;
+        saveQualityReport(args[2], report, AtomicWriteMode.CreateNew)?;
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    if (args.length == 4 || args.length == 6) && args[1] == "export" {
+        if args.length == 6 && args[4] != "--row" { return Err(qualityUsage); }
+        const row: int | null = args.length == 6 ? nonnegative(args[5], "report row")? : null;
+        exportQualityXisf(args[2], loadQualityReport(args[3])?, row, AtomicWriteMode.CreateNew)?;
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    if args.length == 4 && args[1] == "registration" {
+        const plan = createQualityRegistration(loadQualityReport(args[3])?)?;
+        saveRegistrationPlan(args[2], plan, AtomicWriteMode.CreateNew)?;
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    if args.length >= 3 && args[1] == "psf" { return psf(args); }
+    return Err(qualityUsage);
+}

@@ -1,0 +1,115 @@
+import {expect} from "std/testing";
+import {absFloat, isFinite} from "std/math";
+import {clone} from "std/memory";
+import {Image, missingSample} from "../src/image";
+import {GhsSettings, ghsMap, ghsValue, applyGhs} from "../src/aperture/ghs";
+
+test "GHS covers the integral, logarithmic, exponential and hyperbolic families with normalized linear tails" {
+    const variants = [-5.0, -1.3, -1.0, -0.5, 0.0, 0.1, 1.0, 2.5, 15.0];
+    for (let i = 0; i < variants.length; i += 1) {
+        let s = new GhsSettings {intensity: variants[i], low: 0.1, symmetry: 0.33, high: 0.8};
+        const map = ghsMap(s)?;
+        s.inverse = true;
+        const inverse = ghsMap(s)?;
+        expect(ghsValue(map, 0.0)).toBe(0.0);
+        expect(ghsValue(map, 1.0)).toBe(1.0);
+        expect(absFloat(ghsValue(map, 0.05) * 2.0 - ghsValue(map, 0.1)) < 0.00000001).toBe(true);
+        for (let k = 1; k <= 100; k += 1) {
+            const x = float(k) / 100.0;
+            const y = ghsValue(map, x);
+            expect(y > ghsValue(map, x - 0.01)).toBe(true);
+            expect(absFloat(ghsValue(inverse, y) - x) < 0.00000001).toBe(true);
+        }
+    }
+    const harmonic = ghsMap(new GhsSettings {strength: 0.6931471805599453, intensity: 1.0})?;
+    expect(absFloat(ghsValue(harmonic, 0.5) - 2.0 / 3.0) < 0.00000001).toBe(true);
+    expect(ghsMap(new GhsSettings {low: 0.7, symmetry: 0.3})).toBeErr();
+    const input = new Image {width: 1, height: 1, channels: 3, cards: [], samples: [f32(0.1), f32(0.2), missingSample()]};
+    const out = applyGhs(input, new GhsSettings {channel: "g"})?;
+    expect(out.samples[0]).toBe(input.samples[0]);
+    expect(out.samples[1] > input.samples[1]).toBe(true);
+    expect(isFinite(float(out.samples[2]))).toBe(false);
+}
+
+import {SnrArea, SnrOptions, integrateSnr, snrSummary} from "../src/aperture/snr";
+import {indexOf} from "std/text";
+
+fn testFrame(noise: float, light: float): Image {
+    let samples: f32[] = [];
+    for (let y = 0; y < 6; y += 1) {
+        for (let x = 0; x < 12; x += 1) {
+            let value = light; if x < 6 { value = 0.125 + noise; if x % 2 == 1 { value = 0.125 - noise; } } samples.push(f32(value));
+        }
+    }
+    return new Image {width: 12, height: 6, channels: 1, cards: [], samples: samples};
+}
+
+test "SNR weights are squared linear ratios over the same regions, not logarithmic scores" {
+    const frames = [testFrame(0.03125, 0.625),testFrame(0.0625, 0.625),testFrame(0.0625, 0.625)];
+    const options = new SnrOptions {align:false};
+    const result = integrateSnr(3, options, i => Ok(clone(frames[i])))?;
+    expect(absFloat(float(result.samples[0]) - (0.125 + 0.03125 * 4.0 / 3.0)) < 0.000001).toBe(true);
+    expect(indexOf(snrSummary(result.cards), "66.66667%", 0) >= 0).toBe(true);
+    const dark = testFrame(0.01, 0.18);
+    expect(integrateSnr(2, new SnrOptions {align:false, adaptive:false}, i => Ok(clone(dark)))).toBeErr();
+    const auto = integrateSnr(2, options, i => Ok(clone(dark)))?;
+    expect(indexOf(snrSummary(auto.cards), "adaptive", 0) >= 0).toBe(true);
+    expect(integrateSnr(2, options, i => Ok(testFrame(0.0, 0.8)))).toBeErr();
+    expect(integrateSnr(1, options, i => Ok(clone(dark)))).toBeErr();
+}
+
+import {autoStf, displayScale, displayLevels} from "../src/aperture/preview_scale";
+import {midtonesTransfer, renderPreview} from "../src/tone";
+
+test "STF maps the sky median to a quarter, handles negatives and never writes science pixels" {
+    let image = new Image {width: 5, height: 1, channels: 1, cards: [], samples: [f32(0.010),f32(0.012),f32(0.0125),f32(0.013),f32(0.75)]};
+    const scale = autoStf(image);
+    const v = (float(image.samples[2]) - scale.black) / (scale.white - scale.black);
+    expect(absFloat(midtonesTransfer(v, scale.midtone) - 0.25) < 0.000001).toBe(true);
+    expect(displayScale(image, false).midtone).toBe(0.5);
+    const preview = renderPreview(image, displayLevels(scale), scale.midtone)?;
+    expect(preview.rgba[8] == 64).toBe(true);
+    expect(image.samples[2]).toBe(f32(0.0125));
+    for (let i = 0; i < 5; i += 1) { image.samples[i] = f32(1.0 - float(image.samples[i])); }
+    const inverse = autoStf(image);
+    const level = (float(image.samples[2]) - inverse.black) / (inverse.white - inverse.black);
+    expect(absFloat(midtonesTransfer(level, inverse.midtone) - 0.75) < 0.000001).toBe(true);
+}
+
+test "Manual regions bypass the automatic threshold, reject overlap and preserve missing data" {
+    let options = new SnrOptions {align: false, adaptive: false, reference: 1,
+        background: new SnrArea {x: 0.0, y: 0.0, w: 0.5, h: 0.5},
+        signal: new SnrArea {x: 0.5, y: 0.0, w: 0.5, h: 0.5}};
+    let one = testFrame(0.01, 0.19);
+    let two = testFrame(0.02, 0.19);
+    one.samples[1] = missingSample();
+    one.samples[2] = missingSample();
+    two.samples[2] = missingSample();
+    const frames = [one, two];
+    const result = integrateSnr(2, options, i => Ok(clone(frames[i])))?;
+    expect(result.samples[1]).toBe(frames[1].samples[1]);
+    expect(isFinite(float(result.samples[2]))).toBe(false);
+    expect(indexOf(snrSummary(result.cards), "manual", 0) >= 0).toBe(true);
+    options.signal = clone(options.background);
+    expect(integrateSnr(2, options, i => Ok(clone(frames[i])))).toBeErr();
+}
+
+test "Automatic region search uses all selected pixels for weights even when the search grid skips half the columns" {
+    // 24 tiles of 64 columns. In tile zero the search samples only odd columns.
+    let one: f32[] = [];
+    let two: f32[] = [];
+    for (let i = 0; i < 1536; i += 1) {
+        const sign = i % 4 < 2 ? 1.0 : -1.0;
+        if i < 64 {
+            one.push(f32(0.125 + sign * 0.015625));
+            two.push(f32(0.125 + sign * (i % 2 == 0 ? 0.046875 : 0.015625)));
+        } else {
+            one.push(f32(0.625));
+            two.push(f32(0.625));
+        }
+    }
+    const frames = [new Image {width: 1536, height: 1, channels: 1, samples: one, cards: []},
+        new Image {width: 1536, height: 1, channels: 1, samples: two, cards: []}];
+    const result = integrateSnr(2, new SnrOptions {align: false}, i => Ok(clone(frames[i])))?;
+    expect(indexOf(snrSummary(result.cards), "83.33333%", 0) >= 0).toBe(true);
+}

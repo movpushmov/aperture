@@ -1,0 +1,91 @@
+import {Json, real} from "std/json";
+import {isFinite} from "std/math";
+import {codeUnitAt, padEnd, padStart, replaceAll, toUpperCase, trim} from "std/text";
+import {fitsCardKey, number} from "./fits_tiles_cards";
+import {Image} from "./image";
+import {parseXisfFiniteFloat} from "./xisf_numbers";
+
+export const xisfImageWeightId = "PCL:ImageWeight";
+export const xisfWeightCardKey = "YASIPWGT";
+export const subframeWeightKeyword = "SSWEIGHT";
+
+fn checkedWeight(value: float): Result<float, string> => isFinite(value) && value >= 0.0
+    ? Ok(value) : Err("XISF PCL:ImageWeight must be finite and nonnegative");
+
+export fn parseXisfImageWeight(input: &string): Result<float, string> =>
+    checkedWeight(parseXisfFiniteFloat(input, "XISF PCL:ImageWeight Float64 scalar")?);
+
+export fn formatXisfImageWeight(weight: float): Result<string, string> {
+    return match real(checkedWeight(weight)?)? {
+        Json.Number(text) => Ok(text),
+        _ => Err("Cannot serialize XISF PCL:ImageWeight"),
+    };
+}
+
+fn weightCardIndex(cards: &string[], keyword: &string): Result<int, string> {
+    let index = -1;
+    for (let i = 0; i < cards.length; i += 1) {
+        if fitsCardKey(cards[i]) == keyword {
+            if index >= 0 { return Err("Duplicate " + keyword + " image-weight metadata"); }
+            index = i;
+        }
+    }
+    return Ok(index);
+}
+
+export fn xisfWeightFromCards(cards: &string[]): Result<float | null, string> {
+    const index = weightCardIndex(cards, xisfWeightCardKey)?;
+    if index < 0 { return Ok(null); }
+    return Ok(checkedWeight(number<float>(cards[index], xisfWeightCardKey, true)?)?);
+}
+
+export fn xisfImageWeight(image: &Image): Result<float | null, string> => xisfWeightFromCards(image.cards);
+
+export fn xisfWeightCard(weight: float): Result<string, string> =>
+    Ok(xisfWeightCardKey + "= " + padStart(replaceAll(formatXisfImageWeight(weight)?, "e", "E"), 20));
+
+export fn setXisfImageWeight(image: &mut Image, weight: float): Result<null, string> {
+    const replacement = xisfWeightCard(weight)?;
+    const index = weightCardIndex(image.cards, xisfWeightCardKey)?;
+    if index < 0 { image.cards.push(replacement); }
+    else { image.cards[index] = replacement; }
+    return Ok(null);
+}
+
+export fn normalizeFitsWeightKeyword(value: &string): Result<string, string> {
+    const keyword = toUpperCase(trim(value));
+    if keyword.length == 0 || keyword.length > 8 { return Err("Enter a FITS keyword of one to eight characters"); }
+    for (let i = 0; i < keyword.length; i += 1) {
+        const char = codeUnitAt(keyword, i)?;
+        if !((char >= 65 && char <= 90) || (char >= 48 && char <= 57) || char == 45 || char == 95) {
+            return Err("Invalid FITS weight keyword " + keyword);
+        }
+    }
+    return Ok(keyword);
+}
+
+export fn fitsKeywordWeight(image: &Image, keyword: &string): Result<float | null, string> {
+    const index = weightCardIndex(image.cards, keyword)?;
+    return index < 0 ? Ok(null) : Ok(number<float>(image.cards[index], keyword, true)?);
+}
+
+export fn setSubframeWeight(image: &mut Image, weight: float): Result<null, string> {
+    setXisfImageWeight(image, weight)?;
+    const value = padStart(replaceAll(formatXisfImageWeight(weight)?, "e", "E"), 20);
+    const card = padEnd(subframeWeightKeyword, 8) + "= " + value;
+    const index = weightCardIndex(image.cards, subframeWeightKeyword)?;
+    if index < 0 { image.cards.push(card); } else { image.cards[index] = card; }
+    return Ok(null);
+}
+
+fn clearWeightCards(image: &mut Image, includeFits: bool): void {
+    let cards: string[] = [];
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const key = fitsCardKey(image.cards[i]);
+        if key != xisfWeightCardKey && (!includeFits || key != subframeWeightKeyword) { cards.push(image.cards[i]); }
+    }
+    image.cards = cards;
+}
+
+export fn clearXisfImageWeight(image: &mut Image): void => clearWeightCards(image, false);
+export fn clearStackWeight(image: &mut Image): void => clearWeightCards(image, true);

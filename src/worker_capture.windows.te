@@ -1,0 +1,12 @@
+import {ProcessResult} from "std/process";
+import {ownFuture} from "std/tasks";
+import {CaptureOptions, captureOutput} from "./aperture/win_process";
+
+// SDL drives the UI through its deadline callback. Child pipe progress must
+// be timer-driven as well, including when the window receives no input.
+export async fn captureWindowWorker(executable: string, arguments: string[], directory: string,
+    timeout: int, limit: int): Result<ProcessResult, string> {
+    return await ownFuture(captureOutput(executable, arguments, new CaptureOptions {
+        directory: directory, timeoutMillis: timeout, maxStreamBytes: limit,
+    }));
+}

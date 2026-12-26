@@ -1,0 +1,11 @@
+{
+    "name": "aperture",
+    "version": "0.3.10",
+    "type": "app",
+    "entry": "src/main.te",
+    "targets": {
+        "macos": "aarch64-apple-macosx27.2.0",
+        "windows": "x86_64-w64-windows-gnu",
+        "linux": "x86_64-unknown-linux-gnu"
+    }
+}

@@ -1,0 +1,183 @@
+import {canonicalize, readFileBounded, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {clone} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {indexOf} from "std/text";
+import {Image} from "../src/image";
+import {loadBundle} from "../src/plugins/bundle";
+import {saveFits} from "../src/fits";
+import {Member} from "../src/aperture/archives";
+import {channelBundle, makePack, nodeBytes, readDelivery} from "../src/aperture/packages";
+import {GraphEdge, GraphNode, GraphProject, NodeDefinition, NodeSettings, ProcessingGraph, newSourceNode} from "../src/aperture/graph";
+import {exportProject, readProject, readTemplate, saveTemplate, templateGraph} from "../src/aperture/documents";
+import {exportFrame, suggestedImageName, withFileSuffix} from "../src/aperture/image_export";
+import {ModuleProfile, admitModule} from "../src/plugins/admission";
+import {inspectBundle} from "../src/plugins/bundle";
+import {transformNodeModule, transformModule, transformImageModule} from "../src/plugins/wasm_engine";
+
+fn input(): Image => new Image {width: 3, height: 1, channels: 1, samples: [f32(-0.125), f32(0.25), f32(1.5)]};
+
+fn gainModule(): u8[] => [0,97,115,109,1,0,0,0,1,7,1,96,2,125,125,1,125,3,2,1,0,
+    7,19,1,15,112,114,111,99,101,115,115,95,99,104,97,110,110,101,108,0,0,10,9,1,7,0,32,0,32,1,148,11];
+
+test "Channel nodes accept only typed process_channel and preserve signed and above-white Float32 samples" {
+    const bytes = gainModule();
+    admitModule(bytes, ModuleProfile.Channel)?;
+    expect(admitModule(bytes, ModuleProfile.Image)).toBeErr();
+    let invalid = clone(bytes);
+    invalid[16] = u8(127);
+    expect(admitModule(invalid, ModuleProfile.Channel)).toBeErr();
+    const result = transformImageModule(bytes, input(), 2.0, false, true, 0)?;
+    expect(result.samples[0]).toBe(f32(-0.25));
+    expect(result.samples[1]).toBe(f32(0.5));
+    expect(result.samples[2]).toBe(f32(3.0));
+}
+
+test "Self-contained nodes, plugin-only and mixed packs share one validation path" {
+    const definition = new NodeDefinition {id: "test.gain", name: "Gain", kind: "wasm", bundle: "module.aplugin", initial: 1.5};
+    const module = channelBundle(definition, gainModule())?;
+    const code = new Member {name: "gain.anode", bytes: nodeBytes(definition, module)?};
+    const expr = new Member {name: "test.anode", bytes: nodeBytes(new NodeDefinition {
+        id: "test.offset", name: "Offset", kind: "expression", expression: "$T + amount"}, [])?};
+    const plugin = new Member {name: "workspace.aplugin", bytes: readFileBounded("examples/window-layout/window-layout.yasip-plugin", 15000)?};
+    const nodes = readDelivery("nodes.apack", makePack([clone(code), clone(expr)])?)?;
+    expect(nodes.nodes.length).toBe(2);
+    expect(nodes.plugins.length).toBe(1);
+    expect(nodes.nodes[0].pluginDigest.length).toBe(64);
+    const only = readDelivery("plugins.apack", makePack([clone(plugin)])?)?;
+    expect(only.nodes.length).toBe(0);
+    expect(only.plugins.length).toBe(1);
+    const mixed = readDelivery("mixed.apack", makePack([clone(code), clone(plugin)])?, "example", "revision")?;
+    expect(mixed.nodes[0].revision).toBe("revision");
+    expect(mixed.plugins.length).toBe(2);
+    expect(makePack([clone(code), new Member {name: "other.anode", bytes: clone(code.bytes)}])).toBeErr();
+    expect(makePack([new Member {name: "nested.apack", bytes: clone(expr.bytes)}])).toBeErr();
+    expect(makePack([new Member {name: "../test.anode", bytes: clone(expr.bytes)}])).toBeErr();
+    expect(nodeBytes(definition, plugin.bytes)).toBeErr();
+    expect(nodeBytes(definition, [])).toBeErr();
+}
+
+test "A graph template forgets input paths and a project archive embeds the selected input" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-document-test-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const root = canonicalize(tmp.path())?;
+    const source = join(root, "orion.fits")?;
+    saveFits(source, input(), AtomicWriteMode.CreateNew)?;
+    const graph = new ProcessingGraph {title: "Orion", selected: 1, nodes: [
+        newSourceNode(1, source, 0)?, new GraphNode {id: 2, kind: "curves", title: "Curves", settings: new NodeSettings {}},
+        new GraphNode {id: 3, kind: "image", title: "Output", settings: new NodeSettings {}}],
+        edges: [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 2, to: 3}]};
+    const path = join(root,"test.agraph")?;
+    saveTemplate(path, graph, true)?;
+    expect(indexOf(readFileTextBounded(path, 8192)?, root, 0)).toBe(-1);
+    expect(readTemplate(path)?.nodes[0].path).toBe("");
+    expect(templateGraph(graph, false)?.selected).toBe(3);
+    const archive = join(root, "test.aproj")?;
+    exportProject(archive, new GraphProject {version: 2, title: "Project", graphs: [clone(graph)]}, true)?;
+    expect(readFileBounded(archive, 64000)?.length > 5760).toBe(true);
+}
+
+test "Presentation exports are genuine TIFF, PNG and JPEG files" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-export-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const root = canonicalize(temp.path())?;
+    for (let i = 0; i < 3; i += 1) {
+        const name = i == 0 ? "TIFF" : i == 1 ? "PNG" : "JPEG";
+        const file = join(root, name)?;
+        exportFrame(file, input(), name, 16)?;
+        const bytes = readFileBounded(file, 65536)?;
+        expect(int(bytes[0])).toBe(i == 0 ? 73 : i == 1 ? 137 : 255);
+        if i == 1 { expect(int(bytes[24])).toBe(16); }
+        if i == 0 {
+            expect(int(bytes[bytes.length - 11])).toBe(64);
+            expect(int(bytes[bytes.length - 1])).toBe(255);
+        }
+    }
+}
+
+test "Catalogue filters preserve edge pixels across tile boundaries and remap the three narrowband planes" {
+    const micro = loadBundle("examples/catalog/01-micro.aplugin")?;
+    const halo = loadBundle("examples/catalog/02-halo.aplugin")?;
+    const soft = loadBundle("examples/catalog/03-soft.aplugin")?;
+    const sho = loadBundle("examples/catalog/04-sho.aplugin")?;
+    const profile = loadBundle("examples/catalog/05-profile.aplugin")?;
+    expect(halo.manifest.mask).toBe(true);
+    expect(halo.manifest.halo).toBe(4);
+    let image = new Image {width: 261, height: 132, channels: 1, samples: []};
+    for (let i = 0; i < 261 * 132; i += 1) { image.samples.push(f32(0.25)); }
+    const center = 126 * 261 + 126;
+    image.samples[center] = f32(1.0);
+    const detail = transformImageModule(micro.wasm, clone(image), 1.0, false, false, micro.manifest.halo)?;
+    expect(detail.samples[center]).toBe(f32(1.75));
+    expect(detail.samples[center - 1]).toBe(f32(0.15625));
+    expect(detail.samples[center + 1]).toBe(detail.samples[center - 1]);
+    expect(detail.samples[center + 261]).toBe(detail.samples[center - 261]);
+    const mask = transformImageModule(halo.wasm, clone(image), 0.5, false, false, halo.manifest.halo)?;
+    expect(mask.samples[center]).toBe(f32(0.0));
+    expect(mask.samples[center - 1]).toBe(f32(0.375));
+    const peaks = transformImageModule(profile.wasm, clone(image), 0.01, false, false, profile.manifest.halo)?;
+    expect(peaks.samples[center]).toBe(f32(0.75));
+    expect(peaks.samples[center + 1]).toBe(f32(0.0));
+    const broad = transformImageModule(soft.wasm, image, 0.5, false, false, soft.manifest.halo)?;
+    expect(broad.samples[center] > 1.0).toBe(true);
+    expect(broad.samples[0]).toBe(f32(0.25));
+    const rgb = new Image {width: 1, height: 1, channels: 3, samples: [f32(0.25), f32(0.5), f32(0.75)]};
+    const mapped = transformModule(sho.wasm, rgb, 1.0, false)?;
+    expect(mapped.samples[0]).toBe(f32(0.75));
+    expect(mapped.samples[1]).toBe(f32(0.25));
+    expect(mapped.samples[2]).toBe(f32(0.5));
+}
+
+test "Multiple process_channel f32 arguments flow through the same validated tile engine" {
+    const affine: u8[] = [0,97,115,109,1,0,0,0,1,8,1,96,3,125,125,125,1,125,3,2,1,0,
+        7,19,1,15,112,114,111,99,101,115,115,95,99,104,97,110,110,101,108,0,0,
+        10,12,1,10,0,32,0,32,1,148,32,2,146,11];
+    expect(transformImageModule(affine, input(), 2.0, false, true, 0)).toBeErr();
+    expect(transformNodeModule(affine, input(), 2.0, false, true, 0, [0.1, 0.2])).toBeErr();
+    const result = transformNodeModule(affine, input(), 2.0, false, true, 0, [0.125])?;
+    expect(result.samples[0]).toBe(f32(-0.125));
+    expect(result.samples[1]).toBe(f32(0.625));
+    expect(result.samples[2]).toBe(f32(3.125));
+}
+
+test "Export uses a source based name and never duplicates a typed suffix" {
+    expect(suggestedImageName("/folder/M42_LRGB_master.xisf")).toBe("M42_final");
+    expect(suggestedImageName("/folder/Млечный путь.2.fits")).toBe("Млечный путь.2_final");
+    expect(suggestedImageName("")).toBe("aperture-result");
+    expect(withFileSuffix("M42.TIFF", ".tif")).toBe("M42.TIFF");
+    expect(withFileSuffix("M42.PNG", ".png")).toBe("M42.PNG");
+    expect(withFileSuffix("M42", ".anode")).toBe("M42.anode");
+}
+
+test "Export embeds ColorSync profiles and preserves both channel depths with the chosen destination space" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-profile-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const root = canonicalize(temp.path())?;
+    const spaces = ["sRGB", "Display P3", "Adobe RGB (1998)"];
+    for (let i = 0; i < spaces.length; i += 1) {
+        for (let bits = 8; bits <= 16; bits += 8) {
+            const path = join(root, spaces[i] + (bits == 8 ? "-8.png" : "-16.png"))?;
+            exportFrame(path, input(), "PNG", bits, spaces[i])?;
+            const bytes = readFileBounded(path, 65536)?;
+            expect(int(bytes[24])).toBe(bits);
+        }
+    }
+    expect(exportFrame(join(root, "bad.tif")?, input(), "TIFF", 16, "Unknown")).toBeErr();
+}
+
+test "Wide gamut copies transform red before quantizing and keep the Float32 master" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-color-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const root = canonicalize(temp.path())?;
+    const source = new Image {width: 1, height: 1, channels: 3, samples: [f32(1.0), f32(0.0), f32(0.0)]};
+    const path = join(root, "red.tiff")?;
+    exportFrame(path, source, "TIFF", 16, "Display P3")?;
+    const tiff = readFileBounded(path, 65536)?;
+    const n = tiff.length;
+    expect(int(tiff[n-5]) >= 234 && int(tiff[n-5]) <= 235).toBe(true);
+    expect(int(tiff[n-3]) >= 50 && int(tiff[n-3]) <= 52).toBe(true);
+    expect(int(tiff[n-1]) >= 34 && int(tiff[n-1]) <= 36).toBe(true);
+    expect(source.samples[1]).toBe(f32(0.0));
+}

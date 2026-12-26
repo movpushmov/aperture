@@ -1,0 +1,56 @@
+import {FrameMetrics} from "./frame_analysis";
+
+export {FrameMetrics} from "./frame_analysis";
+
+export const maximumQualityExpressionLength = 4096;
+
+export struct QualityThresholds {
+    minStars: int = 0;
+    maxFwhm: float | null = null;
+    maxEccentricity: float | null = null;
+    maxNoise: float | null = null;
+    maxBackground: float | null = null;
+    maxGradient: float | null = null;
+    minSnr: float | null = null;
+    weighted: bool = true;
+}
+
+export struct QualitySource {
+    path: string;
+    index: int;
+    format: string;
+    byteCount: int;
+    sha256: string;
+    width: int;
+    height: int;
+    channels: int;
+    topDown: bool;
+}
+
+export struct QualityFrame {
+    source: QualitySource;
+    metrics: FrameMetrics | null;
+    error: string = "";
+    accepted: bool = true;
+    weight: float = 1.0;
+    locked: bool = false;
+    reason: string = "";
+}
+
+export struct QualityReport {
+    frames: QualityFrame[];
+    reference: int = -1;
+    cfa: string = "auto";
+    thresholds: QualityThresholds | null = null;
+    approval: string = "";
+    weighting: string = "";
+}
+
+export struct QualityInput {path: string; index: int | null = null;}
+
+export struct QualitySelection {
+    paths: string[];
+    indices: int[];
+    weights: float[];
+    reference: int;
+}

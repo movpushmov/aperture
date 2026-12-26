@@ -1,0 +1,57 @@
+import gainModule from "./fixtures/linear-gain.wasm" with {type: "bytes"};
+import {isFinite} from "std/math";
+import {expect} from "std/testing";
+import {Image, missingSample} from "../src/image";
+import {ModuleProfile, admitModule} from "../src/plugins/admission";
+import {transformModule, validateModule} from "../src/plugins/wasm_engine";
+
+fn verifyGain(): Result<null, string> {
+    const wasm = gainModule;
+    validateModule(wasm, ModuleProfile.Image)?;
+    const width = 129;
+    const height = 131;
+    let pixels: f32[] = [];
+    let index = 0;
+    while index < width * height * 3 {
+        pixels.push(index == width ? missingSample() : f32(float(index % 83) - 20.0));
+        index += 1;
+    }
+    const image = new Image {width: width, height: height, channels: 3, samples: pixels,
+        cards: ["CRPIX1  =                   64"]};
+    const result = transformModule(wasm, image, 1.5, false)?;
+    expect(result.width).toBe(width);
+    expect(result.height).toBe(height);
+    expect(result.channels).toBe(3);
+    expect(result.cards[0]).toBe("CRPIX1  =                   64");
+    index = 0;
+    let mismatch = -1;
+    while index < width * height * 3 {
+        const value = result.samples[index];
+        if index == width {
+            if isFinite(value) { mismatch = index; break; }
+        } else if float(value) != (float(index % 83) - 20.0) * 1.5 {
+            mismatch = index;
+            break;
+        }
+        index += 1;
+    }
+    expect(mismatch).toBe(-1);
+    return Ok(null);
+}
+
+fn admissionError(bytes: &u8[]): string =>
+    match admitModule(bytes, ModuleProfile.Image) { Ok(_) => "", Err(error) => error };
+
+test "WASM rejects imports before instantiation" {
+    const bytes: u8[] = [0, 97, 115, 109, 1, 0, 0, 0, 2, 1, 1];
+    expect(admissionError(bytes)).toBe("WebAssembly plug-ins must have zero imports");
+}
+
+test "WASM rejects a module without an explicit memory limit" {
+    const bytes: u8[] = [0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1];
+    expect(admissionError(bytes)).toBe("Use a non-shared WebAssembly memory or table with an explicit maximum");
+}
+
+@cfg(os == "macos") {
+    test "WASM processes all RGB tiles and preserves FITS coordinates and NaN" { verifyGain()?; }
+}

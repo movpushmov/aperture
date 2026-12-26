@@ -1,0 +1,25 @@
+import {ProcessResult} from "std/process";
+import {ownFuture} from "std/tasks";
+
+@cfg(os == "macos") {
+    import {CaptureOptions, captureOutput} from "std/process/capture";
+
+    export async fn captureWindowWorker(
+        executable: string, arguments: string[], directory: string, timeout: int, limit: int
+    ): Result<ProcessResult, string> {
+        // Window events drive task timers. Timer-backed capture reaps the
+        // process when its owning UI task is cancelled.
+        const output = (await ownFuture(captureOutput(executable, arguments, new CaptureOptions {
+            directory: directory, timeoutMillis: timeout, maxStreamBytes: limit,
+        })))?;
+        return Ok(new ProcessResult {status: output.status, stdout: output.stdout, stderr: output.stderr, timedOut: false});
+    }
+} else {
+    import {outputLimitedAsync} from "std/process";
+
+    export async fn captureWindowWorker(
+        executable: string, arguments: string[], directory: string, timeout: int, limit: int
+    ): Result<ProcessResult, string> {
+        return await ownFuture(outputLimitedAsync(executable, arguments, directory, timeout, limit));
+    }
+}

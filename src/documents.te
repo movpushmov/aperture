@@ -1,0 +1,203 @@
+import {reportFailure} from "./diagnostics";
+import {splice} from "std/collections";
+import {clone, read, replace, share} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {Future} from "std/tasks";
+import {documentId} from "./documents_ids";
+export {documentId, fileStem} from "./documents_ids";
+import {ImageView} from "std/ui/image";
+import {EditHistory, closeHistory} from "./edit_history";
+import {Image, ImageStats, imageStats, rowsTopDown, validateImage} from "./image";
+import {maskCoverage, overlayRaster} from "./documents_overlay";
+import {LiveImage, maskCompatible} from "./image_views";
+import {ViewState} from "./image_view_state";
+import {DisplayRange, autoRange, reducePreview, renderPreview} from "./tone";
+
+export const defaultMidtone = 0.22;
+const previewEdge = 1024;
+
+export struct Document {
+    title: string;
+    width: int;
+    height: int;
+    channels: int;
+    stats: ImageStats;
+    source: Shared<Image>;
+    reduced: Shared<Image>;
+    range: DisplayRange;
+    raster: ImageView;
+    midtone: float = defaultMidtone;
+    linear: bool = false;
+}
+
+export struct DocumentMask { id: string | null = null; enabled: bool = false; inverted: bool = false; visible: bool = false; }
+export struct MaskOverlay { protection: Shared<f32[]>; raster: ImageView; }
+
+// Stores belong to the open image. Copies of this record share each store;
+// switching the active ID never copies pixels, closes a handle or moves history.
+export struct OpenDocument {
+    id: string;
+    image: Store<Document>;
+    history: Store<EditHistory>;
+    mask: Store<DocumentMask>;
+    overlay: Store<MaskOverlay | null>;
+    task: Store<Future<null> | null>;
+    generation: Store<int>;
+    closed: Store<bool>;
+    caption: Store<string>;
+    viewState: Store<ViewState>;
+    displayRevision: Store<int>;
+}
+
+export struct Documents { items: OpenDocument[] = []; activeId: string = ""; syncNavigation: bool = false; }
+
+export fn makeRaster(image: &Image, range: &DisplayRange, midtone: float): Result<ImageView, string> {
+    let preview = renderPreview(image, range, midtone)?;
+    const pixels: u8[] = replace(preview.rgba, []);
+    return ImageView.fromRgba(preview.width, preview.height, pixels);
+}
+
+export fn prepareImage(source: Shared<Image>, title: &string, linear: bool, midtone: float): Result<Document, string> {
+    read(source, image => validateImage(image))?;
+    const stats = read(source, image => match imageStats(image) {
+        Ok(values) => values, Err(_) => new ImageStats {minimum: 0.0, maximum: 0.0, mean: 0.0, valid: 0},
+    });
+    const range = stats.valid == 0 ? new DisplayRange {black: 0.0, white: 1.0} : read(source, image => autoRange(image))?;
+    const reduced = read(source, image => reducePreview(image, previewEdge))?;
+    const raster = makeRaster(reduced, range, linear ? 0.5 : midtone)?;
+    return Ok(new Document {title: title, width: read(source, image => image.width), height: read(source, image => image.height),
+        channels: reduced.channels, stats: stats, source: source, reduced: share(reduced), range: range,
+        raster: raster, midtone: midtone, linear: linear});
+}
+
+export fn openImage(id: &string, image: Document, history: EditHistory, mask: DocumentMask, status: &string): OpenDocument {
+    return new OpenDocument {id: id, image: store(image), history: store(history), mask: store(mask),
+        overlay: store<MaskOverlay | null>(null), task: store<Future<null> | null>(null), generation: store(0),
+        closed: store(false), caption: store(status), viewState: store(new ViewState {}), displayRevision: store(0)};
+}
+
+export fn displayImage(doc: &OpenDocument): Document {
+    let image = doc.image.value;
+    match doc.overlay.value { active: MaskOverlay => { image.raster = clone(active.raster); }, null => {} };
+    return image;
+}
+
+export fn clearMaskOverlay(doc: &OpenDocument) {
+    match doc.overlay.value {
+        active: MaskOverlay => { doc.overlay.value = null; reportFailure(active.raster.close()); doc.displayRevision.value += 1; }, null => {},
+    };
+}
+
+export fn refreshMaskOverlay(book: &Documents, doc: &OpenDocument, reuseCoverage: bool): Result<null, string> {
+    const mask = doc.mask.value;
+    const id = mask.id ?? "";
+    if !mask.visible || !mask.enabled || id == "" { clearMaskOverlay(doc); return Ok(null); }
+    const source = match findDocument(book, id) { item: OpenDocument => item, null => { clearMaskOverlay(doc); return Ok(null); } };
+    if !canMask(doc, source) { clearMaskOverlay(doc); return Ok(null); }
+    const image = doc.image.value;
+    const old = doc.overlay.value;
+    let coverage: Shared<f32[]> | null = null;
+    match &old { item: MaskOverlay => { if reuseCoverage { coverage = clone(item.protection); } }, null => {} };
+    if coverage == null {
+        const targetTopDown = read(image.reduced, view => rowsTopDown(view));
+        const weights = source.image.value;
+        coverage = share(read(weights.source, other => maskCoverage(other, targetTopDown, previewEdge, mask.inverted))?);
+    }
+    const protection = match coverage { value: Shared<f32[]> => value, null => { return Err("Missing mask coverage"); } };
+    const raster = read(protection, weights => read(image.reduced,
+        reduced => overlayRaster(reduced, image.range, image.linear ? 0.5 : image.midtone, weights)))?;
+    doc.overlay.value = new MaskOverlay {protection: protection, raster: raster};
+    doc.displayRevision.value += 1;
+    match &old { item: MaskOverlay => { reportFailure(item.raster.close()); }, null => {} };
+    return Ok(null);
+}
+
+export fn findDocument(documents: &Documents, id: &string): OpenDocument | null {
+    for (let i = 0; i < documents.items.length; i += 1) {
+        if documents.items[i].id == id { return clone(documents.items[i]); }
+    }
+    return null;
+}
+
+export fn cancelDocumentJob(doc: &OpenDocument) {
+    doc.generation.value += 1;
+    match doc.task.value {
+        job: Future<null> => { doc.task.value = null; job.cancel(); }, null => {},
+    };
+}
+
+export fn closeOpenDocument(doc: &OpenDocument) {
+    if doc.closed.value { return; }
+    doc.closed.value = true;
+    cancelDocumentJob(doc);
+    clearMaskOverlay(doc);
+    reportFailure(doc.image.value.raster.close());
+    closeHistory(doc.history.value);
+}
+
+export fn closeDocuments(documents: &Documents) {
+    for (let i = 0; i < documents.items.length; i += 1) { closeOpenDocument(documents.items[i]); }
+}
+
+export fn removeDocument(documents: &mut Documents, id: &string): bool {
+    for (let i = 0; i < documents.items.length; i += 1) {
+        if documents.items[i].id != id { continue; }
+        splice(documents.items, i, 1);
+        if documents.activeId == id {
+            const next = i < documents.items.length ? i : i - 1;
+            documents.activeId = next < 0 ? "" : documents.items[next].id;
+        }
+        return true;
+    }
+    return false;
+}
+
+export fn availableId(documents: &Documents, hint: &string): string {
+    let ids: string[] = [];
+    for (let i = 0; i < documents.items.length; i += 1) { ids.push(documents.items[i].id); }
+    return documentId(hint, ids);
+}
+
+export fn otherViews(documents: &Documents, targetId: &string): LiveImage[] {
+    let views: LiveImage[] = [];
+    for (let i = 0; i < documents.items.length; i += 1) {
+        const item = &documents.items[i];
+        if item.id != targetId {
+            const content = item.image.value;
+            views.pushMove(new LiveImage {id: item.id, image: clone(content.source)});
+        }
+    }
+    return views;
+}
+
+export fn canMask(target: &OpenDocument, mask: &OpenDocument): bool {
+    if target.id == mask.id { return false; }
+    const image = target.image.value;
+    const other = mask.image.value;
+    // A duplicate can share the same immutable pixels. Compare the geometry without locking either image.
+    return maskCompatible(new Image {width: image.width, height: image.height, channels: image.channels, samples: []},
+        new Image {width: other.width, height: other.height, channels: other.channels, samples: []});
+}
+
+// Closing a source clears it. Geometry changes keep the choice available but
+// disable blending until the observer enables a compatible mask again.
+export fn reconcileMasks(documents: &Documents): int {
+    let disabled = 0;
+    for (let i = 0; i < documents.items.length; i += 1) {
+        const target = &documents.items[i];
+        let mask = target.mask.value;
+        match mask.id {
+            id: string => {
+                match findDocument(documents, id) {
+                    source: OpenDocument => {
+                        if mask.enabled && !canMask(target, source) {
+                            mask.enabled = false; target.mask.value = mask; clearMaskOverlay(target); disabled += 1;
+                        }
+                    },
+                    null => { target.mask.value = new DocumentMask {}; clearMaskOverlay(target); disabled += 1; },
+                };
+            }, null => {},
+        };
+    }
+    return disabled;
+}

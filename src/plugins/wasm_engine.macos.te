@@ -1,0 +1,330 @@
+import {tr} from "../localization";
+import {Tile, fillTile, commitTile} from "./wasm_tiles";
+import {admitParameters} from "./admission";
+import {Pointer, bytes as packBytes, free, fromAddress, nullPointer, readBytes, readUtf8, utf8} from "std/ffi";
+import {clone} from "std/memory";
+import {isFinite, min, max} from "std/math";
+import {allocate, copy, loadU64, release, storeF32, storeU64} from "std/raw";
+import {monotonicNanos} from "std/time";
+import {Image, validateImage} from "../image";
+import {ModuleProfile, admitModule, supportsWorkspace, tileCapacity, tileEdge, workspaceBufferBytes} from "./admission";
+
+import native fn createContext(globalClass: Pointer): Pointer from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSGlobalContextCreate";
+import native fn releaseContext(context: Pointer): void from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSGlobalContextRelease";
+import native fn stringCreate(text: Pointer): Pointer from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSStringCreateWithUTF8CString";
+import native fn stringRelease(text: Pointer): void from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSStringRelease";
+import native fn stringRead(text: Pointer, output: Pointer, capacity: u64): u64 from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSStringGetUTF8CString";
+import native fn evaluate(context: Pointer, script: Pointer, receiver: Pointer, sourceUrl: Pointer, line: int, exception: Pointer): Pointer from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSEvaluateScript";
+import native fn exceptionString(context: Pointer, value: Pointer, exception: Pointer): Pointer from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSValueToStringCopy";
+import native fn protect(context: Pointer, value: Pointer): void from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSValueProtect";
+import native fn unprotect(context: Pointer, value: Pointer): void from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSValueUnprotect";
+import native fn numberValue(context: Pointer, value: float): Pointer from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSValueMakeNumber";
+import native fn valueNumber(context: Pointer, value: Pointer, exception: Pointer): float from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSValueToNumber";
+import native fn makeArray(context: Pointer, kind: int, count: u64, exception: Pointer): Pointer from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSObjectMakeTypedArray";
+import native fn arrayBytes(context: Pointer, object: Pointer, exception: Pointer): Pointer from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSObjectGetTypedArrayBytesPtr";
+import native fn call(context: Pointer, function: Pointer, receiver: Pointer, count: u64, arguments: Pointer, exception: Pointer): Pointer from "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore" as "JSObjectCallAsFunction";
+import native fn alarm(seconds: u32): u32 from "c" as "alarm";
+import native fn signalHandler(signal: int, handler: Pointer): Pointer from "c" as "signal";
+import native fn signalMask(how: int, signals: &u32, previous: Pointer): int from "c" as "pthread_sigmask";
+
+const uint8Array = 3;
+const float32Array = 7;
+const nanosPerSecond: u64 = 1000000000;
+const guestBudget: u64 = 15000000000;
+const alarmSignal = 14;
+const unblockSignal = 2;
+export const guestTimeoutMessage = "The WASM plug-in exceeded its 15 second time limit";
+export const guestTimeoutStatus = 128 + alarmSignal;
+const validateSource = "(function (wasm) { new WebAssembly.Module(wasm); return 0; })";
+
+const workspaceSource = "(function (wasm, input, output) {"
+    + " const ex = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;"
+    + " const capacity = output.length;"
+    + " const at = ex.yasip_alloc(capacity);"
+    + " if (at < 0 || at % 4 || at + capacity > ex.memory.buffer.byteLength)"
+    + "   throw new RangeError('yasip_alloc returned an invalid UI buffer');"
+    + " new Uint8Array(ex.memory.buffer, at, input.length).set(input);"
+    + " const length = ex.yasip_ui(at, input.length, capacity);"
+    + " if (length <= 0 || length > capacity)"
+    + "   throw new RangeError('yasip_ui returned an invalid response length or error ' + length);"
+    + " output.set(new Uint8Array(ex.memory.buffer, at, length));"
+    + " return length;"
+    + "})";
+
+// The channel ABI shares the isolated worker, watchdog and bounded Float32 tile buffer.
+const channelSource = "(function (wasm, transfer, value, count) {"
+    + " const params = [value, ...transfer.subarray(0,count)];"
+    + " const param = i => { if(i < 0 || i >= params.length) throw new RangeError('Unknown parameter'); return params[i]; };"
+    + " const mod = new WebAssembly.Module(wasm);"
+    + " const channel = new WebAssembly.Instance(mod, {aperture:{parameter_f32:param}}).exports.process_channel;"
+    + " return function(x,y,w,h,imageW,imageH,channels) {"
+    + "   const samples = w * h * channels;"
+    + "   if (count === 0) { for(let i=0; i<samples; i++) transfer[i] = channel(transfer[i],value); }"
+    + "   else { for(let i=0; i<samples; i++) transfer[i] = channel(transfer[i],...params); }"
+    + "   return 0;"
+    + " };"
+    + "})";
+
+const sessionSource = "(function (wasm, transfer, value) {"
+    + " const mod = new WebAssembly.Module(wasm);"
+    + " const ex = new WebAssembly.Instance(mod, {}).exports;"
+    + " const reserved = ex.yasip_alloc(transfer.byteLength);"
+    + " if (!Number.isInteger(reserved) || reserved < 0 || reserved % 4 ||"
+    + "     reserved + transfer.byteLength > ex.memory.buffer.byteLength)"
+    + "   throw new RangeError('yasip_alloc returned an invalid tile buffer');"
+    + " return function (x, y, w, h, imageW, imageH, channels) {"
+    + "   const samples = w * h * channels;"
+    + "   new Float32Array(ex.memory.buffer, reserved, samples).set(transfer.subarray(0, samples));"
+    + "   const result = ex.yasip_process(reserved, x, y, w, h, imageW, imageH, channels, value);"
+    + "   if (result !== 0) throw new Error('yasip_process returned status ' + result);"
+    + "   transfer.set(new Float32Array(ex.memory.buffer, reserved, samples));"
+    + "   return 0;"
+    + " };"
+    + "})";
+
+struct Session {
+    context: u64;
+    exception: u64;
+    arguments: u64;
+}
+
+struct GuestClock {
+    enabled: bool;
+    remaining: u64 = guestBudget;
+}
+
+fn prepareAlarm(): Result<null, string> {
+    // The worker owns its process timer. Restore the default action and
+    // unblock SIGALRM even if the launching process ignored or blocked it.
+    const previous = unsafe signalHandler(alarmSignal, nullPointer());
+    const signals = u32(1) << (alarmSignal - 1);
+    if previous.address() == u64(18446744073709551615) ||
+        unsafe signalMask(unblockSignal, signals, nullPointer()) != 0 {
+        return Err("Could not configure the WASM worker timer");
+    }
+    return Ok(null);
+}
+
+fn jsError(session: &Session): string {
+    const address = unsafe loadU64(unsafe fromAddress(session.exception));
+    if address == 0 { return "JavaScriptCore could not run the WebAssembly module"; }
+    const text = unsafe exceptionString(unsafe fromAddress(session.context), unsafe fromAddress(address), nullPointer());
+    const stringAddress = text.address();
+    if stringAddress == 0 { return "WebAssembly execution trapped"; }
+    defer { unsafe stringRelease(unsafe fromAddress(stringAddress)); }
+    const bytes = unsafe allocate(u64(4096));
+    const buffer = bytes.address();
+    defer { unsafe release(unsafe fromAddress(buffer)); }
+    const copied = unsafe stringRead(unsafe fromAddress(stringAddress), unsafe fromAddress(buffer), u64(4096));
+    if copied == 0 { return "WebAssembly execution trapped"; }
+    return match unsafe readUtf8(unsafe fromAddress(buffer), int(copied)) {
+        Ok(message) => message, Err(_) => "WebAssembly execution trapped",
+    };
+}
+
+fn evalFunction(session: &Session, source: &string): Result<u64, string> {
+    const encoded = utf8(source)?;
+    const address = encoded.address();
+    defer { unsafe free(unsafe fromAddress(address)); }
+    const script = unsafe stringCreate(unsafe fromAddress(address));
+    const scriptAddress = script.address();
+    if scriptAddress == 0 { return Err("Cannot create the WebAssembly host script"); }
+    defer { unsafe stringRelease(unsafe fromAddress(scriptAddress)); }
+    unsafe storeU64(unsafe fromAddress(session.exception), u64(0));
+    const value = unsafe evaluate(unsafe fromAddress(session.context), unsafe fromAddress(scriptAddress),
+        nullPointer(), nullPointer(), 1, unsafe fromAddress(session.exception));
+    if value.isNull() || unsafe loadU64(unsafe fromAddress(session.exception)) != u64(0) { return Err(jsError(session)); }
+    // Root the JavaScript value until the hosting context is released.
+    unsafe protect(unsafe fromAddress(session.context), unsafe fromAddress(value.address()));
+    return Ok(value.address());
+}
+
+fn invoke(session: &Session, function: u64, count: int): Result<u64, string> {
+    unsafe storeU64(unsafe fromAddress(session.exception), u64(0));
+    const value = unsafe call(unsafe fromAddress(session.context), unsafe fromAddress(function),
+        nullPointer(), u64(count), unsafe fromAddress(session.arguments), unsafe fromAddress(session.exception));
+    if value.isNull() || unsafe loadU64(unsafe fromAddress(session.exception)) != u64(0) { return Err(jsError(session)); }
+    return Ok(value.address());
+}
+
+fn invokeGuest(session: &Session, function: u64, count: int, clock: &mut GuestClock): Result<u64, string> {
+    if !clock.enabled { return invoke(session, function, count); }
+    if clock.remaining == u64(0) { return Err(guestTimeoutMessage); }
+    // Only guest calls consume the execution budget. FITS I/O and the
+    // host-side tile copies may take longer as image dimensions increase.
+    const started = monotonicNanos();
+    const seconds = u32((clock.remaining + nanosPerSecond - u64(1)) / nanosPerSecond);
+    unsafe alarm(seconds);
+    const result = invoke(session, function, count);
+    unsafe alarm(u32(0));
+    const elapsed = monotonicNanos() - started;
+    if elapsed >= clock.remaining { return Err(guestTimeoutMessage); }
+    clock.remaining -= elapsed;
+    return result;
+}
+
+fn typedArray(session: &Session, kind: int, count: int): Result<u64, string> {
+    unsafe storeU64(unsafe fromAddress(session.exception), u64(0));
+    const object = unsafe makeArray(unsafe fromAddress(session.context), kind, u64(count), unsafe fromAddress(session.exception));
+    if object.isNull() || unsafe loadU64(unsafe fromAddress(session.exception)) != u64(0) { return Err(jsError(session)); }
+    unsafe protect(unsafe fromAddress(session.context), unsafe fromAddress(object.address()));
+    return Ok(object.address());
+}
+
+fn backing(session: &Session, object: u64): Result<u64, string> {
+    unsafe storeU64(unsafe fromAddress(session.exception), u64(0));
+    const value = unsafe arrayBytes(unsafe fromAddress(session.context), unsafe fromAddress(object),
+        unsafe fromAddress(session.exception));
+    if value.isNull() || unsafe loadU64(unsafe fromAddress(session.exception)) != u64(0) { return Err(jsError(session)); }
+    return Ok(value.address());
+}
+
+fn byteArray(session: &Session, bytes: &u8[]): Result<u64, string> {
+    const source = packBytes(bytes);
+    const address = source.address();
+    defer { unsafe free(unsafe fromAddress(address)); }
+    const array = typedArray(session, uint8Array, bytes.length)?;
+    const destination = backing(session, array)?;
+    unsafe copy(unsafe fromAddress(destination), unsafe fromAddress(address), u64(bytes.length));
+    return Ok(array);
+}
+
+fn argument(session: &Session, position: int, value: u64) {
+    unsafe storeU64(unsafe fromAddress(session.arguments + u64(position) * u64(8)), value);
+}
+
+fn numericArgument(session: &Session, position: int, value: float) {
+    const number = unsafe numberValue(unsafe fromAddress(session.context), value);
+    argument(session, position, number.address());
+}
+
+fn openSession(): Result<Session, string> {
+    const context = unsafe createContext(nullPointer());
+    const address = context.address();
+    if address == 0 { return Err("JavaScriptCore is unavailable"); }
+    const exception = unsafe allocate(u64(8));
+    const arguments = unsafe allocate(u64(56));
+    const errorCell = exception.address();
+    const argumentCells = arguments.address();
+    return Ok(new Session {context: address, exception: errorCell, arguments: argumentCells});
+}
+
+fn closeSession(session: &Session) {
+    unsafe release(unsafe fromAddress(session.arguments));
+    unsafe release(unsafe fromAddress(session.exception));
+    unsafe releaseContext(unsafe fromAddress(session.context));
+}
+
+export fn validateModule(wasm: &u8[], profile: ModuleProfile): Result<null, string> {
+    admitModule(wasm, profile)?;
+    const session = openSession()?;
+    defer { closeSession(session); }
+    const function = evalFunction(session, validateSource)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(function)); }
+    const input = byteArray(session, wasm)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(input)); }
+    argument(session, 0, input);
+    invoke(session, function, 1)?;
+    return Ok(null);
+}
+
+fn processTiles(session: &Session, wasm: &u8[], source: Image, value: float, worker: bool, channel: bool, halo: int, extra: float[] | null = null): Result<Image, string> {
+    // Neighbourhood filters read immutable pixels around each output rectangle.
+    // The original, zero-overlap ABI keeps the existing in-place fast path.
+    const stride = tileEdge - 2 * halo;
+    const original: Image | null = halo > 0 ? clone(source) : null;
+    let image = source;
+    let clock = new GuestClock {enabled: worker};
+    const initialize = evalFunction(session, channel ? channelSource : sessionSource)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(initialize)); }
+    const input = byteArray(session, wasm)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(input)); }
+    const transfer = typedArray(session, float32Array, tileCapacity)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(transfer)); }
+    let count = 0;
+    const values = extra ?? [];
+    if values.length > 0 {
+        count = values.length;
+        const base = backing(session, transfer)?;
+        for (let i = 0; i < count; i += 1) {
+            if !isFinite(values[i]) || values[i] < -1000000.0 || values[i] > 1000000.0 { return Err(tr("Некорректный параметр WASM")); }
+            unsafe storeF32(unsafe fromAddress(base + u64(i) * 4), f32(values[i]));
+        }
+    }
+    argument(session, 0, input);
+    argument(session, 1, transfer);
+    numericArgument(session, 2, value);
+    numericArgument(session, 3, float(count));
+    const process = invokeGuest(session, initialize, 4, clock)?;
+    unsafe protect(unsafe fromAddress(session.context), unsafe fromAddress(process));
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(process)); }
+    let y = 0;
+    while y < image.height {
+        let x = 0;
+        while x < image.width {
+            const left = max(0, x - halo);
+            const top = max(0, y - halo);
+            const tile = new Tile {x: left, y: top, width: min(image.width - left, x - left + stride + halo),
+                height: min(image.height - top, y - top + stride + halo)};
+            // The backing pointer is temporary. Each copy finishes before
+            // calling any other JavaScriptCore API.
+            if original != null { fillTile(original, tile, backing(session, transfer)?); }
+            else { fillTile(image, tile, backing(session, transfer)?); }
+            numericArgument(session, 0, float(tile.x));
+            numericArgument(session, 1, float(tile.y));
+            numericArgument(session, 2, float(tile.width));
+            numericArgument(session, 3, float(tile.height));
+            numericArgument(session, 4, float(image.width));
+            numericArgument(session, 5, float(image.height));
+            numericArgument(session, 6, float(image.channels));
+            invokeGuest(session, process, 7, clock)?;
+            commitTile(image, tile, backing(session, transfer)?, x, y, stride)?;
+            x += stride;
+        }
+        y += stride;
+    }
+    return Ok(image);
+}
+
+export fn transformModule(wasm: &u8[], source: Image, value: float, worker: bool): Result<Image, string> =>
+    transformImageModule(wasm, source, value, worker, false, 0);
+
+export fn transformImageModule(wasm: &u8[], source: Image, value: float, worker: bool, channel: bool, halo: int): Result<Image, string> =>
+    transformNodeModule(wasm, source, value, worker, channel, halo, null);
+
+export fn transformNodeModule(wasm: &u8[], source: Image, value: float, worker: bool, channel: bool, halo: int, extra: float[] | null = null): Result<Image, string> {
+    if halo < 0 || halo > 16 || (channel && halo != 0) { return Err("Invalid tile halo"); }
+    admitParameters(wasm, channel ? ModuleProfile.Channel : ModuleProfile.Image, 1 + (extra?.length ?? 0))?;
+    validateImage(source)?;
+    if !isFinite(value) { return Err("The plug-in parameter must be finite"); }
+    if worker { prepareAlarm()?; }
+    const session = openSession()?;
+    defer { closeSession(session); }
+    return processTiles(session, wasm, source, value, worker, channel, halo, extra);
+}
+
+export fn transformWorkspace(wasm: &u8[], request: &u8[], profile: ModuleProfile, worker: bool): Result<u8[], string> {
+    if !supportsWorkspace(profile) || request.length < 1 || request.length > workspaceBufferBytes {
+        return Err("Invalid WASM workspace request");
+    }
+    admitModule(wasm, profile)?;
+    if worker { prepareAlarm()?; }
+    const session = openSession()?;
+    defer { closeSession(session); }
+    const function = evalFunction(session, workspaceSource)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(function)); }
+    const module = byteArray(session, wasm)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(module)); }
+    const input = byteArray(session, request)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(input)); }
+    const output = typedArray(session, uint8Array, workspaceBufferBytes)?;
+    defer { unsafe unprotect(unsafe fromAddress(session.context), unsafe fromAddress(output)); }
+    argument(session, 0, module);
+    argument(session, 1, input);
+    argument(session, 2, output);
+    let clock = new GuestClock {enabled: worker};
+    const result = invokeGuest(session, function, 3, clock)?;
+    const size = unsafe valueNumber(unsafe fromAddress(session.context), unsafe fromAddress(result), nullPointer());
+    if !isFinite(size) || size < 1.0 || size > float(workspaceBufferBytes) { return Err("Invalid WASM workspace response size"); }
+    return unsafe readBytes(unsafe fromAddress(backing(session, output)?), int(size));
+}

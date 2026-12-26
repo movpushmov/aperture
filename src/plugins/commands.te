@@ -1,0 +1,64 @@
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {print} from "std/io";
+import {inspectBundle, loadBundle, packBundle} from "./bundle";
+import {installPlugin, listPlugins, removePlugin, setPluginEnabled} from "./catalog";
+import {parseValue, runPluginFile} from "./runner";
+import {validateModule} from "./wasm_engine";
+
+const usage = "Usage:\n"
+    + "  yasip-cli plugin pack MANIFEST.json MODULE.wasm OUTPUT.aplugin\n"
+    + "  yasip-cli plugin validate FILE.aplugin\n"
+    + "  yasip-cli plugin install FILE.aplugin\n"
+    + "  aperture-cli plugin git REPOSITORY [COMMIT]\n"
+    + "  yasip-cli plugin list\n"
+    + "  yasip-cli plugin enable|disable|remove ID\n"
+    + "  yasip-cli plugin apply ID INPUT OUTPUT [VALUE]";
+
+export fn pluginCommand(arguments: &string[]): Result<null, string> {
+    if arguments.length == 1 || (arguments.length == 2 && arguments[1] == "--help") {
+        print(usage);
+        return Ok(null);
+    }
+    const command = arguments[1];
+    if command == "pack" && arguments.length == 5 {
+        const bytes = packBundle(arguments[2], arguments[3])?;
+        const bundle = inspectBundle(bytes)?;
+        validateModule(bundle.wasm, bundle.manifest.profile)?;
+        writeBytesAtomic(arguments[4], bytes, AtomicWriteMode.CreateNew)?;
+        print("Saved " + arguments[4]);
+        return Ok(null);
+    }
+    if command == "validate" && arguments.length == 3 {
+        const bundle = loadBundle(arguments[2])?;
+        validateModule(bundle.wasm, bundle.manifest.profile)?;
+        print(bundle.manifest.id + " " + bundle.manifest.version);
+        return Ok(null);
+    }
+    if command == "install" && arguments.length == 3 {
+        const manifest = installPlugin(arguments[2])?;
+        print("Installed " + manifest.id + " " + manifest.version);
+        return Ok(null);
+    }
+    if command == "list" && arguments.length == 2 {
+        const entries = listPlugins()?;
+        let index = 0;
+        while index < entries.length {
+            const entry = &entries[index];
+            const state = entry.enabled ? "enabled" : "disabled";
+            print(entry.manifest.id + "\t" + entry.manifest.version + "\t" + state + "\t" + entry.manifest.name);
+            index += 1;
+        }
+        return Ok(null);
+    }
+    if (command == "enable" || command == "disable") && arguments.length == 3 {
+        return setPluginEnabled(arguments[2], command == "enable");
+    }
+    if command == "remove" && arguments.length == 3 { return removePlugin(arguments[2]); }
+    if command == "apply" && (arguments.length == 5 || arguments.length == 6) {
+        const value: float | null = arguments.length == 6 ? parseValue(arguments[5])? : null;
+        runPluginFile(arguments[2], arguments[3], arguments[4], value)?;
+        print("Saved " + arguments[4]);
+        return Ok(null);
+    }
+    return Err(usage);
+}

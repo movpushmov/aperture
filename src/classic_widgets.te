@@ -1,0 +1,39 @@
+import {
+    Column,
+    Node,
+    Text,
+    TextInput
+} from "std/ui";
+import { ProcessField } from "./process_field";
+
+export const ink: u32 = 0xffedf2f6;
+export const muted: u32 = 0xffa9b8c5;
+export const panel: u32 = 0xff1b242d;
+export const control: u32 = 0xff283744;
+export const primary: u32 = 0xff9ce1d8;
+
+export fn label(value: string, size: float, color: u32, lines: int = 1): Node => (
+    <Text color={color} maxLines={lines} size={size} value={value} />
+);
+
+export fn processInput(
+    key: u64,
+    field: &ProcessField,
+    width: float,
+    titleSize: float = 12.0
+): Node => (
+    <Column gap={4.0}>
+        {label(field.name, titleSize, muted)}
+        <TextInput
+            background={control}
+            color={ink}
+            field={field.input}
+            key={key}
+            label={field.name}
+            padding={8.0}
+            radius={6.0}
+            size={14.0}
+            width={width}
+        />
+    </Column>
+);

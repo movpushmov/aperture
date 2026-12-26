@@ -1,0 +1,103 @@
+import {includes, splice} from "std/collections";
+import {clone, read, share, write} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {Event, EventKind, Modifier, TextInput} from "std/ui";
+import {TextEditor} from "std/ui/input";
+
+struct InputField {
+    key: u64;
+    authority: string;
+    editor: Store<TextEditor>;
+    active: Shared<bool>;
+}
+
+export struct WorkspaceInputs {
+    private fields: Shared<InputField[]>;
+    private textUndo: Shared<bool>;
+}
+
+export fn workspaceInputs(): WorkspaceInputs {
+    const fields: InputField[] = [];
+    return new WorkspaceInputs {fields: share(fields), textUndo: share(false)};
+}
+
+export fn ownsWorkspaceInput(cache: &WorkspaceInputs, key: u64): bool {
+    return read(cache.fields, fields => {
+        for (let i = 0; i < fields.length; i += 1) {
+            if fields[i].key == key { return true; }
+        }
+        return false;
+    });
+}
+
+// Call when the effective workspace changes. Pass the native keys of its
+// visible fields or an empty list on detach, including switches of plug-in.
+export fn syncWorkspaceInputs(cache: &WorkspaceInputs, activeKeys: &u64[]) {
+    write(cache.fields, fields => {
+        let i = fields.length;
+        while i > 0 {
+            i -= 1;
+            if !includes(activeKeys, fields[i].key) {
+                write(fields[i].active, live => { live = false; });
+                splice(fields, i, 1);
+            }
+        }
+    });
+    if activeKeys.length == 0 { write(cache.textUndo, flag => { flag = false; }); }
+}
+
+// The renderer can retarget a window-wide Command-Z to the focused editor.
+// The host clears this flag before dispatch and consumes it afterwards.
+export fn takeWorkspaceTextUndo(cache: &WorkspaceInputs): bool {
+    return write(cache.textUndo, flag => {
+        const previous = flag;
+        flag = false;
+        return previous;
+    });
+}
+
+fn makeField(key: u64, value: &string): InputField =>
+    new InputField {key: key, authority: value, editor: store(TextEditor.make(value)), active: share(true)};
+
+fn bindField(cache: &WorkspaceInputs, key: u64, value: &string): InputField {
+    return write(cache.fields, fields => {
+        for (let i = 0; i < fields.length; i += 1) {
+            if fields[i].key != key { continue; }
+            if fields[i].authority != value {
+                // An echo of the draft acknowledges it without moving the
+                // selection. A different authoritative value starts a new edit.
+                if fields[i].editor.value.textEquals(value) { fields[i].authority = value; }
+                else {
+                    write(fields[i].active, live => { live = false; });
+                    fields[i] = makeField(key, value);
+                }
+            }
+            return clone(fields[i]);
+        }
+        const field = makeField(key, value);
+        fields.push(clone(field));
+        return field;
+    });
+}
+
+export fn workspaceTextInput(cache: &WorkspaceInputs, key: u64, label: &string, value: &string,
+    placeholder: &string, submit: fn(string): void): TextInput {
+    const field = bindField(cache, key, value);
+    const live = clone(field.active);
+    const editor = clone(field.editor);
+    const mark = clone(cache.textUndo);
+    return new TextInput {key: key, model: clone(editor), label: label, placeholder: placeholder,
+        onKey: (event: &Event): Result<bool, string> => {
+            if event.kind == EventKind.KeyDown && event.code == 90 && (event.flags & (Modifier.Meta | Modifier.Control)) != 0 &&
+                read(live, active => active) {
+                write(mark, flag => { flag = true; });
+            }
+            // Keep the normal TextEditor undo/redo behavior.
+            return Ok(false);
+        },
+        onSubmit: (): Result<null, string> => {
+            if read(live, active => active) { submit(editor.value.text()); }
+            return Ok(null);
+        },
+    };
+}

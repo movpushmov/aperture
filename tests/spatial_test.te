@@ -1,0 +1,232 @@
+import {absFloat, isFinite} from "std/math";
+import {parse} from "std/schema";
+import {expect} from "std/testing";
+import {slice, toString, trim} from "std/text";
+import {bayerColor, storedBayerPattern} from "../src/debayer";
+import {cardKey, decodeFits, encodeFits} from "../src/fits";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+import {Interpolation, Orientation, cropImage, orientImage, resizeImage} from "../src/spatial";
+
+fn sampleImage(): Image {
+    return new Image {width: 3, height: 2, channels: 1,
+        samples: [f32(1.0), f32(2.0), f32(3.0), f32(4.0), f32(5.0), f32(6.0)]};
+}
+
+fn header(image: &Image, key: &string): string {
+    let index = 0;
+    while index < image.cards.length {
+        const card = image.cards[index];
+        if cardKey(card) == key { return card; }
+        index += 1;
+    }
+    return "";
+}
+
+fn value(image: &Image, key: &string, fallback: float): float {
+    const card = header(image, key);
+    if card == "" { return fallback; }
+    return match parse<float>(trim(slice(card, 10, card.length))) {
+        Ok(number) => number, Err(_) => 1.0e90,
+    };
+}
+
+fn aligns(actual: float, expected: float) {
+    expect(absFloat(actual - expected) < 0.000000000001).toBe(true);
+}
+
+test "crop copies a stored-coordinate rectangle on every plane without quantization" {
+    const image = new Image {width: 3, height: 2, channels: 3, samples: [
+        f32(1.0), float32FromBits(u32(0x80000000)), f32(3.0), f32(4.0), f32(5.0), f32(6.0),
+        f32(7.0), f32(8.0), missingSample(), f32(10.0), f32(11.0), f32(12.0),
+        f32(13.0), f32(14.0), f32(15.0), f32(16.0), f32(17.0), f32(18.0)
+    ], cards: ["BUNIT   = 'adu'"]};
+    const output = cropImage(image, 1, 0, 2, 2)?;
+    expect(output.width).toBe(2);
+    expect(output.height).toBe(2);
+    expect(output.channels).toBe(3);
+    expect(float32Bits(output.samples[0])).toBe(u32(0x80000000));
+    expect(float(output.samples[3])).toBe(6.0);
+    expect(isFinite(output.samples[5])).toBe(false);
+    expect(float(output.samples[8])).toBe(14.0);
+    expect(header(output, "BUNIT")).toBe("BUNIT   = 'adu'");
+    expect(cropImage(image, 2147483647, 0, 2, 1)).toBeErr();
+    expect(cropImage(image, 1, 1, 2, 2)).toBeErr();
+}
+
+test "integer orientation maps every sample exactly and swaps unequal sides" {
+    const image = sampleImage();
+    const clockwise = orientImage(image, Orientation.Rotate270)?;
+    const counterclockwise = orientImage(image, Orientation.Rotate90)?;
+    expect(counterclockwise.width).toBe(2);
+    expect(counterclockwise.height).toBe(3);
+    expect(counterclockwise.samples).toBe([f32(4.0), f32(1.0), f32(5.0), f32(2.0), f32(6.0), f32(3.0)]);
+    expect(clockwise.samples).toBe([f32(3.0), f32(6.0), f32(2.0), f32(5.0), f32(1.0), f32(4.0)]);
+    const reverse = orientImage(image, Orientation.Rotate180)?;
+    expect(reverse.samples).toBe([f32(6.0), f32(5.0), f32(4.0), f32(3.0), f32(2.0), f32(1.0)]);
+    const horizontal = orientImage(image, Orientation.FlipX)?;
+    const vertical = orientImage(image, Orientation.FlipY)?;
+    expect(horizontal.samples).toBe([f32(3.0), f32(2.0), f32(1.0), f32(6.0), f32(5.0), f32(4.0)]);
+    expect(vertical.samples).toBe([f32(4.0), f32(5.0), f32(6.0), f32(1.0), f32(2.0), f32(3.0)]);
+}
+
+test "resizing extends edges and normalizes interpolation over finite samples" {
+    const image = new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(0.0), f32(10.0), f32(20.0), missingSample()]};
+    const bilinear = resizeImage(image, 3, 3, Interpolation.Bilinear)?;
+    expect(float(bilinear.samples[0])).toBe(0.0);
+    expect(float(bilinear.samples[2])).toBe(10.0);
+    expect(float(bilinear.samples[4])).toBe(10.0);
+    expect(float(bilinear.samples[7])).toBe(20.0);
+    expect(isFinite(bilinear.samples[8])).toBe(false);
+    const nearest = resizeImage(image, 3, 3, Interpolation.Nearest)?;
+    expect(float(nearest.samples[1])).toBe(10.0);
+    expect(float(nearest.samples[3])).toBe(20.0);
+    expect(isFinite(nearest.samples[4])).toBe(false);
+    expect(resizeImage(image, 100000000, 100000000, Interpolation.Nearest)).toBeErr();
+}
+
+test "resize moves the one-based WCS reference by half a pixel with PC and CDELT" {
+    let image = sampleImage();
+    image.cards = ["CRPIX1  = 1.25", "CRPIX2  = 2.5", "CDELT1  = 0.125", "CDELT2  = -2.",
+        "CRVAL1  = 1.125", "CTYPE1  = 'LINEAR'", "BUNIT   = 'electron'"];
+    const output = resizeImage(image, 6, 1, Interpolation.Bilinear)?;
+    const saved = decodeFits(encodeFits(output)?)?;
+    aligns(value(saved, "CRPIX1", 0.0), 2.0);
+    aligns(value(saved, "CRPIX2", 0.0), 1.5);
+    aligns(value(saved, "PC1_1", 1.0), 0.5);
+    aligns(value(saved, "PC2_2", 1.0), 2.0);
+    expect(trim(header(saved, "CDELT1"))).toBe("CDELT1  = 0.125");
+    expect(header(output, "CDELT2")).toBe("CDELT2  = -2.");
+    expect(header(output, "CRVAL1")).toBe("CRVAL1  = 1.125");
+    expect(header(output, "BUNIT")).toBe("BUNIT   = 'electron'");
+}
+
+test "rotate recomposes primary CD and alternate PC columns and keeps cross-axis terms" {
+    let image = sampleImage();
+    image.cards = ["WCSAXES = 3", "CRPIX1  = 1.125", "CRPIX2  = 2.25",
+        "CTYPE1  = 'RA---TAN'", "CTYPE2  = 'DEC--TAN'",
+        "CD1_1   = .125", "CD1_2   = -.25D0", "CD1_3   = 0.0625",
+        "CD2_1   = 0.125", "CD2_2   = 0.5", "CD3_1   = 0.25", "CD3_2   = 0.5", "CD3_3   = 1.5",
+        "CDELT1  = -1", "CROTA2  = 90",
+        "CRPIX1A = 2.25", "CRPIX2A = 0.75", "PC1_2A  = 0.25", "PC2_1A  = -0.125", "CDELT2A = 2.0"];
+    const output = orientImage(image, Orientation.Rotate90)?;
+    aligns(value(output, "CRPIX1", 0.0), 0.75);
+    aligns(value(output, "CRPIX2", 0.0), 1.125);
+    aligns(value(output, "CD1_1", 0.0), 0.25);
+    aligns(value(output, "CD1_2", 0.0), 0.125);
+    aligns(value(output, "CD1_3", 0.0), 0.0625);
+    aligns(value(output, "CD2_1", 0.0), -0.5);
+    aligns(value(output, "CD2_2", 0.0), 0.125);
+    aligns(value(output, "CD3_1", 0.0), -0.5);
+    aligns(value(output, "CD3_2", 0.0), 0.25);
+    aligns(value(output, "CD3_3", 0.0), 1.5);
+    expect(header(output, "CROTA2")).toBe("");
+    expect(header(output, "CDELT1")).toBe("");
+    aligns(value(output, "CRPIX1A", 0.0), 2.25);
+    aligns(value(output, "CRPIX2A", 0.0), 2.25);
+    aligns(value(output, "PC1_1A", 1.0), -0.25);
+    aligns(value(output, "PC1_2A", 0.0), 1.0);
+    aligns(value(output, "PC2_1A", 0.0), -1.0);
+    aligns(value(output, "PC2_2A", 1.0), -0.125);
+    aligns(value(output, "CDELT2A", 1.0), 2.0);
+}
+
+test "crop translates the reference of a SIP projection and retains polynomial metadata" {
+    let image = sampleImage();
+    image.cards = ["CTYPE1  = 'RA---TAN-SIP'", "CTYPE2  = 'DEC--TAN-SIP'", "A_ORDER = 2", "B_ORDER = 2",
+        "A_2_0   = 0.005", "CRPIX1  = 4.25", "CRPIX2  = 6.75", "CD1_1   = 0.001", "CD2_2   = -0.001",
+        "A_DMAX  = 0.1"];
+    const output = cropImage(image, 1, 1, 2, 1)?;
+    aligns(value(output, "CRPIX1", 0.0), 3.25);
+    aligns(value(output, "CRPIX2", 0.0), 5.75);
+    expect(header(output, "A_2_0")).toBe("A_2_0   = 0.005");
+    expect(header(output, "CD2_2")).toBe("CD2_2   = -0.001");
+    expect(header(output, "A_DMAX")).toBe("");
+    image.cards.push("CPDIS1  = 'LOOKUP'");
+    expect(cropImage(image, 1, 1, 2, 1)).toBeErr();
+}
+
+fn sipValue(image: &Image, family: &string, x: float, y: float): float {
+    let sum = 0.0;
+    let xPower = 1.0;
+    for (let i = 0; i <= 3; i += 1) {
+        let yPower = 1.0;
+        for (let j = 0; j <= 3 - i; j += 1) {
+            sum += value(image, family + "_" + toString(i) + "_" + toString(j), 0.0) * xPower * yPower;
+            yPower *= y;
+        }
+        xPower *= x;
+    }
+    return sum;
+}
+
+fn planeCoordinate(image: &Image, axis: int, x: float, y: float): float {
+    const u = x - value(image, "CRPIX1", 0.0);
+    const v = y - value(image, "CRPIX2", 0.0);
+    const stem = "CD" + toString(axis) + "_";
+    return value(image, stem + "1", 0.0) * (u + sipValue(image, "A", u, v)) +
+        value(image, stem + "2", 0.0) * (v + sipValue(image, "B", u, v));
+}
+
+test "SIP forward and inverse terms survive rotation and anisotropic resizing" {
+    let image = sampleImage();
+    image.cards = ["CTYPE1  = 'RA---TAN-SIP'", "CTYPE2  = 'DEC--TAN-SIP'", "CRPIX1  = 1.2",
+        "CRPIX2  = 2.4", "CD1_1   = -0.012", "CD1_2   = 0.004", "CD2_1   = -0.005", "CD2_2   = 0.013",
+        "A_ORDER = 3", "A_2_1   = 0.07", "A_0_2   = 0.17", "B_ORDER = 2", "B_1_1   = -0.028",
+        "AP_ORDER= 2", "AP_0_2  = -0.05", "BP_ORDER= 1", "BP_1_0  = 0.04"];
+    const rotated = decodeFits(encodeFits(orientImage(image, Orientation.Rotate90)?)?)?;
+    aligns(value(rotated, "A_ORDER", 0.0), 2.0);
+    aligns(value(rotated, "B_ORDER", 0.0), 3.0);
+    aligns(value(rotated, "B_1_2", 0.0), -0.07);
+    aligns(value(rotated, "B_2_0", 0.0), 0.17);
+    aligns(value(rotated, "A_1_1", 0.0), -0.028);
+    aligns(value(rotated, "AP_0_1", 0.0), -0.04);
+    aligns(value(rotated, "BP_2_0", 0.0), -0.05);
+    for (let axis = 1; axis <= 2; axis += 1) {
+        aligns(planeCoordinate(rotated, axis, 1.25, 2.5), planeCoordinate(image, axis, 2.5, 1.75));
+    }
+    const scaled = resizeImage(image, 6, 1, Interpolation.Bilinear)?;
+    aligns(value(scaled, "A_0_2", 0.0), 1.36);
+    aligns(value(scaled, "B_1_1", 0.0), -0.014);
+    aligns(value(scaled, "AP_0_2", 0.0), -0.4);
+    aligns(value(scaled, "BP_1_0", 0.0), 0.01);
+    for (let axis = 1; axis <= 2; axis += 1) {
+        aligns(planeCoordinate(scaled, axis, 4.25, 1.25), planeCoordinate(image, axis, 2.375, 2.0));
+    }
+}
+
+test "malformed or unsupported celestial distortions fail before geometry changes" {
+    let image = sampleImage();
+    image.cards = ["CTYPE1  = 'RA---TAN-SIP'", "A_ORDER = 2", "B_ORDER = 2", "A_2_1   = 0.1"];
+    expect(orientImage(image, Orientation.FlipX)).toBeErr();
+    image.cards = ["CTYPE1  = 'RA---TAB'", "PS1_0   = 'WCS-TAB'"];
+    expect(resizeImage(image, 3, 3, Interpolation.Bilinear)).toBeErr();
+    image.cards = ["CTYPE1  = 'RA---TAN'", "CTYPE2  = 'DEC--TAN'", "CROTA2  = 30"];
+    expect(orientImage(image, Orientation.Rotate90)).toBeErr();
+    const cropped = cropImage(image, 1, 0, 2, 2)?;
+    expect(header(cropped, "CROTA2")).toBe("CROTA2  = 30");
+}
+
+test "exact geometry updates bottom-up Bayer phase and refuses mosaic resize" {
+    const image = new Image {width: 4, height: 4, channels: 1, samples: [
+        f32(1.0), f32(2.0), f32(3.0), f32(4.0), f32(5.0), f32(6.0), f32(7.0), f32(8.0),
+        f32(9.0), f32(10.0), f32(11.0), f32(12.0), f32(13.0), f32(14.0), f32(15.0), f32(16.0)
+    ], cards: ["ROWORDER= 'BOTTOM-UP'", "BAYERPAT= 'RGGB'", "XBAYROFF= 1", "YBAYROFF= 0"]};
+    const cut = cropImage(image, 1, 0, 3, 3)?;
+    expect(header(cut, "BAYERPAT")).toBe("BAYERPAT= 'GBRG'");
+    expect(header(cut, "XBAYROFF")).toBe("");
+    expect(header(cut, "YBAYROFF")).toBe("");
+    const rotated = orientImage(image, Orientation.Rotate90)?;
+    const inputPattern = storedBayerPattern(image)?;
+    const outputPattern = storedBayerPattern(rotated)?;
+    let y = 0;
+    while y < rotated.height {
+        let x = 0;
+        while x < rotated.width {
+            expect(bayerColor(outputPattern, x, y)).toBe(bayerColor(inputPattern, y, image.height - 1 - x));
+            x += 1;
+        }
+        y += 1;
+    }
+    expect(resizeImage(image, 2, 3, Interpolation.Nearest)).toBeErr();
+}

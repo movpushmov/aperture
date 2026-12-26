@@ -1,0 +1,64 @@
+import {absFloat, floor, max, min} from "std/math";
+import {path, UiRect, line} from "std/ui";
+import {purple} from "./appearance";
+import {translucent} from "./motion";
+
+fn ease(t: float): float => t * t * (3.0 - 2.0 * t);
+
+@cfg(os == "windows") {
+    import native fn submitWire(x: float, y: float, dx: float, dy: float, a: float, b: float,
+        progress: float, width: float, color: u32, dashed: int): int from "teyra_ui_native.dll" as "ap_ui_wire";
+
+    fn mesh(x: float, y: float, dx: float, dy: float, a: float, b: float,
+        progress: float, width: float, color: u32, dashed: bool): bool =>
+        unsafe submitWire(x, y, dx, dy, a, b, progress, width, color, dashed ? 1 : 0) == 1;
+} else {
+    fn mesh(x: float, y: float, dx: float, dy: float, a: float, b: float,
+        progress: float, width: float, color: u32, dashed: bool): bool => false;
+}
+
+export fn wire(from: &UiRect, to: &UiRect, fromY: float, toY: float, branch: bool, selected: bool, progress: float,
+    reverseFrom: bool, reverseTo: bool, opacity: float, tint: u32) {
+    if opacity <= 0.0 || progress <= 0.0 { return; }
+    const x = from.x + (reverseFrom ? 0.0 : from.width);
+    const y = from.y + from.height * fromY;
+    const dx = to.x + (reverseTo ? to.width : 0.0) - x;
+    const dy = to.y + to.height * toY - y;
+    const color = translucent(tint != 0 ? tint : branch ? purple : selected ? u32(0xff7faefa) : u32(0xff717986), opacity * min(1.0, 0.45 + progress));
+    let oldX = x;
+    let oldY = y;
+    const bend = reverseFrom != reverseTo ? max(30.0, min(66.0, absFloat(dy) * 0.24)) : max(20.0, absFloat(dx) * 0.5);
+    const a = reverseFrom ? -bend : bend;
+    const b = reverseTo ? bend : -bend;
+    const stroke = selected ? 2.25 : 1.85;
+    if mesh(x, y, dx, dy, a, b, progress, stroke, color, branch) {
+        const t = min(1.0, progress);
+        oldX = x + dx * ease(t) + 3.0 * t * (1.0 - t) * (a * (1.0 - t) + b * t);
+        oldY = y + dy * ease(t);
+    } else {
+        let distance = 0.0;
+        const segments = int(max(24.0, min(192.0, (absFloat(dx) + absFloat(dy)) / 5.0)));
+        for (let i = 1; i <= segments; i += 1) {
+            const t = min(progress, float(i) / float(segments));
+            const nextX = x + dx * ease(t) + 3.0 * bend * t * (1.0 - t) * ((reverseFrom ? -1.0 : 1.0) * (1.0 - t) + (reverseTo ? t : -t));
+            const nextY = y + dy * ease(t);
+            const length = max(absFloat(nextX - oldX), absFloat(nextY - oldY));
+            if !branch || distance - floor(distance / 11.0) * 11.0 < 5.5 {
+                // Overlap adjacent strokes to avoid pinholes on shallow curves.
+                const overlap = branch ? 0.0 : min(0.30, 0.5 / max(0.1, length));
+                line(oldX - (nextX - oldX) * overlap, oldY - (nextY - oldY) * overlap,
+                    nextX, nextY, stroke, color);
+            }
+            distance += length;
+            oldX = nextX;
+            oldY = nextY;
+            if t >= progress { break; }
+        }
+    }
+    if progress > 0.85 {
+        const direction = reverseTo ? -1.0 : 1.0;
+        const arrow = translucent(color, opacity * (progress - 0.85) / 0.15);
+        const tip = direction > 0.0 ? "M0 0 L10 5 L0 10 L2.5 5 Z" : "M10 0 L0 5 L10 10 L7.5 5 Z";
+        path(tip, oldX - (direction > 0.0 ? 16.0 : -6.0), oldY - 5.0, 1.0, arrow, u32(0), 0.0);
+    }
+}

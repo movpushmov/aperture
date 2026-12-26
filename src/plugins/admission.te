@@ -1,0 +1,240 @@
+import {tr} from "../localization";
+import {fromUtf8} from "std/text";
+
+export const maximumModuleBytes = 1048576;
+export const tileEdge = 128;
+export const tileCapacity = tileEdge * tileEdge * 3;
+export const workspaceBufferBytes = 65536;
+
+export enum ModuleProfile { Image, Workspace, ImageWorkspace, Channel }
+
+export fn supportsImage(profile: ModuleProfile): bool => profile != ModuleProfile.Workspace;
+export fn supportsWorkspace(profile: ModuleProfile): bool => profile == ModuleProfile.Workspace || profile == ModuleProfile.ImageWorkspace;
+
+struct Cursor {
+    position: int;
+    end: int;
+}
+
+fn byte(bytes: &u8[], cursor: &mut Cursor): Result<int, string> {
+    if cursor.position >= cursor.end { return Err("Truncated WebAssembly section"); }
+    const value = int(bytes[cursor.position]);
+    cursor.position += 1;
+    return Ok(value);
+}
+
+fn unsigned(bytes: &u8[], cursor: &mut Cursor): Result<int, string> {
+    let value: i64 = 0;
+    let multiplier: i64 = 1;
+    let index = 0;
+    while index < 5 {
+        const part = byte(bytes, cursor)?;
+        value += i64(part % 128) * multiplier;
+        if part < 128 {
+            if value > i64(2147483647) { return Err("WebAssembly integer exceeds host limits"); }
+            return Ok(int(value));
+        }
+        multiplier *= i64(128);
+        index += 1;
+    }
+    return Err("Invalid WebAssembly unsigned integer");
+}
+
+fn count(bytes: &u8[], cursor: &mut Cursor, ceiling: int): Result<int, string> {
+    const value = unsigned(bytes, cursor)?;
+    if value > ceiling { return Err("WebAssembly vector exceeds the plug-in limit"); }
+    return Ok(value);
+}
+
+fn name(bytes: &u8[], cursor: &mut Cursor): Result<string, string> {
+    const length = count(bytes, cursor, 256)?;
+    if length > cursor.end - cursor.position { return Err("Truncated WebAssembly export name"); }
+    let encoded: u8[] = [];
+    let index = 0;
+    while index < length {
+        encoded.push(u8(byte(bytes, cursor)?));
+        index += 1;
+    }
+    return fromUtf8(encoded);
+}
+
+struct FunctionType {
+    input: int[];
+    output: int[];
+}
+
+fn valueTypes(bytes: &u8[], cursor: &mut Cursor): Result<int[], string> {
+    const length = count(bytes, cursor, 64)?;
+    let values: int[] = [];
+    let index = 0;
+    while index < length {
+        const code = byte(bytes, cursor)?;
+        if code != 0x7f && code != 0x7e && code != 0x7d && code != 0x7c &&
+            code != 0x7b && code != 0x70 && code != 0x6f {
+            return Err("Unsupported WebAssembly value type");
+        }
+        values.push(code);
+        index += 1;
+    }
+    return Ok(values);
+}
+
+fn readTypes(bytes: &u8[], cursor: &mut Cursor): Result<FunctionType[], string> {
+    const length = count(bytes, cursor, 1024)?;
+    let types: FunctionType[] = [];
+    let index = 0;
+    while index < length {
+        if byte(bytes, cursor)? != 0x60 { return Err("The plug-in uses an unsupported WebAssembly type declaration"); }
+        types.pushMove(new FunctionType {input: valueTypes(bytes, cursor)?, output: valueTypes(bytes, cursor)?});
+        index += 1;
+    }
+    return Ok(types);
+}
+
+fn readFunctions(bytes: &u8[], cursor: &mut Cursor): Result<int[], string> {
+    const length = count(bytes, cursor, 8192)?;
+    let functions: int[] = [];
+    let index = 0;
+    while index < length { functions.push(unsigned(bytes, cursor)?); index += 1; }
+    return Ok(functions);
+}
+
+fn boundedLimits(bytes: &u8[], cursor: &mut Cursor, upper: int): Result<null, string> {
+    if byte(bytes, cursor)? != 1 { return Err("Use a non-shared WebAssembly memory or table with an explicit maximum"); }
+    const lower = unsigned(bytes, cursor)?;
+    const maximum = unsigned(bytes, cursor)?;
+    if lower > maximum || maximum > upper { return Err("WebAssembly memory or table exceeds the plug-in limit"); }
+    return Ok(null);
+}
+
+fn readTable(bytes: &u8[], cursor: &mut Cursor): Result<null, string> {
+    const tables = count(bytes, cursor, 1)?;
+    if tables == 0 { return Ok(null); }
+    if byte(bytes, cursor)? != 0x70 { return Err("Only a bounded funcref table is supported"); }
+    return boundedLimits(bytes, cursor, 1024);
+}
+
+struct Exports {
+    memory: bool = false;
+    allocate: int = -1;
+    process: int = -1;
+    ui: int = -1;
+    channel: int = -1;
+}
+
+fn readExports(bytes: &u8[], cursor: &mut Cursor): Result<Exports, string> {
+    const length = count(bytes, cursor, 64)?;
+    let exports = new Exports {};
+    let index = 0;
+    while index < length {
+        const entry = name(bytes, cursor)?;
+        const kind = byte(bytes, cursor)?;
+        const target = unsigned(bytes, cursor)?;
+        if entry == "process_channel" && kind == 0 { exports.channel = target; }
+        if entry == "memory" { exports.memory = kind == 2 && target == 0; }
+        if entry == "yasip_alloc" && kind == 0 { exports.allocate = target; }
+        if entry == "yasip_process" && kind == 0 { exports.process = target; }
+        if entry == "yasip_ui" && kind == 0 { exports.ui = target; }
+        index += 1;
+    }
+    return Ok(exports);
+}
+
+fn matches(types: &FunctionType[], functions: &int[], entry: int, arguments: &int[], result: int = 0x7f): bool {
+    if entry < 0 || entry >= functions.length { return false; }
+    const index = functions[entry];
+    if index >= types.length { return false; }
+    const signature = &types[index];
+    if signature.output.length != 1 || signature.output[0] != result || signature.input.length != arguments.length { return false; }
+    let parameter = 0;
+    while parameter < arguments.length {
+        if signature.input[parameter] != arguments[parameter] { return false; }
+        parameter += 1;
+    }
+    return true;
+}
+
+// The platform WASM engine validates the complete binary, including code, section
+// order, and initializers. This pass admits only the host's bounded ABI.
+export fn admitModule(bytes: &u8[], profile: ModuleProfile): Result<null, string> =>
+    admitParameters(bytes, profile, -1);
+
+// Standalone validation need not know how many values the node exposes.
+export fn admitParameters(bytes: &u8[], profile: ModuleProfile, supplied: int): Result<null, string> {
+    if supplied > 32 || (supplied > 1 && profile != ModuleProfile.Channel) {
+        return Err(tr("Несколько параметров доступны для process_channel (до 32)"));
+    }
+    if bytes.length < 8 || bytes.length > maximumModuleBytes ||
+        bytes[0] != 0 || bytes[1] != 0x61 || bytes[2] != 0x73 || bytes[3] != 0x6d ||
+        bytes[4] != 1 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0 {
+        return Err("Expected a WebAssembly core 1 binary of at most 1 MiB");
+    }
+    let file = new Cursor {position: 8, end: bytes.length};
+    let types: FunctionType[] = [];
+    let functions: int[] = [];
+    let exports = new Exports {};
+    let memory = false;
+    let parameterImport = -1;
+    while file.position < file.end {
+        const id = byte(bytes, file)?;
+        const length = unsigned(bytes, file)?;
+        if length > file.end - file.position { return Err("Truncated WebAssembly section payload"); }
+        let section = new Cursor {position: file.position, end: file.position + length};
+        file.position += length;
+        match id {
+            1 => { types = readTypes(bytes, section)?; },
+            2 => {
+                const imports = unsigned(bytes, section)?;
+                if imports != 0 {
+                    if profile != ModuleProfile.Channel || imports != 1 || name(bytes, section)? != "aperture" ||
+                        name(bytes, section)? != "parameter_f32" || byte(bytes, section)? != 0 {
+                        return Err("WebAssembly plug-ins must have zero imports");
+                    }
+                    parameterImport = unsigned(bytes, section)?;
+                }
+            },
+            3 => { functions = readFunctions(bytes, section)?; },
+            4 => { readTable(bytes, section)?; },
+            5 => {
+                if unsigned(bytes, section)? != 1 { return Err("A plug-in must define exactly one memory"); }
+                boundedLimits(bytes, section, 256)?;
+                memory = true;
+            },
+            7 => { exports = readExports(bytes, section)?; },
+            8 => { return Err("WebAssembly start functions are outside the plug-in ABI"); },
+            _ => { section.position = section.end; },
+        };
+        if section.position != section.end { return Err("Unexpected bytes in a WebAssembly ABI section"); }
+    }
+    if profile == ModuleProfile.Channel {
+        if parameterImport >= 0 {
+            if !matches(types, [parameterImport], 0, [0x7f], 0x7d) || exports.channel < 1 {
+                return Err("Expected aperture.parameter_f32(i32) → f32");
+            }
+            exports.channel -= 1;
+        }
+        let signature: int[] = [0x7d];
+        for (let n = 0; n <= 32; n += 1) {
+            if matches(types, functions, exports.channel, signature, 0x7d) {
+                if supplied >= 0 && (n > supplied || (parameterImport < 0 && supplied > 1 && supplied != n)) {
+                    return Err(tr("Проверьте число параметров process_channel после входного канала"));
+                }
+                return Ok(null);
+            }
+            signature.push(0x7d);
+        }
+        return Err(tr("Ожидается process_channel(f32, …) → f32 и до 32 параметров f32"));
+    }
+    if !memory || !exports.memory { return Err("Export the plug-in memory as memory"); }
+    if !matches(types, functions, exports.allocate, [0x7f]) {
+        return Err("The yasip_alloc export must take and return i32");
+    }
+    if supportsImage(profile) &&
+        !matches(types, functions, exports.process, [0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7c]) {
+        return Err("The yasip_alloc and yasip_process exports must match image.tile ABI 1");
+    }
+    if supportsWorkspace(profile) && !matches(types, functions, exports.ui, [0x7f, 0x7f, 0x7f]) {
+        return Err("The yasip_ui export must have the workspace.ui signature");
+    }
+    return Ok(null);
+}

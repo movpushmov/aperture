@@ -1,0 +1,14 @@
+{
+  "api": 1,
+  "kind": "image.tile",
+  "id": "aperture.sho",
+  "name": "Палитра SHO",
+  "version": "1.0.0",
+  "parameter": {
+    "label": "Усиление",
+    "min": 0,
+    "max": 4,
+    "default": 1
+  },
+  "halo": 0
+}

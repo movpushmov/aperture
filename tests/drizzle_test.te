@@ -1,0 +1,189 @@
+import {absFloat, isFinite} from "std/math";
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {BayerPattern} from "../src/debayer";
+import {DrizzleOptions, DrizzleResult, integrateDrizzle, validateDrizzleOptions} from "../src/drizzle";
+import {Similarity} from "../src/geometry";
+import {Image, float32FromBits, missingSample, rowsTopDown} from "../src/image";
+import {StackFrame} from "../src/processing";
+
+fn mono(width: int, height: int, samples: f32[]): Image =>
+    new Image {width: width, height: height, channels: 1, samples: samples};
+
+fn coverage(result: &DrizzleResult): Result<Image, string> => match &result.coverage {
+    weights: Image => Ok(clone(weights)), null => Err("Missing Drizzle coverage"),
+};
+
+fn close(actual: float, expected: float, limit: float = 0.0000005): void {
+    expect(absFloat(actual - expected) < limit).toBe(true);
+}
+
+test "An isolated drop preserves surface brightness and leaves uncovered samples undefined" {
+    const infinity = float32FromBits(u32(0x7f800000));
+    const frames = [new StackFrame {image: mono(3, 1, [f32(7.25), missingSample(), infinity])}];
+    const result = integrateDrizzle(frames, new DrizzleOptions {scale: 2, drop: 0.5, coverage: true})?;
+    const weights = coverage(result)?;
+    expect(result.image.width).toBe(6);
+    expect(result.image.height).toBe(2);
+    for (let i = 0; i < result.image.samples.length; i += 1) {
+        if i % 6 < 2 {
+            expect(result.image.samples[i]).toBe(f32(7.25));
+            expect(weights.samples[i]).toBe(f32(0.25));
+        } else {
+            expect(isFinite(result.image.samples[i])).toBe(false);
+            expect(weights.samples[i]).toBe(f32(0.0));
+        }
+    }
+    expect(integrateDrizzle(frames, new DrizzleOptions {})?.coverage == null).toBe(true);
+}
+
+test "Weights use exact detector overlap including cropped boundary pixels" {
+    const frames = [new StackFrame {image: mono(2, 1, [f32(2.0), f32(-2.0)])},
+        new StackFrame {image: mono(2, 1, [f32(10.0), f32(14.0)]), weight: 2.0,
+            mapping: new Similarity {offsetX: 0.5}}];
+    const result = integrateDrizzle(frames, new DrizzleOptions {scale: 1, drop: 1.0, coverage: true})?;
+    const weights = coverage(result)?;
+    close(float(result.image.samples[0]), 26.0 / 3.0);
+    expect(result.image.samples[1]).toBe(f32(6.0));
+    expect(weights.samples).toBe([f32(3.0), f32(2.0)]);
+}
+
+test "A 45 degree rotated drop covers an analytic diamond with zero diagonal coverage" {
+    const blank = missingSample();
+    const inverseSqrt2 = 0.7071067811865475244;
+    const frames = [new StackFrame {image: mono(3, 3, [blank, blank, blank, blank, blank, blank, blank, blank, blank])},
+        new StackFrame {image: mono(3, 3, [blank, blank, blank, blank, f32(-4.0), blank, blank, blank, blank]), weight: 2.0,
+            mapping: new Similarity {real: inverseSqrt2, imaginary: inverseSqrt2, offsetX: 1.0, offsetY: 1.0 - 2.0 * inverseSqrt2}}];
+    const result = integrateDrizzle(frames, new DrizzleOptions {scale: 1, drop: 1.0, coverage: true})?;
+    const weights = coverage(result)?;
+    const leg = inverseSqrt2 - 0.5;
+    let total = 0.0;
+    for (let i = 0; i < weights.samples.length; i += 1) {
+        const actual = float(weights.samples[i]);
+        total += actual;
+        if i % 2 == 0 && i != 4 {
+            expect(actual).toBe(0.0);
+            expect(isFinite(result.image.samples[i])).toBe(false);
+        } else {
+            const fraction = i == 4 ? 1.0 - 4.0 * leg * leg : leg * leg;
+            close(actual, 2.0 * fraction);
+            expect(result.image.samples[i]).toBe(f32(-4.0));
+        }
+    }
+    close(total, 2.0);
+}
+
+test "Subpixel dithers recover four independent samples on a 2x grid" {
+    const blank = missingSample();
+    const aligned = [new StackFrame {image: mono(1, 1, [blank])},
+        new StackFrame {image: mono(1, 1, [f32(-0.5)]), mapping: new Similarity {offsetX: 0.25, offsetY: 0.25}},
+        new StackFrame {image: mono(1, 1, [f32(0.125)]), mapping: new Similarity {offsetX: -0.25, offsetY: 0.25}},
+        new StackFrame {image: mono(1, 1, [f32(2.0)]), mapping: new Similarity {offsetX: 0.25, offsetY: -0.25}},
+        new StackFrame {image: mono(1, 1, [f32(16.0)]), mapping: new Similarity {offsetX: -0.25, offsetY: -0.25}}];
+    const result = integrateDrizzle(aligned, new DrizzleOptions {scale: 2, drop: 0.5, coverage: true})?;
+    expect(result.image.samples).toBe([f32(-0.5), f32(0.125), f32(2.0), f32(16.0)]);
+    expect(coverage(result)?.samples).toBe([f32(1.0), f32(1.0), f32(1.0), f32(1.0)]);
+}
+
+test "Mono stack footprints cross tile boundaries and accept different detector extents" {
+    let reference: f32[] = [];
+    for (let i = 0; i < 258; i += 1) { reference.push(f32(4.0)); }
+    let moving: f32[] = [];
+    for (let i = 0; i < 259; i += 1) { moving.push(f32(12.0)); }
+    const group = [new StackFrame {image: mono(258, 1, reference)}, new StackFrame {image: mono(259, 1, moving),
+        weight: 3.0, mapping: new Similarity {offsetX: 0.5}}];
+    const result = integrateDrizzle(group, new DrizzleOptions {scale: 1, drop: 1.0, coverage: true})?;
+    const weights = coverage(result)?;
+    for (let i = 0; i < 258; i += 1) {
+        expect(result.image.samples[i]).toBe(f32(10.0));
+        expect(weights.samples[i]).toBe(f32(4.0));
+    }
+}
+
+test "A tiny detector drop on an output pixel boundary retains its fractional coverage" {
+    let samples: f32[] = [];
+    for (let i = 0; i < 2048; i += 1) { samples.push(i == 1024 ? f32(3.0) : missingSample()); }
+    const frames = [new StackFrame {image: mono(2048, 1, samples)}];
+    const result = integrateDrizzle(frames, new DrizzleOptions {scale: 2, drop: 1.0e-14, coverage: true})?;
+    const weights = coverage(result)?;
+    for (let row = 0; row < 2; row += 1) {
+        for (let column = 2048; column <= 2049; column += 1) {
+            const at = row * 4096 + column;
+            expect(result.image.samples[at]).toBe(f32(3.0));
+            close(float(weights.samples[at]), 1.0e-28, 1.0e-34);
+        }
+    }
+}
+
+test "RGB Drizzle keeps independent finite coverage and never lets a missing plane poison the others" {
+    const nan = missingSample();
+    const group = [new StackFrame {image: new Image {width: 1, height: 1, channels: 3, samples: [f32(1.0), nan, f32(4.0)]}},
+        new StackFrame {weight: 3.0, image: new Image {width: 1, height: 1, channels: 3, samples: [f32(5.0), f32(2.0), nan]}}];
+    const result = integrateDrizzle(group, new DrizzleOptions {scale: 1, drop: 1.0, coverage: true})?;
+    expect(result.image.samples).toBe([f32(4.0), f32(2.0), f32(4.0)]);
+    expect(coverage(result)?.samples).toBe([f32(4.0), f32(3.0), f32(1.0)]);
+}
+
+test "CFA Drizzle deposits each of the four Bayer layouts directly into its measured color" {
+    const patterns = [BayerPattern.Rggb, BayerPattern.Bggr, BayerPattern.Grbg, BayerPattern.Gbrg];
+    const assignment = [0,1,1,2, 2,1,1,0, 1,0,2,1, 1,2,0,1];
+    const raw = [new StackFrame {image: mono(2, 2, [f32(-1.25), f32(2.0), f32(3.0), f32(4.5)])}];
+    for (let testCase = 0; testCase < patterns.length; testCase += 1) {
+        const result = integrateDrizzle(raw, new DrizzleOptions {cfa: true, pattern: patterns[testCase], scale: 1, drop: 1.0, coverage: true})?;
+        const weights = coverage(result)?;
+        expect(result.image.channels).toBe(3);
+        for (let cell = 0; cell < 4; cell += 1) {
+            for (let channel = 0; channel < 3; channel += 1) {
+                const at = channel * 4 + cell;
+                if assignment[testCase * 4 + cell] == channel {
+                    expect(result.image.samples[at]).toBe(raw[0].image.samples[cell]);
+                    expect(weights.samples[at]).toBe(f32(1.0));
+                } else {
+                    expect(isFinite(result.image.samples[at])).toBe(false);
+                    expect(weights.samples[at]).toBe(f32(0.0));
+                }
+            }
+        }
+    }
+}
+
+test "Automatic CFA uses the offsets and row orientation of each detector frame" {
+    let first = mono(2, 2, [f32(1.0), f32(2.0), f32(3.0), f32(4.0)]);
+    first.cards = ["ROWORDER= 'BOTTOM-UP'", "BAYERPAT= 'RGGB'", "XBAYROFF= 3", "YBAYROFF= -2"];
+    let second = mono(2, 2, [f32(11.0), f32(12.0), f32(13.0), f32(14.0)]);
+    second.cards = ["ROWORDER= 'TOP-DOWN'", "BAYERPAT= 'RGGB'"];
+    const frames = [new StackFrame {image: first}, new StackFrame {image: second}];
+    const result = integrateDrizzle(frames, new DrizzleOptions {cfa: true, scale: 1, drop: 1.0, coverage: true})?;
+    const weights = coverage(result)?;
+    expect(rowsTopDown(result.image)).toBe(false);
+    expect(result.image.samples[0]).toBe(f32(11.0));
+    expect(result.image.samples[3]).toBe(f32(4.0));
+    expect(result.image.samples[5]).toBe(f32(7.0));
+    expect(result.image.samples[6]).toBe(f32(8.0));
+    expect(result.image.samples[8]).toBe(f32(1.0));
+    expect(result.image.samples[11]).toBe(f32(14.0));
+    expect(isFinite(result.image.samples[4])).toBe(false);
+    expect(weights.samples[5]).toBe(f32(2.0));
+    expect(weights.samples[4]).toBe(f32(0.0));
+}
+
+test "Drizzle validates reference, geometry, sampling, weights, coverage and raw metadata" {
+    const options = new DrizzleOptions {};
+    expect(integrateDrizzle([], options)).toBeErr();
+    expect(validateDrizzleOptions(new DrizzleOptions {scale: 0})).toBeErr();
+    expect(validateDrizzleOptions(new DrizzleOptions {scale: 10001})).toBeErr();
+    expect(validateDrizzleOptions(new DrizzleOptions {drop: 0.0})).toBeErr();
+    expect(validateDrizzleOptions(new DrizzleOptions {drop: 1.001})).toBeErr();
+    expect(validateDrizzleOptions(new DrizzleOptions {drop: float(missingSample())})).toBeErr();
+    expect(validateDrizzleOptions(new DrizzleOptions {pattern: BayerPattern.Rggb})).toBeErr();
+    const ordinary = mono(1, 1, [f32(1.0)]);
+    const wrongReference = [new StackFrame {image: clone(ordinary), mapping: new Similarity {offsetX: 0.5}}];
+    expect(integrateDrizzle(wrongReference, options)).toBeErr();
+    const badWeight = [new StackFrame {image: clone(ordinary), weight: 0.0}];
+    expect(integrateDrizzle(badWeight, options)).toBeErr();
+    const unknownCfa = [new StackFrame {image: clone(ordinary)}];
+    expect(integrateDrizzle(unknownCfa, new DrizzleOptions {cfa: true})).toBeErr();
+    let mosaic = ordinary;
+    mosaic.cards = ["BAYERPAT= 'RGGB'"];
+    expect(integrateDrizzle([new StackFrame {image: mosaic}], options)).toBeErr();
+}

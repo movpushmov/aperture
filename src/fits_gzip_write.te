@@ -1,0 +1,212 @@
+import {reportFailure} from "./diagnostics";
+import {GzipLimits, compressBounded} from "std/compress/gzip";
+import {appendBytes, canonicalize, readFileRange} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {TempOptions, createFile} from "std/fs/temp";
+import {min} from "std/math";
+import {read} from "std/memory";
+import {codeUnitAt, padEnd, padStart, startsWith, toString} from "std/text";
+import {cardKey, maximumFileBytes, replacedCard} from "./fits";
+import {fitsChecksum, foldFitsChecksum} from "./fits_checksum_core";
+import {emptyFitsPrimary, encodeFitsHeader, fitsNameCards, validateFitsNames} from "./fits_write";
+import {appendFitsMetadata} from "./fits_write_names";
+import {Image, float32Bits, validateImage} from "./image";
+import {LiveImage} from "./image_views";
+
+export struct FitsTileOptions {
+    width: int = 256;
+    height: int = 32;
+    level: int = 6;
+    shuffled: bool = true;
+    checksums: bool = true;
+}
+
+const block = 2880;
+const ioChunk = 262144;
+const maxTileBytes = 67108864;
+
+struct Heap { path: string; buffer: u8[] = []; bytes: int = 0; checksum: u32 = 0; largest: int = 0; }
+
+fn intCard(key: &string, value: int): string => padEnd(key, 8) + "= " + padStart(toString(value), 20);
+
+fn putWord(out: &mut u8[], value: int) {
+    out.push(u8(value >> 24)); out.push(u8((value >> 16) & 255));
+    out.push(u8((value >> 8) & 255)); out.push(u8(value & 255));
+}
+
+fn tileBytes(image: &Image, channel: int, x0: int, y0: int, w: int, h: int, shuffled: bool): u8[] {
+    const pixels = w * h;
+    let bytes: u8[] = [];
+    bytes.reserve(pixels * 4);
+    for (let i = 0; i < pixels * 4; i += 1) { bytes.push(u8(0)); }
+    const step = shuffled ? pixels : 1;
+    const plane = channel * image.width * image.height;
+    for (let y = 0; y < h; y += 1) {
+        const input = plane + (y0 + y) * image.width + x0;
+        for (let x = 0; x < w; x += 1) {
+            const sample = float32Bits(image.samples[input + x]);
+            const bits = (sample & u32(0x7fffffff)) == u32(0x7f800000) ? u32(0x7fc00000) : sample;
+            const i = (y * w + x) * (shuffled ? 1 : 4);
+            bytes[i] = u8(bits >> 24); bytes[i + step] = u8((bits >> 16) & u32(255));
+            bytes[i + 2 * step] = u8((bits >> 8) & u32(255)); bytes[i + 3 * step] = u8(bits & u32(255));
+        }
+    }
+    return bytes;
+}
+
+fn flush(heap: &mut Heap, checksums: bool): Result<null, string> {
+    if heap.buffer.length == 0 { return Ok(null); }
+    if checksums { heap.checksum = foldFitsChecksum(u64(heap.checksum) + u64(fitsChecksum(heap.buffer)?)); }
+    appendBytes(heap.path, heap.buffer)?;
+    heap.buffer = [];
+    return Ok(null);
+}
+
+fn addTile(table: &mut u8[], heap: &mut Heap, compressed: &u8[], remaining: int, checksums: bool): Result<null, string> {
+    const padding = (4 - compressed.length % 4) % 4;
+    if i64(heap.bytes) + i64(compressed.length) + i64(padding) > i64(remaining) {
+        return Err("Compressed FITS image exceeds the file size limit");
+    }
+    putWord(table, compressed.length);
+    putWord(table, heap.bytes);
+    heap.buffer.pushAll(compressed);
+    // FITS variable-array descriptors give byte offsets. Word-aligning the
+    // next tile makes every flushed chunk independently checksummable.
+    for (let i = 0; i < padding; i += 1) { heap.buffer.push(u8(0)); }
+    heap.bytes += compressed.length + padding;
+    if compressed.length > heap.largest { heap.largest = compressed.length; }
+    if heap.buffer.length >= ioChunk { flush(heap, checksums)?; }
+    return Ok(null);
+}
+
+fn tableKey(key: &string): bool {
+    if key == "TFIELDS" || key == "THEAP" || key == "ZIMAGE" || key == "ZCMPTYPE" ||
+        key == "ZBITPIX" || key == "ZQUANTIZ" || key == "ZDITHER0" || key == "ZBLANK" ||
+        key == "ZSIMPLE" || key == "ZTENSION" || key == "ZPCOUNT" || key == "ZGCOUNT" ||
+        key == "ZEXTEND" || key == "ZBLOCKED" || key == "ZHECKSUM" || key == "ZDATASUM" || key == "ZNAXIS" { return true; }
+    const columns = ["TTYPE","TFORM","TUNIT","TDIM","TDISP","TSCAL","TZERO","TNULL","TBCOL",
+        "ZTILE","ZNAXIS","ZNAME","ZVAL"];
+    for (let i = 0; i < columns.length; i += 1) {
+        const prefix = &columns[i];
+        if key.length <= prefix.length || !startsWith(key,prefix) { continue; }
+        let numeric = true;
+        for (let j = prefix.length; j < key.length; j += 1) {
+            const unit = match codeUnitAt(key,j) { Ok(value) => value, Err(_) => 0 };
+            if unit < 48 || unit > 57 { numeric = false; break; }
+        }
+        if numeric { return true; }
+    }
+    return false;
+}
+
+fn tableHeader(image: &Image, id: &string, rows: int, w: int, h: int, heap: &Heap,
+    shuffled: bool, sum: u32 | null): Result<u8[], string> {
+    let cards = ["XTENSION= 'BINTABLE'", intCard("BITPIX", 8), intCard("NAXIS", 2), intCard("NAXIS1", 8),
+        intCard("NAXIS2", rows), intCard("PCOUNT", heap.bytes), intCard("GCOUNT", 1), intCard("TFIELDS", 1),
+        "TTYPE1  = 'COMPRESSED_DATA'", "TFORM1  = '1PB(" + toString(heap.largest) + ")'",
+        "ZIMAGE  =                    T", shuffled ? "ZCMPTYPE= 'GZIP_2  '" : "ZCMPTYPE= 'GZIP_1  '",
+        intCard("ZTILE1",w), intCard("ZTILE2",h)];
+    if image.channels == 3 { cards.push(intCard("ZTILE3",1)); }
+    // funpack restores the logical image header in the order of these cards.
+    cards.push(id == "" ? "ZSIMPLE =                    T" : "ZTENSION= 'IMAGE   '");
+    cards.push(intCard("ZBITPIX",-32)); cards.push(intCard("ZNAXIS",image.channels == 1 ? 2 : 3));
+    cards.push(intCard("ZNAXIS1",image.width)); cards.push(intCard("ZNAXIS2",image.height));
+    if image.channels == 3 { cards.push(intCard("ZNAXIS3",3)); }
+    if id != "" {
+        cards.push(intCard("ZPCOUNT",0)); cards.push(intCard("ZGCOUNT",1));
+        if id == "COMPRESSED_IMAGE" {
+            // funpack omits its literal sentinel. A padded FITS string keeps
+            // the same user-supplied value when the extension is unpacked.
+            cards.push("EXTNAME = 'COMPRESSED_IMAGE '");
+        } else { cards.pushAll(fitsNameCards(id)?); }
+    }
+    let named = id != "";
+    for (let i = 0; !named && i < image.cards.length; i += 1) {
+        named = cardKey(image.cards[i]) == "EXTNAME";
+    }
+    appendFitsMetadata(cards, image.cards, id, key => replacedCard(key) || tableKey(key));
+    if !named { cards.push("EXTNAME = 'COMPRESSED_IMAGE'"); }
+    cards.push("ZQUANTIZ= 'NONE    '");
+    return encodeFitsHeader(cards, sum);
+}
+
+fn appendImage(path: &string, image: &Image, id: &string, options: &FitsTileOptions, remaining: int): Result<int, string> {
+    validateImage(image)?;
+    if options.width <= 0 || options.height <= 0 || options.level < 0 || options.level > 9 {
+        return Err("FITS tiles need positive dimensions and gzip level 0 to 9");
+    }
+    const w = min(image.width, options.width); const h = min(image.height, options.height);
+    if i64(w) * i64(h) * 4 > i64(maxTileBytes) { return Err("A FITS output tile exceeds 64 MiB"); }
+    const across = (image.width - 1) / w + 1; const down = (image.height - 1) / h + 1;
+    const rows = across * down * image.channels;
+    const tableBytes = i64(rows) * 8;
+    if tableBytes + i64(block) > i64(remaining) { return Err("Compressed FITS tile table exceeds the file size limit"); }
+    const staging = createFile(new TempOptions {prefix:"yasip-heap-",suffix:".part"})?;
+    defer { reportFailure(staging.cleanup()); }
+    let heap = new Heap {path:canonicalize(staging.path())?};
+    let table: u8[] = []; table.reserve(int(tableBytes));
+    const limits = new GzipLimits {maxInputBytes:maxTileBytes, maxOutputBytes:2 * maxTileBytes, level:options.level};
+    for (let channel = 0; channel < image.channels; channel += 1) {
+        for (let j = 0; j < down; j += 1) {
+            const y = j * h;
+            for (let i = 0; i < across; i += 1) {
+                const x = i * w;
+                const raw = tileBytes(image,channel,x,y,min(w,image.width-x),min(h,image.height-y),options.shuffled);
+                const packed = compressBounded(raw, limits)?;
+                addTile(table,heap,packed,remaining-int(tableBytes)-block,options.checksums)?;
+            }
+        }
+    }
+    flush(heap,options.checksums)?;
+    let sum: u32 | null = null;
+    if options.checksums { sum = foldFitsChecksum(u64(fitsChecksum(table)?) + u64(heap.checksum)); }
+    const header = tableHeader(image,id,rows,w,h,heap,options.shuffled,sum)?;
+    const size = tableBytes + i64(heap.bytes);
+    const padding = int((i64(block) - size % i64(block)) % i64(block));
+    const total = i64(header.length) + size + i64(padding);
+    if total > i64(remaining) { return Err("Compressed FITS image exceeds the file size limit"); }
+    appendBytes(path,header)?;
+    appendBytes(path,table)?;
+    let at = 0;
+    while at < heap.bytes {
+        const length = min(ioChunk, heap.bytes - at);
+        const part = readFileRange(heap.path,at,length)?;
+        if part.length != length { return Err("Incomplete staged FITS tile heap"); }
+        appendBytes(path,part)?; at += length;
+    }
+    let tail: u8[] = [];
+    for (let i = 0; i < padding; i += 1) { tail.push(u8(0)); }
+    if padding > 0 { appendBytes(path,tail)?; }
+    return Ok(int(total));
+}
+
+export fn saveTiledFits(path: &string, image: &Image, mode: AtomicWriteMode, options: &FitsTileOptions): Result<null,string> {
+    const staging = createFile(new TempOptions {prefix:"yasip-fz-",suffix:".part"})?;
+    defer { reportFailure(staging.cleanup()); }
+    const temp = canonicalize(staging.path())?;
+    const primary = emptyFitsPrimary(options.checksums)?;
+    appendBytes(temp,primary)?;
+    const size = appendImage(temp,image,"",options,maximumFileBytes-primary.length)?;
+    copyFileAtomic(path,temp,size+primary.length,mode)?;
+    return Ok(null);
+}
+
+export fn saveTiledFitsSet(path: &string, frames: &LiveImage[], mode: AtomicWriteMode, options: &FitsTileOptions): Result<null,string> {
+    validateFitsNames(frames)?;
+    const staging = createFile(new TempOptions {prefix:"yasip-fz-mef-",suffix:".part"})?;
+    defer { reportFailure(staging.cleanup()); }
+    const temp = canonicalize(staging.path())?;
+    const primary = emptyFitsPrimary(options.checksums)?;
+    appendBytes(temp,primary)?;
+    let written = primary.length;
+    for (let i = 0; i < frames.length; i += 1) {
+        const id = frames[i].id;
+        const remaining = maximumFileBytes - written;
+        match read(frames[i].image, image => appendImage(temp,image,id,options,remaining)) {
+            Ok(size) => { written += size; },
+            Err(error) => { return Err("FITS HDU " + toString(i+1) + " (" + id + "): " + error); },
+        }
+    }
+    copyFileAtomic(path,temp,written,mode)?;
+    return Ok(null);
+}

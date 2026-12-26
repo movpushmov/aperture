@@ -1,0 +1,87 @@
+import {absFloat, isFinite} from "std/math";
+import {Image, missingSample} from "./image";
+import {gaussianMadFactor, pmSqrt} from "./pixelmath_eval";
+import {PMOp, PMQuery} from "./pixelmath_ops";
+import {median} from "./processing";
+
+export struct PMStatValue {
+    op: PMOp;
+    source: int;
+    plane: int;
+    x0: int;
+    x1: int;
+    y0: int;
+    y1: int;
+    value: float = 0.0;
+}
+
+fn edge(value: i64, extent: int): int => value < i64(0) ? 0 : (value > i64(extent) ? extent : int(value));
+
+fn statistic(rect: &PMStatValue, image: &Image, topDown: bool): float {
+    if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 { return float(missingSample()); }
+    const op = rect.op;
+    const ordered = op == PMOp.Median || op == PMOp.Mad;
+    let scratch: float[] = [];
+    if ordered { scratch.reserve((rect.x1 - rect.x0) * (rect.y1 - rect.y0)); }
+    const offset = rect.plane * image.width * image.height;
+    let count = 0;
+    let total = 0.0;
+    let correction = 0.0;
+    let average = 0.0;
+    let m2 = 0.0;
+    let extreme = 0.0;
+    for (let y = rect.y0; y < rect.y1; y += 1) {
+        const row = offset + (topDown ? y : image.height - 1 - y) * image.width;
+        for (let x = rect.x0; x < rect.x1; x += 1) {
+            const v = float(image.samples[row + x]);
+            if !isFinite(v) { continue; }
+            count += 1;
+            if ordered { scratch.push(v); }
+            else if op == PMOp.Minimum { if count == 1 || v < extreme { extreme = v; } }
+            else if op == PMOp.Maximum { if count == 1 || v > extreme { extreme = v; } }
+            else if op == PMOp.StdDev || op == PMOp.Variance {
+                const delta = v - average;
+                average += delta / float(count);
+                m2 += delta * (v - average);
+            } else {
+                const adjusted = (op == PMOp.Modulus ? absFloat(v) : v) - correction;
+                const next = total + adjusted;
+                correction = (next - total) - adjusted;
+                total = next;
+            }
+        }
+    }
+    if count == 0 { return float(missingSample()); }
+    if ordered {
+        const center = median(scratch, count);
+        if op == PMOp.Median { return center; }
+        for (let i = 0; i < count; i += 1) { scratch[i] = absFloat(scratch[i] - center); }
+        return gaussianMadFactor * median(scratch, count);
+    }
+    if op == PMOp.Minimum || op == PMOp.Maximum { return extreme; }
+    if op == PMOp.StdDev || op == PMOp.Variance {
+        const variance = count < 2 || m2 < 0.0 ? 0.0 : m2 / float(count - 1);
+        return op == PMOp.StdDev ? pmSqrt(variance) : variance;
+    }
+    return op == PMOp.Mean ? total / float(count) : total;
+}
+
+// Source -1 identifies the current target, including its active view alias.
+// Cache only scalars. The median selection scratch is freed after each query.
+export fn pmStatistic(query: &PMQuery, source: int, plane: int, image: &Image, topDown: bool,
+    cache: &mut PMStatValue[]): float {
+    const x0 = query.region ? edge(i64(query.x), image.width) : 0;
+    const y0 = query.region ? edge(i64(query.y), image.height) : 0;
+    const x1 = query.region ? edge(i64(query.x) + i64(query.width), image.width) : image.width;
+    const y1 = query.region ? edge(i64(query.y) + i64(query.height), image.height) : image.height;
+    for (let i = 0; i < cache.length; i += 1) {
+        const c = &cache[i];
+        if c.op == query.op && c.source == source && c.plane == plane && c.x0 == x0 && c.x1 == x1 &&
+            c.y0 == y0 && c.y1 == y1 { return c.value; }
+    }
+    let item = new PMStatValue {op: query.op, source: source, plane: plane, x0: x0, x1: x1, y0: y0, y1: y1};
+    const value = statistic(item, image, topDown);
+    item.value = value;
+    cache.push(item);
+    return value;
+}

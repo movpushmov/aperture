@@ -1,0 +1,306 @@
+import {sort} from "std/collections";
+import {absFloat, isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {slice, split, toString, trim} from "std/text";
+import {BackgroundDomain, BackgroundRow, domainRow, sampleDomain} from "./background_domain";
+import {BackgroundFit, BackgroundKnot, BackgroundSurface, fitBackgroundSurface, normalizedPosition,
+    surfaceName, surfaceValue} from "./background_surface";
+import {Image, validateImage} from "./image";
+import {sortedMedian} from "./processing";
+
+export {BackgroundSurface} from "./background_surface";
+export enum BackgroundProduct { Subtract, Divide, Model }
+export struct BackgroundCenter { x: int; y: int; }
+export struct BackgroundSettings {
+    product: BackgroundProduct = BackgroundProduct.Subtract;
+    surface: BackgroundSurface = BackgroundSurface.Plane;
+    grid: int = 8;
+    // -1 chooses a patch radius from the grid spacing.
+    radius: int = -1;
+    preservePedestal: bool = true;
+    // Empty selects the automatic grid, otherwise coordinates are in stored pixel order.
+    centers: BackgroundCenter[] = [];
+}
+
+fn productFrom(value: &string): Result<BackgroundProduct, string> => match value {
+    "subtract" => Ok(BackgroundProduct.Subtract), "divide" => Ok(BackgroundProduct.Divide),
+    "model" => Ok(BackgroundProduct.Model), _ => Err("Select subtract, divide or model for the background product"),
+};
+
+fn surfaceFrom(value: &string): Result<BackgroundSurface, string> => match value {
+    "constant" => Ok(BackgroundSurface.Constant), "plane" => Ok(BackgroundSurface.Plane),
+    "quadratic" => Ok(BackgroundSurface.Quadratic), "cubic" => Ok(BackgroundSurface.Cubic),
+    "thin-plate" => Ok(BackgroundSurface.ThinPlate),
+    _ => Err("Select constant, plane, quadratic, cubic or thin-plate for the background surface"),
+};
+
+fn productName(product: BackgroundProduct): string => match product {
+    BackgroundProduct.Subtract => "subtract", BackgroundProduct.Divide => "divide", BackgroundProduct.Model => "model",
+};
+
+fn integerValue(text: &string): Result<int, string> => match parse<int>(trim(text)) {
+    Ok(value) => Ok(value), Err(_) => Err("Expected an integer background parameter"),
+};
+
+fn manualCenters(text: &string): Result<BackgroundCenter[], string> {
+    if text == "" || text.length > 32768 { return Err("Invalid manual background sample list"); }
+    const entries = split(text, ";");
+    if entries.length > 1024 { return Err("At most 1024 manual background samples are supported"); }
+    let result: BackgroundCenter[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+        const pair = split(entries[i], ",");
+        if pair.length != 2 { return Err("Write manual background samples as x,y;x,y in stored pixel coordinates"); }
+        result.push(new BackgroundCenter {x: integerValue(pair[0])?, y: integerValue(pair[1])?});
+    }
+    return Ok(result);
+}
+
+fn validateSettings(settings: &BackgroundSettings): Result<null, string> {
+    if settings.grid < 2 || settings.grid > 32 { return Err("Background grid density must be between 2 and 32"); }
+    if settings.radius < -1 || settings.radius > 32 { return Err("Background sample radius must be auto or 0 to 32"); }
+    const n = settings.centers.length;
+    if n > 1024 || (settings.surface == BackgroundSurface.ThinPlate && n > 256) {
+        return Err("Too many manual background centers for the selected surface");
+    }
+    for (let i = 0; i < n; i += 1) {
+        if settings.centers[i].x < 0 || settings.centers[i].y < 0 { return Err("Background coordinates must be nonnegative"); }
+        for (let j = 0; j < i; j += 1) {
+            if settings.centers[i].x == settings.centers[j].x && settings.centers[i].y == settings.centers[j].y {
+                return Err("Duplicate manual background center");
+            }
+        }
+    }
+    return Ok(null);
+}
+
+/// [subtract|divide|model [surface [grid [auto|radius [preserve|raw [auto|x,y;x,y;...]]]]]]
+export fn parseBackground(arguments: &string[], start: int): Result<BackgroundSettings, string> {
+    if start < 0 || start > arguments.length || arguments.length - start > 6 { return Err("Invalid background arguments"); }
+    const count = arguments.length - start;
+    let settings = new BackgroundSettings {};
+    if count > 0 { settings.product = productFrom(arguments[start])?; }
+    if count > 1 { settings.surface = surfaceFrom(arguments[start + 1])?; }
+    if count > 2 { settings.grid = integerValue(arguments[start + 2])?; }
+    if count > 3 && arguments[start + 3] != "auto" {
+        settings.radius = integerValue(arguments[start + 3])?;
+        if settings.radius < 0 { return Err("A numeric background radius must be nonnegative"); }
+    }
+    if count > 4 {
+        const choice = arguments[start + 4];
+        if choice != "preserve" && choice != "raw" { return Err("Select preserve or raw for the background pedestal"); }
+        settings.preservePedestal = choice == "preserve";
+    }
+    if count > 5 && arguments[start + 5] != "auto" { settings.centers = manualCenters(arguments[start + 5])?; }
+    validateSettings(settings)?;
+    return Ok(settings);
+}
+
+fn gridCoordinate(index: int, count: int, size: int): int {
+    if count == 1 { return 0; }
+    return int((i64(index) * i64(size - 1) + i64((count - 1) / 2)) / i64(count - 1));
+}
+
+fn samplingCenters(image: &Image, settings: &BackgroundSettings): Result<BackgroundCenter[], string> {
+    let result: BackgroundCenter[] = [];
+    if settings.centers.length > 0 {
+        for (let i = 0; i < settings.centers.length; i += 1) {
+            const point = &settings.centers[i];
+            if point.x >= image.width || point.y >= image.height { return Err("Manual background center is outside the image"); }
+            result.push(clone(point));
+        }
+        return Ok(result);
+    }
+    const columns = min(image.width, settings.grid);
+    const rows = min(image.height, settings.grid);
+    if settings.surface == BackgroundSurface.ThinPlate && columns * rows > 256 {
+        return Err("A thin-plate grid must have at most 256 centers");
+    }
+    for (let j = 0; j < rows; j += 1) {
+        for (let i = 0; i < columns; i += 1) {
+            result.push(new BackgroundCenter {x: gridCoordinate(i, columns, image.width), y: gridCoordinate(j, rows, image.height)});
+        }
+    }
+    return Ok(result);
+}
+
+fn patchSamples(image: &Image, start: int, point: &BackgroundCenter, radius: int, scratch: &mut float[]): bool {
+    // Keep finite antipodal pairs so a missing side of a sloping patch cannot
+    // move its effective sample position. Edge patches shrink symmetrically.
+    const rx = min(radius, min(point.x, image.width - 1 - point.x));
+    const ry = min(radius, min(point.y, image.height - 1 - point.y));
+    scratch.clear();
+    for (let dy = -ry; dy <= 0; dy += 1) {
+        const lastX = dy == 0 ? 0 : rx;
+        for (let dx = -rx; dx <= lastX; dx += 1) {
+            const a = float(image.samples[start + (point.y + dy) * image.width + point.x + dx]);
+            const b = float(image.samples[start + (point.y - dy) * image.width + point.x - dx]);
+            if isFinite(a) && isFinite(b) {
+                scratch.push(a);
+                if dx != 0 || dy != 0 { scratch.push(b); }
+            }
+        }
+    }
+    return scratch.length * 2 >= (2 * rx + 1) * (2 * ry + 1);
+}
+
+fn samplePlane(image: &Image, start: int, settings: &BackgroundSettings, centers: &BackgroundCenter[], radius: int): BackgroundKnot[] {
+    let result: BackgroundKnot[] = [];
+    let values: float[] = [];
+    values.reserve((radius * 2 + 1) * (radius * 2 + 1));
+    const longest = max(image.width, image.height);
+    for (let i = 0; i < centers.length; i += 1) {
+        const p = &centers[i];
+        if patchSamples(image, start, p, radius, values) {
+            sort(values);
+            result.push(new BackgroundKnot {x: p.x, y: p.y,
+                u: normalizedPosition(float(p.x), image.width, longest, settings.surface),
+                v: normalizedPosition(float(p.y), image.height, longest, settings.surface),
+                value: sortedMedian(values)});
+        }
+    }
+    return result;
+}
+
+fn rasterStep(image: &Image, fit: &BackgroundFit): int {
+    if fit.surface != BackgroundSurface.ThinPlate || image.width * image.height <= 262144 { return 1; }
+    let step = 8;
+    for (let i = 0; i < fit.knots.length; i += 1) {
+        for (let j = 0; j < i; j += 1) {
+            const dx = max(fit.knots[i].x, fit.knots[j].x) - min(fit.knots[i].x, fit.knots[j].x);
+            const dy = max(fit.knots[i].y, fit.knots[j].y) - min(fit.knots[i].y, fit.knots[j].y);
+            step = min(step, max(dx, dy) / 8);
+        }
+    }
+    return max(step, 1);
+}
+
+// Insert every accepted knot's row and column into the evaluation grid so
+// the large-frame bilinear rasterizer still passes exactly through its controls.
+fn rasterAxis(length: int, step: int, knots: &BackgroundKnot[], horizontal: bool): int[] {
+    let axis: int[] = [];
+    for (let i = 0; i < length; i += step) { axis.push(i); }
+    axis.push(length - 1);
+    for (let i = 0; i < knots.length; i += 1) { axis.push(horizontal ? knots[i].x : knots[i].y); }
+    sort(axis);
+    let distinct: int[] = [];
+    for (let i = 0; i < axis.length; i += 1) {
+        if i == 0 || axis[i] != axis[i - 1] { distinct.push(axis[i]); }
+    }
+    return distinct;
+}
+
+fn evaluatedRow(image: &Image, fit: &BackgroundFit, row: &BackgroundRow, axis: &int[]): float[] {
+    const longest = max(image.width, image.height);
+    let values: float[] = [];
+    values.reserve(axis.length);
+    const v = normalizedPosition(row.y, image.height, longest, fit.surface);
+    for (let i = 0; i < axis.length; i += 1) {
+        const x = min(max(float(axis[i]), row.first), row.last);
+        values.push(surfaceValue(fit, normalizedPosition(x, image.width, longest, fit.surface), v));
+    }
+    return values;
+}
+
+fn renderPlane(image: &Image, channel: int, settings: &BackgroundSettings, fit: &BackgroundFit,
+    pedestal: float, floor: float, step: int, output: &mut f32[]): Result<null, string> {
+    const automatic = settings.centers.length == 0;
+    // Allow one grid interval beyond surviving automatic samples; manual
+    // fits stop at the hull boundaries specified by the observer.
+    const marginX = automatic ? float((image.width - 1 + settings.grid - 2) / (settings.grid - 1)) : 0.0;
+    const marginY = automatic ? float((image.height - 1 + settings.grid - 2) / (settings.grid - 1)) : 0.0;
+    const domain = sampleDomain(fit.knots);
+    const longest = max(image.width, image.height);
+    const start = channel * image.width * image.height;
+    let xs: int[] = [];
+    let ys: int[] = [];
+    let top: float[] = [];
+    let bottom: float[] = [];
+    let slab = 0;
+    if step > 1 {
+        xs = rasterAxis(image.width, step, fit.knots, true);
+        ys = rasterAxis(image.height, step, fit.knots, false);
+        top = evaluatedRow(image, fit, domainRow(domain, ys[0], marginX, marginY), xs);
+        bottom = evaluatedRow(image, fit, domainRow(domain, ys[1], marginX, marginY), xs);
+    }
+    for (let y = 0; y < image.height; y += 1) {
+        const row = domainRow(domain, y, marginX, marginY);
+        const v = normalizedPosition(row.y, image.height, longest, fit.surface);
+        let fractionY = 0.0;
+        if step > 1 {
+            if slab + 1 < ys.length - 1 && y == ys[slab + 1] {
+                slab += 1;
+                top = bottom;
+                bottom = evaluatedRow(image, fit, domainRow(domain, ys[slab + 1], marginX, marginY), xs);
+            }
+            fractionY = float(y - ys[slab]) / float(ys[slab + 1] - ys[slab]);
+        }
+        let column = 0;
+        for (let x = 0; x < image.width; x += 1) {
+            const original = image.samples[start + y * image.width + x];
+            if !isFinite(original) { output.push(original); continue; }
+            let model = 0.0;
+            if step == 1 {
+                const u = normalizedPosition(min(max(float(x), row.first), row.last), image.width, longest, fit.surface);
+                model = surfaceValue(fit, u, v);
+            } else {
+                while column + 1 < xs.length - 1 && x >= xs[column + 1] { column += 1; }
+                const fractionX = float(x - xs[column]) / float(xs[column + 1] - xs[column]);
+                const upper = top[column] + fractionX * (top[column + 1] - top[column]);
+                const lower = bottom[column] + fractionX * (bottom[column + 1] - bottom[column]);
+                model = upper + fractionY * (lower - upper);
+            }
+            let value = model;
+            if settings.product == BackgroundProduct.Subtract {
+                value = float(original) - model;
+                if settings.preservePedestal { value += pedestal; }
+            } else if settings.product == BackgroundProduct.Divide {
+                if model <= floor { return Err("Division requires a positive, resolved background everywhere on valid pixels"); }
+                value = float(original) / model;
+                if settings.preservePedestal { value *= pedestal; }
+            }
+            const sample = f32(value);
+            if !isFinite(sample) { return Err("Background processing result exceeds the finite Float32 range"); }
+            output.push(sample);
+        }
+    }
+    return Ok(null);
+}
+
+export fn applyBackground(image: &Image, settings: &BackgroundSettings): Result<Image, string> {
+    const count = validateImage(image)?;
+    validateSettings(settings)?;
+    const centers = samplingCenters(image, settings)?;
+    const automaticRadius = min(12, (min(image.width, image.height) - 1) / (4 * (settings.grid - 1)));
+    const radius = settings.radius < 0 ? automaticRadius : settings.radius;
+    let cards: string[] = [];
+    const unitRatio = settings.product == BackgroundProduct.Divide && !settings.preservePedestal;
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if !unitRatio || slice(image.cards[i], 0, 8) != "BUNIT   " { cards.push(image.cards[i]); }
+    }
+    if unitRatio { cards.push("BUNIT   = '1       '"); }
+    const policy = settings.preservePedestal ? "preserve" : "raw";
+    const source = settings.centers.length == 0 ? "auto" : "manual";
+    cards.push("HISTORY YASIP: background " + productName(settings.product) + " " + surfaceName(settings.surface)
+        + " " + source + " " + policy + " radius " + toString(radius));
+    let samples: f32[] = [];
+    samples.reserve(count);
+    for (let channel = 0; channel < image.channels; channel += 1) {
+        const knots = samplePlane(image, channel * image.width * image.height, settings, centers, radius);
+        const fit = fitBackgroundSurface(settings.surface, knots, settings.centers.length == 0)?;
+        let levels: float[] = [];
+        let peak = 0.0;
+        for (let i = 0; i < fit.knots.length; i += 1) {
+            const level = surfaceValue(fit, fit.knots[i].u, fit.knots[i].v);
+            levels.push(level);
+            peak = max(peak, absFloat(level));
+        }
+        sort(levels);
+        const pedestal = sortedMedian(levels);
+        const step = rasterStep(image, fit);
+        renderPlane(image, channel, settings, fit, pedestal, peak * 1.0e-7, step, samples)?;
+        cards.push("HISTORY YASIP: background plane " + toString(channel + 1) + " samples " + toString(fit.knots.length)
+            + "/" + toString(centers.length) + " raster step " + toString(step));
+    }
+    return Ok(new Image {width: image.width, height: image.height, channels: image.channels, samples: samples, cards: cards});
+}

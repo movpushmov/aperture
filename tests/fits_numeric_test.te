@@ -1,0 +1,42 @@
+import {expect} from "std/testing";
+import {padEnd, utf8Lossy} from "std/text";
+import {decodeFits} from "../src/fits";
+
+fn monoByte(bitpix: &string, axes: &string, width: &string, height: &string, extra: &string[]): u8[] {
+    let header = padEnd("SIMPLE  = T", 80) + padEnd("BITPIX  = " + bitpix, 80) + padEnd("NAXIS   = " + axes, 80)
+        + padEnd("NAXIS1  = " + width, 80) + padEnd("NAXIS2  = " + height, 80);
+    for (let i = 0; i < extra.length; i += 1) { header += padEnd(extra[i], 80); }
+    let bytes = utf8Lossy(padEnd(header + padEnd("END", 80), 2880));
+    bytes.reserve(5760);
+    bytes.push(u8(8));
+    while bytes.length < 5760 { bytes.push(u8(0)); }
+    return bytes;
+}
+
+test "Siril trailing points, omitted integer parts and D exponents scale stored FITS samples" {
+    const siril = decodeFits(monoByte("8", "2", "1", "1", ["BZERO   = 0. / offset", "BSCALE  = 1. / factor"]))?;
+    expect(siril.samples).toBe([f32(8.0)]);
+    const negative = decodeFits(monoByte("8", "2", "1", "1", ["BSCALE  = +.5D+1", "BZERO   = -.25"]))?;
+    expect(negative.samples).toBe([f32(39.75)]);
+    const scientific = decodeFits(monoByte("+008", "+02", "0001", "+01", ["BSCALE  = 002.d-1", "BZERO   = -1.E+1"]))?;
+    expect(scientific.samples).toBe([f32(-8.4)]);
+    const whole = decodeFits(monoByte("8", "2", "1", "1", ["BSCALE  = 0001D0", "BZERO   = +00002"]))?;
+    expect(whole.samples).toBe([f32(10.0)]);
+}
+
+test "FITS geometry and integer sentinels require plain decimal integers" {
+    expect(decodeFits(monoByte("8.", "2", "1", "1", []))).toBeErr();
+    expect(decodeFits(monoByte("8", "2E0", "1", "1", []))).toBeErr();
+    expect(decodeFits(monoByte("8", "2", ".1", "1", []))).toBeErr();
+    expect(decodeFits(monoByte("8", "2", "1", "1D0", []))).toBeErr();
+    expect(decodeFits(monoByte("8", "2", "1", "9223372036854775808", []))).toBeErr();
+    expect(decodeFits(monoByte("8", "2", "1", "1", ["BLANK   = +8.0"]))).toBeErr();
+    expect(decodeFits(monoByte("+-8", "2", "1", "1", []))).toBeErr();
+}
+
+test "FITS scaling rejects malformed mantissas, embedded spaces and nonfinite scales" {
+    const bad = [".", "-.", "+.D3", "+-1", "1..0", "1. E1", "1.D", "NaN", "1E999"];
+    for (let i = 0; i < bad.length; i += 1) {
+        expect(decodeFits(monoByte("8", "2", "1", "1", ["BSCALE  = " + bad[i]]))).toBeErr();
+    }
+}

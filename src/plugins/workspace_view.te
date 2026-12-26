@@ -1,0 +1,312 @@
+import {tr} from "../localization";
+import {max, min} from "std/math";
+import {clone} from "std/memory";
+import {Align, Button, Checkbox, Column, Dialog, Font, Justify, Node, Overflow, Row, Scroll, Slider, Text, UiPoint, WindowSize, measureStyled,
+    measureText, styleFlags, uiTextSize} from "std/ui";
+import {HostCommand, Widget, WidgetAlignment, WidgetKind, WidgetStyle, WorkspaceEvent, WorkspacePanel, WorkspaceReply} from "./workspace";
+import {ProcessStep} from "../recipe";
+import {CanvasDrawing, layoutWorkspaceCanvas} from "./workspace_canvas";
+import {WorkspaceInputs, syncWorkspaceInputs, workspaceTextInput} from "./workspace_input";
+import {WorkspaceViewPreset} from "./workspace_navigation";
+
+const keyBase: u64 = 4611686018427387904;
+fn nativeKey(key: int): u64 => keyBase + u64(key) * u64(4);
+
+fn inputKeys(widget: &Widget, keys: &mut u64[]) {
+    if widget.kind == WidgetKind.Input { keys.push(nativeKey(widget.key)); }
+    for (let i = 0; i < widget.children.length; i += 1) { inputKeys(widget.children[i], keys); }
+}
+
+export fn syncWorkspaceEditors(cache: &WorkspaceInputs, reply: &WorkspaceReply) {
+    let keys: u64[] = [];
+    match &reply.layout { widget: Widget => { inputKeys(widget, keys); }, null => {} };
+    for (let i = 0; i < reply.regions.length; i += 1) { inputKeys(reply.regions[i].layout, keys); }
+    for (let i = 0; i < reply.panels.length; i += 1) { inputKeys(reply.panels[i].layout, keys); }
+    syncWorkspaceInputs(cache, keys);
+}
+
+export struct WorkspaceView {
+    inputs: WorkspaceInputs;
+    event: fn(WorkspaceEvent, string, float | bool | string | null): void;
+    pointer: fn(string, float, float, int): void;
+    command: fn(HostCommand): void;
+    process: fn(ProcessStep): void;
+    viewPreset: fn(WorkspaceViewPreset): void = _value => {};
+    preview: fn(u64, float, float): Node;
+    inspector: fn(u64): Node;
+    status: string;
+}
+
+fn align(value: WidgetAlignment): int {
+    return match value {
+        WidgetAlignment.Center => Align.Center,
+        WidgetAlignment.End => Align.End,
+        _ => Align.Start,
+    };
+}
+
+fn justify(value: WidgetAlignment): Justify {
+    return match value {
+        WidgetAlignment.Center => Justify.Center,
+        WidgetAlignment.End => Justify.End,
+        WidgetAlignment.Between => Justify.SpaceBetween,
+        _ => Justify.Start,
+    };
+}
+
+fn text(value: &string, style: &WidgetStyle): Node {
+    return (new Text {value: value, width: style.width, flex: style.flex, align: align(style.align),
+        size: style.size ?? 14.0, color: style.color ?? 0xffedf2f6, maxLines: style.lines, bold: style.bold}).render();
+}
+
+fn pressed(widget: &Widget, host: &WorkspaceView): fn(): void {
+    match &widget.view {
+        preset: WorkspaceViewPreset => {
+            const callback = clone(host.viewPreset);
+            const settings = clone(preset);
+            return () => callback(clone(settings));
+        }, null => {},
+    };
+    const command = clone(host.command);
+    const event = clone(host.event);
+    const action = widget.action;
+    match &widget.run {
+        step: ProcessStep => {
+            const callback = clone(host.process);
+            const operation = clone(step);
+            return () => callback(clone(operation));
+        },
+        null => {},
+    };
+    return match widget.command {
+        route: HostCommand => () => command(route),
+        null => () => event(WorkspaceEvent.Action, action, null),
+    };
+}
+
+fn gaps(widget: &Widget): float => widget.children.length > 1 ? widget.style.gap * float(widget.children.length - 1) : 0.0;
+
+// Native Rows distribute width only among unsized children. A preview takes
+// the exact width passed to its host, so resolve its share before building it.
+fn rowWidths(widget: &Widget, inside: float): float[] {
+    let fixed = gaps(widget);
+    let totalFlex = 0.0;
+    for (let i = 0; i < widget.children.length; i += 1) {
+        const child = &widget.children[i].style;
+        if child.width == null { totalFlex += child.flex; }
+        else { fixed += child.width ?? 0.0; }
+    }
+    const unit = totalFlex > 0.0 ? max(0.0, inside - fixed) / totalFlex : 0.0;
+    let widths: float[] = [];
+    for (let i = 0; i < widget.children.length; i += 1) {
+        const child = &widget.children[i].style;
+        widths.push(child.width ?? child.flex * unit);
+    }
+    return widths;
+}
+
+fn hasFlexibleChildren(widget: &Widget): bool {
+    for (let i = 0; i < widget.children.length; i += 1) {
+        if flexibleHeight(widget.children[i]) { return true; }
+    }
+    return false;
+}
+
+fn flexibleHeight(widget: &Widget): bool {
+    if widget.style.height != null { return false; }
+    if widget.kind == WidgetKind.Preview || widget.kind == WidgetKind.Scroll { return true; }
+    return (widget.kind == WidgetKind.Row || widget.kind == WidgetKind.Column) && hasFlexibleChildren(widget);
+}
+
+fn contentHeight(value: &string, width: float, size: float, color: u32, bold: bool, lines: int): float {
+    const measured = bold || lines != 0 ? measureStyled(value, max(0.0, width), size,
+        styleFlags(Font.Sans, bold, false, false), lines) : measureText(value, max(0.0, width), size, color);
+    return measured >= 0.0 ? measured : size;
+}
+
+fn naturalHeight(widget: &Widget, host: &WorkspaceView, width: float): float {
+    const style = &widget.style;
+    const size = uiTextSize(style.size ?? 14.0);
+    const color = style.color ?? u32(0xffedf2f6);
+    const outer = style.width ?? width;
+    const pad = style.padding ?? 0.0;
+    return match widget.kind {
+        WidgetKind.Text => contentHeight(widget.text, outer, size, color, style.bold, style.lines),
+        WidgetKind.Status => contentHeight(host.status, outer, size, color, style.bold, style.lines),
+        WidgetKind.Toggle => {
+            const indicator = size + 4.0;
+            return max(indicator, contentHeight(widget.text, outer - indicator * 1.8 - 8.0, size, color, style.bold, 0));
+        },
+        WidgetKind.Button => {
+            const border = 2.0 * (style.padding ?? 10.0);
+            return style.height ?? contentHeight(widget.text, outer - border, size, color, style.bold,
+                style.align == WidgetAlignment.Start ? 0 : 1) + border;
+        },
+        WidgetKind.Input => {
+            const value = widget.inputValue != "" ? widget.inputValue : widget.placeholder != "" ? widget.placeholder : " ";
+            const border = 2.0 * (style.padding ?? 8.0);
+            return style.height ?? contentHeight(value, outer - border, size, color, false, 0) + border;
+        },
+        WidgetKind.Slider => style.height ?? contentHeight(widget.text, outer, size, color, style.bold, style.lines) + 28.0,
+        WidgetKind.Canvas => style.height ?? 168.0,
+        WidgetKind.Row => {
+            if style.height != null { return style.height ?? 0.0; }
+            const widths = rowWidths(widget, max(0.0, outer - 2.0 * pad));
+            let greatest = 0.0;
+            for (let i = 0; i < widget.children.length; i += 1) {
+                greatest = max(greatest, naturalHeight(widget.children[i], host, widths[i]));
+            }
+            return greatest + 2.0 * pad;
+        },
+        WidgetKind.Column => {
+            if style.height != null { return style.height ?? 0.0; }
+            let extent = 2.0 * pad + gaps(widget);
+            for (let i = 0; i < widget.children.length; i += 1) {
+                extent += naturalHeight(widget.children[i], host, max(0.0, outer - 2.0 * pad));
+            }
+            return extent;
+        },
+        _ => style.height ?? 0.0,
+    };
+}
+
+fn columnHeights(widget: &Widget, host: &WorkspaceView, width: float, inside: float): float[] {
+    let heights: float[] = [];
+    let fixed = gaps(widget);
+    let totalFlex = 0.0;
+    for (let i = 0; i < widget.children.length; i += 1) {
+        const child = &widget.children[i];
+        if flexibleHeight(child) {
+            totalFlex += child.style.flex;
+            heights.push(-1.0);
+        } else {
+            const height = naturalHeight(child, host, width);
+            fixed += height;
+            heights.push(height);
+        }
+    }
+    const unit = totalFlex > 0.0 ? max(0.0, inside - fixed) / totalFlex : 0.0;
+    for (let i = 0; i < heights.length; i += 1) {
+        if heights[i] < 0.0 { heights[i] = widget.children[i].style.flex * unit; }
+    }
+    return heights;
+}
+
+export fn renderWorkspacePanel(panel: &WorkspacePanel, host: &WorkspaceView, size: &WindowSize, close: fn(): void): Node {
+    const key = nativeKey(panel.key);
+    const margin = 10.0;
+    const padding = 10.0;
+    const headerHeight = 32.0;
+    const gap = 8.0;
+    const width = max(1.0, min(float(panel.size.width), size.width - 2.0 * margin));
+    const height = max(1.0, min(float(panel.size.height), size.height - 2.0 * margin));
+    const innerWidth = max(1.0, width - 2.0 * padding);
+    const innerHeight = max(1.0, height - 2.0 * padding - headerHeight - gap);
+    const location = clone(panel.anchor);
+    const point: UiPoint | null = location == null ? null : new UiPoint {
+        x: margin + location.x * max(0.0, size.width - width - 2.0 * margin) - 4.0,
+        y: margin + location.y * max(0.0, size.height - height - 2.0 * margin) - 4.0,
+    };
+    const contentHeight = flexibleHeight(panel.layout) ? innerHeight : max(innerHeight, naturalHeight(panel.layout, host, innerWidth));
+    return (new Dialog {key: key, open: true, modal: panel.modal, margin: margin, anchorPoint: point,
+        width: width, gap: gap, padding: padding, radius: 10.0, background: 0xff1b242d, border: 0xff344958,
+        dim: 0x9904090f, dismissLabel: tr("Закрыть панель ") + panel.title, onDismiss: clone(close),
+        children: [
+            (new Row {width: innerWidth, height: headerHeight, align: Align.Center, gap: gap, children: [
+                (new Text {value: panel.title, flex: 1.0, size: 15.0, bold: true, color: 0xffedf2f6, maxLines: 1}).render(),
+                (new Button {key: key + u64(1), value: tr("Закрыть"), width: 76.0, height: headerHeight, align: Align.Center,
+                    color: 0xffedf2f6, background: 0xff283744, onClick: close}).render(),
+            ]}).render(),
+            (new Scroll {key: key + u64(2), width: innerWidth, height: innerHeight, padding: 0.0, gap: 0.0,
+                children: [renderWorkspace(panel.layout, host, innerWidth, contentHeight)]}).render(),
+        ]}).render();
+}
+
+export fn renderWorkspace(widget: &Widget, host: &WorkspaceView, width: float, height: float): Node {
+    const style = &widget.style;
+    const key = nativeKey(widget.key);
+    const availableWidth = max(0.0, style.width ?? width);
+    const availableHeight = max(0.0, style.height ?? height);
+    let children: Node[] = [];
+    if widget.children.length > 0 {
+        const padding = 2.0 * (style.padding ?? 0.0);
+        const insideWidth = max(0.0, availableWidth - padding);
+        const insideHeight = max(0.0, availableHeight - padding);
+        const widths = widget.kind == WidgetKind.Row ? rowWidths(widget, insideWidth) : [];
+        const heights = widget.kind == WidgetKind.Column && hasFlexibleChildren(widget)
+            ? columnHeights(widget, host, insideWidth, insideHeight) : [];
+        for (let i = 0; i < widget.children.length; i += 1) {
+            const childWidth = widths.length > 0 ? widths[i] : insideWidth;
+            const childHeight = heights.length > 0 ? min(insideHeight, heights[i]) : insideHeight;
+            children.pushMove(renderWorkspace(widget.children[i], host, childWidth, childHeight));
+        }
+    }
+    return match widget.kind {
+        WidgetKind.Row => (new Row {children: children, width: style.width, height: style.height,
+            padding: style.padding ?? 0.0, gap: style.gap, radius: style.radius,
+            flex: style.flex, align: align(style.align), justify: justify(style.justify),
+            background: style.background ?? 0, overflow: Overflow.Hidden}).render(),
+        WidgetKind.Column => (new Column {children: children, width: style.width, height: style.height,
+            padding: style.padding ?? 0.0, gap: style.gap, radius: style.radius,
+            flex: style.flex, align: align(style.align), background: style.background ?? 0, overflow: Overflow.Hidden}).render(),
+        WidgetKind.Scroll => (new Scroll {key: key, children: children, width: style.width, height: style.height,
+            gap: style.gap, padding: style.padding ?? 0.0, background: style.background ?? 0,
+            flex: style.flex, radius: style.radius}).render(),
+        WidgetKind.Text => text(widget.text, style),
+        WidgetKind.Button => (new Button {key: key, value: widget.text, width: style.width, height: style.height,
+            flex: style.flex, padding: style.padding ?? 10.0, radius: style.radius,
+            size: style.size ?? 14.0, align: align(style.align), bold: style.bold,
+            color: style.color ?? 0xffedf2f6, background: style.background ?? 0xff283744, onClick: pressed(widget, host)}).render(),
+        WidgetKind.Canvas => {
+            const height = style.height ?? 168.0;
+            match &widget.drawing {
+                drawing: CanvasDrawing => {
+                    if widget.action == "" { return layoutWorkspaceCanvas(key, widget.text, style.width, height, style.flex, drawing, null); }
+                    const action = widget.action;
+                    const pointer = clone(host.pointer);
+                    return layoutWorkspaceCanvas(key, widget.text, style.width, height, style.flex, drawing, (x, y, flags) => pointer(action, x, y, flags));
+                },
+                null => { return text(widget.text, style); },
+            };
+        },
+        WidgetKind.Slider => {
+            const event = clone(host.event);
+            const action = widget.action;
+            return (new Column {width: style.width, height: style.height, flex: style.flex, gap: 4.0, children: [
+                text(widget.text, style),
+                (new Slider {key: key, label: widget.text, min: widget.minimum, max: widget.maximum, value: widget.value,
+                    step: widget.step, accent: style.color ?? 0xff9ce1d8, track: style.background ?? 0xff283744,
+                    onCommit: value => event(WorkspaceEvent.Change, action, value)}).render(),
+            ]}).render();
+        },
+        WidgetKind.Input => {
+            const event = clone(host.event);
+            const action = widget.action;
+            let input = workspaceTextInput(host.inputs, key, widget.text, widget.inputValue, widget.placeholder,
+                value => event(WorkspaceEvent.Change, action, value));
+            input.width = style.width;
+            input.color = style.color ?? 0xffedf2f6;
+            input.background = style.background ?? 0xff283744;
+            input.size = style.size ?? 14.0;
+            input.padding = style.padding ?? 8.0;
+            input.radius = style.radius;
+            return (new Column {width: style.width, height: style.height, flex: style.flex, gap: 4.0,
+                children: [text(widget.text, style), input.render()]}).render();
+        },
+        WidgetKind.Toggle => {
+            const event = clone(host.event);
+            const action = widget.action;
+            return (new Checkbox {key: key, label: widget.text, checked: widget.checked, toggle: true,
+                width: style.width, flex: style.flex, size: style.size ?? 14.0, bold: style.bold,
+                color: style.color ?? 0xffedf2f6, accent: style.background ?? 0xff9ce1d8,
+                onChange: value => event(WorkspaceEvent.Change, action, value)}).render();
+        },
+        WidgetKind.Spacer => (new Column {width: style.width, height: style.height, flex: style.flex,
+            radius: style.radius, background: style.background ?? 0}).render(),
+        WidgetKind.Preview => (new Row {width: availableWidth, height: availableHeight, padding: 0.0,
+            margin: 0.0, flex: style.flex, overflow: Overflow.Hidden,
+            children: [host.preview(key, availableWidth, availableHeight)]}).render(),
+        WidgetKind.Inspector => host.inspector(key),
+        WidgetKind.Status => text(host.status, style),
+    };
+}

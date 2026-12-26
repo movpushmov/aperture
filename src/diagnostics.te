@@ -1,0 +1,10 @@
+import {eprint} from "std/io";
+
+// UI callbacks and deferred disposal cannot return an error to their caller.
+// Keep diagnostics out of the worker protocol on stdout.
+export fn reportFailure<T>(result: Result<T, string>) {
+    match result {
+        Ok(_) => {},
+        Err(reason) => { eprint("Aperture · " + reason); },
+    };
+}

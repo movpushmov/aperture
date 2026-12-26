@@ -1,0 +1,82 @@
+import {absFloat} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {expect} from "std/testing";
+import {slice, trim} from "std/text";
+import {DrizzleOptions, integrateDrizzle} from "../src/drizzle";
+import {cardKey, decodeFits, encodeFits} from "../src/fits";
+import {Image, rowsTopDown} from "../src/image";
+import {StackFrame} from "../src/processing";
+
+fn card(image: &Image, key: &string): string {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(image.cards[i]) == key { return image.cards[i]; }
+    }
+    return "";
+}
+
+fn number(image: &Image, key: &string): float {
+    const value = card(image, key);
+    return match parse<float>(trim(slice(value, 10, value.length))) {
+        Ok(parsed) => parsed, Err(_) => 1.0e90,
+    };
+}
+
+fn near(actual: float, expected: float): void { expect(absFloat(actual - expected) < 1.0e-11).toBe(true); }
+
+fn projectX(image: &Image, x: float, y: float): float {
+    const u = x - number(image, "CRPIX1");
+    const v = y - number(image, "CRPIX2");
+    const a = number(image, "A_2_0") * u * u + number(image, "A_1_1") * u * v;
+    const b = number(image, "B_0_2") * v * v;
+    return number(image, "CD1_1") * (u + a) + number(image, "CD1_2") * (v + b);
+}
+
+test "CFA science and coverage preserve reference FITS storage and half-pixel CD/SIP WCS" {
+    const source = new Image {width: 3, height: 2, channels: 1,
+        samples: [f32(1.0), f32(2.0), f32(3.0), f32(4.0), f32(5.0), f32(6.0)], cards: [
+            "BUNIT   = 'adu'", "ROWORDER= 'TOP-DOWN'", "COLORTYP= 'CFA'", "BAYERPAT= 'GRBG'", "XBAYROFF= 1", "YBAYROFF= 0",
+            "CTYPE1  = 'RA---TAN-SIP'", "CTYPE2  = 'DEC--TAN-SIP'", "CRPIX1  = 1.25", "CRPIX2  = 2.5",
+            "CRVAL1  = 65.5", "CRVAL2  = -8.25", "CD1_1   = -0.008", "CD1_2   = 0.004", "CD2_1   = 0.003", "CD2_2   = 0.012",
+            "A_ORDER = 2", "B_ORDER = 2", "A_2_0   = 0.25", "A_1_1   = 0.032", "B_0_2   = -0.125",
+        ]};
+    const group = [new StackFrame {image: clone(source)}];
+    const combined = integrateDrizzle(group, new DrizzleOptions {scale: 2, drop: 1.0, cfa: true, coverage: true})?;
+    const original = decodeFits(encodeFits(combined.image)?)?;
+    const weights = match &combined.coverage {
+        image: Image => decodeFits(encodeFits(image)?)?,
+        null => { return Err("Coverage image is missing"); },
+    };
+    expect(original.width).toBe(6);
+    expect(original.height).toBe(4);
+    expect(original.channels).toBe(3);
+    expect(rowsTopDown(original)).toBe(true);
+    expect(rowsTopDown(weights)).toBe(true);
+    expect(card(original, "BAYERPAT")).toBe("");
+    expect(card(original, "XBAYROFF")).toBe("");
+    expect(card(weights, "COLORTYP")).toBe("");
+    expect(trim(card(original, "BUNIT"))).toBe("BUNIT   = 'adu'");
+    expect(trim(card(weights, "BUNIT"))).toBe("BUNIT   = '1' / Dimensionless weighted coverage");
+    near(number(original, "CRPIX1"), 2.0);
+    near(number(original, "CRPIX2"), 4.5);
+    near(number(original, "CD1_1"), -0.004);
+    near(number(original, "CD1_2"), 0.002);
+    near(number(original, "CRVAL1"), 65.5);
+    near(number(original, "A_2_0"), 0.125);
+    near(number(original, "A_1_1"), 0.016);
+    near(number(original, "B_0_2"), -0.0625);
+    near(number(weights, "CRPIX2"), 4.5);
+    near(number(weights, "CD2_2"), 0.006);
+    const x = 4.25;
+    const y = 2.75;
+    near(projectX(original, x, y), projectX(source, (x - 0.5) * 0.5 + 0.5, (y - 0.5) * 0.5 + 0.5));
+    near(projectX(weights, x, y), projectX(original, x, y));
+}
+
+test "Drizzle refuses resampling of an unsupported FITS distortion rather than retaining stale sky coordinates" {
+    const source = new Image {width: 1, height: 1, channels: 1,
+        samples: [f32(1.0)], cards: ["CTYPE1  = 'RA---TAB'", "PS1_0   = 'WCS-TAB'"]};
+    const frame = [new StackFrame {image: source}];
+    expect(integrateDrizzle(frame, new DrizzleOptions {})).toBeErr();
+    expect(integrateDrizzle(frame, new DrizzleOptions {scale: 1})?.image.samples[0]).toBe(f32(1.0));
+}

@@ -1,0 +1,105 @@
+import {tr} from "../localization";
+import {absFloat, max, min} from "std/math";
+import {clone} from "std/memory";
+import {UiRect} from "std/ui";
+import {GraphEdge, GraphNode, ProcessingGraph, acceptsNodeMask, cardHeightFor, connectGraph,
+    graphInput, imagePorts, inputPorts, stackSlot, isImage, multiInput, nodeIndex, portLabel, producesMask} from "./graph";
+
+// Only the reusable output of an image and the declared inputs of an
+// operation are interactive. Producer links are immutable.
+export struct Socket {id: int = 0; lane: int = 0; port: string = "";}
+export struct Link {
+    start: Socket = new Socket {};
+    hot: Socket = new Socket {};
+    x: float = 0.0; y: float = 0.0;
+    downX: float = 0.0; downY: float = 0.0;
+    pressed: bool = false; moved: bool = false;
+    error: string = "";
+}
+
+export fn sameSocket(a: &Socket, b: &Socket): bool => a.id == b.id && a.lane == b.lane && a.port == b.port;
+
+export fn portY(node: &GraphNode, slot: int, name: &string): float {
+    if name == "" {
+        if node.kind == "remove-stars" { return slot == 0 ? 0.477 : 0.777; }
+        return multiInput(node.kind) ? 0.60 : 0.5;
+    }
+    if node.kind == "snr" {
+        const n = stackSlot(name, node.slots);
+        if n == 0 { return 0.5; }
+        return (49.0 + 26.0 * float(n - 1)) / cardHeightFor(node);
+    }
+    if multiInput(node.kind) {
+        const ports = inputPorts(node);
+        for (let i = 0; i < ports.length; i += 1) {
+            if ports[i] == name { return (49.0 + 26.0 * float(i)) / cardHeightFor(node); }
+        }
+    }
+    return !acceptsNodeMask(node) ? 0.5 : name == "mask" ? 0.605 : 0.345;
+}
+
+export fn portX(box: &UiRect, reverse: bool, output: bool): float => reverse == output ? box.x : box.x + box.width;
+
+export fn socketAt(graph: &ProcessingGraph, node: &GraphNode, area: &UiRect, reverse: bool,
+    x: float, y: float, start: &Socket): Socket {
+    let found = new Socket {};
+    const output = portX(area, reverse, true);
+    const input = portX(area, reverse, false);
+    const body = x >= area.x && x <= area.x + area.width && y >= area.y && y <= area.y + area.height;
+    const radius = max(9.0, min(16.0, 0.09 * area.width));
+    const active = start.id != 0 && start.id != node.id;
+    if x < area.x - radius || x > area.x + area.width + radius || y < area.y - radius || y > area.y + area.height + radius { return found; }
+    if isImage(node) {
+        if (absFloat(x - output) <= radius && absFloat(y - (area.y + area.height * 0.5)) <= radius) || (active && body) {
+            return new Socket {id: node.id};
+        }
+        return found;
+    }
+    const ports = inputPorts(node);
+    if absFloat(x - input) <= radius {
+        let best = radius;
+        for (let j = 0; j < ports.length; j += 1) {
+            const dy = absFloat(y - (area.y + area.height * portY(node, 0, ports[j])));
+            if dy <= best { best = dy; found = new Socket {id: node.id, port: ports[j]}; }
+        }
+    }
+    if found.id != 0 || !active || !body { return found; }
+    const origin = nodeIndex(graph, start.id);
+    if origin >= 0 && producesMask(graph.nodes[origin]) && acceptsNodeMask(node) {
+        return new Socket {id: node.id, port: "mask"};
+    }
+    // Dropping on the card fills the nearest free image input. A full
+    // card stays unchanged and connectGraph explains the occupied port.
+    const names = imagePorts(node.kind, node.slots);
+    let best = area.height + radius;
+    found = new Socket {id: node.id, port: names[0]};
+    for (let j = 0; j < names.length; j += 1) {
+        if graphInput(graph, node.id, names[j]) != 0 { continue; }
+        const dy = absFloat(y - (area.y + area.height * portY(node, 0, names[j])));
+        if dy < best { best = dy; found = new Socket {id: node.id, port: names[j]}; }
+    }
+    return found;
+}
+
+export fn linkEdge(a: &Socket, b: &Socket): Result<GraphEdge, string> {
+    if a.id == 0 || b.id == 0 { return Err(tr("Укажите вторую ноду")); }
+    if a.id == b.id { return Err(tr("Укажите другую ноду")); }
+    if (a.port == "") == (b.port == "") { return Err(tr("Соедините выход со входом")); }
+    const out = a.port == "" ? clone(a) : clone(b);
+    const dest = a.port == "" ? clone(b) : clone(a);
+    return Ok(new GraphEdge {from: out.id, output: out.lane, to: dest.id, port: dest.port, input: dest.lane});
+}
+
+export fn linkProblem(graph: &ProcessingGraph, a: &Socket, b: &Socket, reassign: bool = false): string {
+    const edge = match linkEdge(a, b) { Ok(e) => e, Err(error) => { return error; } };
+    let candidate = clone(graph);
+    return match connectGraph(candidate, edge.from, edge.to, edge.port, edge.output ?? 0, edge.input ?? 0, reassign) {
+        Ok(_) => "", Err(reason) => reason,
+    };
+}
+
+export fn socketName(graph: &ProcessingGraph, site: &Socket): string {
+    const at = nodeIndex(graph, site.id);
+    if at < 0 { return ""; }
+    return site.port == "" ? tr("Изображение") : portLabel(site.port);
+}

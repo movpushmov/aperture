@@ -1,0 +1,180 @@
+import {decodeHex} from "std/encoding";
+import {Json, JsonEntry, integer, parse, real, stringify} from "std/json";
+import {absFloat, isFinite} from "std/math";
+import {isFullyQualified} from "std/path";
+import {indexOf, toLowerCase, toString} from "std/text";
+import {bayerPatternName, parseBayerPattern} from "./debayer";
+import {Similarity, isIdentity, projectX, projectY, scaleSquared} from "./geometry";
+import {sampleCount} from "./image";
+import {jsonValue, stringField} from "./plugins/bundle";
+
+const coordinateSystem = "FITS-storage-zero-based-reference-to-input";
+export const maximumRegistrationPlanBytes = 16 * 1024 * 1024;
+
+export struct RegistrationInput {path: string; index: int | null = null; weight: float = 1.0;}
+
+export struct RegistrationPlanFrame {
+    path: string;
+    index: int;
+    format: string;
+    byteCount: int;
+    sha256: string;
+    width: int;
+    height: int;
+    channels: int;
+    topDown: bool;
+    weight: float = 1.0;
+    mapping: Similarity = new Similarity {};
+    matched: int = 0;
+    meanSquareError: float = 0.0;
+}
+
+export struct RegistrationPlan {frames: RegistrationPlanFrame[]; cfa: string | null = null;}
+
+export fn normalizeRegistrationCfa(value: &string): Result<string, string> =>
+    toLowerCase(value) == "auto" ? Ok("auto") : Ok(bayerPatternName(parseBayerPattern(value)?));
+
+export fn validateRegistrationWeight(weight: float): Result<null, string> {
+    if !isFinite(weight) || weight <= 0.0 || weight > 1000000.0 {
+        return Err("Frame weights must be finite, positive, and at most 1000000");
+    }
+    return Ok(null);
+}
+
+export fn validateRegistrationMapping(mapping: &Similarity, width: int, height: int): Result<null, string> {
+    const scale = scaleSquared(mapping);
+    if !isFinite(scale) || scale < 0.25 || scale > 4.0 || !isFinite(mapping.offsetX) || !isFinite(mapping.offsetY) {
+        return Err("A registration mapping requires finite offsets and a scale between 0.5 and 2");
+    }
+    // Test overlap of the two pixel footprints on the four separating axes.
+    const x = float(width - 1) * 0.5;
+    const y = float(height - 1) * 0.5;
+    const halfWidth = float(width) * 0.5;
+    const halfHeight = float(height) * 0.5;
+    const dx = projectX(mapping, x, y) - x;
+    const dy = projectY(mapping, x, y) - y;
+    const a = absFloat(mapping.real);
+    const b = absFloat(mapping.imaginary);
+    const alongX = a * halfWidth + b * halfHeight;
+    const alongY = b * halfWidth + a * halfHeight;
+    if absFloat(dx) >= halfWidth + alongX || absFloat(dy) >= halfHeight + alongY
+        || absFloat(dx * mapping.real + dy * mapping.imaginary) >= alongX + scale * halfWidth
+        || absFloat(dy * mapping.real - dx * mapping.imaginary) >= alongY + scale * halfHeight {
+        return Err("The registration mapping has no overlap with the reference image");
+    }
+    return Ok(null);
+}
+
+fn validateAsset(frame: &RegistrationPlanFrame): Result<null, string> {
+    if frame.path == "" || indexOf(frame.path, "\u0000", 0) >= 0 || !isFullyQualified(frame.path)? {
+        return Err("Registration asset paths must be absolute");
+    }
+    if frame.index < 0 || frame.byteCount <= 0 || (frame.format != "FITS" && frame.format != "XISF") {
+        return Err("Invalid registration asset frame index, file size, or format");
+    }
+    if frame.sha256.length != 64 || frame.sha256 != toLowerCase(frame.sha256) {
+        return Err("Registration asset requires a lowercase SHA-256 fingerprint");
+    }
+    match decodeHex(frame.sha256) {
+        Ok(bytes) => { if bytes.length != 32 { return Err("Invalid registration asset SHA-256 fingerprint"); } },
+        Err(_) => { return Err("Invalid registration asset SHA-256 fingerprint"); },
+    };
+    return Ok(null);
+}
+
+export fn validateRegistrationPlan(plan: &RegistrationPlan): Result<null, string> {
+    if plan.frames.length == 0 { return Err("A registration plan requires a reference frame"); }
+    const reference = &plan.frames[0];
+    sampleCount(reference.width, reference.height, reference.channels)?;
+    match plan.cfa {
+        value: string => {
+            normalizeRegistrationCfa(value)?;
+            if reference.channels != 1 { return Err("CFA registration guidance requires mono input frames"); }
+        }, null => {},
+    };
+    for (let i = 0; i < plan.frames.length; i += 1) {
+        const frame = &plan.frames[i];
+        validateAsset(frame)?;
+        if frame.width != reference.width || frame.height != reference.height || frame.channels != reference.channels
+            || frame.topDown != reference.topDown {
+            return Err("Registration frame " + toString(i) + " does not share the reference shape and row order");
+        }
+        validateRegistrationWeight(frame.weight)?;
+        validateRegistrationMapping(frame.mapping, frame.width, frame.height)?;
+        if !isFinite(frame.meanSquareError) || frame.meanSquareError < 0.0 {
+            return Err("Invalid mean squared registration residual");
+        }
+        if i == 0 {
+            if !isIdentity(frame.mapping) || frame.matched != 0 || frame.meanSquareError != 0.0 {
+                return Err("The first registration frame must have an identity mapping and zero residual");
+            }
+        } else if frame.matched < 4 {
+            return Err("A registered frame requires at least four matching stars");
+        }
+    }
+    return Ok(null);
+}
+
+fn entry(key: &string, value: Json): JsonEntry => new JsonEntry {key: key, value: value};
+
+fn encodeFrame(frame: &RegistrationPlanFrame): Result<Json, string> {
+    const asset = Json.Object([entry("path", Json.String(frame.path)), entry("index", integer(frame.index)),
+        entry("format", Json.String(frame.format)), entry("bytes", integer(frame.byteCount)), entry("sha256", Json.String(frame.sha256))]);
+    const geometry = Json.Object([entry("width", integer(frame.width)), entry("height", integer(frame.height)),
+        entry("channels", integer(frame.channels)), entry("rowOrder", Json.String(frame.topDown ? "TOP-DOWN" : "BOTTOM-UP"))]);
+    const mapping = Json.Object([entry("real", real(frame.mapping.real)?), entry("imaginary", real(frame.mapping.imaginary)?),
+        entry("offsetX", real(frame.mapping.offsetX)?), entry("offsetY", real(frame.mapping.offsetY)?)]);
+    return Ok(Json.Object([entry("source", asset), entry("geometry", geometry), entry("weight", real(frame.weight)?),
+        entry("mapping", mapping), entry("matched", integer(frame.matched)), entry("meanSquareError", real(frame.meanSquareError)?)]));
+}
+
+export fn encodeRegistrationPlan(plan: &RegistrationPlan): Result<string, string> {
+    validateRegistrationPlan(plan)?;
+    let frames: Json[] = [];
+    for (let i = 0; i < plan.frames.length; i += 1) { frames.pushMove(encodeFrame(plan.frames[i])?); }
+    let keys = [entry("version", integer(1)), entry("coordinateSystem", Json.String(coordinateSystem)),
+        entry("reference", integer(0)), entry("frames", Json.Array(frames))];
+    match plan.cfa { value: string => { keys.pushMove(entry("cfa", Json.String(value))); }, null => {}, };
+    return stringify(Json.Object(keys));
+}
+
+fn fields(value: &Json, allowed: &string[]): Result<null, string> =>
+    match value.checkRecordKeys(allowed) { Ok(_) => Ok(null), Err(error) => Err(error.message) };
+fn field(value: &Json, key: &string): Result<Json, string> => jsonValue(value.get(key));
+fn intField(value: &Json, key: &string): Result<int, string> => jsonValue(field(value, key)?.asInt());
+fn realField(value: &Json, key: &string): Result<float, string> => jsonValue(field(value, key)?.asFloat());
+
+fn decodeFrame(value: &Json): Result<RegistrationPlanFrame, string> {
+    fields(value, ["source", "geometry", "weight", "mapping", "matched", "meanSquareError"])?;
+    const asset = field(value, "source")?;
+    const geometry = field(value, "geometry")?;
+    const mapping = field(value, "mapping")?;
+    fields(asset, ["path", "index", "format", "bytes", "sha256"])?;
+    fields(geometry, ["width", "height", "channels", "rowOrder"])?;
+    fields(mapping, ["real", "imaginary", "offsetX", "offsetY"])?;
+    const order = stringField(geometry, "rowOrder")?;
+    if order != "TOP-DOWN" && order != "BOTTOM-UP" { return Err("Invalid registration ROWORDER"); }
+    return Ok(new RegistrationPlanFrame {path: stringField(asset, "path")?, index: intField(asset, "index")?,
+        format: stringField(asset, "format")?, byteCount: intField(asset, "bytes")?, sha256: stringField(asset, "sha256")?,
+        width: intField(geometry, "width")?, height: intField(geometry, "height")?, channels: intField(geometry, "channels")?,
+        topDown: order == "TOP-DOWN", weight: realField(value, "weight")?,
+        mapping: new Similarity {real: realField(mapping, "real")?, imaginary: realField(mapping, "imaginary")?,
+            offsetX: realField(mapping, "offsetX")?, offsetY: realField(mapping, "offsetY")?},
+        matched: intField(value, "matched")?, meanSquareError: realField(value, "meanSquareError")?});
+}
+
+export fn decodeRegistrationPlan(text: &string): Result<RegistrationPlan, string> {
+    const root = parse(text)?;
+    fields(root, ["version", "coordinateSystem", "reference", "frames", "cfa"])?;
+    if intField(root, "version")? != 1 || stringField(root, "coordinateSystem")? != coordinateSystem
+        || intField(root, "reference")? != 0 {
+        return Err("Unsupported registration plan version, coordinate system, or reference frame");
+    }
+    const records = jsonValue(field(root, "frames")?.asArray())?;
+    let frames: RegistrationPlanFrame[] = [];
+    for (let i = 0; i < records.length; i += 1) { frames.pushMove(decodeFrame(records[i])?); }
+    const cfa: string | null = root.has("cfa") ? normalizeRegistrationCfa(stringField(root, "cfa")?)? : null;
+    const plan = new RegistrationPlan {frames: frames, cfa: cfa};
+    validateRegistrationPlan(plan)?;
+    return Ok(plan);
+}

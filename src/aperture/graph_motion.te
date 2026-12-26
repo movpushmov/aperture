@@ -1,0 +1,194 @@
+import {Map} from "std/maps";
+import {toString} from "std/text";
+import {min} from "std/math";
+import {clone} from "std/memory";
+import {GraphEdge, ProcessingGraph, graphInput, inputPorts, edgeInput, edgeOutput, outputCount, nodeIndex, producesMask, topologicalOrder} from "./graph";
+import {elapsedMillis, smoothStep} from "./motion";
+
+const cameraMillis = 265.0;
+const nodeMillis = 235.0;
+const wireMillis = 285.0;
+
+// The offset is relative to the canvas centre, in screen points.
+export struct CameraPose {focusId: int = 0; focus: float = 0.0; zoom: float = 1.0; x: float = 0.0; y: float = 0.0; fold: float = 0.0;}
+export struct CameraMotion {
+    shown: CameraPose | null = null;
+    shownAt: u64 = 0;
+    paintedZoom: float = 0.0;
+    paintedX: float = 0.0;
+    paintedY: float = 0.0;
+    from: CameraPose = new CameraPose {};
+    target: CameraPose = new CameraPose {};
+    started: u64 = 0;
+}
+
+export fn cameraMoving(motion: &CameraMotion, now: u64): bool =>
+    motion.started != 0 && elapsedMillis(motion.started, now) < cameraMillis;
+
+fn sampleCamera(motion: &CameraMotion, now: u64): CameraPose {
+    if !cameraMoving(motion, now) { return clone(motion.target); }
+    const elapsed = elapsedMillis(motion.started, now) / cameraMillis;
+    const amount = elapsed * (2.0 - elapsed);
+    const changed = motion.from.focusId != motion.target.focusId && motion.from.focus > 0.0 && motion.target.focus > 0.0;
+    const previous = motion.target.focus == 0.0 || (changed && amount < 0.5);
+    const focus = changed ? (previous ? motion.from.focus * (1.0 - 2.0 * amount) : motion.target.focus * (2.0 * amount - 1.0)) :
+        motion.from.focus + (motion.target.focus - motion.from.focus) * amount;
+    return new CameraPose {focusId: previous ? motion.from.focusId : motion.target.focusId, focus: focus,
+        fold: motion.from.fold + (motion.target.fold - motion.from.fold) * amount,
+        zoom: motion.from.zoom + (motion.target.zoom - motion.from.zoom) * amount,
+        x: motion.from.x + (motion.target.x - motion.from.x) * amount,
+        y: motion.from.y + (motion.target.y - motion.from.y) * amount};
+}
+
+export fn advanceCamera(motion: &mut CameraMotion, target: &CameraPose, now: u64, snap: bool): CameraPose {
+    if snap || motion.shown == null {
+        motion.started = 0;
+        motion.target = clone(target);
+    } else if motion.target.focusId != target.focusId || motion.target.focus != target.focus || motion.target.fold != target.fold || motion.target.zoom != target.zoom || motion.target.x != target.x || motion.target.y != target.y {
+        const nextFrame = motion.shownAt + 16666667;
+        motion.from = sampleCamera(motion, now < nextFrame ? now : nextFrame);
+        motion.target = clone(target);
+        motion.started = now;
+    }
+    const pose = sampleCamera(motion, now);
+    if !cameraMoving(motion, now) { motion.started = 0; }
+    motion.shown = clone(pose);
+    motion.shownAt = now;
+    return pose;
+}
+
+export struct GraphAppearance {
+    revision: int = -1;
+    nodes: Map<int, u64> = Map<int, u64>.make();
+    edges: Map<string, u64> = Map<string, u64>.make();
+    until: u64 = 0;
+}
+
+fn edgeKey(edge: &GraphEdge): string =>
+    toString(edge.from) + "/" + toString(edgeOutput(edge)) + "/" + toString(edge.to) + "/" + toString(edgeInput(edge)) + "/" + edge.port;
+
+fn laterTime(first: u64, second: u64): u64 => first > second ? first : second;
+
+export fn updateGraphAppearance(appearance: &mut GraphAppearance, graph: &ProcessingGraph, revision: int, now: u64, reduced: bool) {
+    if appearance.revision == revision { return; }
+    let nodes = Map<int, u64>.make();
+    let edges = Map<string, u64>.make();
+    let until: u64 = 0;
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const id = graph.nodes[i].id;
+        const delay = appearance.revision == -1 ? min(i * 19, 114) : 0;
+        const start = reduced ? u64(0) : (appearance.nodes.get(id) ?? (now + u64(delay) * 1000000));
+        nodes.set(id, start);
+        if start != 0 { until = laterTime(until, start + u64(nodeMillis * 1000000.0)); }
+    }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        const key = edgeKey(edge);
+        const ends = laterTime(nodes.get(edge.from) ?? u64(0), nodes.get(edge.to) ?? u64(0));
+        const start = reduced ? u64(0) : (appearance.edges.get(key) ?? laterTime(now, ends + 95000000));
+        edges.set(key, start);
+        if start != 0 { until = laterTime(until, start + u64(wireMillis * 1000000.0)); }
+    }
+    appearance.revision = revision;
+    appearance.nodes = nodes;
+    appearance.edges = edges;
+    appearance.until = until;
+}
+
+export fn nodeAppearance(appearance: &GraphAppearance, id: int, now: u64): float {
+    const start = appearance.nodes.get(id) ?? u64(0);
+    return start == 0 ? 1.0 : smoothStep(elapsedMillis(start, now) / nodeMillis);
+}
+
+export fn edgeAppearance(appearance: &GraphAppearance, edge: &GraphEdge, now: u64): float {
+    const start = appearance.edges.get(edgeKey(edge)) ?? u64(0);
+    return start == 0 ? 1.0 : smoothStep(elapsedMillis(start, now) / wireMillis);
+}
+
+// Project a short, horizontal image chain into two rows on narrow canvases.
+// Only the temporary graph used for drawing and hit testing is transformed.
+// Keep unrelated parallel inputs and multi-source compositions on their original paths.
+export struct FoldOffset {id: int; x: float; y: float;}
+
+export fn projectRows(graph: &mut ProcessingGraph, amount: float, offsets: &FoldOffset[]): bool {
+    if amount <= 0.0 || graph.nodes.length < 4 || graph.nodes.length > 9 { return false; }
+    const order = match topologicalOrder(graph) { Ok(rows) => rows, Err(_) => { return false; } };
+    let main: int[] = [];
+    let masks: int[] = [];
+    for (let i = 0; i < order.length; i += 1) {
+        const at = order[i];
+        const node = &graph.nodes[at];
+        if outputCount(node) > 1 { return false; }
+        if producesMask(node) { masks.push(at); continue; }
+        if main.length == 0 {
+            if node.kind != "source" { return false; }
+        } else if graphInput(graph, node.id, "image") != graph.nodes[main[main.length - 1]].id { return false; }
+        main.push(at);
+    }
+    if main.length < 4 || main.length > 7 || masks.length > 2 { return false; }
+    const firstRow = (main.length + 1) / 2;
+    const span = firstRow == 4 ? 672.0 : 448.0;
+    const bottom = main.length - firstRow;
+    const rise = masks.length == 0 ? 264.0 : 448.0;
+    for (let i = 0; i < main.length + masks.length; i += 1) {
+        const mask = i >= main.length;
+        const slot = mask ? i - main.length : i;
+        const index = mask ? masks[slot] : main[slot];
+        const node = &mut graph.nodes[index];
+        let x = mask ? (masks.length == 1 ? 224.0 : float(slot) * 224.0 + 112.0) :
+            i < firstRow ? float(i) * span / float(firstRow - 1) :
+            float(main.length - 1 - i) * span / float(bottom - 1);
+        let y = mask ? 224.0 : i < firstRow ? 0.0 : rise;
+        for (let k = 0; k < offsets.length; k += 1) {
+            if offsets[k].id == node.id { x += offsets[k].x; y += offsets[k].y; break; }
+        }
+        node.x += amount * (x - node.x);
+        node.y += amount * (y - node.y);
+    }
+    return true;
+}
+
+// A projection of the selected operation, its inputs and direct results.
+// Only the presentation copy is touched. The minimap keeps the full graph.
+export fn focusMember(graph: &ProcessingGraph, focus: int, id: int): bool {
+    if focus == 0 || id == focus { return true; }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const e = &graph.edges[i];
+        if (e.from == focus && e.to == id) || (e.to == focus && e.from == id) { return true; }
+    }
+    return false;
+}
+
+export fn projectFocus(graph: &mut ProcessingGraph, focus: int, amount: float) {
+    if amount <= 0.0 || focus == 0 { return; }
+    const selected = nodeIndex(graph, focus);
+    if selected < 0 { return; }
+    const x = graph.nodes[selected].x;
+    const y = graph.nodes[selected].y;
+    const ports = inputPorts(graph.nodes[selected]);
+    let incoming: int[] = [];
+    for (let i = 0; i < ports.length; i += 1) {
+        const parent = graphInput(graph, focus, ports[i]);
+        if parent == 0 { continue; }
+        let seen = false;
+        for (let j = 0; j < incoming.length; j += 1) { if incoming[j] == parent { seen = true; } }
+        if !seen { incoming.push(parent); }
+    }
+    let results: int[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const id = graph.nodes[i].id;
+        if id == focus { continue; }
+        let lane = -1;
+        for (let j = 0; j < incoming.length; j += 1) { if id == incoming[j] { lane = j; break; } }
+        if lane >= 0 {
+            const shift = (float(lane) - float(incoming.length - 1) * 0.5) * 224.0;
+            graph.nodes[i].x += (x - 292.0 - graph.nodes[i].x) * amount;
+            graph.nodes[i].y += (y + shift - graph.nodes[i].y) * amount;
+        } else if focusMember(graph, focus, id) { results.push(i); }
+    }
+    for (let i = 0; i < results.length; i += 1) {
+        const node = &mut graph.nodes[results[i]];
+        node.x += (x + 288.0 - node.x) * amount;
+        node.y += (y + (float(i) - float(results.length - 1) * 0.5) * 224.0 - node.y) * amount;
+    }
+}

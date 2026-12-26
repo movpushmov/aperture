@@ -1,0 +1,390 @@
+import {canonicalize} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {absFloat} from "std/math";
+import {clone} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {UiRect} from "std/ui";
+import {loadBatchArtifact, openBatchCache} from "../src/batch_cache";
+import {parseBatchJson} from "../src/batch_manifest";
+import {saveFits} from "../src/fits";
+import {astroSource} from "../src/formats";
+import {Image} from "../src/image";
+import {combineImages} from "../src/aperture/composite";
+import {JobWatch, stalled} from "../src/aperture/live-worker";
+import {evaluateGraph, graphResult, GraphReport, retainedResults} from "../src/aperture/evaluate";
+import {GraphEdge, GraphNode, GraphProject, ProcessingGraph, blankGraph, connectGraph, disconnectGraph, edgeInput, edgeOutput,
+    appendOperation, inputPorts, nextNodeId, nodeIndex, outputCount, producesMask, removeGraphNode, resultImage, upgradeGraph, graphInput, inputEdge, loadGraphProject, saveGraphProject, shownLane, toolDefaults, validateGraph} from "../src/aperture/graph";
+import {SourceInput, orderChannels, suggestedComposition, withSources} from "../src/aperture/sources";
+import {Socket, linkEdge, linkProblem, portY, socketAt} from "../src/aperture/wiring";
+
+fn mono(value: f32): Image => new Image {width: 2, height: 1, channels: 1,
+    samples: [value, f32(0.25)], cards: ["CRPIX1  = 1.0", "FILTER  = 'red'"]};
+
+fn source(folder: &string, name: &string, value: f32): Result<SourceInput, string> {
+    const path = join(folder, name)?;
+    saveFits(path, mono(value), AtomicWriteMode.CreateNew)?;
+    const frames = astroSource(path)?.images()?;
+    return Ok(new SourceInput {path: path, frame: clone(frames[0])});
+}
+
+fn operation(id: int, kind: &string): GraphNode =>
+    new GraphNode {id: id, kind: kind, title: kind, settings: toolDefaults(kind)};
+
+fn pixels(report: &GraphReport, id: int, lane: int): Result<Image, string> {
+    const row = graphResult(report, id, lane);
+    if row == null { return Err("Missing result"); }
+    const file = clone(row.artifact);
+    if file == null { return Err(row.detail); }
+    return loadBatchArtifact(file);
+}
+
+test "Adding more files preserves the selected source and replacing it leaves its cables alone" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-sources-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const r = source(tmp.path(), "M42_R.fit", f32(-0.25))?;
+    const g = source(tmp.path(), "M42_G.fit", f32(0.25))?;
+    const b = source(tmp.path(), "M42_B.fit", f32(1.75))?;
+    const anchored = withSources(blankGraph("Sky"), [clone(r), clone(g), clone(b)], true, 0, "g")?;
+    expect(anchored.nodes[3].settings.mode).toBe("g");
+    expect(withSources(blankGraph("Sky"), [clone(r), clone(g), clone(b)], true, 0, "l")).toBeErr();
+    const first = withSources(blankGraph("Sky"), [clone(r)], false, 0)?;
+    const next = withSources(first, [clone(g), clone(b)], false, 0)?;
+    expect(next.nodes.length).toBe(3);
+    expect(next.nodes[0].path).toBe(first.nodes[0].path);
+    expect(next.nodes[1].y > next.nodes[0].y + 198.0).toBe(true);
+    expect(next.nodes[2].y > next.nodes[1].y + 198.0).toBe(true);
+    const replaced = withSources(next, [clone(g)], false, 1)?;
+    expect(replaced.nodes[0].path).toBe(next.nodes[1].path);
+    expect(graphInput(replaced, 2, "image", 0)).toBe(0);
+    expect(withSources(next, [clone(g), clone(b)], false, 1)).toBeErr();
+    let missing = clone(g);
+    missing.path = join(tmp.path(), "absent.fit")?;
+    expect(withSources(first, [clone(b), missing], false, 0)).toBeErr();
+    expect(first.nodes.length).toBe(1);
+}
+
+test "RGB order follows named sockets, not selection or edge order, including after a cached swap" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-colour-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const b = source(tmp.path(), "M42_B.fit", f32(1.75))?;
+    const g = source(tmp.path(), "M42_G.fit", f32(0.25))?;
+    const r = source(tmp.path(), "M42_R.fit", f32(-0.25))?;
+    const inputs = orderChannels([b, g, r]);
+    expect(suggestedComposition(inputs)).toBe("rgb-combine");
+    let graph = withSources(blankGraph("Sky"), inputs, true, 0)?;
+    let invalid = clone(graph);
+    const color = appendOperation(invalid, operation(6, "lrgb-combine"));
+    expect(connectGraph(invalid, 5, 6, "l")).toBeErr();
+    const stretch = appendOperation(invalid, operation(8, "stretch"));
+    connectGraph(invalid, stretch, 6, "b")?;
+    expect(connectGraph(invalid, 5, 8, "image")).toBeErr();
+    expect(graphInput(invalid, 6, "b")).toBe(stretch);
+    const cache = openBatchCache(canonicalize(tmp.path())?)?;
+    const partial = evaluateGraph(invalid, 0, cache, _r => Ok(null), null, 1, true, -1, null, true)?;
+    expect(partial.complete).toBe(true);
+    expect(partial.failed).toBe(0);
+    expect(partial.waiting).toBe(4);
+    expect(graphResult(partial, 5)?.artifact != null).toBe(true);
+    expect(graphResult(partial, color) == null).toBe(true);
+    const report = evaluateGraph(graph, 5, cache, _r => Ok(null), null, 1, true, -1)?;
+    expect(report.failed).toBe(0);
+    const rgb = pixels(report, 5, 0)?;
+    expect(rgb.channels).toBe(3);
+    expect(rgb.samples[0]).toBe(f32(-0.25));
+    expect(rgb.samples[2]).toBe(f32(0.25));
+    expect(rgb.samples[4]).toBe(f32(1.75));
+    expect(connectGraph(graph, 3, 4, "r", 0, 0, true)).toBeErr();
+    disconnectGraph(graph, 4, "r");
+    disconnectGraph(graph, 4, "b");
+    connectGraph(graph, 3, 4, "r", 0, 0)?;
+    connectGraph(graph, 1, 4, "b", 0, 0)?;
+    const swapped = evaluateGraph(graph, 5, cache, _r => Ok(null), null, 1, true, -1)?;
+    expect(pixels(swapped, 5, 0)?.samples[0]).toBe(f32(1.75));
+    expect(pixels(swapped, 5, 0)?.samples[4]).toBe(f32(-0.25));
+    expect(graphResult(swapped, 4, 0)?.state ?? "").toBe("ready");
+    disconnectGraph(graph, 4, "g", 0);
+    expect(evaluateGraph(graph, 4, cache, _r => Ok(null), null, 1, true, -1)?.failed).toBe(1);
+}
+
+test "LRGB replaces luminance and mixing preserves unclamped samples while incompatible inputs fail" {
+    const planes = [mono(f32(0.25)), mono(f32(0.5)), mono(f32(-1.0)), mono(f32(1.25))];
+    const output = combineImages("lrgb-combine", planes, 1.0)?;
+    const y = 0.2126 * float(output.samples[0]) + 0.7152 * float(output.samples[2]) + 0.0722 * float(output.samples[4]);
+    expect(absFloat(y - 1.25) < 0.00001).toBe(true);
+    expect(combineImages("mix", [mono(f32(2.0)), mono(f32(1.0))], 0.25)?.samples[0]).toBe(f32(1.75));
+    let other = mono(f32(0.0));
+    other.width = 1; other.height = 2;
+    expect(combineImages("mix", [clone(other), mono(f32(0.0))], 0.5)).toBeErr();
+    expect(combineImages("rgb-combine", [output, mono(f32(0.0)), mono(f32(0.0))], 0.5)).toBeErr();
+}
+
+test "An RGB image feeds any number of distinct operations, with no red-red, duplicate or cyclic wires" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-branches-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const inputs = [source(tmp.path(), "r.fit", f32(-0.25))?, source(tmp.path(), "g.fit", f32(0.5))?,
+        source(tmp.path(), "b.fit", f32(1.25))?];
+    let graph = withSources(blankGraph("Sky"), inputs, true, 0)?;
+    expect(graph.selected).toBe(5);
+    expect(graph.nodes[4].kind).toBe("image");
+    const a = appendOperation(graph, operation(6, "stretch"));
+    const pair = appendOperation(graph, operation(8, "remove-stars"));
+    const c = appendOperation(graph, operation(11, "denoise"));
+    expect(pair).toBe(9);
+    expect(resultImage(graph, 8, 1)).toBe(10);
+    expect(inputPorts(graph.nodes[7]).length).toBe(1);
+    expect(outputCount(graph.nodes[7])).toBe(2);
+    expect(graph.nodes[8].title).toBe("star_mask");
+    expect(graph.nodes[9].title).toBe("background");
+    expect(producesMask(graph.nodes[8])).toBe(true);
+    expect(producesMask(graph.nodes[9])).toBe(false);
+    connectGraph(graph, 5, 6, "image")?;
+    connectGraph(graph, 5, 8, "image")?;
+    connectGraph(graph, 5, 11, "image")?;
+    const n = graph.edges.length;
+    expect(connectGraph(graph, 5, 8, "image")).toBeErr();
+    expect(connectGraph(graph, 1, 8, "image")).toBeErr();
+    expect(connectGraph(graph, 9, 8, "mask")).toBeErr();
+    expect(connectGraph(graph, 1, 8, "image", 0, 1)).toBeErr();
+    expect(connectGraph(graph, 5, 11, "image", 1, 0)).toBeErr();
+    expect(connectGraph(graph, 6, 11, "image")).toBeErr();
+    expect(connectGraph(graph, 1, 5, "image")).toBeErr();
+    expect(connectGraph(graph, 1, 2, "image")).toBeErr();
+    expect(connectGraph(graph, a, 4, "r", 0, 0, true)).toBeErr();
+    expect(connectGraph(graph, 10, 8, "image", 0, 0, true)).toBeErr();
+    expect(graphInput(graph, 4, "r")).toBe(1);
+    expect(graph.edges.length).toBe(n);
+    expect(removeGraphNode(graph, 9)).toBe(false);
+    disconnectGraph(graph, 10, "image");
+    expect(graphInput(graph, 10, "image")).toBe(8);
+    graph.nodes[7].view = 1;
+    const path = join(tmp.path(), "test.aperture-project")?;
+    saveGraphProject(path, new GraphProject {version: 2, title: "Test", graphs: [clone(graph)]}, AtomicWriteMode.CreateNew)?;
+    const restored = loadGraphProject(path)?;
+    const copy = &restored.graphs[0];
+    expect(shownLane(copy.nodes[7])).toBe(1);
+    expect(inputEdge(copy, 10, "image", 0)?.output ?? 0).toBe(1);
+    const cache = openBatchCache(canonicalize(tmp.path())?)?;
+    const report = evaluateGraph(copy, 0, cache, _r => Ok(null))?;
+    expect(report.failed).toBe(0);
+    expect(pixels(report, 9, 0)?.channels).toBe(1);
+    expect(pixels(report, 10, 0)?.channels).toBe(3);
+    expect(pixels(report, 10, 0)?.samples[0]).toBe(f32(-0.25));
+    expect(pixels(report, 10, 0)?.samples[4]).toBe(f32(1.25));
+    const only = evaluateGraph(copy, 10, cache, _r => Ok(null))?;
+    expect(only.failed).toBe(0);
+    expect(graphResult(only, 8, 1) != null).toBe(true);
+    expect(graphResult(only, 8, 0) == null).toBe(true);
+    expect(graphResult(only, 6) == null).toBe(true);
+    const retained = retainedResults(copy, report, 8, 0);
+    expect(graphResult(retained, 10) == null && graphResult(retained, 9) == null).toBe(true);
+    expect(graphResult(retained, a) != null && graphResult(retained, c) != null).toBe(true);
+    connectGraph(graph, 9, 11, "mask")?;
+    expect(removeGraphNode(graph, 8)).toBe(true);
+    expect(graphInput(graph, 11, "mask")).toBe(0);
+    expect(graphInput(graph, 11, "image")).toBe(5);
+    expect(nodeIndex(graph, 9) < 0 && nodeIndex(graph, 10) < 0).toBe(true);
+    for (let i = 0; i < 24; i += 1) {
+        const id = nextNodeId(graph);
+        appendOperation(graph, operation(id, "curves"));
+        connectGraph(graph, 5, id, "image")?;
+    }
+    validateGraph(graph)?;
+}
+
+test "LRGB has four fixed optional sockets and preserves the identity of absent channels in the cache" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-sparse-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const inputs = [source(tmp.path(), "r.fit", f32(-0.25))?, source(tmp.path(), "l.fit", f32(1.5))?];
+    let graph = withSources(blankGraph("LRGB"), inputs)?;
+    const id = appendOperation(graph, operation(3, "lrgb-combine"));
+    const ports = inputPorts(graph.nodes[2]);
+    expect(ports.length).toBe(4);
+    expect(ports[0]).toBe("l");
+    expect(outputCount(graph.nodes[2])).toBe(1);
+    const cache = openBatchCache(canonicalize(tmp.path())?)?;
+    expect(evaluateGraph(graph, 3, cache, _r => Ok(null))?.failed).toBe(1);
+    connectGraph(graph, 1, 3, "g")?;
+    const green = evaluateGraph(graph, id, cache, _r => Ok(null))?;
+    expect(pixels(green, id, 0)?.samples[2]).toBe(f32(-0.25));
+    expect(pixels(green, id, 0)?.samples[4]).toBe(f32(0.0));
+    expect(connectGraph(graph, 1, 3, "b")).toBeErr();
+    disconnectGraph(graph, 3, "g");
+    connectGraph(graph, 1, 3, "b")?;
+    const blue = evaluateGraph(graph, id, cache, _r => Ok(null))?;
+    expect(pixels(blue, id, 0)?.samples[4]).toBe(f32(-0.25));
+    expect(pixels(blue, id, 0)?.samples[2]).toBe(f32(0.0));
+    disconnectGraph(graph, 3, "b");
+    connectGraph(graph, 2, 3, "l")?;
+    const gray = evaluateGraph(graph, id, cache, _r => Ok(null))?;
+    for (let i = 0; i < 3; i += 1) { expect(pixels(gray, id, 0)?.samples[i * 2]).toBe(f32(1.5)); }
+    connectGraph(graph, 1, 3, "r")?;
+    const mixed = pixels(evaluateGraph(graph, id, cache, _r => Ok(null))?, id, 0)?;
+    const y = 0.2126 * float(mixed.samples[0]) + 0.7152 * float(mixed.samples[2]) + 0.0722 * float(mixed.samples[4]);
+    expect(absFloat(y - 1.5) < 0.00001).toBe(true);
+}
+
+test "Malformed image ownership and forged mask types are rejected on load" {
+    let graph = blankGraph("Ownership");
+    appendOperation(graph, operation(1, "remove-stars"));
+    appendOperation(graph, operation(4, "denoise"));
+    validateGraph(graph)?;
+    let wrong = clone(graph);
+    wrong.edges[1].output = 0;
+    expect(validateGraph(wrong)).toBeErr();
+    wrong = clone(graph);
+    wrong.edges[1].to = 2;
+    expect(validateGraph(wrong)).toBeErr();
+    wrong = clone(graph);
+    wrong.edges.splice(1, 1);
+    expect(validateGraph(wrong)).toBeErr();
+    wrong = clone(graph);
+    wrong.nodes[2].command = "mask";
+    expect(validateGraph(wrong)).toBeErr();
+    wrong = clone(graph);
+    wrong.edges.pushMove(new GraphEdge {from: 1, to: 4});
+    expect(validateGraph(wrong)).toBeErr();
+    wrong = clone(graph);
+    wrong.edges.pushMove(new GraphEdge {from: 2, to: 4});
+    wrong.edges.pushMove(new GraphEdge {from: 2, to: 4, port: "mask"});
+    expect(validateGraph(wrong)).toBeErr();
+    wrong = clone(graph);
+    wrong.nodes[0].copies = 4;
+    expect(validateGraph(wrong)).toBeErr();
+}
+
+test "Drag targets expose image outputs and only real inputs, including reversed cards" {
+    let graph = blankGraph("Wires");
+    appendOperation(graph, operation(1, "curves"));
+    appendOperation(graph, operation(3, "stretch"));
+    appendOperation(graph, operation(5, "remove-stars"));
+    connectGraph(graph, 2, 3, "image")?;
+    const start = new Socket {id: 7};
+    const node = &graph.nodes[2];
+    const rect = new UiRect {x: 80.0, y: 100.0, width: 174.0, height: 108.0};
+    const body = socketAt(graph, node, rect, false, 192.0, 148.0, start);
+    expect(body.lane).toBe(0);
+    expect(linkProblem(graph, start, body) != "").toBe(true);
+    const target = socketAt(graph, node, rect, true, 258.0, 100.0 + 108.0 * portY(node, 0, "image"), start);
+    expect(linkEdge(target, start)?.from).toBe(7);
+    expect(linkProblem(graph, start, target, true)).toBe("");
+    expect(socketAt(graph, node, rect, false, 254.0, 154.0, new Socket {}).id).toBe(0);
+    const mask = socketAt(graph, node, rect, false, 85.0, 165.0, start);
+    expect(mask.port).toBe("mask");
+    expect(linkProblem(graph, start, mask) != "").toBe(true);
+    expect(linkProblem(graph, new Socket {id: 6}, mask)).toBe("");
+    const out = socketAt(graph, graph.nodes[5], rect, false, 254.0, 154.0, new Socket {});
+    expect(out.id).toBe(6);
+    expect(socketAt(graph, graph.nodes[5], rect, false, 80.0, 154.0, new Socket {}).id).toBe(0);
+    validateGraph(graph)?;
+}
+
+test "Legacy shared operations expand by slot and keep the old channel routing" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-upgrade-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const inputs = [source(tmp.path(), "r.fit", f32(-0.25))?, source(tmp.path(), "g.fit", f32(0.5))?,
+        source(tmp.path(), "b.fit", f32(1.25))?];
+    let old = withSources(blankGraph("Sky"), inputs)?;
+    let exposure = operation(4, "exposure");
+    exposure.settings.value = 0.625;
+    exposure.copies = 3;
+    old.nodes.pushMove(exposure);
+    old.nodes.pushMove(operation(5, "rgb-combine"));
+    old.nodes.pushMove(operation(6, "output"));
+    old.selected = 6;
+    const names = ["g", "b", "r"];
+    for (let i = 0; i < 3; i += 1) {
+        old.edges.pushMove(new GraphEdge {from: i + 1, to: 4, input: i});
+        old.edges.pushMove(new GraphEdge {from: 4, to: 5, output: i, port: names[i]});
+    }
+    old.edges.pushMove(new GraphEdge {from: 5, to: 6});
+    const graph = upgradeGraph(old)?;
+    validateGraph(graph)?;
+    const cache = openBatchCache(canonicalize(tmp.path())?)?;
+    const image = pixels(evaluateGraph(graph, graph.selected, cache, _r => Ok(null))?, graph.selected, 0)?;
+    expect(image.samples[0]).toBe(f32(2.5));
+    expect(image.samples[2]).toBe(f32(-0.5));
+    expect(image.samples[4]).toBe(f32(1.0));
+}
+
+test "only a stalled replayable worker or a final report with a lost reply may recover" {
+    let job = new JobWatch {last: u64(1), replayable: false};
+    expect(stalled(job, u64(190000000001))).toBe(false);
+    job.replayable = true;
+    expect(stalled(job, u64(5000000000))).toBe(false);
+    expect(stalled(job, u64(190000000001))).toBe(true);
+    job.last = u64(190000000001);
+    expect(stalled(job, u64(193000000001))).toBe(false);
+    job.complete = true;
+    expect(stalled(job, u64(193000000001))).toBe(true);
+    job.replied = true;
+    expect(stalled(job, u64(193000000001))).toBe(false);
+}
+
+import {SnrOptions, snrSummary} from "../src/aperture/snr";
+import {GhsSettings} from "../src/aperture/ghs";
+import {missingInputs} from "../src/aperture/graph";
+import {indexOf} from "std/text";
+
+fn stackFixture(dir: &string, name: &string, sigma: float): Result<SourceInput,string> {
+    const path = join(dir, name)?;
+    let samples: f32[] = [];
+    for (let i = 0; i < 72; i += 1) {
+        let pixel = 0.5;
+        if i % 12 < 6 { pixel = 0.125 + sigma; if i % 2 == 1 { pixel -= 2.0 * sigma; } }
+        samples.push(f32(pixel));
+    }
+    saveFits(path, new Image {width: 12, height: 6, channels: 1, samples: samples, cards: []}, AtomicWriteMode.CreateNew)?;
+    return Ok(new SourceInput {path: path, frame: clone(astroSource(path)?.images()?[0])});
+}
+
+test "SNR owns dynamic sockets and persists both the weighting and GHS in project and cache" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-snr-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const inputs = [stackFixture(tmp.path(), "one.fit", 0.03125)?, stackFixture(tmp.path(), "two.fit", 0.0625)?,
+        stackFixture(tmp.path(), "three.fit", 0.0625)?];
+    let graph = withSources(blankGraph("SNR"), inputs, true, 0, "", true)?;
+    const id = graph.selected;
+    const row = nodeIndex(graph, id);
+    expect(graph.nodes[row].slots).toBe(4);
+    disconnectGraph(graph, id, "F2");
+    expect(graphInput(graph, id, "F3")).toBe(3);
+    expect(missingInputs(graph, graph.nodes[row], 0)).toBe("");
+    disconnectGraph(graph, id, "F3");
+    expect(graph.nodes[row].slots).toBe(2);
+    expect(missingInputs(graph, graph.nodes[row], 0) != "").toBe(true);
+    connectGraph(graph, 2, id, "F2")?;
+    connectGraph(graph, 3, id, "F3")?;
+    expect(graph.nodes[row].slots).toBe(4);
+    graph.nodes[row].settings.snr = new SnrOptions {align: false};
+    const curve = nextNodeId(graph);
+    const output = appendOperation(graph, operation(curve, "ghs"));
+    const stacked = resultImage(graph, id, 0);
+    const curveRow = nodeIndex(graph, curve);
+    connectGraph(graph, stacked, curve, "image")?;
+    graph.nodes[curveRow].settings.ghs = new GhsSettings {intensity: 1.0};
+    const path = join(tmp.path(), "stack.aperture-project")?;
+    saveGraphProject(path, new GraphProject {version: 2, title: "Test", graphs: [clone(graph)]}, AtomicWriteMode.CreateNew)?;
+    const saved = loadGraphProject(path)?;
+    const cache = openBatchCache(canonicalize(tmp.path())?)?;
+    const report = evaluateGraph(saved.graphs[0], 0, cache, _r => Ok(null))?;
+    const combined = pixels(report, id, 0)?;
+    expect(indexOf(snrSummary(combined.cards), "66.66667%", 0) >= 0).toBe(true);
+    const applied = pixels(report, output, 0)?;
+    expect(applied.samples[0] > combined.samples[0]).toBe(true);
+    graph.nodes[curveRow].settings.ghs = new GhsSettings {strength: 0.0};
+    const updated = evaluateGraph(graph, output, cache, _r => Ok(null))?;
+    expect(pixels(updated, output, 0)?.samples[0]).toBe(combined.samples[0]);
+}
+
+import {stackSlot} from "../src/aperture/graph";
+
+test "Dynamic input ids are bounded and have one canonical spelling" {
+    expect(stackSlot("F1", 2)).toBe(1);
+    expect(stackSlot("F01", 2)).toBe(0);
+    expect(stackSlot("F0", 2)).toBe(0);
+    expect(stackSlot("F100", 100)).toBe(100);
+    expect(stackSlot("F3", 2)).toBe(0);
+    expect(stackSlot("F2x", 20)).toBe(0);
+}

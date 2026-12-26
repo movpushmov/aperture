@@ -1,0 +1,95 @@
+import {tr} from "../localization";
+import {Pointer, bytes as packBytes, free, fromAddress, readBytes} from "std/ffi";
+import {clone} from "std/memory";
+import {isFinite, min, max} from "std/math";
+import {allocate, release, storeF32} from "std/raw";
+import {Image, validateImage} from "../image";
+import {Tile, fillTile, commitTile} from "./wasm_tiles";
+import {ModuleProfile, admitModule, admitParameters, supportsWorkspace, tileCapacity, tileEdge, workspaceBufferBytes} from "./admission";
+
+@cfg(os == "windows") {
+import native fn validate(data: Pointer, length: int): int from "aperture_wasm.dll" as "ap_validate";
+import native fn open(data: Pointer, length: int, mode: int, size: int, amount: float, params: Pointer, count: int): Pointer from "aperture_wasm.dll" as "ap_open";
+import native fn close(session: Pointer): void from "aperture_wasm.dll" as "ap_close";
+import native fn process(session: Pointer, pixels: Pointer, x: int, y: int, w: int, h: int, width: int, height: int, channels: int): int from "aperture_wasm.dll" as "ap_process";
+import native fn workspace(session: Pointer, input: Pointer, length: int, output: Pointer): int from "aperture_wasm.dll" as "ap_workspace";
+} else {
+import native fn validate(data: Pointer, length: int): int from "libaperture_wasm.so" as "ap_validate";
+import native fn open(data: Pointer, length: int, mode: int, size: int, amount: float, params: Pointer, count: int): Pointer from "libaperture_wasm.so" as "ap_open";
+import native fn close(session: Pointer): void from "libaperture_wasm.so" as "ap_close";
+import native fn process(session: Pointer, pixels: Pointer, x: int, y: int, w: int, h: int, width: int, height: int, channels: int): int from "libaperture_wasm.so" as "ap_process";
+import native fn workspace(session: Pointer, input: Pointer, length: int, output: Pointer): int from "libaperture_wasm.so" as "ap_workspace";
+}
+
+export fn validateModule(wasm: &u8[], profile: ModuleProfile): Result<null, string> {
+    admitModule(wasm, profile)?;
+    const input = packBytes(wasm).address();
+    defer { unsafe free(unsafe fromAddress(input)); }
+    if unsafe validate(unsafe fromAddress(input), wasm.length) == 0 { return Err("Invalid WebAssembly module"); }
+    return Ok(null);
+}
+
+export fn transformModule(wasm: &u8[], source: Image, value: float, worker: bool): Result<Image, string> =>
+    transformImageModule(wasm, source, value, worker, false, 0);
+
+export fn transformImageModule(wasm: &u8[], source: Image, value: float, worker: bool, channel: bool, halo: int): Result<Image, string> =>
+    transformNodeModule(wasm, source, value, worker, channel, halo, null);
+
+export fn transformNodeModule(wasm: &u8[], source: Image, value: float, worker: bool, channel: bool, halo: int, extra: float[] | null = null): Result<Image, string> {
+    if halo < 0 || halo > 16 || (channel && halo != 0) { return Err("Invalid tile halo"); }
+    admitParameters(wasm, channel ? ModuleProfile.Channel : ModuleProfile.Image, 1 + (extra?.length ?? 0))?;
+    validateImage(source)?;
+    if !isFinite(value) { return Err("The plug-in parameter must be finite"); }
+    const input = packBytes(wasm).address();
+    defer { unsafe free(unsafe fromAddress(input)); }
+    const transfer = (unsafe allocate(u64(tileCapacity * 4))).address();
+    defer { unsafe release(unsafe fromAddress(transfer)); }
+    const values = extra ?? [];
+    for (let i = 0; i < values.length; i += 1) {
+        if !isFinite(values[i]) || values[i] < -1000000.0 || values[i] > 1000000.0 { return Err(tr("Некорректный параметр WASM")); }
+        unsafe storeF32(unsafe fromAddress(transfer + u64(i) * 4), f32(values[i]));
+    }
+    const session = (unsafe open(unsafe fromAddress(input), wasm.length, channel ? 1 : 0,
+        tileCapacity * 4, value, unsafe fromAddress(transfer), values.length)).address();
+    if session == 0 { return Err(tr("Не удалось запустить WASM-ноду")); }
+    defer { unsafe close(unsafe fromAddress(session)); }
+    const stride = tileEdge - 2 * halo;
+    const original: Image | null = halo > 0 ? clone(source) : null;
+    let image = source;
+    for (let y = 0; y < image.height; y += stride) {
+        for (let x = 0; x < image.width; x += stride) {
+            const left = max(0, x - halo);
+            const top = max(0, y - halo);
+            const tile = new Tile {x: left, y: top, width: min(image.width - left, x - left + stride + halo),
+                height: min(image.height - top, y - top + stride + halo)};
+            if original != null { fillTile(original, tile, transfer); }
+            else { fillTile(image, tile, transfer); }
+            if unsafe process(unsafe fromAddress(session), unsafe fromAddress(transfer), tile.x, tile.y,
+                tile.width, tile.height, image.width, image.height, image.channels) != 0 {
+                return Err(tr("Ошибка обработки WASM или превышен лимит вычислений"));
+            }
+            commitTile(image, tile, transfer, x, y, stride)?;
+        }
+    }
+    return Ok(image);
+}
+
+export fn transformWorkspace(wasm: &u8[], request: &u8[], profile: ModuleProfile, worker: bool): Result<u8[], string> {
+    if !supportsWorkspace(profile) || request.length < 1 || request.length > workspaceBufferBytes {
+        return Err("Invalid WASM workspace request");
+    }
+    admitModule(wasm, profile)?;
+    const code = packBytes(wasm).address();
+    defer { unsafe free(unsafe fromAddress(code)); }
+    const input = packBytes(request).address();
+    defer { unsafe free(unsafe fromAddress(input)); }
+    const output = (unsafe allocate(u64(workspaceBufferBytes))).address();
+    defer { unsafe release(unsafe fromAddress(output)); }
+    const session = (unsafe open(unsafe fromAddress(code), wasm.length, 2, workspaceBufferBytes, 0.0,
+        unsafe fromAddress(output), 0)).address();
+    if session == 0 { return Err(tr("Не удалось запустить интерфейс WASM-плагина")); }
+    defer { unsafe close(unsafe fromAddress(session)); }
+    const length = unsafe workspace(unsafe fromAddress(session), unsafe fromAddress(input), request.length, unsafe fromAddress(output));
+    if length < 1 || length > workspaceBufferBytes { return Err("Invalid WASM workspace response"); }
+    return unsafe readBytes(unsafe fromAddress(output), length);
+}

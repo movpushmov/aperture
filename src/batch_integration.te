@@ -1,0 +1,203 @@
+import {clone, replace} from "std/memory";
+import {codeUnitAt, padEnd, slice, toString} from "std/text";
+import {BatchArtifact, BatchCache, batchRecipeKey, loadBatchArtifact, reusedBatchArtifact, storeBatchImage} from "./batch_cache";
+import {BatchFrame, BatchGroup} from "./batch_catalog";
+import {batchJson} from "./batch_manifest";
+import {BatchOptions} from "./batch_options";
+import {debayerImage} from "./debayer";
+import {DrizzleOptions, DrizzleResult, integrateDrizzleOnGrid} from "./drizzle";
+import {cardKey} from "./fits";
+import {FrameAnalysisOptions, FrameMetrics, analyzeFrame} from "./frame_analysis";
+import {Similarity, projectX, projectY, scaleSquared} from "./geometry";
+import {Image, sameSampling} from "./image";
+import {NormalizationOptions, estimateNormalization, normalizeImageOwned} from "./local_normalization";
+import {parseNormalizationMode} from "./normalization_parameters";
+import {StackFrame, StackOptions, integrateOnGrid, maximumStackSamples} from "./processing";
+import {QualityFrame, QualityReport, QualityThresholds} from "./quality_report_types";
+import {selectQuality} from "./quality_selection";
+import {RegistrationReference, prepareReference, registerAgainst} from "./registration";
+import {rejectionSettings} from "./rejection_settings";
+import {RejectionSettings, parseRejectionMethod} from "./stack_rejection";
+import {clearStackWeight} from "./xisf_image_weight";
+
+export struct BatchExposure {input: int; artifact: BatchArtifact; metrics: FrameMetrics | null = null; error: string = "";}
+
+export struct BatchGroupProduct {
+    image: BatchArtifact;
+    coverage: BatchArtifact | null = null;
+    input: int[];
+    weights: float[];
+    reference: int;
+    issues: string[] = [];
+}
+
+export fn measureBatchExposure(input: int, artifact: &BatchArtifact, options: &BatchOptions): Result<BatchExposure, string> {
+    const image = loadBatchArtifact(artifact)?;
+    const mode = options.cfaDrizzle ? "auto" : "none";
+    return Ok(match analyzeFrame(image, new FrameAnalysisOptions {cfa: mode}) {
+        Ok(analysis) => new BatchExposure {input: input, artifact: clone(artifact), metrics: clone(analysis.metrics)},
+        Err(error) => new BatchExposure {input: input, artifact: clone(artifact), error: error},
+    });
+}
+
+fn selection(exposures: &BatchExposure[], catalogue: &BatchFrame[], options: &BatchOptions): Result<QualityReport, string> {
+    let frames: QualityFrame[] = [];
+    for (let i = 0; i < exposures.length; i += 1) {
+        const item = &exposures[i];
+        frames.pushMove(new QualityFrame {source: clone(catalogue[item.input].source), metrics: clone(item.metrics),
+            error: item.error, accepted: item.error == ""});
+    }
+    return selectQuality(new QualityReport {frames: frames},
+        new QualityThresholds {minStars: options.minStars, maxFwhm: options.maxFwhm, weighted: options.qualityWeights});
+}
+
+export fn selectBatchReference(exposures: &BatchExposure[], catalogue: &BatchFrame[],
+    options: &BatchOptions): Result<BatchExposure | null, string> {
+    const selected = selection(exposures, catalogue, options)?;
+    return Ok(selected.reference < 0 ? null : clone(exposures[selected.reference]));
+}
+
+fn guidePixels(image: &Image, cfa: bool): Result<Image | null, string> =>
+    cfa ? Ok(debayerImage(image, null)?) : Ok(null);
+
+fn registrationGuide(image: &Image, cfa: bool): Result<RegistrationReference, string> =>
+    cfa ? prepareReference(debayerImage(image, null)?) : prepareReference(image);
+
+fn relativeTransform(from: &Similarity, into: &Similarity): Similarity {
+    const divisor = scaleSquared(from);
+    let result = new Similarity {
+        real: (into.real * from.real + into.imaginary * from.imaginary) / divisor,
+        imaginary: (into.imaginary * from.real - into.real * from.imaginary) / divisor,
+    };
+    result.offsetX = into.offsetX - projectX(result, from.offsetX, from.offsetY);
+    result.offsetY = into.offsetY - projectY(result, from.offsetX, from.offsetY);
+    return result;
+}
+
+fn normalizeGroup(frames: &mut StackFrame[], options: &BatchOptions): Result<null, string> {
+    if options.normalization == "off" || frames.length < 2 { return Ok(null); }
+    const settings = new NormalizationOptions {mode: parseNormalizationMode(options.normalization)?,
+        spacing: options.spacing, cfa: options.cfaDrizzle};
+    for (let i = 1; i < frames.length; i += 1) {
+        const relative = relativeTransform(frames[0].mapping, frames[i].mapping);
+        const model = estimateNormalization(frames[0].image, frames[i].image, relative, settings)?;
+        const source = replace(frames[i].image, new Image {width: 0, height: 0, channels: 0, samples: []});
+        frames[i].image = normalizeImageOwned(source, model)?;
+    }
+    return Ok(null);
+}
+
+fn stampProduct(image: &mut Image, group: &BatchGroup, count: int, duration: float, reference: int) {
+    clearStackWeight(image);
+    let cards: string[] = [];
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const key = cardKey(image.cards[i]);
+        if key == "FILTER" || key == "EXPTIME" || key == "EXPOSURE" || key == "NCOMBINE" || key == "DATE-OBS" { continue; }
+        cards.push(image.cards[i]);
+    }
+    const filter = group.filter;
+    if filter != "" { cards.push(padEnd("FILTER", 8) + "= '" + fitsLabel(filter) + "'"); }
+    cards.push("EXPTIME = " + toString(duration));
+    cards.push("NCOMBINE= " + toString(count));
+    cards.push("HISTORY YASIP batch reference input " + toString(reference + 1));
+    image.cards = cards;
+}
+
+fn fitsLabel(value: &string): string {
+    // Filter aliases are preserved in the JSON report. FITS cards use ASCII.
+    let label = "";
+    for (let i = 0; i < value.length && label.length < 60; i += 1) {
+        const code = match codeUnitAt(value, i) { Ok(unit) => unit, Err(_) => 32, };
+        if code >= 32 && code <= 126 { label += code == 39 ? "''" : slice(value, i, i + 1); }
+        else { label += "?"; }
+    }
+    return label;
+}
+
+fn stackForGroup(frames: &StackFrame[], grid: &Image, options: &BatchOptions): Result<DrizzleResult, string> {
+    if options.drizzleScale != 0 {
+        return integrateDrizzleOnGrid(frames, grid, new DrizzleOptions {scale: options.drizzleScale, drop: options.drizzleDrop,
+            cfa: options.cfaDrizzle, coverage: options.coverage});
+    }
+    const rejection: RejectionSettings | null = options.rejection == "off" ? null :
+        rejectionSettings(parseRejectionMethod(options.rejection)?, options.rejectLow, options.rejectHigh);
+    return Ok(new DrizzleResult {image: integrateOnGrid(frames, grid, new StackOptions {rejection: rejection})?});
+}
+
+export fn integrateBatchGroup(cache: &BatchCache, catalogue: &BatchFrame[], group: &BatchGroup,
+    exposures: &BatchExposure[], gridChoice: BatchExposure | null, options: &BatchOptions): Result<BatchGroupProduct, string> {
+    const selected = selection(exposures, catalogue, options)?;
+    if selected.reference < 0 { return Err("No light frame meets the selection criteria"); }
+    const first = selected.reference;
+    const sky = gridChoice ?? clone(exposures[first]);
+    const grid = loadBatchArtifact(sky.artifact)?;
+    const guide: RegistrationReference | null = options.align ? registrationGuide(grid, options.cfaDrizzle)? : null;
+    let frames: StackFrame[] = [];
+    let frameIds: int[] = [];
+    let weights: float[] = [];
+    let issues: string[] = [];
+    const settings = batchJson(options)?;
+    let ingredients: string[] = [group.id, group.target, group.filter, settings, sky.artifact.sha256];
+    let samples: i64 = 0;
+    let duration = 0.0;
+    for (let position = 0; position < exposures.length; position += 1) {
+        const index = position == 0 ? first : position <= first ? position - 1 : position;
+        const item = &exposures[index];
+        const record = &catalogue[item.input];
+        const label = record.source.path + " [" + toString(record.source.index) + "]";
+        const estimate = &selected.frames[index];
+        if !estimate.accepted {
+            const reason = estimate.error != "" ? estimate.error : estimate.reason;
+            issues.push(label + ": " + reason);
+            continue;
+        }
+        const image = loadBatchArtifact(item.artifact)?;
+        if !sameSampling(grid, image) {
+            issues.push(label + ": different image shape or channel count");
+            continue;
+        }
+        let mapping = new Similarity {};
+        if guide != null && item.input != sky.input {
+            const pixels = guidePixels(image, options.cfaDrizzle)?;
+            const result = match &pixels {
+                color: Image => registerAgainst(guide, color), null => registerAgainst(guide, image),
+            };
+            match result {
+                Ok(registration) => { mapping = clone(registration.mapping); },
+                Err(error) => { issues.push(label + ": " + error); continue; },
+            };
+        }
+        samples += i64(image.samples.length);
+        if samples > i64(maximumStackSamples) { return Err("Light group exceeds the in-memory integration budget"); }
+        if record.exposure > 0.0 { duration += record.exposure; }
+        frameIds.push(item.input);
+        weights.push(estimate.weight);
+        ingredients.push(item.artifact.sha256);
+        ingredients.push(batchJson(mapping)?);
+        ingredients.push(toString(estimate.weight));
+        ingredients.push(toString(record.exposure));
+        frames.pushMove(new StackFrame {image: image, mapping: mapping, weight: estimate.weight});
+    }
+    if frames.length == 0 { return Err("No selected light can be registered on this grid"); }
+    const key = batchRecipeKey("integrated-light", ingredients)?;
+    const coverageKey = batchRecipeKey("coverage", [key])?;
+    const cached = reusedBatchArtifact(cache, key);
+    const cachedCoverage = options.coverage ? reusedBatchArtifact(cache, coverageKey) : null;
+    if cached != null && (!options.coverage || cachedCoverage != null) {
+        return Ok(new BatchGroupProduct {image: cached, coverage: cachedCoverage,
+            input: frameIds, weights: weights, reference: sky.input, issues: issues});
+    }
+    normalizeGroup(frames, options)?;
+    let output = stackForGroup(frames, grid, options)?;
+    stampProduct(output.image, group, frames.length, duration, sky.input);
+    const coverage: BatchArtifact | null = match &mut output.coverage {
+        item: Image => {
+            stampProduct(item, group, frames.length, duration, sky.input);
+            storeBatchImage(cache, coverageKey, item)?
+        },
+        null => null,
+    };
+    const result = storeBatchImage(cache, key, output.image)?;
+    return Ok(new BatchGroupProduct {image: result, coverage: coverage, input: frameIds, weights: weights,
+        reference: sky.input, issues: issues});
+}

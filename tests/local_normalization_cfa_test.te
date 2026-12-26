@@ -1,0 +1,90 @@
+import {absFloat} from "std/math";
+import {expect} from "std/testing";
+import {BayerPattern} from "../src/debayer";
+import {Similarity} from "../src/geometry";
+import {Image, rowsTopDown} from "../src/image";
+import {NormalizationMode, NormalizationOptions, estimateNormalization, normalizationAt, normalizeImage}
+    from "../src/local_normalization";
+
+fn referenceValue(site: int, x: float, y: float): float {
+    const levels = [4.125, 10.25, 40.5, -7.5];
+    return levels[site] + x * (0.0125 + float(site) * 0.0078125) - y * (0.03125 - float(site) * 0.0025);
+}
+
+fn skyOffset(phase: int, x: float, y: float): float => float(phase) * 3.25 - 1.125 + x * 0.0625 - y * 0.03125;
+
+test "CFA normalization pairs the same sensor color phase at fractional coordinates and preserves both greens" {
+    const width = 22;
+    const height = 18;
+    const colorOfTarget = [1, 0, 3, 2]; // Stored GRBG target into RGGB reference phases.
+    const shiftX = 0.35;
+    const shiftY = -0.55;
+    let original: f32[] = [];
+    let moving: f32[] = [];
+    let expected: f32[] = [];
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            const phase = (y & 1) * 2 + (x & 1);
+            original.push(f32(referenceValue(phase, float(x), float(y))));
+            const rx = float(x) - shiftX;
+            const ry = float(y) - shiftY;
+            const value = referenceValue(colorOfTarget[phase], rx, ry);
+            expected.push(f32(value));
+            moving.push(f32(value - skyOffset(phase, rx, ry)));
+        }
+    }
+    const reference = new Image {width: width, height: height, channels: 1, samples: original,
+        cards: ["ROWORDER= 'TOP-DOWN'", "BAYERPAT= 'RGGB'"]};
+    // Bottom-up storage of an even-sized BGGR detector has GRBG parity.
+    const target = new Image {width: width, height: height, channels: 1, samples: moving,
+        cards: ["ROWORDER= 'BOTTOM-UP'", "BAYERPAT= 'BGGR'", "XBAYROFF= 2", "YBAYROFF= 0", "CRPIX1  = 10.25"]};
+    const mapping = new Similarity {offsetX: shiftX, offsetY: shiftY};
+    const model = estimateNormalization(reference, target, mapping,
+        new NormalizationOptions {cfa: true, mode: NormalizationMode.Offset, spacing: 8})?;
+    expect(model.planes).toBe(4);
+    for (let phase = 0; phase < 4; phase += 1) {
+        const fitted = normalizationAt(model, phase, 8.25, 6.5)?;
+        expect(fitted.gain).toBe(1.0);
+        expect(absFloat(fitted.offset - skyOffset(phase, 8.25, 6.5)) < 0.000012).toBe(true);
+    }
+    const result = normalizeImage(target, model)?;
+    expect(result.channels).toBe(1);
+    expect(rowsTopDown(result)).toBe(false);
+    expect(result.cards[1]).toBe("BAYERPAT= 'BGGR'");
+    expect(result.cards[4]).toBe("CRPIX1  = 10.25");
+    for (let y = 2; y < height - 2; y += 1) {
+        for (let x = 2; x < width - 2; x += 1) {
+            const at = y * width + x;
+            expect(absFloat(float(result.samples[at]) - float(expected[at])) < 0.000012).toBe(true);
+        }
+    }
+}
+
+test "An explicit Bayer pattern normalizes four storage phases even without mosaic metadata" {
+    let raw: f32[] = [];
+    let exposed: f32[] = [];
+    const width = 12;
+    const height = 12;
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            const phase = (y & 1) * 2 + (x & 1);
+            const texture = float((x * 31 + y * 13 + x * y * 7) % 53 - 20) * 0.125;
+            raw.push(f32(texture));
+            exposed.push(f32(texture * (1.0 + float(phase) * 0.25) + float(phase) * 4.0));
+        }
+    }
+    const target = new Image {width: width, height: height, channels: 1, samples: raw};
+    const reference = new Image {width: width, height: height, channels: 1, samples: exposed};
+    expect(estimateNormalization(reference, target, new Similarity {}, new NormalizationOptions {cfa: true})).toBeErr();
+    for (let i = 0; i < 4; i += 1) {
+        const pattern: BayerPattern = match i {
+            0 => BayerPattern.Rggb, 1 => BayerPattern.Bggr, 2 => BayerPattern.Grbg, _ => BayerPattern.Gbrg,
+        };
+        const model = estimateNormalization(reference, target, new Similarity {},
+            new NormalizationOptions {cfa: true, spacing: 8, pattern: pattern})?;
+        const result = normalizeImage(target, model)?;
+        for (let at = 0; at < result.samples.length; at += 1) {
+            expect(absFloat(float(result.samples[at]) - float(reference.samples[at])) < 0.00001).toBe(true);
+        }
+    }
+}

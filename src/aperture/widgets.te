@@ -1,0 +1,205 @@
+import {tr} from "../localization";
+import {clone, read} from "std/memory";
+import {Store} from "std/reactivity";
+import {monotonicNanos} from "std/time";
+import {Align, Button, Canvas, Column, Font, Icon, Justify, Node, Row, Text, TextInput,
+    TextInputMode, path, rect, strokeRect, styledText} from "std/ui";
+import {TextEditor} from "std/ui/input";
+import {accent, blue, field, ink, muted, paper, secondary, tint} from "./appearance";
+import {RailMotion, hoverAmount, translucent} from "./motion";
+
+export fn caption(value: &string, size: float = 13.0, color: u32 = muted, bold: bool = false, lines: int = 1): Node =>
+    (new Text {value: value, color: color, size: size, bold: bold, maxLines: lines}).render();
+
+export fn checkOption(key: u64, title: &string, w: float, enabled: bool, press: fn(): void): Node {
+    const label = clone(title);
+    return (new Button {key: key, value: title, width: w, height: 22.0, background: u32(0), color: ink,
+        onClick: press, drawContent: c => {
+            rect(c.x, c.y + 3.0, 16.0, 16.0, 4.0, enabled ? blue : field);
+            if enabled { path(iconPath("check"), c.x + 1.0, c.y + 4.0, 0.59, u32(0), ink, 2.0); }
+            else { strokeRect(c.x + 0.5, c.y + 3.5, 15.0, 15.0, 4.0, 1.0, muted); }
+            styledText(label, c.x + 26.0, c.y + 2.0, c.width - 26.0, 13.0, secondary, 0, 1);
+            return Ok(null);
+        }}).render();
+}
+
+export fn action(key: u64, label: &string, width: float, press: fn(): void, primary: bool = false, active: bool = false): Node =>
+    (new Button {key: key, value: label, height: 34.0, width: width, size: 13.0, radius: 10.0,
+        padding: 7.0, align: Align.Center, color: primary ? u32(0xffffffff) : active ? accent : ink,
+        background: primary ? blue : active ? tint : field, onClick: press}).render();
+
+export fn menuItem(key: u64, label: &string, width: float, press: fn(): void, active: bool = false): Node =>
+    (new Button {key: key, value: label, width: width, height: 28.0, size: 12.5, radius: 6.0,
+        padding: 9.0, color: active ? accent : ink, background: active ? tint : u32(0), onClick: press}).render();
+
+export fn bar(children: Node[], gap: float = 6.0): Node =>
+    (new Row {children: children, gap: gap, align: Align.Center}).render();
+
+export fn gap(height: float): Node => (new Column {height: height}).render();
+export fn spacer(): Node => (new Row {flex: 1.0}).render();
+
+export fn iconPath(name: &string): string => match name {
+    "fit" => "M9 4H4v5m11-5h5v5m0 6v5h-5M4 15v5h5",
+    "minus" => "M5 12h14",
+    "close" => "m6 6 12 12M18 6 6 18",
+    "settings" => "M9.45 4.6 10 2.5h4l.55 2.1 1.86 1.08 2.1-.57 2 3.46-1.52 1.56v2.12l1.52 1.56-2 3.46-2.1-.57-1.86 1.08L14 20h-4l-.55-2.22-1.86-1.08-2.1.57-2-3.46 1.52-1.56v-2.12L3.49 8.57l2-3.46 2.1.57Z",
+    "import" => "M12 16V3 M7 8L12 3L17 8 M4 14V20H20V14",
+    "sort" => "M3 5H14 M3 10H11 M3 15H8 M17 5V20 M13 16L17 20L21 16",
+    "back" => "M20 12H4m7-7-7 7 7 7",
+    "code" => "m7 6-5 6 5 6M17 6l5 6-5 6M14 4l-4 16",
+    "denoise" => "M3 8c2-6 4 6 6 0s4 6 6 0 4 6 6 0M3 13c3-4 6 4 9 0s6 4 9 0M3 18h18",
+    "output" => "M12 4v11m-4-4 4 4 4-4M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3",
+    "more" => "M5 12h1 M11.5 12h1 M18 12h1",
+    "copy" => "M12 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6M11 13 20 4m-6 0h6v6",
+    "cache" => "M6.7 17.75H5.7A4.65 4.65 0 0 1 5.4 8.5A6.85 6.85 0 0 1 18.5 9.6A4.15 4.15 0 0 1 18.9 17.75H17.3 M8.6 15.7L11.1 18.2L15.8 12.8",
+    "clock" => "M3 12A9 9 0 1 0 21 12A9 9 0 1 0 3 12 M12 7V12L15 14",
+    "save" => "M4 4h12l4 4v12H4Z M8 4v6h7V4M8 20v-6h8v6",
+    "package" => "m3.5 7 8.5-4.5L20.5 7v10L12 21.5 3.5 17ZM12 21V11.5m-8.5-4.5 8.5 4.5L20.5 7M8 4.7l8.5 4.6v3.2",
+    "load" => "M3 14v5a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-5M12 15V3M7 8l5-5 5 5",
+    "left" => "m15 6-6 6 6 6",
+    "right" => "m9 6 6 6-6 6",
+    "up" => "m7 14 5-5 5 5",
+    "align" => "M12 2V8 M12 16V22 M2 12H8 M16 12H22 M12 5A7 7 0 1 0 12 19A7 7 0 1 0 12 5",
+    "rgb-combine" => "M3 4H7C12 4 12 12 16 12H21 M3 12H16 M3 20H7C12 20 12 12 16 12",
+    "lrgb-combine" => "M3 3H7C12 3 12 12 16 12H21 M3 9H7L14 12 M3 15H7L14 12 M3 21H7C12 21 12 12 16 12",
+    "mix" => "M3 6H6C11 6 12 12 16 12H21 M3 18H6C11 18 12 12 16 12",
+    "down" => "m7 10 5 5 5-5",
+    "custom" => "m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5M12 12v9",
+    "plugin" => "m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5M12 12v9",
+    "source" => "M4 5H20V19H4Z M4 16L9 11L13 15L15 13L20 17 M15 8H16V9H15Z",
+    "focus" => "M12 3V7 M12 17V21 M3 12H7 M17 12H21 M7 12A5 5 0 1 0 17 12A5 5 0 1 0 7 12",
+    "layout" => "M3 9H9V15H3Z M15 3H21V9H15Z M15 15H21V21H15Z M9 12H12V6H15 M12 12V18H15",
+    "deconvolution" => "M9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12 M12 5.8V9 M12 15V18.2 M5.8 12H9 M15 12H18.2 M21.00 12.00L20.84 13.70 M19.79 16.50L18.80 17.89 M16.50 19.79L14.95 20.50 M12.00 21.00L10.30 20.84 M7.50 19.79L6.11 18.80 M4.21 16.50L3.50 14.95 M3.00 12.00L3.16 10.30 M4.21 7.50L5.20 6.11 M7.50 4.21L9.05 3.50 M12.00 3.00L13.70 3.16 M16.50 4.21L17.89 5.20 M19.79 7.50L20.50 9.05",
+    "aperture" => "M12 2.25A9.75 9.75 0 1 0 12 21.75A9.75 9.75 0 1 0 12 2.25 M8.000 12.000L13.528 2.425 M10.000 8.536L21.056 8.536 M14.000 8.536L19.528 18.111 M16.000 12.000L10.472 21.575 M14.000 15.464L2.944 15.464 M10.000 15.464L4.472 5.889",
+    "background" => "M3 6H21 M3 12H21 M3 18H21 M3 18L15 6 M9 18L21 6 M3 12L9 6 M15 18L21 12",
+    "snr" => "M3 7L12 3L21 7L12 11Z M3 12L12 16L21 12 M3 17L12 21L21 17",
+    "ghs" => "M3 3V21H21 M3 21C4 6 6 5 21 3",
+    "stretch" => "M3 20C13 20 11 4 21 4 M3 4V20H21",
+    "curves" => "M3 20C7 20 10 17.6 11.45 12.3 M12.55 9C14.1 4.7 16.1 4 21 4 M10.3 10.6A1.7 1.7 0 1 0 13.7 10.6A1.7 1.7 0 1 0 10.3 10.6",
+    "image" => "M4 3H20Q22 3 22 5V19Q22 21 20 21H4Q2 21 2 19V5Q2 3 4 3Z M3 17L9 10L13 15L16 12L21 17 M15 7H17",
+    "remove-stars" => "M9 2L11 8L17 10L11 12L9 18L7 12L1 10L7 8Z M16 16L22 22 M22 16L16 22",
+    "star-mask" => "M12 3A9 9 0 1 0 12 21A9 9 0 1 0 12 3 M12 3V21 M12 8L15.5 4 M12 12L18.2 5.8 M12 16.5L20 8.5 M12 20.75L20.75 12 M17 20L20 17",
+    "detail" => "M10 3L12 10L19 12L12 14L10 21L8 14L1 12L8 10Z M19 2V8 M16 5H22",
+    "exposure" => "M4 3H20V21H4Z M4 20L20 4 M7 8H12 M9.5 5.5V10.5 M12 17H17",
+    "pedestal" => "M3 19H21 M4 13H20 M12 11V3 M8 7L12 3L16 7",
+    "asinh" => "M3 3V21H21 M4 19Q5 7 21 4",
+    "compress" => "M3 3V21H21 M4 19C10 12 9 5 21 5 M15 10H21",
+    "negative" => "M12 3A9 9 0 1 0 12 21A9 9 0 1 0 12 3 M12 3V21 M12 8H20 M12 12H21 M12 16H20",
+    "saturation" => "M12 2C10 6 5 11 5 15A7 7 0 0 0 19 15C19 11 14 6 12 2Z M9 15Q9 18 12 18",
+    "green-cast" => "M3 18L8 8L12 14L16 4L21 18 M3 21H21 M13 9H20",
+    "red-blue" => "M12 3V21 M3 7H21 M6 7L2 15H10L6 7 M18 7L14 15H22L18 7 M8 21H16",
+    "chroma-denoise" => "M4 9C5 5 10 5 11 9S17 13 20 8 M4 16C7 12 10 14 12 16S17 19 20 15",
+    "red-plane" => "M3 3H21V21H3Z M8 17V7H13A3 3 0 0 1 13 13H8 M12 13L17 18",
+    "green-plane" => "M3 3H21V21H3Z M16 9A5.5 5.5 0 1 0 17 15V12H12",
+    "blue-plane" => "M3 3H21V21H3Z M8 7H13A2.5 2.5 0 0 1 13 12H8 M8 7V17H14A2.5 2.5 0 0 0 14 12H12",
+    "luminance" => "M12 2V5 M12 19V22 M2 12H5 M19 12H22 M12 6A6 6 0 1 0 12 18A6 6 0 1 0 12 6 M10 9V15H15",
+    "red-excess" => "M4 6H10V18H4Z M14 12H21 M1 3H13V21H1Z",
+    "bright-impulses" => "M3 18H8L11 5L14 18H21 M7 12H16 M15 6H21 M18 3V9",
+    "midtones-mask" => "M3 20H21 M3 17C9 17 8 4 12 4C16 4 15 17 21 17 M12 8V15",
+    "saturation-mask" => "M12 2C9 7 5 11 5 15A7 7 0 1 0 19 15C19 11 15 7 12 2Z M12 3V21 M12 12L15 9 M12 17L17 12",
+    "median" => "M3 3H21V21H3Z M9 3V21 M15 3V21 M3 9H21 M3 15H21 M10 12H14",
+    "high-pass" => "M2 12H7L10 4L14 20L17 12H22",
+    "lights-mask" => "M12 7A5 5 0 1 0 12 17A5 5 0 1 0 12 7 M12 2V5 M12 19V22 M2 12H5 M19 12H22 M5 5L7 7 M17 17L19 19 M5 19L7 17 M17 7L19 5",
+    "darks-mask" => "M20 15A9 9 0 1 1 9 3A9 9 0 0 0 20 15Z",
+    "dilate-mask" => "M9 9H15V15H9Z M3 8V3H8 M16 3H21V8 M21 16V21H16 M8 21H3V16",
+    "erode-mask" => "M3 8H8V3 M16 3V8H21 M21 16H16V21 M8 21V16H3 M10 12H14",
+    "invert-mask" => "M12 3A9 9 0 1 0 12 21A9 9 0 1 0 12 3 M12 3V21 M3 12L12 3 M4 17L12 9 M7 20L12 15",
+    "search" => "M10 3A7 7 0 1 0 10 17A7 7 0 1 0 10 3 M15 15L21 21",
+    "info" => "M12 3A9 9 0 1 0 12 21A9 9 0 1 0 12 3 M12 8V8.5 M12 11V16",
+    "folder" => "M3 7H10L12 9H21V20H3Z M3 7V5H8L10 7",
+    "check" => "M5 12L10 17L19 7",
+    "run" => "M8 5L19 12L8 19Z",
+    _ => "M5 12H19 M12 5V19",
+};
+
+export fn glyph(name: &string, size: float, color: u32 = accent): Node =>
+    (new Icon {path: iconPath(name), size: size, color: color, strokeWidth: 1.55, width: size}).render();
+
+export fn iconAction(key: u64, title: &string, name: &string, active: bool, hovered: bool,
+    motion: &Shared<RailMotion>, reduced: bool, press: fn(): void): Node {
+    const shape = iconPath(name);
+    const timeline = clone(motion);
+    const kind = clone(name);
+    return (new Button {key: key, value: title, height: 40.0, width: 40.0, size: 13.0, padding: 0.0,
+        radius: 12.0, background: active ? tint : u32(0), onClick: press,
+        drawContent: canvas => {
+            const level = reduced ? (hovered ? 1.0 : 0.0) : read(timeline, value => hoverAmount(value, kind, monotonicNanos()));
+            if level > 0.0 {
+                rect(canvas.x, canvas.y, canvas.width, canvas.height, 10.0, translucent(field, level));
+            }
+            const color = active ? accent : level > 0.55 ? ink : muted;
+            if !path(shape, canvas.x + (canvas.width - 21.0) * 0.5, canvas.y + (canvas.height - 21.0) * 0.5,
+                0.875, u32(0), color, 1.55) { return Err(tr("Не удалось нарисовать инструмент")); }
+            return Ok(null);
+        }}).render();
+}
+
+export fn fieldEditor(key: u64, title: &string, model: &Store<TextEditor>, width: float,
+    placeholder: string = "", multiline: bool = false): Node =>
+    (new Column {width: width, gap: 4.0, children: [
+        caption(title, 12.0),
+        (new TextInput {key: key, label: title, model: clone(model), placeholder: placeholder, width: width,
+            mode: multiline ? TextInputMode.Multiline : TextInputMode.Plain,
+            size: 13.0, background: paper, color: ink, focusColor: accent, radius: 8.0, padding: 9.0}).render(),
+    ]}).render();
+
+export fn iconButton(key: u64, label: &string, name: &string, width: float, press: fn(): void, size: float = 18.0): Node {
+    const shape = iconPath(name);
+    const more = name == "more";
+    return (new Button {key: key, value: label, width: width, height: 32.0, padding: 0.0, radius: 8.0,
+        background: u32(0), onClick: press, drawContent: canvas => {
+            if more {
+                const cx = canvas.x + canvas.width * 0.5;
+                const cy = canvas.y + canvas.height * 0.5;
+                for (let i = -1; i <= 1; i += 1) {
+                    rect(cx + float(i) * 6.0 - 1.5, cy - 1.5, 3.0, 3.0, 1.5, secondary);
+                }
+                return Ok(null);
+            }
+            if !path(shape, canvas.x + (canvas.width - size) * 0.5, canvas.y + (canvas.height - size) * 0.5,
+                size / 24.0, u32(0), u32(0xffb9bdc8), 1.55) { return Err(tr("Не удалось нарисовать значок")); }
+            return Ok(null);
+        }}).render();
+}
+
+export fn rule(width: float): Node => (new Column {width: width, height: 1.0, background: u32(0xff2c2d32)}).render();
+
+export fn tabButton(key: u64, name: &string, width: float, selected: bool, press: fn(): void): Node =>
+    (new Column {width: width, gap: 0.0, children: [
+        (new Button {key: key, value: name, width: width, height: 44.0, padding: 3.0, radius: 8.0,
+            background: u32(0), size: 14.0, color: selected ? ink : muted, align: Align.Center, onClick: press}).render(),
+        (new Column {height: 2.0, width: width, background: selected ? u32(0xff7faefa) : u32(0)}).render()
+    ]}).render();
+
+// Native raster draws use rectangular clips. Paint the four corner segments
+// in the enclosing surface after drawing the image, keeping the crop intact.
+export fn roundPhoto(x: float, y: float, width: float, height: float, radius: float, color: u32) {
+    const scale = radius / 16.0;
+    path("M0 0 H16 C7.16 0 0 7.16 0 16 Z", x, y, scale, color, u32(0), 0.0);
+    path("M16 0 V16 C16 7.16 8.84 0 0 0 Z", x + width - radius, y, scale, color, u32(0), 0.0);
+    path("M0 16 V0 C0 8.84 7.16 16 16 16 Z", x, y + height - radius, scale, color, u32(0), 0.0);
+    path("M16 16 H0 C8.84 16 16 8.84 16 0 Z", x + width - radius, y + height - radius, scale, color, u32(0), 0.0);
+}
+
+// The native renderer has no CSS shadow property. Draw non-overlapping
+// rounded bands sampled from the Gaussian edge response before the fill.
+// Avoid stacking many nearly transparent fills over the entire workspace.
+export fn panelShadow(c: &Canvas, radius: float, fill: u32, dialog: bool): Result<null, string> {
+    const edge = [0.726, 0.655, 0.579, 0.500, 0.421, 0.345, 0.274, 0.212, 0.159,
+        0.115, 0.081, 0.055, 0.036, 0.023, 0.014, 0.008, 0.005];
+    for (let layer = 0; layer < 2; layer += 1) {
+        const dy = layer == 0 ? (dialog ? 20.0 : 8.0) : 2.0;
+        const spacing = layer == 0 ? (dialog ? 7.0 : 3.0) : 1.0;
+        const shade = layer == 0 ? (dialog ? 0.4 : 0.267) : (dialog ? 0.2 : 0.133);
+        for (let i = 0; i < edge.length; i += 1) {
+            const d = (float(i) - 3.0) * spacing;
+            const rounding = radius + d;
+            if rounding < 0.0 { continue; }
+            strokeRect(c.x - d, c.y + dy - d, c.width + 2.0 * d, c.height + 2.0 * d,
+                rounding, spacing, translucent(u32(0), edge[i] * shade));
+        }
+    }
+    rect(c.x, c.y, c.width, c.height, radius, fill);
+    strokeRect(c.x + 0.5, c.y + 0.5, c.width - 1.0, c.height - 1.0, radius - 0.5, 1.0, u32(0x17ffffff));
+    return Ok(null);
+}

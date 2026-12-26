@@ -1,0 +1,56 @@
+import {isFinite, max, min, round} from "std/math";
+import {Image} from "../image";
+import {ToneLayer} from "./tone-map";
+
+// Capture the distribution before the screen transfer. Bound the work per
+// thumbnail, and keep only a compact histogram in the preview cache.
+export fn sampleBins(image: &Image): int[] {
+    const n = image.width * image.height;
+    const step = max(1, (n + 16383) / 16384);
+    const rgb = image.channels == 3;
+    const size = rgb ? 1280 : 256;
+    let bins: int[] = [];
+    bins.reserve(size);
+    for (let i = 0; i < size; i += 1) { bins.push(0); }
+    for (let i = 0; i < n; i += step) {
+        let lum = 0.0;
+        let complete = true;
+        for (let c = 0; c < image.channels; c += 1) {
+            const v = float(image.samples[i + n * c]);
+            if !isFinite(v) { complete = false; continue; }
+            const index = int(max(0.0, min(1.0, v)) * 255.0 + 0.5);
+            bins[index] += 1;
+            if rgb {
+                const slot = (c + 1) * 256 + index; bins[slot] += 1;
+                lum += v * (c == 0 ? 0.2126 : c == 1 ? 0.7152 : 0.0722);
+            }
+        }
+        if rgb && complete { const slot = 1024 + int(max(0.0, min(1.0, lum)) * 255.0 + 0.5); bins[slot] += 1; }
+    }
+    return bins;
+}
+
+export fn toneBins(bins: &int[], channel: &string): int[] {
+    const offset = bins.length == 1280 ? match channel { "rgb" => 0, "r" => 256, "g" => 512, "b" => 768, _ => 1024 } : 0;
+    let result: int[] = [];
+    if bins.length < offset + 256 { return result; }
+    for (let i = 0; i < 256; i += 1) { result.push(bins[offset + i]); }
+    return result;
+}
+
+export fn autoClip(layer: &mut ToneLayer, bins: &int[], shadows: bool) {
+    if bins.length != 256 { return; }
+    let count = 0;
+    for (let i = 0; i < bins.length; i += 1) { count += bins[i]; }
+    if count == 0 { return; }
+    let remaining = count / 1000;
+    for (let i = 0; i < bins.length; i += 1) {
+        const index = shadows ? i : 255 - i;
+        remaining -= bins[index];
+        if remaining >= 0 { continue; }
+        const x = round(float(index) / 255.0 * 1000000.0) / 1000000.0;
+        if shadows && x < layer.highlights { layer.shadows = x; }
+        if !shadows && x > layer.shadows { layer.highlights = x; }
+        return;
+    }
+}

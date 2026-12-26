@@ -1,0 +1,6 @@
+// A graded mask around bright local maxima. Suppress the cores themselves.
+export native fn process_sample(value: f32, mean: f32, peak: f32, mapped: f32, threshold: f32): f32 {
+    if peak <= threshold || peak <= value || value <= 0.0 { return f32(0.0); }
+    const ratio = value / peak;
+    return f32(4.0) * ratio * (f32(1.0) - ratio) * (peak - threshold) / peak;
+}

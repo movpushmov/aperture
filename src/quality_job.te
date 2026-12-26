@@ -1,0 +1,123 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {canonicalize, readFileBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {eprint} from "std/io";
+import {clone} from "std/memory";
+import {join} from "std/path";
+import {executablePath} from "std/platform";
+import {encode, parse} from "std/schema";
+import {ownFuture} from "std/tasks";
+import {fromUtf8, trim} from "std/text";
+import {loadFits, saveFits} from "./fits";
+import {astroSource} from "./formats";
+import {Image} from "./image";
+import {exportQualityXisf} from "./quality_export";
+import {loadQualityImage, loadQualityReport, saveQualityReport, scanQuality} from "./quality_report";
+import {maximumQualityFrames} from "./quality_report_json";
+import {QualityInput, QualityReport, QualitySource} from "./quality_report_types";
+import {reducePreview} from "./tone";
+import {captureWindowWorker} from "./worker_capture";
+
+const measureFlag = "--yasip-quality-worker";
+const previewFlag = "--yasip-quality-preview";
+const exportFlag = "--yasip-quality-export";
+const maximumRequestBytes = 4 * 1024 * 1024;
+
+struct MeasureRequest { inputs: QualityInput[]; cfa: string; allImages: bool = false; }
+
+export fn isQualityWorker(args: &string[]): bool =>
+    args.length > 0 && (args[0] == measureFlag || args[0] == previewFlag || args[0] == exportFlag);
+
+fn expandQualityInputs(inputs: &QualityInput[]): Result<QualityInput[], string> {
+    let expanded: QualityInput[] = [];
+    for (let i = 0; i < inputs.length; i += 1) {
+        const input = &inputs[i];
+        const frames = match astroSource(input.path) {
+            Ok(source) => match source.images() { Ok(images) => images, Err(_) => [], }, Err(_) => [],
+        };
+        if input.index != null || frames.length == 0 { expanded.push(clone(input)); }
+        else {
+            if frames.length > maximumQualityFrames - expanded.length { return Err(tr("Серия содержит больше 4096 изображений")); }
+            for (let j = 0; j < frames.length; j += 1) {
+                expanded.pushMove(new QualityInput {path: input.path, index: frames[j].index});
+            }
+        }
+        if expanded.length > maximumQualityFrames { return Err(tr("Серия содержит больше 4096 изображений")); }
+    }
+    return Ok(expanded);
+}
+
+fn runRequest(args: &string[]): Result<null, string> {
+    if args.length != 3 { return Err("Expected a quality request and an output path"); }
+    if args[0] == exportFlag {
+        return exportQualityXisf(args[2], loadQualityReport(args[1])?, null, AtomicWriteMode.Replace);
+    }
+    const json = fromUtf8(readFileBounded(args[1], maximumRequestBytes)?)?;
+    if args[0] == previewFlag {
+        const source = match parse<QualitySource>(json) {
+            Ok(value) => value, Err(error) => { return Err(error.path + " · " + error.message); },
+        };
+        const image = loadQualityImage(source)?;
+        return saveFits(args[2], reducePreview(image, 768)?, AtomicWriteMode.CreateNew);
+    }
+    const request = match parse<MeasureRequest>(json) {
+        Ok(value) => value, Err(error) => { return Err(error.path + " · " + error.message); },
+    };
+    const report = request.allImages ? scanQuality(expandQualityInputs(request.inputs)?, request.cfa)? :
+        scanQuality(request.inputs, request.cfa)?;
+    return saveQualityReport(args[2], report, AtomicWriteMode.CreateNew);
+}
+
+export fn runQualityWorker(args: &string[]): int => match runRequest(args) {
+    Ok(_) => 0, Err(error) => { eprint(error); return 1; },
+};
+
+fn requestJson<T>(payload: &T): Result<string, string> => match encode(payload) {
+    Ok(json) => Ok(json), Err(error) => Err(error.path + " · " + error.message),
+};
+
+async fn captureQualityJob(flag: string, request: string, directory: string, output: string, timeoutMillis: int): Result<null, string> {
+    const result = (await ownFuture(captureWindowWorker(executablePath()?, [flag, request, output], directory, timeoutMillis, 16384)))?;
+    if result.timedOut { return Err(tr("Истекло время обработки серии")); }
+    if result.status != 0 {
+        const error = trim(result.stderr);
+        return Err(error == "" ? tr("Не удалось обработать кадры серии") : error);
+    }
+    return Ok(null);
+}
+
+async fn runQualityJob(flag: string, json: string, directory: string, output: string, timeoutMillis: int): Result<null, string> {
+    const request = join(directory, "request.json")?;
+    writeTextAtomic(request, json, AtomicWriteMode.CreateNew)?;
+    return await ownFuture(captureQualityJob(flag, request, directory, output, timeoutMillis));
+}
+
+export async fn scanQualityInWorker(inputs: QualityInput[], cfa: string, allImages: bool): Result<QualityReport, string> {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-series-"})?;
+    defer { reportFailure(folder.cleanup()); }
+    const directory = canonicalize(folder.path())?;
+    const output = join(directory, "quality.json")?;
+    const json = requestJson(new MeasureRequest {inputs: inputs, cfa: cfa, allImages: allImages})?;
+    (await ownFuture(runQualityJob(measureFlag, json, directory, output, 3600000)))?;
+    return loadQualityReport(output);
+}
+
+export async fn previewQualityInWorker(source: QualitySource): Result<Image, string> {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-blink-"})?;
+    defer { reportFailure(folder.cleanup()); }
+    const directory = canonicalize(folder.path())?;
+    const output = join(directory, "preview.fits")?;
+    (await ownFuture(runQualityJob(previewFlag, requestJson(source)?, directory, output, 600000)))?;
+    return loadFits(output);
+}
+
+export async fn exportQualityInWorker(report: QualityReport, output: string): Result<null, string> {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-quality-export-"})?;
+    defer { reportFailure(folder.cleanup()); }
+    const directory = canonicalize(folder.path())?;
+    const request = join(directory, "quality.json")?;
+    saveQualityReport(request, report, AtomicWriteMode.CreateNew)?;
+    return await ownFuture(captureQualityJob(exportFlag, request, directory, output, 3600000));
+}

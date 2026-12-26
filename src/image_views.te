@@ -1,0 +1,74 @@
+import {clone} from "std/memory";
+import {PixelPass, pixelPass, pointRecipe} from "./aperture/pixels";
+import {isFinite} from "std/math";
+import {codeUnitAt, slice} from "std/text";
+import {Image, rowsTopDown, sameSampling, validateImage} from "./image";
+
+export struct NamedImage { id: string; image: Image; }
+export struct LiveImage { id: string; image: Shared<Image>; }
+export struct ViewMask { id: string; inverted: bool = false; }
+
+export fn validViewId(id: &string): bool {
+    if id.length == 0 || id.length > 128 { return false; }
+    for (let i = 0; i < id.length; i += 1) {
+        const c = match codeUnitAt(id, i) { Ok(value) => value, Err(_) => -1 };
+        if !(c == 95 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || i > 0 && c >= 48 && c <= 57) { return false; }
+    }
+    return true;
+}
+
+export fn maskCompatible(target: &Image, mask: &Image): bool =>
+    target.width == mask.width && target.height == mask.height && (mask.channels == 1 || mask.channels == target.channels);
+
+export fn imageViewIndex(views: &NamedImage[], id: &string): int {
+    for (let i = 0; i < views.length; i += 1) { if views[i].id == id { return i; } }
+    return -1;
+}
+
+// Use direct copies at both endpoints, including a missing sample or signed zero.
+// A missing mask value protects that pixel in either inversion state.
+export fn blendWithMask(before: &Image, after: &mut Image, mask: &Image, inverted: bool): Result<null, string> {
+    validateImage(before)?;
+    validateImage(after)?;
+    validateImage(mask)?;
+    if !sameSampling(before, after) { return Err("A masked edit must preserve the target's geometry and channels"); }
+    if !maskCompatible(before, mask) { return Err("The mask must match the target dimensions and be monochrome or match its channels"); }
+    const area = before.width * before.height;
+    const flipped = rowsTopDown(before) != rowsTopDown(mask);
+    if !flipped && !inverted && before.samples.length <= 33333333 && pointRecipe() == 4 {
+        let planes = clone(before.samples);
+        planes.pushAll(after.samples);
+        for (let c = 0; c < (mask.channels == 1 ? before.channels : 1); c += 1) { planes.pushAll(mask.samples); }
+        if pixelPass(PixelPass.Mask, planes, [0.0]) {
+            for (let i = 0; i < after.samples.length; i += 1) { after.samples[i] = planes[i]; }
+            return Ok(null);
+        }
+    }
+    for (let c = 0; c < before.channels; c += 1) {
+        const channelBase = c * area;
+        const maskBase = mask.channels == 1 ? 0 : channelBase;
+        for (let y = 0; y < before.height; y += 1) {
+            const row = channelBase + y * before.width;
+            const maskRow = maskBase + (flipped ? before.height - 1 - y : y) * before.width;
+            for (let x = 0; x < before.width; x += 1) {
+                const pos = row + x;
+                const weight = float(mask.samples[maskRow + x]);
+                const fraction = inverted ? 1.0 - weight : weight;
+                if !isFinite(weight) || fraction <= 0.0 { after.samples[pos] = before.samples[pos]; }
+                else if fraction < 1.0 {
+                    after.samples[pos] = f32((1.0 - fraction) * float(before.samples[pos]) + fraction * float(after.samples[pos]));
+                }
+            }
+        }
+    }
+    return Ok(null);
+}
+
+export fn finishMaskedEdit(before: &Image, after: &mut Image, pixels: &Image, binding: &ViewMask): Result<null, string> {
+    blendWithMask(before, after, pixels, binding.inverted)?;
+    const note = (binding.inverted ? "YASIP inverted mask " : "YASIP mask ") + binding.id;
+    for (let at = 0; at < note.length; at += 72) {
+        after.cards.push("HISTORY " + slice(note, at, at + 72 < note.length ? at + 72 : note.length));
+    }
+    return Ok(null);
+}

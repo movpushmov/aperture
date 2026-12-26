@@ -1,0 +1,3 @@
+// Inject local luminance detail without changing channel differences.
+export native fn process_sample(value: f32, mean: f32, peak: f32, luminance: f32, amount: f32): f32 =>
+    value + (luminance - mean) * amount;

@@ -1,0 +1,258 @@
+import {XmlDocument, parseBytes} from "std/data/xml";
+import {encodeHex} from "std/encoding";
+import {canonicalize, readBytes, readFileRange} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {clone, share} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {indexOf, split, toString} from "std/text";
+import {Image, float32Bits, float32FromBits, missingSample, rowsTopDown} from "../src/image";
+import {LiveImage} from "../src/image_views";
+import {parseXisfUnsigned} from "../src/xisf_numbers";
+import {listXisfImages, loadXisf, loadXisfImage} from "../src/xisf_read";
+import {XisfCompression, XisfWriteOptions, encodeXisf, encodeXisfWithOptions, saveXisf,
+    saveXisfSetWithOptions, saveXisfWithOptions} from "../src/xisf_write";
+import {verifyXisfChecksum} from "../src/xisf_checksum";
+
+const xisfNamespace = "http://www.pixinsight.com/xisf";
+
+fn byteSpan(bytes: &u8[], from: int, to: int): u8[] {
+    let span: u8[] = [];
+    span.reserve(to - from);
+    for (let at = from; at < to; at += 1) { span.push(bytes[at]); }
+    return span;
+}
+
+fn header(bytes: &u8[]): Result<XmlDocument, string> {
+    const length = int(bytes[8]) + int(bytes[9]) * 256 + int(bytes[10]) * 65536 + int(bytes[11]) * 16777216;
+    return match parseBytes(byteSpan(bytes, 16, 16 + length)) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.message),
+    };
+}
+
+fn containsCard(cards: &string[], text: &string): bool {
+    for (let i = 0; i < cards.length; i += 1) {
+        if indexOf(&cards[i], text, 0) >= 0 { return true; }
+    }
+    return false;
+}
+
+test "XISF writer stores physical Float32 values in aligned top-first RGB planes" {
+    const source = new Image {width: 2, height: 2, channels: 3, samples: [
+        f32(-2.5), f32(1.25), f32(4.5), missingSample(),
+        f32(10.0), f32(20.0), f32(30.0), f32(40.0),
+        f32(0.5), f32(-0.5), f32(14.0), f32(-14.0),
+    ], cards: ["ROWORDER= 'BOTTOM-UP'", "CRPIX1  = 1.5", "CRPIX2  = 1.25", "CD1_1   = 0.1", "CD2_2   = 0.2",
+        "OBJECT  = ' O''Brien/SII & H-alpha ' / <catalog> \"name\"", "HISTORY Preserved data"]};
+    const encoded = encodeXisf(&source)?;
+    expect(encodeHex(byteSpan(&encoded, 0, 8))).toBe("5849534630313030");
+    expect(encodeHex(byteSpan(&encoded, 12, 16))).toBe("00000000");
+    const parsed = header(&encoded)?;
+    const written = parsed.findElement(xisfNamespace, "Image");
+    if written == null { return Err("XISF image element is absent"); }
+    expect(written.findAttribute("bounds") ?? "").toBe("-14:40");
+    expect(written.findAttribute("pixelStorage") ?? "").toBe("Planar");
+    expect(written.findAttribute("byteOrder") ?? "").toBe("little");
+    expect(written.findAttribute("location") ?? "").toBe("attachment:4096:48");
+    expect(encodeHex(byteSpan(&encoded, 4096, encoded.length))).toBe(
+        "000090400000c07f000020c00000a03f0000f04100002042000020410000a04100006041000060c10000003f000000bf");
+    const folder = createDirectory(new TempOptions {prefix: "yasip-xisf-write-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "round-trip.xisf")?;
+    saveXisf(&path, &source, AtomicWriteMode.CreateNew)?;
+    const restored = loadXisf(&path)?;
+    expect(rowsTopDown(&restored)).toBe(true);
+    expect(float(restored.samples[2])).toBe(-2.5);
+    expect(float(restored.samples[7])).toBe(20.0);
+    expect(containsCard(&restored.cards, "CRPIX2  = 1.75")).toBe(true);
+    expect(containsCard(&restored.cards, "CD2_2   = -0.2")).toBe(true);
+    expect(containsCard(&restored.cards, "' O''Brien/SII & H-alpha ' / <catalog> \"name\"")).toBe(true);
+    expect(containsCard(&restored.cards, "HISTORY Preserved data")).toBe(true);
+}
+
+test "XISF writer aligns a long XML header and checksums compressed bytes" {
+    let samples: f32[] = [];
+    for (let i = 0; i < 256; i += 1) { samples.push(f32(i % 4)); }
+    let cards = ["ROWORDER= 'TOP-DOWN'", "BAYERPAT= 'RGGB'", "XBAYROFF= 1"];
+    for (let i = 0; i < 85; i += 1) {
+        cards.push("HISTORY Export metadata beyond one alignment unit");
+    }
+    const source = new Image {width: 16, height: 16, channels: 1, samples: samples, cards: cards};
+    const options = new XisfWriteOptions {zlib: true, checksum: "sha3-256"};
+    let encoded = encodeXisfWithOptions(&source, &options)?;
+    const parsed = header(&encoded)?;
+    const written = parsed.findElement(xisfNamespace, "Image");
+    if written == null { return Err("XISF image element is absent"); }
+    const cfa = parsed.findElement(xisfNamespace, "ColorFilterArray");
+    if cfa == null { return Err("XISF CFA element is absent"); }
+    expect(cfa.findAttribute("pattern") ?? "").toBe("GRBG");
+    expect(written.findAttribute("compression") ?? "").toBe("zlib+sh:1024:4");
+    expect(indexOf(written.findAttribute("checksum") ?? "", "sha3-256:", 0)).toBe(0);
+    const location = split(written.findAttribute("location") ?? "", ":");
+    const offset = int(parseXisfUnsigned(&location[1], u64(encoded.length))?);
+    expect(offset > 4096 && offset % 4096 == 0 && offset < encoded.length).toBe(true);
+    const folder = createDirectory(new TempOptions {prefix: "yasip-xisf-checksum-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const directory = canonicalize(folder.path())?;
+    const path = join(directory, "valid.xisf")?;
+    saveXisfWithOptions(&path, &source, AtomicWriteMode.CreateNew, &options)?;
+    const restored = loadXisf(&path)?;
+    expect(float(restored.samples[1])).toBe(1.0);
+    expect(float(restored.samples[255])).toBe(3.0);
+    expect(containsCard(&restored.cards, "BAYERPAT= 'GRBG'")).toBe(true);
+    const tampered = join(directory, "tampered.xisf")?;
+    encoded[offset] = u8(int(encoded[offset]) ^ 1);
+    writeBytesAtomic(&tampered, &encoded, AtomicWriteMode.CreateNew)?;
+    const result = loadXisf(&tampered);
+    expect(match result { Err(error) => indexOf(&error, "checksum", 0) >= 0, Ok(_) => false }).toBe(true);
+}
+
+struct WriterCase {
+    codec: XisfCompression;
+    name: string;
+    checksum: string;
+}
+
+test "XISF sets retain individual geometry, orientation, WCS, CFA, and stored checksums with every codec" {
+    let samples: f32[] = [];
+    for (let i = 0; i < 240; i += 1) { samples.push(f32(i / 40 - 3)); }
+    const frames = [
+        new LiveImage {id: "mosaic", image: share(new Image {width: 40, height: 6, channels: 1, samples: samples,
+            cards: ["ROWORDER= 'BOTTOM-UP'", "BAYERPAT= 'RGGB'", "XBAYROFF= 1", "CRPIX2  = 2.25",
+                "CD1_1   = 0.125", "CD2_2   = 0.25", "OBJECT  = 'Mosaic & star'"]})},
+        new LiveImage {id: "reference_RGB", image: share(new Image {width: 1, height: 1, channels: 3,
+            samples: [f32(-0.123), f32(4.526), f32(0.7)],
+            cards: ["ROWORDER= 'TOP-DOWN'", "CRPIX2  = 1.125", "CD2_2   = 0.7", "OBJECT  = 'RGB reference'"]})},
+    ];
+    const cases = [
+        new WriterCase {codec: XisfCompression.Zlib, name: "zlib", checksum: "sha-1"},
+        new WriterCase {codec: XisfCompression.Lz4, name: "lz4", checksum: "sha-256"},
+        new WriterCase {codec: XisfCompression.Lz4Hc, name: "lz4hc", checksum: "sha-512"},
+        new WriterCase {codec: XisfCompression.Zstd, name: "zstd", checksum: "sha3-256"},
+        new WriterCase {codec: XisfCompression.None, name: "none", checksum: "sha3-512"},
+    ];
+    const folder = createDirectory(new TempOptions {prefix: "yasip-xisf-set-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const directory = canonicalize(folder.path())?;
+    for (let i = 0; i < cases.length; i += 1) {
+        const codec = &cases[i];
+        const path = join(&directory, codec.name + ".xisf")?;
+        const options = new XisfWriteOptions {compression: codec.codec, level: 52, checksum: codec.checksum};
+        saveXisfSetWithOptions(&path, &frames, AtomicWriteMode.CreateNew, &options)?;
+        const listed = listXisfImages(&path)?;
+        expect(listed.length).toBe(2);
+        expect(listed[0].name).toBe("mosaic");
+        expect(listed[0].width).toBe(40);
+        expect(listed[1].name).toBe("reference_RGB");
+        expect(listed[1].channels).toBe(3);
+        const restoredMosaic = loadXisfImage(&path, 0)?;
+        const restoredRgb = loadXisfImage(&path, 1)?;
+        expect(rowsTopDown(&restoredMosaic) && rowsTopDown(&restoredRgb)).toBe(true);
+        expect(float(restoredMosaic.samples[0])).toBe(2.0);
+        expect(float(restoredMosaic.samples[239])).toBe(-3.0);
+        expect(float32Bits(restoredRgb.samples[0]) == float32Bits(f32(-0.123))).toBe(true);
+        expect(containsCard(&restoredMosaic.cards, "CRPIX2  = 4.75")).toBe(true);
+        expect(containsCard(&restoredMosaic.cards, "CD2_2   = -0.25")).toBe(true);
+        expect(containsCard(&restoredMosaic.cards, "BAYERPAT= 'GRBG'")).toBe(true);
+        expect(containsCard(&restoredMosaic.cards, "Mosaic & star")).toBe(true);
+        expect(containsCard(&restoredRgb.cards, "CRPIX2  = 1.125")).toBe(true);
+        expect(containsCard(&restoredRgb.cards, "RGB reference")).toBe(true);
+        const encoded = readBytes(&path)?;
+        const parsed = header(&encoded)?;
+        const elements = parsed.root.childElements();
+        const mosaicCodec = elements[0].findAttribute("compression");
+        if codec.codec == XisfCompression.None {
+            expect(mosaicCodec == null).toBe(true);
+        } else {
+            expect(mosaicCodec ?? "").toBe(codec.name + "+sh:960:4");
+        }
+        expect(elements[1].findAttribute("compression") == null).toBe(true);
+        let previousEnd = 0;
+        for (let n = 0; n < 2; n += 1) {
+            const rawLocation = elements[n].findAttribute("location") ?? "";
+            const location = split(&rawLocation, ":");
+            const at = int(parseXisfUnsigned(&location[1], u64(encoded.length))?);
+            const length = int(parseXisfUnsigned(&location[2], u64(encoded.length))?);
+            expect(at % 4096 == 0 && at >= previousEnd && length <= encoded.length - at).toBe(true);
+            const checksum = elements[n].findAttribute("checksum") ?? "";
+            expect(indexOf(&checksum, codec.checksum + ":", 0)).toBe(0);
+            verifyXisfChecksum(byteSpan(&encoded, at, at + length), &checksum)?;
+            previousEnd = at + length;
+        }
+        expect(previousEnd).toBe(encoded.length);
+    }
+}
+
+test "XISF writer retains an incompressible shuffled subblock and compresses the next byte lane" {
+    const width = 1024;
+    const height = 1028;
+    const samples = width * height;
+    let pixels: f32[] = [];
+    pixels.reserve(samples);
+    let state = u32(0x8df1a1ed);
+    for (let i = 0; i < samples; i += 1) {
+        state = state ^ (state << 13);
+        state = state ^ (state >> 17);
+        state = state ^ (state << 5);
+        let bits = state;
+        if (bits & u32(0x7f800000)) == u32(0x7f800000) { bits = bits ^ u32(0x01000000); }
+        if i >= samples - 16384 { bits = (bits & u32(0x00ffffff)) | u32(0x3f000000); }
+        pixels.push(float32FromBits(bits));
+    }
+    const firstBits = float32Bits(pixels[0]);
+    const secondLaneBits = float32Bits(pixels[samples - 16384]);
+    const lastBits = float32Bits(pixels[samples - 1]);
+    const image = new Image {width: width, height: height, channels: 1, samples: pixels,
+        cards: ["ROWORDER= 'TOP-DOWN'"]};
+    const folder = createDirectory(new TempOptions {prefix: "yasip-xisf-subblocks-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "mixed.xisf")?;
+    saveXisfWithOptions(&path, &image, AtomicWriteMode.CreateNew, new XisfWriteOptions {
+        compression: XisfCompression.Lz4, checksum: "sha-256",
+    })?;
+    const parsed = header(readFileRange(&path, 0, 4096)?)?;
+    const written = parsed.findElement(xisfNamespace, "Image");
+    if written == null { return Err("XISF image element is absent"); }
+    const subblocks = split(written.findAttribute("subblocks") ?? "", ":");
+    expect(subblocks.length).toBe(2);
+    expect(subblocks[0]).toBe("4194304,4194304");
+    const last = split(&subblocks[1], ",");
+    expect(last[1]).toBe("16384");
+    const compressedLength = int(parseXisfUnsigned(&last[0], u64(16384))?);
+    expect(compressedLength < 16384).toBe(true);
+    expect(written.findAttribute("compression") ?? "").toBe("lz4+sh:" + toString(samples * 4) + ":4");
+    const restored = loadXisf(&path)?;
+    expect(float32Bits(restored.samples[0]) == firstBits).toBe(true);
+    expect(float32Bits(restored.samples[samples - 16384]) == secondLaneBits).toBe(true);
+    expect(float32Bits(restored.samples[samples - 1]) == lastBits).toBe(true);
+}
+
+test "XISF set export leaves the destination intact when IDs, geometry or options are invalid" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-xisf-atomic-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "existing.xisf")?;
+    writeBytesAtomic(&path, [u8(1), u8(2), u8(3)], AtomicWriteMode.CreateNew)?;
+    const valid = share(new Image {width: 1, height: 1, channels: 1, samples: [f32(1.0)]});
+    const invalid = share(new Image {width: 3, height: 1, channels: 1, samples: [f32(1.0)]});
+    const duplicates = [new LiveImage {id: "same", image: clone(valid)}, new LiveImage {id: "same", image: clone(valid)}];
+    const badId = [new LiveImage {id: "invalid-id", image: clone(valid)}];
+    const badGeometry = [new LiveImage {id: "valid", image: clone(valid)}, new LiveImage {id: "wrong_shape", image: invalid}];
+    const options = new XisfWriteOptions {};
+    expect(match saveXisfSetWithOptions(&path, &duplicates, AtomicWriteMode.Replace, &options) {
+        Err(_) => true, Ok(_) => false,
+    }).toBe(true);
+    expect(match saveXisfSetWithOptions(&path, &badId, AtomicWriteMode.Replace, &options) {
+        Err(_) => true, Ok(_) => false,
+    }).toBe(true);
+    expect(match saveXisfSetWithOptions(&path, &badGeometry, AtomicWriteMode.Replace, &options) {
+        Err(_) => true, Ok(_) => false,
+    }).toBe(true);
+    const badLevel = new XisfWriteOptions {compression: XisfCompression.Zlib, level: 101};
+    const goodSet = [new LiveImage {id: "valid", image: valid}];
+    expect(match saveXisfSetWithOptions(&path, &goodSet, AtomicWriteMode.Replace, &badLevel) {
+        Err(_) => true, Ok(_) => false,
+    }).toBe(true);
+    expect(encodeHex(readBytes(&path)?)).toBe("010203");
+}

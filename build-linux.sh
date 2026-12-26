@@ -1,0 +1,65 @@
+#!/bin/bash
+# Cross-compile on the same Apple Silicon host as the macOS and Windows builds.
+set -euo pipefail
+cd "$(dirname "$0")"
+project="$PWD"
+. scripts/cross-sdk.sh
+target=x86_64-unknown-linux-gnu
+version=$(python3 scripts/version.py)
+work=$(mktemp -d "${TMPDIR:-/tmp}/aperture-linux.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+out="$work/out"
+export LLVM_PREFIX="$(brew --prefix llvm)"
+export PATH="$(brew --prefix lld)/bin:$PATH"
+export APERTURE_SYSROOT="$work/sysroot"
+export TEYRA_CLANG="$project/linux/cross-clang"
+unset APERTURE_GUI TEYRA_UI_LIBRARY
+mkdir -p "$out"/Resources/{Runtime,Licenses,NodeSDK/bin,Profiles,Examples} "$work/tool" "$work/source"
+python3 linux/fetch.py "$APERTURE_SYSROOT"
+ln -s usr/lib "$APERTURE_SYSROOT/lib"
+ln -s usr/lib64 "$APERTURE_SYSROOT/lib64"
+
+runtime="$out/Resources/Runtime"
+sdk="$out/Resources/NodeSDK/bin"
+wasm="$APERTURE_SYSROOT/wasmtime"
+cc="$TEYRA_CLANG"
+"$cc" -O2 -shared -fPIC linux/desktop.c -o "$runtime/libaperture_desktop.so" -lSDL3
+"$cc" -O2 -shared -fPIC windows/export.c -o "$runtime/libaperture_export.so" -lpng16 -ljpeg -lz
+"$cc" -O2 -shared -fPIC windows/wasm.c -I"$wasm/include" -L"$wasm/lib" -lwasmtime -o "$runtime/libaperture_wasm.so"
+"$cc" -O2 macos/git-reader.c -o "$sdk/git-reader" -lgit2
+cms="$(brew --prefix little-cms2)"
+clang windows/profiles.c -I"$cms/include" -L"$cms/lib" -llcms2 -o "$work/profiles"
+(cd "$out/Resources/Profiles" && "$work/profiles")
+scripts/build-updater.sh Linux-x64 "$out/aperture-update"
+cp LICENSE "$out/"
+cp examples/*/*.yasip-plugin examples/*/*.aplugin "$out/Resources/Examples/"
+cp src/aperture/assets/LICENSE-M42.txt "$out/Resources/"
+python3 scripts/version.py > "$out/Resources/Aperture.version"
+
+if [ -n "${APERTURE_SDK_APP:-}" ]; then
+    python3 "$project/scripts/reuse-sdk.py" Linux-x64 "$work/out"
+else
+    rsync -a --exclude .teyra --exclude .git --exclude .DS_Store "$teyra"/{compiler,extensions,runtime,third_party,std,native,tools} "$work/tool/"
+    mkdir -p "$work/out/Resources/Licenses"
+    cp "$teyra/LICENSE" "$work/out/Resources/Licenses/Teyra.txt"
+fi
+rsync -a --exclude .teyra --exclude .git --exclude .DS_Store src "$work/source/"
+cp project.json "$work/source/"
+if [ -z "${APERTURE_SDK_APP:-}" ]; then
+    python3 linux/prepare_ui.py "$work/tool/native/ui/desktop"
+    cd "$work/tool"
+    "$compiler" build native/ui/desktop/aperture.te --target "$target" --prod -o "$out/libteyra_ui_native.so" --lib
+    mv "$out/libteyra_ui_native.h" "$work/"
+fi
+cd "$work/source"
+"$compiler" build src/main.te --target "$target" --prod -o "$out/Aperture"
+"$compiler" build src/cli.te --target "$target" --prod -o "$out/aperture-cli"
+if [ -z "${APERTURE_SDK_APP:-}" ]; then
+    cd "$work/tool"
+    (unset TEYRA_CLANG; "$compiler" run tools/generate_std_bundle.te -- --project "$work/tool")
+    "$compiler" build compiler/main.te --target "$target" --prod -o "$sdk/teyra"
+    python3 "$project/scripts/stage-std.py" "$work/tool/std" "$sdk/std"
+fi
+cd "$project"
+python3 linux/package.py "$APERTURE_SYSROOT" "$out"
+python3 scripts/package.py "$out" Aperture "dist/Aperture-$version-Linux-x64.zip"

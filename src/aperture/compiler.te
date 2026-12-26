@@ -1,0 +1,92 @@
+import {tr} from "../localization";
+import {reportFailure} from "../diagnostics";
+import {maximumModuleBytes, ModuleProfile} from "../plugins/admission";
+import {validateModule} from "../plugins/wasm_engine";
+import {canonicalize, metadata, readFileBounded} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic, writeTextAtomic} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {join} from "std/path";
+@cfg(os == "windows") {
+    import {CaptureOptions, captureOutput, childEnvironment} from "./win_process";
+    const binarySuffix = ".exe";
+} else {
+    import {CaptureOptions, captureOutput} from "std/process/capture";
+    const binarySuffix = "";
+    fn childEnvironment(root: &string): Result<string[], string> => Ok(["HOME=" + root, "TMPDIR=" + root, "PATH=/dev/null", "LC_ALL=C"]);
+}
+import {appContents} from "./resources";
+import {ownFuture} from "std/tasks";
+import {indexOf, replaceAll, split, startsWith, trim} from "std/text";
+
+export const gainSource = "export native fn process_channel(value: f32, amount: f32): f32 {\n    return value * amount;\n}\n";
+
+async fn invokeCompiler(binary: string, args: string[], root: string): Result<null, string> {
+    // Do not inherit user SDK paths, compiler flags or dynamic loader overrides.
+    const result = (await ownFuture(captureOutput(binary, args, new CaptureOptions {
+        directory: root, environment: childEnvironment(root)?,
+        timeoutMillis: 60000, maxStreamBytes: 65536,
+    })))?;
+    if result.status != 0 { return Err(trim(result.stderr + "\n" + result.stdout)); }
+    return Ok(null);
+}
+
+// Compile only an explicit authoring request. Neither a project nor a downloaded
+// node can cause its source to be compiled during installation or evaluation.
+export async fn compileChannel(source: string): Result<u8[], string> {
+    if trim(source) == "" || source.length > 32768 || indexOf(source, "\u0000", 0) >= 0 {
+        return Err(tr("Введите код Teyra длиной до 32 768 символов"));
+    }
+    const bin = join(appContents()?, "Resources/NodeSDK/bin")?;
+    const teyra = join(bin, "teyra" + binarySuffix)?;
+    const opt = join(bin, "opt" + binarySuffix)?;
+    const linker = join(bin, "wasm-ld" + binarySuffix)?;
+    if metadata(teyra)? == null || metadata(opt)? == null || metadata(linker)? == null {
+        return Err(tr("Не найден встроенный компилятор. Проверьте целостность папки Resources рядом с приложением."));
+    }
+    const temp = createDirectory(new TempOptions {prefix: "aperture-teyra-"})?;
+    defer { reportFailure(temp.cleanup()); }
+    const root = canonicalize(temp.path())?;
+    // A temporary directory may be inside an app checkout. Node code
+    // must always be compiled with its own library profile.
+    writeTextAtomic(join(root, "project.json")?, "{\"type\":\"library\",\"entry\":\"node.te\"}", AtomicWriteMode.CreateNew)?;
+    writeTextAtomic(join(root, "node.te")?, source, AtomicWriteMode.CreateNew)?;
+    (await ownFuture(invokeCompiler(teyra, ["emit-ir", "node.te", "--lib", "--target", "wasm32-unknown-unknown",
+        "-o", "node.ll"], root)))?;
+    (await ownFuture(invokeCompiler(opt, ["-mtriple=wasm32-unknown-unknown", "-passes=default<O2>",
+        "node.ll", "-o", "node.bc"], root)))?;
+    (await ownFuture(invokeCompiler(linker, ["--no-entry", "--export=process_channel", "--strip-all",
+        "--lto-O2", "--max-memory=16777216", "node.bc", "-o", "node.wasm"], root)))?;
+    const module = readFileBounded(join(root, "node.wasm")?, maximumModuleBytes)?;
+    validateModule(module, ModuleProfile.Channel)?;
+    return Ok(module);
+}
+
+// Display the instructions of the very bytes the worker tested. A failure to
+// obtain a listing must never prevent a valid node from being used.
+export async fn wasmInstructions(wasm: u8[]): Result<string[], string> {
+    if wasm.length == 0 || wasm.length > maximumModuleBytes { return Err(tr("Неверный размер WASM")); }
+    const tool = join(appContents()?, "Resources/NodeSDK/bin/llvm-objdump" + binarySuffix)?;
+    const temp = createDirectory(new TempOptions {prefix: "aperture-listing-"})?;
+    defer { reportFailure(temp.cleanup()); }
+    const root = canonicalize(temp.path())?;
+    writeBytesAtomic(join(root, "node.wasm")?, wasm, AtomicWriteMode.CreateNew)?;
+    const output = (await ownFuture(captureOutput(tool,
+        ["--disassemble", "--no-show-raw-insn", "--no-leading-addr", "node.wasm"], new CaptureOptions {
+            directory: root, environment: childEnvironment(root)?,
+            timeoutMillis: 5000, maxStreamBytes: 262144,
+        })))?;
+    if output.status != 0 { return Err(tr("Не удалось прочитать инструкции")); }
+    const lines = split(output.stdout, "\n");
+    let code: string[] = [];
+    let found = false;
+    for (let i = 0; i < lines.length; i += 1) {
+        const row = trim(lines[i]);
+        if row == "" || row == "<CODE>:" || startsWith(row, "#") { continue; }
+        if startsWith(row, "<") { found = true; }
+        if !found { continue; }
+        if code.length >= 512 { code.push(tr("… Показаны первые 512 строк")); break; }
+        code.push(replaceAll(row, "\t", "    "));
+    }
+    if code.length == 0 { return Err(tr("Секция кода недоступна")); }
+    return Ok(code);
+}

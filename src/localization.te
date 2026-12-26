@@ -1,0 +1,92 @@
+import {Map} from "std/maps";
+import {share, read, write} from "std/memory";
+import {indexOf, slice, toLowerCase, trim} from "std/text";
+import {englishCatalog} from "./locales/en";
+
+// Only the display language is global. Projects, presets and plugin data
+// keep their own values. Set the language before creating the first window.
+struct Language {
+    english: bool = false;
+    messages: Map<string, string>;
+}
+const language = share(new Language {messages: Map<string, string>.make()});
+
+export fn preference(value: &string): string =>
+    value == "ru" || value == "en" ? value : "auto";
+
+fn primary(tag: &string): string {
+    let name = toLowerCase(trim(tag));
+    const separators = ["-", "_", ".", "@"];
+    for (let i = 0; i < separators.length; i += 1) {
+        const end = indexOf(name, separators[i], 0);
+        if end >= 0 { name = slice(name, 0, end); }
+    }
+    return name;
+}
+
+export fn resolveLanguage(setting: &string, preferred: &string[]): string {
+    const explicit = preference(setting);
+    if explicit != "auto" { return explicit; }
+    for (let i = 0; i < preferred.length; i += 1) {
+        const code = primary(preferred[i]);
+        if code == "ru" || code == "en" { return code; }
+    }
+    return "en";
+}
+
+export fn setLanguage(code: &string) {
+    const english = code == "en";
+    write(language, state => {
+        if english && state.messages.size() == 0 { state.messages = englishCatalog(); }
+        state.english = english;
+    });
+}
+
+export fn isEnglish(): bool => read(language, state => state.english);
+
+// Russian source strings are catalog keys. Translate only application-owned
+// labels, never arbitrary user input or a rendered page of text.
+export fn tr(key: &string): string {
+    const text = key;
+    return read(language, state => state.english ? (state.messages.get(text) ?? text) : text);
+}
+
+export fn languageOption(setting: &string): int =>
+    setting == "en" ? 1 : setting == "ru" ? 2 : 0;
+
+export fn languageSetting(option: int): string =>
+    option == 1 ? "en" : option == 2 ? "ru" : "auto";
+
+export fn languageLabel(option: int): string =>
+    option == 1 ? "English" : option == 2 ? "Русский" : tr("Как в системе");
+
+// Bundle manifests have canonical names. Leave third-party and renamed
+// extensions untouched even if they share a word with a translated label.
+export fn extensionLabel(id: &string, name: &string): string {
+    const original = match id {
+        "aperture.micro" => "Микроконтраст",
+        "aperture.soft" => "Мягкий контраст",
+        "aperture.halo" => "Маска ореолов",
+        "aperture.sho" => "Палитра SHO",
+        "aperture.profile" => "Профиль звёзд",
+        "yasip.workspace-toolbox" => "Панель астронома",
+        "yasip.linear-gain" => "Линейное усиление",
+        "yasip.workbench-designer" => "Студия наблюдений",
+        "yasip.window-layout" => "Компоновка окна",
+        "yasip.curve-workspace" => "Панель растяжки",
+        "aperture.soft-luminance" => "Мягкая яркость",
+        _ => "",
+    };
+    return name == original ? tr(name) : name;
+}
+
+export fn extensionParameter(id: &string, name: &string): string => match id {
+    "aperture.halo" => name == "Порог" ? tr(name) : name,
+    "aperture.profile" => name == "Порог" ? tr(name) : name,
+    "aperture.soft" => name == "Сила" ? tr(name) : name,
+    "aperture.micro" => name == "Сила" ? tr(name) : name,
+    "aperture.sho" => name == "Усиление" ? tr(name) : name,
+    "yasip.workspace-toolbox" => name == "Коэффициент" ? tr(name) : name,
+    "yasip.linear-gain" => name == "Коэффициент" ? tr(name) : name,
+    _ => name,
+};

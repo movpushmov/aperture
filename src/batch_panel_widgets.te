@@ -1,0 +1,68 @@
+import {tr} from "./localization";
+import {max, min} from "std/math";
+import {clone} from "std/memory";
+import {Field} from "std/forms";
+import {Align, Button, Checkbox, Column, Node, Row, Text, TextInput} from "std/ui";
+
+export const batchInk: u32 = 0xffeaf2f7;
+export const batchMuted: u32 = 0xffa8bbc8;
+export const batchAccent: u32 = 0xff9ce1d8;
+export const batchFault: u32 = 0xfff1ae9d;
+export const batchPanelColor: u32 = 0xff17222d;
+export const batchCardColor: u32 = 0xff202f3b;
+const control: u32 = 0xff2e4250;
+
+export fn batchText(value: &string, size: float, color: u32, lines: int = 1): Node =>
+    (new Text {value: value, size: size, color: color, maxLines: lines}).render();
+
+export fn batchButton(key: u64, text: &string, width: float, active: bool, press: fn():void): Node =>
+    (new Button {key: key, value: text, width: width, height: 32.0, radius: 5.0, padding: 6.0, size: 13.0,
+        align: Align.Center, background: active ? batchAccent : control, color: active ? batchPanelColor : batchInk,
+        onClick: press}).render();
+
+export fn batchRow(children: Node[]): Node => (new Row {gap: 6.0, align: Align.Center, children: children}).render();
+
+export fn batchCard(width: float, children: Node[]): Node =>
+    (new Column {width: width, gap: 6.0, padding: 10.0, radius: 8.0, background: batchCardColor, children: children}).render();
+
+export fn batchInput(key: u64, text: &string, input: &Field<string>, width: float, placeholder: string = ""): Node => (
+    <Column gap={3.0} width={width}>
+        {batchText(text, 12.0, batchMuted)}
+        <TextInput
+            background={control}
+            color={batchInk}
+            field={input}
+            key={key}
+            label={text}
+            padding={7.0}
+            placeholder={placeholder}
+            radius={5.0}
+            size={13.0}
+            width={width}
+        />
+    </Column>
+);
+
+export fn batchSwitch(key: u64, title: &string, width: float, selected: bool, toggle: fn(bool):void): Node =>
+    (new Checkbox {key: key, label: title, width: width, checked: selected, onChange: toggle, toggle: true,
+        color: batchInk, accent: batchAccent, boxColor: control, markColor: batchInk, size: 13.0}).render();
+
+export struct BatchChoice {value: string; label: string;}
+
+export fn batchChoices(key: u64, title: &string, options: &BatchChoice[], selected: &string, width: float,
+    limit: int, change: fn(string):void): Node {
+    const columns = min(limit, max(2, int(width / 74.0)));
+    const cell = (width - float(columns - 1) * 6.0) / float(columns);
+    let choices: Node[] = [];
+    if title != "" { choices.pushMove(batchText(title, 12.0, batchMuted)); }
+    for (let i = 0; i < options.length; i += columns) {
+        let row: Node[] = [];
+        for (let j = i; j < options.length && j < i + columns; j += 1) {
+            const value = options[j].value;
+            const pick = clone(change);
+            row.pushMove(batchButton(key + u64(j), tr(options[j].label), cell, value == selected, () => pick(value)));
+        }
+        choices.pushMove(batchRow(row));
+    }
+    return (new Column {gap: 4.0, children: choices}).render();
+}

@@ -1,0 +1,42 @@
+import {tr} from "../localization";
+import {reportFailure} from "../diagnostics";
+import {environment} from "std/platform";
+import {ProcessResult, startWithOptions, stopGroup, poll, closeInput} from "std/process";
+import {sleep} from "std/tasks";
+import {fromUtf8Lossy} from "std/text";
+import {monotonicNanos} from "std/time";
+
+export struct CaptureOptions { directory: string; environment: string[] = []; timeoutMillis: int; maxStreamBytes: int; }
+
+// Restrict child processes to a private workspace, the bundled tools and Windows.
+export fn childEnvironment(root: &string): Result<string[], string> {
+    const system = environment("SystemRoot")? ?? "";
+    if system == "" { return Err("Windows SystemRoot is missing"); }
+    return Ok(["SystemRoot=" + system, "WINDIR=" + system, "HOME=" + root,
+        "USERPROFILE=" + root, "TEMP=" + root, "TMP=" + root, "PATH=" + system + "\\System32",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]);
+}
+
+export async fn captureOutput(tool: string, args: string[], options: CaptureOptions): Result<ProcessResult, string> {
+    const dir = options.directory;
+    const child = startWithOptions(tool, args, dir, options.environment, options.environment.length > 0, true)?;
+    defer { reportFailure(stopGroup(child)); }
+    closeInput(child)?;
+    const deadline = monotonicNanos() + u64(options.timeoutMillis) * u64(1000000);
+    let out: u8[] = [];
+    let err: u8[] = [];
+    while true {
+        const chunk = poll(child)?;
+        if chunk.output.length > options.maxStreamBytes - out.length || chunk.error.length > options.maxStreamBytes - err.length {
+            return Err(tr("Превышен лимит вывода процесса"));
+        }
+        out.pushAll(chunk.output);
+        err.pushAll(chunk.error);
+        if chunk.closed {
+            return Ok(new ProcessResult {status: chunk.exitStatus ?? 1, stdout: fromUtf8Lossy(out), stderr: fromUtf8Lossy(err), timedOut: false});
+        }
+        if monotonicNanos() >= deadline { return Err(tr("Истекло время ожидания процесса")); }
+        await sleep(8);
+    }
+    return Err(tr("Отсутствует результат процесса"));
+}

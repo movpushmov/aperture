@@ -1,0 +1,381 @@
+import {E, PI, isFinite, isNaN, trunc} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {codeUnitAt, slice, toString} from "std/text";
+import {validViewId} from "./image_views";
+import {missingSample} from "./image";
+import {pmScalar} from "./pixelmath_eval";
+import {PMConstant, PMCoordinate, PMInstruction, PMOp, PMProgram, PMQuery, PMSpec, pmBinary, pmError, pmFunction, statistical} from "./pixelmath_ops";
+
+enum TokenKind { End, Number, Name, Symbol }
+
+struct Parser {
+    source: string;
+    cursor: int = 0;
+    pos: int = 0;
+    token: string = "";
+    kind: TokenKind = TokenKind.End;
+    number: float = 0.0;
+    code: PMInstruction[] = [];
+    names: string[] = [];
+    queries: PMQuery[] = [];
+    constants: PMConstant[] = [];
+    stack: int = 0;
+    highWater: int = 0;
+}
+
+fn unit(text: &string, i: int): int {
+    if i >= text.length { return -1; }
+    return match codeUnitAt(text, i) { Ok(c) => c, Err(_) => -1 };
+}
+
+fn digit(c: int): bool => c >= 48 && c <= 57;
+fn alpha(c: int): bool => c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95;
+fn white(c: int): bool => c == 32 || c == 9 || c == 10 || c == 13;
+
+fn next(p: &mut Parser): Result<null, string> {
+    let i = p.cursor;
+    while white(unit(p.source, i)) { i += 1; }
+    p.pos = i;
+    const c = unit(p.source, i);
+    if c == -1 { p.kind = TokenKind.End; p.token = ""; return Ok(null); }
+    const after = unit(p.source, i + 1);
+    if digit(c) || c == 46 && digit(after) {
+        while digit(unit(p.source, i)) { i += 1; }
+        let decimalAt = -1;
+        if unit(p.source, i) == 46 {
+            decimalAt = i;
+            i += 1;
+            while digit(unit(p.source, i)) { i += 1; }
+        }
+        const endMantissa = i;
+        if unit(p.source, i) == 69 || unit(p.source, i) == 101 {
+            i += 1;
+            if unit(p.source, i) == 43 || unit(p.source, i) == 45 { i += 1; }
+            if !digit(unit(p.source, i)) { return Err(pmError(i, "expected exponent digits")); }
+            while digit(unit(p.source, i)) { i += 1; }
+        }
+        let literal = slice(p.source, p.pos, endMantissa);
+        if decimalAt == p.pos { literal = "0" + literal; }
+        if decimalAt == endMantissa - 1 { literal = literal + "0"; }
+        literal = literal + slice(p.source, endMantissa, i);
+        const number = match parse<float>(literal) {
+            Ok(value) => value, Err(_) => { return Err(pmError(p.pos, "invalid numeric literal")); }
+        };
+        if !isFinite(number) { return Err(pmError(p.pos, "numeric literal exceeds the finite range")); }
+        p.kind = TokenKind.Number;
+        p.number = number;
+    } else if alpha(c) || c == 36 {
+        i += 1;
+        while alpha(unit(p.source, i)) || digit(unit(p.source, i)) { i += 1; }
+        p.kind = TokenKind.Name;
+    } else {
+        i += 1;
+        if c == 33 && after == 38 && unit(p.source, i + 1) == 124 {
+            i += 2;
+        } else if (c == 33 || c == 60 || c == 62 || c == 61) && after == 61 ||
+            c == 33 && (after == 38 || after == 124) || c == 38 && (after == 38 || after == 124) ||
+            c == 124 && after == 124 || c == 45 && after == 45 { i += 1; }
+        p.kind = TokenKind.Symbol;
+    }
+    p.token = slice(p.source, p.pos, i);
+    p.cursor = i;
+    return Ok(null);
+}
+
+fn requireToken(p: &mut Parser, token: &string): Result<null, string> {
+    if p.token != token { return Err(pmError(p.pos, "expected '" + token + "'")); }
+    return next(p);
+}
+
+fn constantNumber(p: &mut Parser): Result<float, string> {
+    const negative = p.token == "-";
+    if negative || p.token == "+" { next(p)?; }
+    if p.kind != TokenKind.Number { return Err(pmError(p.pos, "a symbol component must be a finite numeric literal")); }
+    const value = negative ? -p.number : p.number;
+    next(p)?;
+    return Ok(value);
+}
+
+export fn parsePMSymbols(source: &string): Result<PMConstant[], string> {
+    if source.length > 8192 { return Err(pmError(8192, "symbol declarations exceed 8192 characters")); }
+    let p = new Parser {source: clone<string>(source)};
+    let symbols: PMConstant[] = [];
+    next(p)?;
+    while p.kind != TokenKind.End {
+        if symbols.length >= 128 { return Err(pmError(p.pos, "limit of 128 symbols exceeded")); }
+        if p.kind != TokenKind.Name || !validViewId(p.token) { return Err(pmError(p.pos, "expected a valid symbol identifier")); }
+        const pos = p.pos;
+        const name = clone<string>(p.token);
+        // Bare identifiers and function calls are distinct in PixelMath:
+        // e.g. h can be a hydrogen coefficient while h() is image height.
+        for (let i = 0; i < symbols.length; i += 1) {
+            if symbols[i].name == name { return Err(pmError(pos, "duplicate symbol '" + name + "'")); }
+        }
+        next(p)?;
+        requireToken(p, "=")?;
+        const value = constantNumber(p)?;
+        let symbol = new PMConstant {name: name, pos: pos, value: value};
+        if p.token == ":" {
+            next(p)?;
+            symbol.green = constantNumber(p)?;
+            requireToken(p, ":")?;
+            symbol.blue = constantNumber(p)?;
+            symbol.rgb = true;
+        }
+        symbols.push(symbol);
+        if p.kind == TokenKind.End { break; }
+        if p.token != "," && p.token != ";" { return Err(pmError(p.pos, "expected ',' or ';' between symbols")); }
+        next(p)?;
+    }
+    return Ok(symbols);
+}
+
+fn emit(p: &mut Parser, instruction: PMInstruction): Result<null, string> {
+    if p.code.length >= 2048 { return Err(pmError(instruction.pos, "limit of 2048 instructions exceeded")); }
+    p.stack += 1 - instruction.n;
+    if p.stack > p.highWater { p.highWater = p.stack; }
+    p.code.push(instruction);
+    return Ok(null);
+}
+
+fn emitSample(p: &mut Parser, name: &string, pos: int): Result<null, string> {
+    let channel = -1;
+    if p.token == "[" {
+        next(p)?;
+        if p.kind != TokenKind.Number || p.token.length != 1 || p.number < 0.0 || p.number > 2.0 {
+            return Err(pmError(p.pos, "expected a literal channel index 0, 1 or 2"));
+        }
+        channel = int(p.number);
+        next(p)?;
+        requireToken(p, "]")?;
+    }
+    let view = -1;
+    if name != "$T" {
+        if !validViewId(name) { return Err(pmError(pos, "invalid view identifier '" + name + "'")); }
+        for (let i = 0; i < p.constants.length; i += 1) {
+            const symbol = &p.constants[i];
+            if name != symbol.name { continue; }
+            if !symbol.rgb && channel > 0 { return Err(pmError(pos, "scalar symbol has only channel 0")); }
+            if !symbol.rgb || channel >= 0 {
+                const value = channel == 1 ? symbol.green : (channel == 2 ? symbol.blue : symbol.value);
+                return emit(p, new PMInstruction {op: PMOp.Literal, pos: pos, value: value});
+            }
+            return emit(p, new PMInstruction {op: PMOp.ColorConstant, pos: pos, view: i});
+        }
+        for (let i = 0; i < p.names.length; i += 1) {
+            if p.names[i] == name { view = i; break; }
+        }
+        if view < 0 { view = p.names.length; p.names.push(clone<string>(name)); }
+    }
+    return emit(p, new PMInstruction {op: PMOp.Read, pos: pos, view: view, channel: channel});
+}
+
+// Recognize the invariant scalar ROI coordinates of image statistics. Other
+// five-argument calls remain ordinary per-pixel reductions.
+enum CoordinateKind { Dynamic, Constant, Geometry }
+
+fn coordinateKind(code: &PMInstruction[], begin: int, end: int): CoordinateKind {
+    let kind: CoordinateKind = CoordinateKind.Constant;
+    for (let i = begin; i < end; i += 1) {
+        const step = &code[i];
+        if step.op == PMOp.Width || step.op == PMOp.Height || step.op == PMOp.Area || step.op == PMOp.Channels {
+            kind = CoordinateKind.Geometry;
+        } else if step.n == 0 && step.op != PMOp.Literal && step.op != PMOp.Pi && step.op != PMOp.E {
+            return CoordinateKind.Dynamic;
+        }
+    }
+    return kind;
+}
+
+fn roiNumber(code: &PMInstruction[], begin: int, end: int, origin: int, width: int, height: int, channels: int): float {
+    let stack: float[] = [];
+    stack.reserve(end - begin);
+    const invalid = float(missingSample());
+    let pc = begin;
+    while pc < end {
+        const step = &code[pc];
+        pc += 1;
+        if step.op == PMOp.Literal { stack.push(step.value); }
+        else if step.op == PMOp.Pi { stack.push(PI); }
+        else if step.op == PMOp.E { stack.push(E); }
+        else if step.op == PMOp.Width { stack.push(float(width)); }
+        else if step.op == PMOp.Height { stack.push(float(height)); }
+        else if step.op == PMOp.Area { stack.push(float(width * height)); }
+        else if step.op == PMOp.Channels { stack.push(float(channels)); }
+        else if step.op == PMOp.Jump { pc = step.jump - origin; }
+        else if step.op == PMOp.JumpFalse {
+            const value = stack[stack.length - 1];
+            if isNaN(value) { pc = step.end - origin; continue; }
+            stack.pop();
+            if value == 0.0 { pc = step.jump - origin; }
+        }
+        else {
+            const base = stack.length - step.n;
+            const value = pmScalar(step.op, stack, base, step.n, invalid);
+            while stack.length > base { stack.pop(); }
+            stack.push(value);
+        }
+    }
+    return stack[0];
+}
+
+fn setCoordinate(query: &mut PMQuery, index: int, value: float, pos: int): Result<null, string> {
+    if !isFinite(value) || trunc(value) < -2147483648.0 || trunc(value) > 2147483647.0 {
+        return Err(pmError(pos, "ROI coordinate exceeds the integer range"));
+    }
+    const integer = int(value);
+    if index >= 2 && integer <= 0 { return Err(pmError(pos, "ROI width and height must be positive")); }
+    if index == 0 { query.x = integer; }
+    else if index == 1 { query.y = integer; }
+    else if index == 2 { query.width = integer; }
+    else { query.height = integer; }
+    return Ok(null);
+}
+
+export fn resolvePMRegion(query: &PMQuery, width: int, height: int, channels: int): Result<PMQuery, string> {
+    let result = new PMQuery {op: query.op, region: true};
+    for (let i = 0; i < query.geometry.length; i += 1) {
+        const arg = &query.geometry[i];
+        const value = roiNumber(arg.code, 0, arg.code.length, arg.origin, width, height, channels);
+        setCoordinate(result, i, value, arg.code[0].pos)?;
+    }
+    return Ok(result);
+}
+
+fn imageStatistic(p: &mut Parser, op: PMOp, pos: int, base: int, starts: &int[]): Result<bool, string> {
+    const n = starts.length;
+    if n != 1 && n != 5 { return Ok(false); }
+    const first = starts[0];
+    const firstEnd = n == 1 ? p.code.length : starts[1];
+    if firstEnd != first + 1 || p.code[first].op != PMOp.Read {
+        if n == 1 { return Err(pmError(pos, "a one-argument statistic requires an image identifier")); }
+        return Ok(false);
+    }
+    let query = new PMQuery {op: op};
+    if n == 5 {
+        query.region = true;
+        let geometry = false;
+        for (let i = 1; i < 5; i += 1) {
+            const end = i == 4 ? p.code.length : starts[i + 1];
+            const kind = coordinateKind(p.code, starts[i], end);
+            if kind == CoordinateKind.Dynamic { return Ok(false); }
+            if kind == CoordinateKind.Geometry { geometry = true; }
+        }
+        for (let i = 1; i < 5; i += 1) {
+            const begin = starts[i];
+            const end = i == 4 ? p.code.length : starts[i + 1];
+            if geometry {
+                let steps: PMInstruction[] = [];
+                for (let j = begin; j < end; j += 1) { steps.push(clone<PMInstruction>(p.code[j])); }
+                query.geometry.push(new PMCoordinate {code: steps, origin: begin});
+            } else {
+                setCoordinate(query, i - 1, roiNumber(p.code, begin, end, 0, 0, 0, 0), p.code[begin].pos)?;
+            }
+        }
+    }
+    while p.code.length > first + 1 { p.code.pop(); }
+    p.code[first].op = PMOp.Statistic;
+    p.code[first].query = p.queries.length;
+    p.queries.push(query);
+    p.stack = base + 1;
+    return Ok(true);
+}
+
+fn conditional(p: &mut Parser, pos: int, depth: int): Result<null, string> {
+    const base = p.stack;
+    expression(p, 1, depth + 1)?;
+    requireToken(p, ",")?;
+    const test = p.code.length;
+    // JumpFalse consumes its condition and evaluates exactly one branch.
+    emit(p, new PMInstruction {op: PMOp.JumpFalse, pos: pos, n: 2})?;
+    expression(p, 1, depth + 1)?;
+    requireToken(p, ",")?;
+    const skip = p.code.length;
+    emit(p, new PMInstruction {op: PMOp.Jump, pos: pos, n: 1})?;
+    p.code[test].jump = p.code.length;
+    p.stack = base;
+    expression(p, 1, depth + 1)?;
+    requireToken(p, ")")?;
+    p.code[skip].jump = p.code.length;
+    p.code[test].end = p.code.length;
+    return Ok(null);
+}
+
+fn call(p: &mut Parser, name: &string, pos: int, depth: int): Result<null, string> {
+    const spec = match pmFunction(name) {
+        entry: PMSpec => entry, null => { return Err(pmError(pos, "unknown function '" + name + "'")); }
+    };
+    next(p)?;
+    if spec.op == PMOp.Conditional { return conditional(p, pos, depth); }
+    let n = 0;
+    const base = p.stack;
+    let starts: int[] = [];
+    if p.token != ")" {
+        while true {
+            if n >= spec.maximum { return Err(pmError(p.pos, "too many arguments for '" + name + "'")); }
+            starts.push(p.code.length);
+            expression(p, 1, depth + 1)?;
+            n += 1;
+            if p.token != "," { break; }
+            next(p)?;
+        }
+    }
+    if n < spec.minimum { return Err(pmError(pos, "function '" + name + "' requires at least " + toString(spec.minimum) + " arguments")); }
+    requireToken(p, ")")?;
+    if statistical(spec.op) && imageStatistic(p, spec.op, pos, base, starts)? { return Ok(null); }
+    return emit(p, new PMInstruction {op: spec.op, pos: pos, n: n});
+}
+
+fn primary(p: &mut Parser, depth: int): Result<null, string> {
+    const pos = p.pos;
+    if p.kind == TokenKind.Number {
+        const value = p.number;
+        next(p)?;
+        return emit(p, new PMInstruction {op: PMOp.Literal, pos: pos, value: value});
+    }
+    if p.kind == TokenKind.Name {
+        const name = clone<string>(p.token);
+        next(p)?;
+        if p.token == "(" { return call(p, name, pos, depth); }
+        return emitSample(p, name, pos);
+    }
+    if p.token == "(" {
+        next(p)?;
+        expression(p, 1, depth + 1)?;
+        return requireToken(p, ")");
+    }
+    if p.token == "+" || p.token == "-" || p.token == "~" || p.token == "!" {
+        const token = clone<string>(p.token);
+        next(p)?;
+        expression(p, 11, depth + 1)?;
+        if token == "+" { return Ok(null); }
+        const op: PMOp = token == "-" ? PMOp.Negate : (token == "~" ? PMOp.Complement : PMOp.LogicalNot);
+        return emit(p, new PMInstruction {op: op, pos: pos, n: 1});
+    }
+    return Err(pmError(pos, "expected a number, image identifier, unary operator or '('"));
+}
+
+fn expression(p: &mut Parser, minimum: int, depth: int): Result<null, string> {
+    if depth >= 64 { return Err(pmError(p.pos, "expression nesting exceeds 64 levels")); }
+    primary(p, depth)?;
+    while p.kind == TokenKind.Symbol {
+        const op = match pmBinary(p.token) { entry: PMSpec => entry, null => { break; } };
+        if op.precedence < minimum { break; }
+        const pos = p.pos;
+        next(p)?;
+        expression(p, op.precedence + 1, depth + 1)?;
+        emit(p, new PMInstruction {op: op.op, pos: pos, n: 2})?;
+    }
+    return Ok(null);
+}
+
+export fn compilePixelMath(source: &string, constants: &PMConstant[]): Result<PMProgram, string> {
+    if source.length > 8192 { return Err(pmError(8192, "expression exceeds 8192 characters")); }
+    let p = new Parser {source: clone<string>(source), constants: clone(constants)};
+    next(p)?;
+    expression(p, 1, 0)?;
+    if p.kind != TokenKind.End { return Err(pmError(p.pos, "unexpected '" + p.token + "'")); }
+    if p.stack != 1 { return Err(pmError(p.pos, "invalid expression stack")); }
+    return Ok(new PMProgram {code: clone(p.code), names: clone(p.names), queries: clone(p.queries), stackSize: p.highWater});
+}

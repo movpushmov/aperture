@@ -1,0 +1,151 @@
+// The fixture was produced with Python's struct, zlib, base64, and hashlib.
+import mixed from "./fixtures/xisf-r2-mixed.xisf" with {type: "bytes"};
+import {canonicalize, writeBytes} from "std/fs";
+import {TempEntry, TempOptions, createFile} from "std/fs/temp";
+import {absFloat, isFinite} from "std/math";
+import {expect} from "std/testing";
+import {indexOf, utf8} from "std/text";
+import {BayerPattern, storedBayerPattern} from "../src/debayer";
+import {float32Bits, rowsTopDown} from "../src/image";
+import {listXisfImages, loadXisf, loadXisfImage} from "../src/xisf_read";
+
+fn putFile(file: &TempEntry, bytes: &u8[]): Result<string, string> {
+    const path = canonicalize(file.path())?;
+    if !writeBytes(path, bytes)? { return Err("Unable to write XISF fixture"); }
+    return Ok(path);
+}
+
+fn errorText<T>(result: Result<T, string>): string {
+    return match result { Err(message) => message, Ok(_) => "" };
+}
+
+fn fileWithXml(xml: &string): Result<u8[], string> {
+    let bytes = utf8("XISF0100")?;
+    const header = utf8(xml)?;
+    const length = u32(header.length);
+    for (let index = 0; index < 4; index += 1) {
+        bytes.push(u8((length >> (index * 8)) & u32(255)));
+    }
+    for (let index = 0; index < 4; index += 1) { bytes.push(u8(0)); }
+    for (let index = 0; index < header.length; index += 1) { bytes.push(header[index]); }
+    return Ok(bytes);
+}
+
+test "XISF lists supported images and preserves their absolute ordinals" {
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const removed = file.cleanup(); }
+    const path = putFile(file, mixed)?;
+    const images = listXisfImages(path)?;
+    expect(images.length).toBe(7);
+    expect(images[0].index).toBe(1);
+    expect(images[0].name).toBe("RGBLight");
+    expect(images[0].width).toBe(2);
+    expect(images[0].height).toBe(2);
+    expect(images[0].channels).toBe(3);
+    expect(images[0].sampleFormat).toBe("Float32");
+    expect(images[1].index).toBe(3);
+    expect(images[6].index).toBe(8);
+    expect(indexOf(errorText(loadXisfImage(path, 0)), "Complex32", 0) >= 0).toBe(true);
+    expect(indexOf(errorText(loadXisfImage(path, 2)), "custom", 0) >= 0).toBe(true);
+    expect(indexOf(errorText(loadXisfImage(path, -1)), "nonnegative", 0) >= 0).toBe(true);
+    expect(indexOf(errorText(loadXisfImage(path, 9)), "out of range", 0) >= 0).toBe(true);
+}
+
+test "XISF reads attached big-endian interleaved Float32 and linked FITS metadata" {
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const removed = file.cleanup(); }
+    const path = putFile(file, mixed)?;
+    const image = loadXisf(path)?;
+    expect(image.channels).toBe(3);
+    expect(image.samples.length).toBe(12);
+    expect(float(image.samples[0])).toBe(-0.125);
+    expect(isFinite(image.samples[1])).toBe(false);
+    expect(float(image.samples[2])).toBe(3.125);
+    expect(float32Bits(image.samples[3])).toBe(u32(0x80000000));
+    expect(absFloat(float(image.samples[4]) - 1.0 / 6.0) < 0.00000001).toBe(true);
+    expect(float(image.samples[5])).toBe(1.25);
+    expect(float(image.samples[6])).toBe(4.5);
+    expect(float(image.samples[7])).toBe(7.75);
+    expect(float(image.samples[9])).toBe(2.5);
+    expect(float(image.samples[10])).toBe(5.75);
+    expect(float(image.samples[11])).toBe(8.875);
+    expect(image.cards.length).toBe(5);
+    expect(image.cards[0]).toBe("CDELT1  = -0.0002 / RA & motion");
+    expect(image.cards[1]).toBe("CRVAL2  = 42.25 / Declination");
+    expect(image.cards[2]).toBe("HISTORY First step <calibration>");
+    expect(image.cards[3]).toBe("HISTORY Second step");
+    expect(rowsTopDown(image)).toBe(true);
+}
+
+test "XISF reads bounds, Bayer metadata and wide unsigned and floating samples" {
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const removed = file.cleanup(); }
+    const path = putFile(file, mixed)?;
+    const mosaic = loadXisfImage(path, 3)?;
+    expect(absFloat(float(mosaic.samples[0]) + 0.1) < 0.00000001).toBe(true);
+    expect(float(mosaic.samples[1])).toBe(0.0);
+    expect(float(mosaic.samples[2])).toBe(0.5);
+    expect(float(mosaic.samples[3])).toBe(1.0);
+    expect(storedBayerPattern(mosaic)? == BayerPattern.Bggr).toBe(true);
+    const wideInteger = loadXisfImage(path, 4)?;
+    expect(float(wideInteger.samples[0])).toBe(0.0);
+    expect(float(wideInteger.samples[1])).toBe(0.5);
+    expect(float(wideInteger.samples[2])).toBe(1.0);
+    expect(float(wideInteger.samples[3])).toBe(0.25);
+    const wideFloat = loadXisfImage(path, 5)?;
+    expect(float(wideFloat.samples[0])).toBe(-2.5);
+    expect(float(wideFloat.samples[1])).toBe(5.5);
+    const inline = loadXisfImage(path, 6)?;
+    expect(float(inline.samples[0])).toBe(0.5);
+    expect(float(inline.samples[1])).toBe(1.0);
+}
+
+test "XISF verifies a stored digest and reverses whole-block shuffling after mixed subblocks" {
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const removed = file.cleanup(); }
+    const path = putFile(file, mixed)?;
+    const image = loadXisfImage(path, 7)?;
+    expect(image.width).toBe(64);
+    for (let index = 0; index < image.samples.length; index += 4) {
+        expect(float(image.samples[index])).toBe(0.0);
+        expect(absFloat(float(image.samples[index + 1]) - 1.0 / 255.0) < 0.000000001).toBe(true);
+        expect(absFloat(float(image.samples[index + 2]) - 2.0 / 255.0) < 0.000000001).toBe(true);
+        expect(float(image.samples[index + 3])).toBe(1.0);
+    }
+    expect(indexOf(errorText(loadXisfImage(path, 8)), "checksum does not match", 0) >= 0).toBe(true);
+}
+
+test "XISF reads decimal bounds with optional sign and leading zeroes" {
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const removed = file.cleanup(); }
+    const path = putFile(file, fileWithXml("<xisf version=\"1.0\">"
+        + "<Image geometry=\"2:1:1\" sampleFormat=\"UInt8\" bounds=\" +.5 : 001.285e+2 \" location=\"inline:hex\">"
+        + "01 80</Image></xisf>")?)?;
+    const image = loadXisf(path)?;
+    expect(float(image.samples[0])).toBe(0.00390625);
+    expect(float(image.samples[1])).toBe(0.99609375);
+}
+
+test "XISF checks header boundaries, validates XML and isolates invalid image locations" {
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const removed = file.cleanup(); }
+    const path = putFile(file, fileWithXml("<xisf version=\"1.0\">"
+        + "<Image geometry=\"1:1:1\" sampleFormat=\"UInt8\" location=\"attachment:16:1\"/>"
+        + "<Image geometry=\"1:1:1\" sampleFormat=\"UInt8\" location=\"path(/etc/hosts)\"/>"
+        + "<Image geometry=\"1:1:1\" sampleFormat=\"UInt8\" location=\"embedded\">"
+        + "<Data encoding=\"hex\">3F</Data></Image></xisf>")?)?;
+    const frames = listXisfImages(path)?;
+    expect(frames.length).toBe(1);
+    expect(frames[0].index).toBe(2);
+    expect(indexOf(errorText(loadXisfImage(path, 0)), "data region", 0) >= 0).toBe(true);
+    expect(indexOf(errorText(loadXisfImage(path, 1)), "Unsupported XISF image data location", 0) >= 0).toBe(true);
+    const image = loadXisf(path)?;
+    expect(absFloat(float(image.samples[0]) - 63.0 / 255.0) < 0.00000001).toBe(true);
+    const badXml = fileWithXml("<!DOCTYPE xisf><xisf version=\"1.0\"/>")?;
+    expect(writeBytes(path, badXml)?).toBe(true);
+    expect(indexOf(errorText(listXisfImages(path)), "Invalid XISF XML", 0) >= 0).toBe(true);
+    let badSignature = fileWithXml("<xisf version=\"1.0\"/>")?;
+    badSignature[11] = u8(255);
+    expect(writeBytes(path, badSignature)?).toBe(true);
+    expect(indexOf(errorText(listXisfImages(path)), "header length", 0) >= 0).toBe(true);
+}

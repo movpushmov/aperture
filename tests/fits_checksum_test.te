@@ -1,0 +1,65 @@
+import {expect} from "std/testing";
+import {indexOf} from "std/text";
+import {appendCard} from "../src/fits";
+import {encodeFitsChecksum, fitsChecksum, FitsChecksumStatus, verifyFitsHduChecksumParts} from "../src/fits_checksum_core";
+import {emptyFitsPrimary, encodeFitsHeader} from "../src/fits_write";
+
+const barePrimary = ["SIMPLE  =                    T", "BITPIX  =                    8", "NAXIS   =                    0"];
+
+fn primaryWithKeywords(checksumCards: &string[]): Result<u8[], string> {
+    let bytes: u8[] = [];
+    for (let at = 0; at < barePrimary.length; at += 1) { appendCard(bytes, barePrimary[at])?; }
+    for (let at = 0; at < checksumCards.length; at += 1) { appendCard(bytes, checksumCards[at])?; }
+    appendCard(bytes, "END")?;
+    while bytes.length < 2880 { bytes.push(u8(32)); }
+    return Ok(bytes);
+}
+
+test "FITS Appendix J checksum encoding and end-around carry match reference values" {
+    expect(encodeFitsChecksum(u32(0x33c0201d))).toBe("hcHjjc9ghcEghc9g");
+    expect(fitsChecksum([u8(255), u8(255), u8(255), u8(255)])?).toBe(u32(0xffffffff));
+    expect(fitsChecksum([u8(255), u8(255), u8(255), u8(255), u8(0), u8(0), u8(0), u8(1)])?).toBe(u32(1));
+    expect(fitsChecksum([])?).toBe(u32(0));
+    expect(fitsChecksum([u8(0)])).toBeErr();
+}
+
+test "FITS checksum rejects malformed keywords and accepts independent blank or valid cards" {
+    const dataOnly = primaryWithKeywords(["DATASUM = '000    '", "CHECKSUM= '     '"])?;
+    const dataStatus = verifyFitsHduChecksumParts(dataOnly, "", 0, 2880, 2880)?;
+    expect(dataStatus.data).toBe(FitsChecksumStatus.Valid);
+    expect(dataStatus.header).toBe(FitsChecksumStatus.Missing);
+    const malformed = ["DATASUM = 0", "DATASUM = '-1'", "DATASUM = '4294967296'", "CHECKSUM= ''", "CHECKSUM= 'unterminated"];
+    for (let at = 0; at < malformed.length; at += 1) {
+        const file = primaryWithKeywords([malformed[at]])?;
+        expect(match verifyFitsHduChecksumParts(file, "", 0, 2880, 2880) {
+            Err(reason) => indexOf(reason, "Malformed FITS", 0) == 0,
+            Ok(_) => false,
+        }).toBe(true);
+    }
+    const duplicate = primaryWithKeywords(["DATASUM = '0'", "DATASUM = '0'"])?;
+    expect(verifyFitsHduChecksumParts(duplicate, "", 0, 2880, 2880)).toBeErr();
+}
+
+test "FITS checksum distinguishes missing cards and handles multi-record headers" {
+    const missing = emptyFitsPrimary(false)?;
+    const missingStatus = verifyFitsHduChecksumParts(missing, "", 0, 2880, 2880)?;
+    expect(missingStatus.data).toBe(FitsChecksumStatus.Missing);
+    expect(missingStatus.header).toBe(FitsChecksumStatus.Missing);
+    const valid = emptyFitsPrimary(true)?;
+    expect(fitsChecksum(valid)?).toBe(u32(0xffffffff));
+    const validStatus = verifyFitsHduChecksumParts(valid, "", 0, 2880, 2880)?;
+    expect(validStatus.data).toBe(FitsChecksumStatus.Valid);
+    expect(validStatus.header).toBe(FitsChecksumStatus.Valid);
+
+    let cards = barePrimary;
+    for (let at = 0; at < 40; at += 1) { cards.push("COMMENT A header that occupies a second FITS record"); }
+    let extended = encodeFitsHeader(cards, u32(0))?;
+    expect(extended.length).toBe(5760);
+    expect(fitsChecksum(extended)?).toBe(u32(0xffffffff));
+    // Change a header padding byte beyond both END and the first record.
+    extended[5759] = u8(33);
+    expect(match verifyFitsHduChecksumParts(extended, "", 0, 5760, 5760) {
+        Err(reason) => indexOf(reason, "CHECKSUM mismatch", 0) >= 0,
+        Ok(_) => false,
+    }).toBe(true);
+}

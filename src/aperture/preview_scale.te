@@ -1,0 +1,65 @@
+import {isFinite} from "std/math";
+import {Image} from "../image";
+import {DisplayRange, autoRange} from "../tone";
+
+export struct PreviewScale {black: float = 0.0; white: float = 1.0; midtone: float = 0.5;}
+
+// Display only. A background fit or deconvolution can put a handful of
+// samples outside [0,1]. Do not brighten an already developed frame again.
+export fn displayScale(image: &Image, mask: bool): PreviewScale {
+    const linear = new PreviewScale {};
+    if mask { return linear; }
+    let normalized = true;
+    for (let i = 0; i < image.samples.length; i += 1) {
+        const value = float(image.samples[i]);
+        if isFinite(value) && (value < 0.0 || value > 1.0) { normalized = false; break; }
+    }
+    if normalized { return linear; }
+    const levels = match autoRange(image) {
+        Ok(range) => range,
+        Err(_) => { return linear; },
+    };
+    if levels.black >= -0.25 && levels.white <= 1.25 && levels.white >= 0.5 { return linear; }
+    return new PreviewScale {black: levels.black, white: levels.white, midtone: 0.24};
+}
+
+export fn displayLevels(scale: &PreviewScale): DisplayRange =>
+    new DisplayRange {black: scale.black, white: scale.white};
+
+import {sort} from "std/collections";
+import {max, min, absFloat} from "std/math";
+import {sortedMedian, finiteSample} from "../processing";
+import {midtonesTransfer} from "../tone";
+
+// Linked RGB screen transfer. One transform preserves the relative channel
+// levels. Estimate the sky independently on each plane so one hot channel
+// cannot dominate the robust spread. Never modify the science data.
+export fn autoStf(image: &Image): PreviewScale {
+    const count = image.width * image.height;
+    let center = 0.0;
+    let spread = 0.0;
+    let used = 0;
+    for (let c = 0; c < image.channels; c += 1) {
+        let sample = finiteSample(image.samples, c * count, count);
+        if sample.length < 2 { continue; }
+        sort(sample);
+        const median = sortedMedian(sample);
+        for (let i = 0; i < sample.length; i += 1) { sample[i] = absFloat(sample[i] - median); }
+        sort(sample);
+        center += median;
+        spread += sortedMedian(sample);
+        used += 1;
+    }
+    const base = displayScale(image, false);
+    if used == 0 { return base; }
+    center /= float(used);
+    spread *= (2.8 * 1.4826) / float(used);
+    if center <= base.black || center >= base.white { return base; }
+    const inverted = center > (base.black + base.white) * 0.5;
+    const black = inverted || spread <= 0.0 ? base.black : max(base.black, center - spread);
+    const white = !inverted || spread <= 0.0 ? base.white : min(base.white, center + spread);
+    if center <= black || center >= white { return base; }
+    const mid = midtonesTransfer((center - black) / (white - black), inverted ? 0.75 : 0.25);
+    if mid <= 0.0 || mid >= 1.0 { return base; }
+    return new PreviewScale {black: black, white: white, midtone: mid};
+}

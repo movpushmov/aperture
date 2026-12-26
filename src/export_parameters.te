@@ -1,0 +1,63 @@
+import {parse} from "std/schema";
+import {split} from "std/text";
+import {ExportKind, ExportSettings, exportKind} from "./format_export";
+import {XisfCompression} from "./xisf_compression";
+
+export struct ExportParameters {
+    codec: string | null = null;
+    checksum: string | null = null;
+    level: int | null = null;
+    shuffle: bool | null = null;
+    tile: string | null = null;
+}
+
+fn tileInteger(text: &string, description: &string): Result<int,string> {
+    return match parse<int>(text) { Ok(value) => Ok(value), Err(_) => Err("Invalid " + description + ": " + text) };
+}
+
+export fn settingsFor(path: &string, options: &ExportParameters): Result<ExportSettings,string> {
+    let kind = exportKind(path);
+    const codec = options.codec ?? (kind == ExportKind.TiledFits ? "gzip2" : "none");
+    const checksum = options.checksum ?? (kind == ExportKind.Xisf ? "none" : "fits");
+    let settings = new ExportSettings {kind:kind};
+    if kind == ExportKind.Xisf {
+        if options.tile != null { return Err("The --tile option applies to tile-compressed FITS"); }
+        settings.xisf.compression = match codec {
+            "none" => XisfCompression.None, "zlib" => XisfCompression.Zlib, "lz4" => XisfCompression.Lz4,
+            "lz4hc" => XisfCompression.Lz4Hc, "zstd" => XisfCompression.Zstd,
+            _ => { return Err("Select none, zlib, lz4, lz4hc or zstd for XISF"); },
+        };
+        if codec == "none" && (options.level != null || options.shuffle != null) {
+            return Err("Select an XISF compressor before specifying a level or byte shuffling");
+        }
+        if (options.level ?? 1) < 1 || (options.level ?? 1) > 100 { return Err("XISF compression levels range from 1 to 100"); }
+        settings.xisf.level = options.level;
+        settings.xisf.shuffle = options.shuffle ?? true;
+        if checksum != "none" { settings.xisf.checksum = checksum; }
+        return Ok(settings);
+    }
+    if codec == "gzip1" || codec == "gzip2" { kind = ExportKind.TiledFits; }
+    else if kind == ExportKind.TiledFits || codec != "none" { return Err("Select gzip1 or gzip2 for tile-compressed FITS"); }
+    if options.shuffle != null { return Err("For FITS select gzip1 for plain bytes or gzip2 for byte shuffling"); }
+    if checksum != "none" && checksum != "fits" {
+        return Err("Select fits or none for FITS checksums");
+    }
+    settings.kind = kind;
+    settings.fits.checksums = checksum == "fits";
+    if kind == ExportKind.Fits {
+        if options.tile != null || options.level != null { return Err("Select gzip1 or gzip2 before changing FITS tiles or compression level"); }
+        return Ok(settings);
+    }
+    settings.fits.shuffled = codec == "gzip2";
+    settings.fits.level = options.level ?? 6;
+    if settings.fits.level < 0 || settings.fits.level > 9 { return Err("FITS gzip levels range from 0 to 9"); }
+    match options.tile {
+        value: string => {
+            const pair = split(value,"x");
+            if pair.length != 2 { return Err("A FITS tile size is WIDTHxHEIGHT"); }
+            settings.fits.width = tileInteger(pair[0],"tile width")?; settings.fits.height = tileInteger(pair[1],"tile height")?;
+            if settings.fits.width < 1 || settings.fits.height < 1 { return Err("FITS tile dimensions must be positive"); }
+        }, null => {},
+    };
+    return Ok(settings);
+}

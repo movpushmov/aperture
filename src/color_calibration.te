@@ -1,0 +1,354 @@
+import {isFinite} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {slice, split, startsWith, toString, trim} from "std/text";
+import {Image, validateImage} from "./image";
+import {median} from "./processing";
+
+// Rectangles refer to stored pixel rows, independent of the display orientation.
+export struct ColorRectangle { x: int; y: int; width: int; height: int; }
+export enum ColorRegion { Full, Rectangle(ColorRectangle) }
+export struct ColorReference {
+    region: ColorRegion = ColorRegion.Full;
+    low: float = 0.0;
+    high: float = 0.1;
+}
+export enum CalibrationOutput { Preserve, Truncate, RescaleAsNeeded, Rescale, Target }
+export struct NeutralizationSettings {
+    background: ColorReference = new ColorReference {};
+    mode: CalibrationOutput = CalibrationOutput.RescaleAsNeeded;
+    target: float = 0.001;
+}
+export struct ChannelGains { red: float; green: float; blue: float; }
+export enum WhiteBalance { Automatic, Manual(ChannelGains) }
+export struct ColorCalibrationSettings {
+    background: ColorReference = new ColorReference {};
+    white: ColorReference = new ColorReference {high: 0.9};
+    balance: WhiteBalance = WhiteBalance.Automatic;
+    mode: CalibrationOutput = CalibrationOutput.Preserve;
+}
+
+fn readInteger(text: &string): Result<int, string> {
+    return match parse<int>(trim(text)) {
+        Ok(value) => Ok(value),
+        Err(_) => Err("Invalid pixel coordinate or size: " + text),
+    };
+}
+
+fn readNumber(text: &string): Result<float, string> {
+    let numberText = trim(text);
+    if startsWith(numberText, "+") {
+        numberText = slice(numberText, 1, numberText.length);
+        if startsWith(numberText, "-") { return Err("Invalid calibration number: " + text); }
+    }
+    if startsWith(numberText, ".") { numberText = "0" + numberText; }
+    else if startsWith(numberText, "-.") { numberText = "-0" + slice(numberText, 1, numberText.length); }
+    const value: float = match parse<float>(numberText) {
+        Ok(number) => number,
+        Err(_) => { return Err("Invalid calibration number: " + text); },
+    };
+    if !isFinite(value) { return Err("Calibration numbers must be finite: " + text); }
+    return Ok(value);
+}
+
+fn validRectangle(area: &ColorRectangle): bool =>
+    area.x >= 0 && area.y >= 0 && area.width > 0 && area.height > 0;
+
+fn readRegion(text: &string): Result<ColorRegion, string> {
+    if trim(text) == "full" { return Ok(ColorRegion.Full); }
+    const fields = split(text, ",");
+    if fields.length != 4 { return Err("Use full or x,y,width,height for a reference region"); }
+    const area = new ColorRectangle {x: readInteger(fields[0])?, y: readInteger(fields[1])?,
+        width: readInteger(fields[2])?, height: readInteger(fields[3])?};
+    if !validRectangle(area) { return Err("A reference region needs nonnegative origins and positive sizes"); }
+    return Ok(ColorRegion.Rectangle(area));
+}
+
+fn readMode(text: &string, allowTarget: bool): Result<CalibrationOutput, string> {
+    if allowTarget && text == "target" { return Ok(CalibrationOutput.Target); }
+    return match text {
+        "preserve" => Ok(CalibrationOutput.Preserve),
+        "truncate" => Ok(CalibrationOutput.Truncate),
+        "rescale" => Ok(CalibrationOutput.Rescale),
+        "rescale-as-needed" => Ok(CalibrationOutput.RescaleAsNeeded),
+        _ => Err("Unknown calibration output mode: " + text),
+    };
+}
+
+fn modeName(mode: CalibrationOutput): string {
+    return match mode {
+        CalibrationOutput.Preserve => "preserve",
+        CalibrationOutput.Truncate => "truncate",
+        CalibrationOutput.RescaleAsNeeded => "rescale-as-needed",
+        CalibrationOutput.Rescale => "rescale",
+        CalibrationOutput.Target => "target",
+    };
+}
+
+fn validateLimits(reference: &ColorReference, name: &string): Result<null, string> {
+    if !isFinite(reference.low) || !isFinite(reference.high) || reference.low >= reference.high {
+        return Err(name + " reference requires finite lower < upper limits");
+    }
+    return Ok(null);
+}
+
+fn validateTarget(target: float, mode: CalibrationOutput): Result<null, string> {
+    if mode == CalibrationOutput.Preserve {
+        if !isFinite(float(f32(target))) { return Err("Preserved target background must fit Float32"); }
+        return Ok(null);
+    }
+    if !isFinite(target) || target < 0.0 || target > 1.0 { return Err("Target background must be in [0,1]"); }
+    return Ok(null);
+}
+
+fn validateGains(gains: &ChannelGains): Result<null, string> {
+    if !isFinite(gains.red) || gains.red <= 0.0 || !isFinite(gains.green) || gains.green <= 0.0
+        || !isFinite(gains.blue) || gains.blue <= 0.0 {
+        return Err("Every manual RGB gain must be finite and positive");
+    }
+    return Ok(null);
+}
+
+fn readBalance(text: &string): Result<WhiteBalance, string> {
+    if trim(text) == "auto" { return Ok(WhiteBalance.Automatic); }
+    const fields = split(text, ",");
+    if fields.length != 3 { return Err("Use auto or three comma-separated RGB gains"); }
+    const gains = new ChannelGains {red: readNumber(fields[0])?, green: readNumber(fields[1])?, blue: readNumber(fields[2])?};
+    validateGains(gains)?;
+    return Ok(WhiteBalance.Manual(gains));
+}
+
+export fn parseNeutralization(arguments: &string[], start: int): Result<NeutralizationSettings, string> {
+    if start < 0 || start > arguments.length || arguments.length - start > 5 {
+        return Err("Use background-neutralization OUTPUT INPUT [ROI [LOW [HIGH [MODE [TARGET]]]]]");
+    }
+    let settings = new NeutralizationSettings {};
+    const count = arguments.length - start;
+    if count > 0 { settings.background.region = readRegion(arguments[start])?; }
+    if count > 1 { settings.background.low = readNumber(arguments[start + 1])?; }
+    if count > 2 { settings.background.high = readNumber(arguments[start + 2])?; }
+    if count > 3 { settings.mode = readMode(arguments[start + 3], true)?; }
+    if count > 4 { settings.target = readNumber(arguments[start + 4])?; }
+    validateLimits(settings.background, "Background")?;
+    validateTarget(settings.target, settings.mode)?;
+    return Ok(settings);
+}
+
+export fn parseColorCalibration(arguments: &string[], start: int): Result<ColorCalibrationSettings, string> {
+    if start < 0 || start > arguments.length || arguments.length - start > 8 {
+        return Err("Use color-calibration OUTPUT INPUT [BG_ROI [WHITE_ROI [BG_LOW [BG_HIGH [WHITE_LOW [WHITE_HIGH [GAINS [MODE]]]]]]]]");
+    }
+    let settings = new ColorCalibrationSettings {};
+    const count = arguments.length - start;
+    if count > 0 { settings.background.region = readRegion(arguments[start])?; }
+    if count > 1 { settings.white.region = readRegion(arguments[start + 1])?; }
+    if count > 2 { settings.background.low = readNumber(arguments[start + 2])?; }
+    if count > 3 { settings.background.high = readNumber(arguments[start + 3])?; }
+    if count > 4 { settings.white.low = readNumber(arguments[start + 4])?; }
+    if count > 5 { settings.white.high = readNumber(arguments[start + 5])?; }
+    if count > 6 { settings.balance = readBalance(arguments[start + 6])?; }
+    if count > 7 { settings.mode = readMode(arguments[start + 7], false)?; }
+    validateLimits(settings.background, "Background")?;
+    validateLimits(settings.white, "White")?;
+    return Ok(settings);
+}
+
+fn resolveRegion(image: &Image, region: &ColorRegion, name: &string): Result<ColorRectangle, string> {
+    match &region {
+        ColorRegion.Full => {
+            return Ok(new ColorRectangle {x: 0, y: 0, width: image.width, height: image.height});
+        },
+        ColorRegion.Rectangle(area) => {
+            if !validRectangle(area) || area.x > image.width - area.width || area.y > image.height - area.height {
+                return Err(name + " reference region falls outside the image");
+            }
+            return Ok(clone(area));
+        },
+    };
+    return Err("Unknown reference region");
+}
+
+fn validateRgbImage(image: &Image): Result<null, string> {
+    validateImage(image)?;
+    if image.channels != 3 { return Err("Color calibration needs a three-plane RGB image"); }
+    return Ok(null);
+}
+
+// A rejected or missing channel excludes the whole RGB triplet from both
+// estimates. Otherwise the three white means could measure different stars.
+fn accepts(image: &Image, offset: int, plane: int, reference: &ColorReference): bool {
+    for (let channel = 0; channel < 3; channel += 1) {
+        const sample = float(image.samples[channel * plane + offset]);
+        if !(sample > reference.low && sample < reference.high) { return false; }
+    }
+    return true;
+}
+
+struct ReferenceMeasurement { levels: float[]; count: int; }
+
+fn measureSky(image: &Image, reference: &ColorReference): Result<ReferenceMeasurement, string> {
+    validateLimits(reference, "Background")?;
+    const area = resolveRegion(image, reference.region, "Background")?;
+    const plane = image.width * image.height;
+    let levels: float[] = [];
+    let accepted: float[] = [];
+    for (let channel = 0; channel < 3; channel += 1) {
+        accepted.clear();
+        for (let row = area.y; row < area.y + area.height; row += 1) {
+            const left = row * image.width + area.x;
+            for (let offset = left; offset < left + area.width; offset += 1) {
+                if accepts(image, offset, plane, reference) { accepted.push(float(image.samples[channel * plane + offset])); }
+            }
+        }
+        const count = accepted.length;
+        if count == 0 { return Err("Background reference contains no finite RGB pixels strictly within its limits"); }
+        levels.push(median(accepted, count));
+    }
+    return Ok(new ReferenceMeasurement {levels: levels, count: accepted.length});
+}
+
+// Integrate signal above the local sky. Compensated summation keeps dim
+// contributions when a white region contains stars of very different flux.
+fn measureWhite(image: &Image, reference: &ColorReference, sky: &float[]): Result<ReferenceMeasurement, string> {
+    const area = resolveRegion(image, reference.region, "White")?;
+    const plane = image.width * image.height;
+    let sums = [0.0, 0.0, 0.0];
+    let compensation = [0.0, 0.0, 0.0];
+    let count = 0;
+    for (let row = area.y; row < area.y + area.height; row += 1) {
+        const left = row * image.width + area.x;
+        for (let offset = left; offset < left + area.width; offset += 1) {
+            if !accepts(image, offset, plane, reference) { continue; }
+            count += 1;
+            for (let channel = 0; channel < 3; channel += 1) {
+                const signal = float(image.samples[channel * plane + offset]) - sky[channel];
+                const increment = signal - compensation[channel];
+                const next = sums[channel] + increment;
+                compensation[channel] = (next - sums[channel]) - increment;
+                sums[channel] = next;
+            }
+        }
+    }
+    if count == 0 { return Err("White reference contains no finite RGB pixels strictly within its limits"); }
+    for (let channel = 0; channel < 3; channel += 1) {
+        sums[channel] /= float(count);
+        if sums[channel] <= 0.0 { return Err("White reference needs positive mean signal above the background in all three channels"); }
+    }
+    return Ok(new ReferenceMeasurement {levels: sums, count: count});
+}
+
+fn adjusted(value: float, sky: float, gain: float, pedestal: float): float {
+    if gain == 1.0 && sky == pedestal { return value; }
+    return (value - sky) * gain + pedestal;
+}
+
+fn clampUnit(value: float): float {
+    if value < 0.0 { return 0.0; }
+    if value > 1.0 { return 1.0; }
+    return value;
+}
+
+fn rescaleUnit(value: float, low: float, high: float): float {
+    if low == high { return clampUnit(value); }
+    const span = high - low;
+    if isFinite(span) { return (value - low) / span; }
+    return (0.5 * value - 0.5 * low) / (0.5 * high - 0.5 * low);
+}
+
+fn correct(image: &Image, sky: &float[], gains: &float[], pedestal: &float[], mode: CalibrationOutput,
+    cards: string[]): Result<Image, string> {
+    const plane = image.width * image.height;
+    let low = 0.0;
+    let high = 0.0;
+    let seen = false;
+    let rescale = mode == CalibrationOutput.Rescale || mode == CalibrationOutput.RescaleAsNeeded;
+    if rescale {
+        for (let channel = 0; channel < 3; channel += 1) {
+            const base = channel * plane;
+            for (let pixel = 0; pixel < plane; pixel += 1) {
+                const sample = float(image.samples[base + pixel]);
+                if !isFinite(sample) { continue; }
+                const value = adjusted(sample, sky[channel], gains[channel], pedestal[channel]);
+                if !isFinite(value) { return Err("Calibration exceeded the arithmetic range"); }
+                if !seen || value < low { low = value; }
+                if !seen || value > high { high = value; }
+                seen = true;
+            }
+        }
+        rescale = mode == CalibrationOutput.Rescale || low < 0.0 || high > 1.0;
+    }
+    const truncate = mode == CalibrationOutput.Truncate || mode == CalibrationOutput.Target;
+    let output: f32[] = [];
+    output.reserve(image.samples.length);
+    for (let channel = 0; channel < 3; channel += 1) {
+        const base = channel * plane;
+        for (let pixel = 0; pixel < plane; pixel += 1) {
+            const source = image.samples[base + pixel];
+            if !isFinite(float(source)) { output.push(source); continue; }
+            let value = adjusted(float(source), sky[channel], gains[channel], pedestal[channel]);
+            if !isFinite(value) { return Err("Calibration exceeded the arithmetic range"); }
+            if rescale { value = rescaleUnit(value, low, high); }
+            else if truncate { value = clampUnit(value); }
+            const stored = f32(value);
+            if !isFinite(float(stored)) { return Err("Calibration result exceeds Float32 range"); }
+            output.push(stored);
+        }
+    }
+    return Ok(new Image {width: image.width, height: image.height, channels: 3, samples: output, cards: cards});
+}
+
+fn recordChannels(cards: &mut string[], label: &string, levels: &float[]) {
+    const names = ["R", "G", "B"];
+    for (let channel = 0; channel < 3; channel += 1) {
+        cards.push("HISTORY YASIP " + label + " " + names[channel] + " " + toString(levels[channel]));
+    }
+}
+
+fn calibrationCards(image: &Image, name: &string, mode: CalibrationOutput, sky: &ReferenceMeasurement): string[] {
+    let cards = clone(image.cards);
+    cards.push("HISTORY YASIP " + name + " " + modeName(mode));
+    cards.push("HISTORY YASIP background reference pixels " + toString(sky.count));
+    recordChannels(cards, "background", sky.levels);
+    return cards;
+}
+
+export fn applyNeutralization(image: &Image, settings: &NeutralizationSettings): Result<Image, string> {
+    validateRgbImage(image)?;
+    validateTarget(settings.target, settings.mode)?;
+    const sky = measureSky(image, settings.background)?;
+    const useTarget = settings.mode == CalibrationOutput.Target || settings.mode == CalibrationOutput.Preserve;
+    const target = useTarget ? settings.target : 0.0;
+    let cards = calibrationCards(image, "BackgroundNeutralization", settings.mode, sky);
+    cards.push("HISTORY YASIP target background " + toString(target));
+    return correct(image, sky.levels, [1.0, 1.0, 1.0], [target, target, target], settings.mode, cards);
+}
+
+export fn applyColorCalibration(image: &Image, settings: &ColorCalibrationSettings): Result<Image, string> {
+    validateRgbImage(image)?;
+    validateLimits(settings.white, "White")?;
+    if settings.mode == CalibrationOutput.Target { return Err("Target output mode only applies to background neutralization"); }
+    const sky = measureSky(image, settings.background)?;
+    let cards = calibrationCards(image, "ColorCalibration", settings.mode, sky);
+    let gains: float[] = [];
+    match &settings.balance {
+        WhiteBalance.Automatic => {
+            const white = measureWhite(image, settings.white, sky.levels)?;
+            let weakest = white.levels[0];
+            for (let channel = 1; channel < 3; channel += 1) {
+                if white.levels[channel] < weakest { weakest = white.levels[channel]; }
+            }
+            for (let channel = 0; channel < 3; channel += 1) { gains.push(weakest / white.levels[channel]); }
+            cards.push("HISTORY YASIP white reference pixels " + toString(white.count));
+            recordChannels(cards, "white signal", white.levels);
+        },
+        WhiteBalance.Manual(factors) => {
+            validateGains(factors)?;
+            gains = [factors.red, factors.green, factors.blue];
+            cards.push("HISTORY YASIP manual white balance");
+        },
+    };
+    recordChannels(cards, "white balance gain", gains);
+    // The sky of each channel is the pivot. Equalizing the sky itself is the
+    // preceding BackgroundNeutralization step in a linear color workflow.
+    return correct(image, sky.levels, gains, sky.levels, settings.mode, cards);
+}

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+# The compiler invokes this for both LLVM objects and the final ELF link.
+case "$*" in
+    */Resources/NodeSDK/bin/*) search='$ORIGIN/../lib' ;;
+    */Resources/Runtime/*) search='$ORIGIN' ;;
+    *) search='$ORIGIN:$ORIGIN/Resources/Runtime' ;;
+esac
+case " $* " in
+    *" -c "*) ;;
+    *) set -- "$@" -fuse-ld=lld -Wl,--disable-new-dtags "-Wl,-rpath,$search" ;;
+esac
+exec "$LLVM_PREFIX/bin/clang" --target=x86_64-unknown-linux-gnu --sysroot="$APERTURE_SYSROOT" \
+    --gcc-toolchain="$APERTURE_SYSROOT/usr" -ffile-prefix-map="$APERTURE_SYSROOT"=/usr \
+    -Wno-unused-command-line-argument "$@"

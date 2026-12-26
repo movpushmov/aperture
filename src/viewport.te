@@ -1,0 +1,239 @@
+import {splice} from "std/collections";
+import {clone, read, same, share, write} from "std/memory";
+import {Canvas, Custom, Event, EventKind, Node, UiRect, strokeRect, withClip} from "std/ui";
+import {ImageView} from "std/ui/image";
+import {ImageNavigation, PreviewRect} from "./image_view_state";
+import {ViewportAction, ViewportGeometry, ViewportGesture, ViewportPoint, ViewportPointer, ViewportUpdate,
+    cancelViewportGesture, insideViewport, intersectViewport, projectViewportRect, sameViewportBounds, sameViewportRegion,
+    viewportGeometry, viewportGesture, viewportPointerLocation, visibleViewport, zoomViewport} from "./viewport_geometry";
+import {ViewportFrame, ViewportMask, ViewportTile, renderViewportTile, sameViewportTile, validateViewportFrame,
+    viewportTiles} from "./viewport_pixels";
+
+export {ViewportAction, ViewportPixel, ViewportPointer, newViewportPointer, trackViewportPointer,
+    viewportActualSize, viewportFit} from "./viewport_geometry";
+export {ViewportFrame, ViewportMask} from "./viewport_pixels";
+
+struct CachedViewportTile { plan: ViewportTile; image: ImageView; }
+
+struct ViewportSurfaceState {
+    closed: bool = false;
+    frame: ViewportFrame | null = null;
+    tiles: CachedViewportTile[] = [];
+    geometry: ViewportGeometry | null = null;
+    gesture: ViewportGesture = new ViewportGesture {};
+    localPointer: ViewportPoint | null = null;
+}
+
+export struct ViewportSurface { private state: Shared<ViewportSurfaceState>; }
+
+export fn newViewportSurface(): ViewportSurface => new ViewportSurface {state: share(new ViewportSurfaceState {})};
+
+fn sameMask(a: &(ViewportMask | null), b: &(ViewportMask | null)): bool {
+    return match &a {
+        left: ViewportMask => match &b {
+            right: ViewportMask => left.inverted == right.inverted && same(left.source, right.source),
+            null => false,
+        },
+        null => b == null,
+    };
+}
+
+fn sameRaster(a: &ViewportFrame, b: &ViewportFrame): bool =>
+    a.revision == b.revision && same(a.source, b.source) && sameMask(a.mask, b.mask)
+    && a.range.black == b.range.black && a.range.white == b.range.white && a.midtone == b.midtone;
+
+fn releaseTiles(state: &mut ViewportSurfaceState): Result<null, string> {
+    let problem = "";
+    for (let i = 0; i < state.tiles.length; i += 1) {
+        match state.tiles[i].image.close() {
+            Err(error) => { if problem == "" { problem = error; } },
+            Ok(_) => {},
+        };
+    }
+    state.tiles = [];
+    state.frame = null;
+    if problem != "" { return Err(problem); }
+    return Ok(null);
+}
+
+fn resetSurface(state: &mut ViewportSurfaceState): Result<null, string> {
+    cancelViewportGesture(state.gesture);
+    state.geometry = null;
+    return releaseTiles(state);
+}
+
+export fn invalidateViewportSurface(surface: &ViewportSurface): Result<null, string> =>
+    write(surface.state, state => resetSurface(state));
+
+export fn closeViewportSurface(surface: &ViewportSurface): Result<null, string> {
+    return write(surface.state, state => {
+        state.closed = true;
+        return resetSurface(state);
+    });
+}
+
+export fn viewportMagnify(surface: &ViewportSurface, factor: float): ImageNavigation | null {
+    return read(surface.state, state => match &state.geometry {
+        view: ViewportGeometry => zoomViewport(view, view.canvas.x + view.canvas.width * 0.5,
+            view.canvas.y + view.canvas.height * 0.5, factor),
+        null => null,
+    });
+}
+
+fn canvasBounds(canvas: &Canvas): UiRect =>
+    new UiRect {x: canvas.x, y: canvas.y, width: canvas.width, height: canvas.height};
+
+fn canvasClip(canvas: &Canvas, bounds: &UiRect): UiRect => match &canvas.clip {
+    clip: UiRect => intersectViewport(bounds, clip),
+    null => clone(bounds),
+};
+
+fn pruneTiles(state: &mut ViewportSurfaceState, plans: &ViewportTile[]): Result<null, string> {
+    let i = state.tiles.length - 1;
+    while i >= 0 {
+        let kept = false;
+        for (let j = 0; !kept && j < plans.length; j += 1) {
+            kept = sameViewportTile(state.tiles[i].plan, plans[j]);
+        }
+        if !kept {
+            state.tiles[i].image.close()?;
+            splice(state.tiles, i, 1);
+        }
+        i -= 1;
+    }
+    return Ok(null);
+}
+
+fn cacheTile(state: &mut ViewportSurfaceState, frame: &ViewportFrame, tile: &ViewportTile): Result<int, string> {
+    for (let i = 0; i < state.tiles.length; i += 1) {
+        if sameViewportTile(state.tiles[i].plan, tile) { return Ok(i); }
+    }
+    const image = ImageView.fromRgba(tile.width, tile.height, renderViewportTile(frame, tile)?)?;
+    state.tiles.pushMove(new CachedViewportTile {plan: clone(tile), image: image});
+    return Ok(state.tiles.length - 1);
+}
+
+fn paintTile(tile: &CachedViewportTile, geometry: &ViewportGeometry): Result<null, string> {
+    const destination = projectViewportRect(geometry, tile.plan.region);
+    const canvas = new Canvas {x: destination.x, y: destination.y, width: destination.width,
+        height: destination.height, focused: false};
+    return tile.image.draw(canvas);
+}
+
+fn paintViewport(state: &mut ViewportSurfaceState, frame: &ViewportFrame, view: &ViewportGeometry,
+    clip: &UiRect): Result<null, string> {
+    if state.closed { return Ok(null); }
+    const reusable = match &state.frame {
+        prior: ViewportFrame => sameRaster(prior, frame),
+        null => false,
+    };
+    if !reusable {
+        releaseTiles(state)?;
+        state.frame = clone(frame);
+    }
+    const plans = viewportTiles(view, clip);
+    pruneTiles(state, plans)?;
+    if plans.length == 0 { return Ok(null); }
+    let indexes: int[] = [];
+    indexes.reserve(plans.length);
+    for (let i = 0; i < plans.length; i += 1) { indexes.push(cacheTile(state, frame, plans[i])?); }
+    const visible = intersectViewport(visibleViewport(view), clip);
+    return withClip(visible.x, visible.y, visible.width, visible.height, ():Result<null, string> => {
+        for (let i = 0; i < indexes.length; i += 1) { paintTile(state.tiles[indexes[i]], view)?; }
+        match &state.gesture.selection {
+            region: PreviewRect => {
+                const bounds = projectViewportRect(view, region);
+                if !strokeRect(bounds.x, bounds.y, bounds.width, bounds.height, 0.0, 1.0, u32(0xff9dd7ff)) {
+                    return Err("Could not draw the viewport selection");
+                }
+            },
+            null => {},
+        };
+        return Ok(null);
+    });
+}
+
+fn drawViewport(state: &mut ViewportSurfaceState, frame: &ViewportFrame, region: &PreviewRect,
+    navigation: &ImageNavigation, canvas: &Canvas): Result<null, string> {
+    if state.closed || canvas.width <= 0.0 || canvas.height <= 0.0 { return Ok(null); }
+    const bounds = canvasBounds(canvas);
+    const geometry = viewportGeometry(region, navigation, bounds)?;
+    validateViewportFrame(frame, region)?;
+    match &state.geometry {
+        previous: ViewportGeometry => {
+            if !sameViewportRegion(previous.region, region) || !sameViewportBounds(previous.canvas, bounds) {
+                cancelViewportGesture(state.gesture);
+            }
+        },
+        null => {},
+    };
+    paintViewport(state, frame, geometry, canvasClip(canvas, bounds))?;
+    state.geometry = geometry;
+    return Ok(null);
+}
+
+fn anchorPoint(state: &ViewportSurfaceState, pointer: &(ViewportPointer | null), bounds: &UiRect): ViewportPoint {
+    const location: ViewportPoint | null = match &pointer {
+        position: ViewportPointer => viewportPointerLocation(position),
+        null => clone(state.localPointer),
+    };
+    return match location {
+        point: ViewportPoint => point,
+        null => new ViewportPoint {x: bounds.x + bounds.width * 0.5, y: bounds.y + bounds.height * 0.5},
+    };
+}
+
+fn handleViewport(state: &mut ViewportSurfaceState, region: &PreviewRect, navigation: &ImageNavigation,
+    pointer: &(ViewportPointer | null), event: &Event, canvas: &Canvas): ViewportUpdate {
+    if state.closed { return new ViewportUpdate {}; }
+    const bounds = canvasBounds(canvas);
+    const geometry: Result<ViewportGeometry, string> = match &state.geometry {
+        known: ViewportGeometry => sameViewportRegion(known.region, region) && sameViewportBounds(known.canvas, bounds)
+            ? Ok(clone(known)) : viewportGeometry(region, navigation, bounds),
+        null => viewportGeometry(region, navigation, bounds),
+    };
+    const view = match geometry {
+        Ok(layout) => layout,
+        Err(_) => { return new ViewportUpdate {}; },
+    };
+    const clip = canvasClip(canvas, bounds);
+    if event.kind == EventKind.PointerMove || event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp {
+        state.localPointer = new ViewportPoint {x: event.x, y: event.y};
+    }
+    const anchor = anchorPoint(state, pointer, bounds);
+    if (event.kind == EventKind.Scroll && !insideViewport(clip, anchor.x, anchor.y))
+        || (event.kind == EventKind.PointerDown && !insideViewport(clip, event.x, event.y)) {
+        return new ViewportUpdate {};
+    }
+    const update = viewportGesture(state.gesture, view, event, anchor);
+    match &update.action {
+        ViewportAction.Navigate(next) => {
+            match viewportGeometry(region, next, bounds) {
+                Ok(changed) => { state.geometry = changed; },
+                Err(_) => {},
+            };
+        },
+        _ => {},
+    };
+    return update;
+}
+
+export fn viewportNode(surface: &ViewportSurface, key: u64, label: &string, width: float, height: float,
+    frame: &ViewportFrame, region: &PreviewRect, navigation: &ImageNavigation, onChange: fn(ViewportAction):void): Node {
+    const state = clone(surface.state);
+    const pixels = clone(frame);
+    const area = clone(region);
+    const settings = clone(navigation);
+    const draw: fn(&Canvas):Result<null, string> = canvas =>
+        write(state, value => drawViewport(value, pixels, area, settings, canvas));
+    const handle: fn(&Event, &Canvas):bool = (event, canvas) => {
+        const update = write(state, value => handleViewport(value, area, settings, pixels.pointer, event, canvas));
+        match &update.action {
+            action: ViewportAction => { onChange(clone(action)); },
+            null => {},
+        };
+        return update.handled;
+    };
+    return Node.Custom(new Custom {key: key, width: width, height: height, label: clone(label), flex: 0.0,
+        drawResult: draw, handle: handle, capturePointer: true});
+}

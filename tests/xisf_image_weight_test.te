@@ -1,0 +1,145 @@
+import {canonicalize, readFileRange, writeBytes} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {clone, read, share} from "std/memory";
+import {join} from "std/path";
+import {addressOf, loadU64} from "std/raw";
+import {expect} from "std/testing";
+import {fromUtf8, indexOf, utf8} from "std/text";
+import {EditHistory} from "../src/edit_history";
+import {ExportSettings, exportKind, writeExportFrames, writeExportImage} from "../src/format_export";
+import {astroSource} from "../src/formats";
+import {Image, float32Bits, float64FromBits} from "../src/image";
+import {LiveImage} from "../src/image_views";
+import {ProjectDocument, WorkspaceProject, closeProject, loadProject, saveProject} from "../src/project";
+import {cropImage} from "../src/spatial";
+import {clearXisfImageWeight, setXisfImageWeight, xisfImageWeight} from "../src/xisf_image_weight";
+import {loadXisf, loadXisfImage} from "../src/xisf_read";
+
+const unit = "<xisf xmlns=\"http://www.pixinsight.com/xisf\" xmlns:foreign=\"urn:test\" version=\"1.0\">";
+const imageStart = "<Image geometry=\"2:1:1\" sampleFormat=\"Float32\" colorSpace=\"Gray\" bounds=\"-1:1\" location=\"embedded\">"
+    + "<Data encoding=\"hex\">000000800000803f</Data>";
+const weighted = "<Property id=\"PCL:ImageWeight\" type=\"Float64\" value=\"1.0000000000000002\"/>";
+const firstBits = u64(0x3ff0000000000001);
+
+fn writeFixture(path: &string, children: &string): Result<null, string> {
+    const header = utf8(unit + children + "</xisf>")?;
+    let file = utf8("XISF0100")?;
+    for (let i = 0; i < 4; i += 1) { file.push(u8((u32(header.length) >> (i * 8)) & u32(255))); }
+    file.pushAll([u8(0), u8(0), u8(0), u8(0)]);
+    file.pushAll(header);
+    if !writeBytes(path, file)? { return Err("Could not write independent XISF fixture"); }
+    return Ok(null);
+}
+
+fn bits(value: float): u64 {
+    let stored = value;
+    return unsafe loadU64(unsafe addressOf(stored));
+}
+
+fn weightBits(image: &Image): Result<u64, string> =>
+    match xisfImageWeight(image)? { value: float => Ok(bits(value)), null => Err("Missing image weight"), };
+
+fn containsError<T>(result: Result<T, string>, needle: &string): bool =>
+    match result { Err(error) => indexOf(error, needle, 0) >= 0, Ok(_) => false, };
+
+fn exportTo(path: &string, image: &Image): Result<null, string> =>
+    writeExportImage(path, image, AtomicWriteMode.CreateNew, new ExportSettings {kind: exportKind(path)});
+
+fn exportSet(path: &string, images: &LiveImage[]): Result<null, string> =>
+    writeExportFrames(path, images, AtomicWriteMode.CreateNew, new ExportSettings {kind: exportKind(path)});
+
+fn headerText(path: &string): Result<string, string> {
+    const prefix = readFileRange(path, 8, 4)?;
+    const length = int(u32(prefix[0]) | (u32(prefix[1]) << 8) | (u32(prefix[2]) << 16) | (u32(prefix[3]) << 24));
+    return fromUtf8(readFileRange(path, 16, length)?);
+}
+
+test "XISF reads exact scoped Float64 weights, including references and missing old metadata" {
+    const scratch = createDirectory(new TempOptions {prefix: "yasip-weight-read-"})?;
+    defer { const _ = scratch.cleanup(); }
+    const path = join(canonicalize(scratch.path())?, "independent.xisf")?;
+    writeFixture(path, imageStart + weighted + "</Image>"
+        + imageStart + "<Reference ref=\"SharedWeight\"/></Image>"
+        + imageStart + "<foreign:Property id=\"PCL:ImageWeight\" type=\"Float64\" value=\"900\"/>"
+        + "<FITSKeyword name=\"SSWEIGHT\" value=\"42\"/></Image>"
+        + imageStart + "<Property id=\"PCL:ImageWeight\" type=\"Float64\" value=\"0\"/></Image>"
+        + "<Metadata><Property id=\"PCL:ImageWeight\" type=\"Float64\" value=\"999\"/></Metadata>"
+        + "<Property uid=\"SharedWeight\" id=\"PCL:ImageWeight\" type=\"Float64\" value=\" +.12345678901234567e1 \"/>")?;
+    const first = loadXisfImage(path, 0)?;
+    expect(weightBits(first)?).toBe(firstBits);
+    expect(float32Bits(first.samples[0])).toBe(u32(0x80000000));
+    expect(weightBits(loadXisfImage(path, 1)?)?).toBe(bits(1.2345678901234567));
+    expect(xisfImageWeight(loadXisfImage(path, 2)?)? == null).toBe(true);
+    expect(xisfImageWeight(loadXisfImage(path, 3)?)? ?? -1.0).toBe(0.0);
+}
+
+test "XISF rejects ambiguous or nonscalar image weights before decoding the selected image" {
+    const scratch = createDirectory(new TempOptions {prefix: "yasip-weight-invalid-"})?;
+    defer { const _ = scratch.cleanup(); }
+    const path = join(canonicalize(scratch.path())?, "invalid.xisf")?;
+    const invalid = [weighted + weighted,
+        "<Property id=\"PCL:ImageWeight\" type=\"F64Vector\" length=\"2\" location=\"attachment:4096:16\"/>",
+        "<Property id=\"PCL:ImageWeight\" type=\"Float32\" value=\"1\"/>",
+        "<Property id=\"PCL:ImageWeight\" type=\"Float64\" location=\"embedded\" value=\"1\"/>",
+        "<Property id=\"PCL:ImageWeight\" type=\"Float64\">1</Property>",
+        "<Property id=\"PCL:ImageWeight\" type=\"Float64\" value=\"NaN\"/>",
+        "<Property id=\"PCL:ImageWeight\" type=\"Float64\" value=\"+Inf\"/>",
+        "<Property id=\"PCL:ImageWeight\" type=\"Float64\" value=\"-1\"/>",
+        weighted + "<FITSKeyword name=\"YASIPWGT\" value=\"2.5\"/>"];
+    for (let i = 0; i < invalid.length; i += 1) {
+        writeFixture(path, imageStart + invalid[i] + "</Image>" + imageStart + "</Image>")?;
+        expect(containsError(loadXisfImage(path, 0), "PCL:ImageWeight")).toBe(true);
+        expect(xisfImageWeight(loadXisfImage(path, 1)?)? == null).toBe(true);
+    }
+    writeFixture(path, imageStart + "<Reference ref=\"D\"/></Image>"
+        + "<Property uid=\"D\" id=\"PCL:ImageWeight\" type=\"Float64\" value=\"1\"/>"
+        + "<Property uid=\"D\" id=\"Unrelated\" type=\"Float64\" value=\"2\"/>")?;
+    expect(containsError(loadXisf(path), "Ambiguous")).toBe(true);
+}
+
+test "XISF weight survives FITS conversion, frame sets, geometry operations and project persistence" {
+    const scratch = createDirectory(new TempOptions {prefix: "yasip-weight-roundtrip-"})?;
+    defer { const _ = scratch.cleanup(); }
+    const root = canonicalize(scratch.path())?;
+    const input = join(root, "independent.xisf")?;
+    const fits = join(root, "converted.fits")?;
+    const output = join(root, "packed.xisf")?;
+    const project = join(root, "saved.yasip-project")?;
+    const reopenedXisf = join(root, "restored.xisf")?;
+    writeFixture(input, imageStart + weighted + "</Image>" + imageStart + "</Image>")?;
+    const initial = loadXisfImage(input, 0)?;
+    const legacy = loadXisfImage(input, 1)?;
+    exportTo(fits, initial)?;
+    const fromFits = astroSource(fits)?.load(0)?;
+    expect(weightBits(fromFits)?).toBe(firstBits);
+    let other = clone(fromFits);
+    setXisfImageWeight(other, float64FromBits(u64(1)))?;
+    expect(weightBits(other)?).toBe(u64(1));
+    exportSet(output, [new LiveImage {id: "Original", image: share(clone(fromFits))},
+        new LiveImage {id: "Tiny", image: share(other)}, new LiveImage {id: "Legacy", image: share(legacy)}])?;
+    const text = headerText(output)?;
+    expect(indexOf(text, "<Property id=\"PCL:ImageWeight\" type=\"Float64\"", 0) >= 0).toBe(true);
+    expect(indexOf(text, "name=\"YASIPWGT\"", 0)).toBe(-1);
+    expect(weightBits(loadXisfImage(output, 0)?)?).toBe(firstBits);
+    expect(weightBits(loadXisfImage(output, 1)?)?).toBe(u64(1));
+    expect(xisfImageWeight(loadXisfImage(output, 2)?)? == null).toBe(true);
+
+    const crop = cropImage(fromFits, 1, 0, 1, 1)?;
+    const state = new WorkspaceProject {activeId: "Weighted", documents: [new ProjectDocument {id: "Weighted", title: "Weighted",
+        image: share(crop), history: new EditHistory {}, linear: false, midtone: 0.5}]};
+    saveProject(project, state, AtomicWriteMode.CreateNew)?;
+    const reopened = loadProject(project)?;
+    defer { closeProject(reopened); }
+    const image = clone(reopened.documents[0].image);
+    expect(read(image, value => weightBits(value))?).toBe(firstBits);
+    read(image, value => exportTo(reopenedXisf, value))?;
+    expect(weightBits(loadXisf(reopenedXisf)?)?).toBe(firstBits);
+    let cleared = loadXisf(reopenedXisf)?;
+    expect(containsError(setXisfImageWeight(cleared, -1.0), "nonnegative")).toBe(true);
+    expect(weightBits(cleared)?).toBe(firstBits);
+    clearXisfImageWeight(cleared);
+    expect(xisfImageWeight(cleared)? == null).toBe(true);
+    expect(cleared.width).toBe(1);
+    expect(cleared.samples[0]).toBe(f32(1.0));
+}

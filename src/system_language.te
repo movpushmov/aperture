@@ -1,0 +1,47 @@
+import {resolveLanguage, setLanguage} from "./localization";
+
+@cfg(os == "windows") {
+    // The display language can differ from the regional number format.
+    import native fn displayLanguage(): u16 from "kernel32.dll" as "GetUserDefaultUILanguage";
+    fn systemLanguages(): string[] {
+        const language = int(unsafe displayLanguage()) % 1024;
+        return language == 25 ? ["ru"] : ["en"];
+    }
+} else {
+    @cfg(os == "linux") {
+        import {environment} from "std/platform";
+        import {split} from "std/text";
+
+        fn value(key: &string): string => match environment(key) {
+            Ok(text) => text ?? "", Err(_) => "",
+        };
+        fn systemLanguages(): string[] {
+            let locale = value("LC_ALL");
+            if locale == "" { locale = value("LC_MESSAGES"); }
+            if locale == "" { locale = value("LANG"); }
+            if locale == "C" || locale == "POSIX" { return ["en"]; }
+            const override = value("LANGUAGE");
+            let result: string[] = override == "" ? [] : split(override, ":");
+            result.push(locale);
+            return result;
+        }
+    } else {
+        import {clone} from "std/memory";
+        import {snapshot} from "std/system/localization";
+
+        fn systemLanguages(): string[] {
+            match snapshot() {
+                Ok(settings) => {
+                    let result = clone(settings.languages);
+                    result.push(settings.locale ?? "");
+                    return result;
+                },
+                Err(_) => { return []; },
+            }
+        }
+    }
+}
+
+export fn applyLanguage(setting: &string) {
+    setLanguage(resolveLanguage(setting, systemLanguages()));
+}

@@ -1,0 +1,798 @@
+import {tr} from "../localization";
+import {nodeLabel, graphLabel, projectLabel} from "./graph";
+import {resetEditor} from "std/ui/forms";
+import {reportFailure} from "../diagnostics";
+import {signalValue} from "./signal_tools";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {max, min, round} from "std/math";
+import {astroSource} from "../formats";
+import {clone} from "std/memory";
+import {Store} from "std/reactivity";
+import {chooseDirectory} from "./compute";
+import {fileName, join} from "std/path";
+import {documentDialogs} from "../file_panels";
+import {indexOf, toLowerCase, toString, trim} from "std/text";
+import {Align, Canvas, Button, Column, Node, Popup, Row, Scroll, ScrollAxis, Text, TextInput, UiPoint, path, rect, strokeRect, styledText} from "std/ui";
+import {TextEditor} from "std/ui/input";
+import {loadBatchArtifact} from "../batch_cache";
+import {accent, blue, field, green, raised, secondary, sheet, header, ink, muted, outline, paper, surface, tint} from "./appearance";
+import {editSelection, leavePage, selectionSteps} from "./author";
+import {grid, shelfCanvas, templateCanvas, drawGraphStamp} from "./canvas";
+import {addTemplate, exportProject, readShelf, readTemplate, saveTemplate, templateGraph} from "./documents";
+import {shownResult} from "./session";
+import {nodeBytes} from "./packages";
+import {isImage, appendOperation, GraphStep, maskResult, stepLabel, NodeSettings, GraphNode, GraphEdge, blankGraph, NodeDefinition, toolName, ProcessingGraph, nodeIndex, projectExtension, saveGraphProject, validNodeTitle} from "./graph";
+import {exportFrame, imageSuffix, withFileSuffix} from "./image_export";
+import {framePreview} from "./inspector";
+import {panelMotion} from "./motion";
+import {GraphWorkspace, activeGraph, activeGraphTab, assignCompare, chooseGraphSource, dialogStatus,
+    nodePreview, openGraphSource, savePreferences, startImageExport, status} from "./session";
+import {action, bar, caption, checkOption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, roundPhoto, rule, spacer} from "./widgets";
+
+fn countOperations(graph: &ProcessingGraph): string {
+    let n = 0;
+    for (let i = 0; i < graph.nodes.length; i += 1) { if !isImage(graph.nodes[i]) { n += 1; } }
+    const unit = n % 100 >= 11 && n % 100 <= 14 ? tr("операций") :
+        n % 10 == 1 ? tr("операция") : n % 10 >= 2 && n % 10 <= 4 ? tr("операции") : tr("операций");
+    return toString(n) + " " + unit;
+}
+
+fn summary(graph: &ProcessingGraph): string => countOperations(graph) + tr(" · 1 исходник");
+
+fn fitShelf(s: &GraphWorkspace) {
+    s.studio.shelfZoom.value = 1.0;
+    s.studio.shelfCenter.value = new UiPoint {x: 0.0, y: 0.0};
+    s.studio.shelfDrag.value = null;
+}
+
+fn zoomShelf(s: &GraphWorkspace, factor: float) {
+    const old = s.studio.shelfZoom.value;
+    const next = min(4.0, max(0.25, old * factor));
+    s.studio.shelfZoom.value = next;
+    reportFailure(s.studio.shelfCenter.update(point => { point.x *= next / old; point.y *= next / old; }));
+}
+
+fn chooseInput(s: &GraphWorkspace, path: &string): Result<null, string> {
+    const frames = astroSource(path)?.images()?;
+    if frames.length == 0 { return Err(tr("В файле нет подходящих кадров")); }
+    s.studio.inputFile.value = path;
+    s.studio.inputFormat.value = frames.length > 1 ? tr("Кадров в файле · ") + toString(frames.length) :
+        frames[0].channels == 3 ? "RGB · Float32" : tr("Моно · Float32");
+    s.notice.value = "";
+    return Ok(null);
+}
+
+fn selectTarget(s: &GraphWorkspace, index: int) {
+    const book = s.book.value;
+    if index < 0 || index >= book.projects.length { return; }
+    s.studio.templateTarget.value = index;
+    s.studio.inputFile.value = "";
+    s.studio.inputFormat.value = "";
+    s.studio.dropdown.value = u64(0);
+    const project = &book.projects[index].project;
+    const g = &project.graphs[project.active];
+    for (let i = 0; i < g.nodes.length; i += 1) {
+        if g.nodes[i].kind == "source" {
+            match chooseInput(s, g.nodes[i].path) {
+                Ok(_) => {},
+                Err(_) => { s.notice.value = tr("Выберите доступный снимок для входа"); },
+            };
+            break;
+        }
+    }
+}
+
+fn showShelf(s: &GraphWorkspace, rows: ProcessingGraph[]) {
+    s.studio.graph.value = rows.length == 0 ? null : clone(rows[0]);
+    s.studio.shelf.value = rows;
+    fitShelf(s);
+    s.studio.templateTarget.value = s.book.value.active;
+    s.studio.dropdown.value = u64(0);
+    s.studio.selected.value = 0;
+    resetEditor(s.studio.query);
+    s.studio.page.value = "shelf";
+    s.modal.value = "";
+    s.notice.value = "";
+}
+
+export fn openShelf(s: &GraphWorkspace) {
+    match readShelf(s.studio.byName.value) { Ok(items) => { showShelf(s, items); }, Err(error) => { s.notice.value = error; } };
+}
+
+fn requestInput(s: &GraphWorkspace, graph: &ProcessingGraph, importing: bool) {
+    s.studio.graph.value = clone(graph);
+    s.notice.value = "";
+    const selected = s.studio.templateTarget.value;
+    selectTarget(s, importing || selected < 0 ? s.book.value.active : selected);
+    s.modal.value = importing ? "import-graph" : "apply-graph";
+}
+
+export fn openTemplate(target: &GraphWorkspace, path: &string): Result<null, string> {
+    const graph = readTemplate(path)?;
+    if target.studio.page.value != "shelf" { target.studio.page.value = "import"; }
+    else { reportFailure(target.studio.shelf.update(items => { items.insert(0, clone(graph)); })); }
+    target.studio.selected.value = 0;
+    target.studio.templateFile.value = fileName(path)? ?? graph.title + ".agraph";
+    requestInput(target, graph, true);
+    return Ok(null);
+}
+
+export fn importGraph(s: &GraphWorkspace) {
+    const target = clone(s);
+    dialogStatus(s, documentDialogs().withOpenFile(path => openTemplate(target, path)));
+}
+
+export fn startFile(s: &GraphWorkspace, action: &string) {
+    const graph = activeGraph(s);
+    let name = projectLabel(activeGraphTab(s).project.title);
+    if action == "export-graph" || action == "save-template" { name = graphLabel(graph.title); }
+    s.studio.destination.value = action == "save-project" ? s.studio.prefs.value.projectFolder : "";
+    if action == "export-project" { s.studio.exportFormat.value = "Апертура"; }
+    if action == "export-image" { startImageExport(s); return; }
+    resetEditor(s.studio.saveName, name);
+    s.studio.savePreview.value = true;
+    s.notice.value = "";
+    s.modal.value = action;
+}
+
+fn finishFile(s: &GraphWorkspace, kind: &string, path: &string): Result<null, string> {
+    const name = trim(s.studio.saveName.value.text());
+    const keep = s.studio.savePreview.value;
+    let graph = activeGraph(s);
+    if kind == "export-node" {
+        const ops = selectionSteps(s)?;
+        const at = s.studio.exposed.value;
+        if at < 0 || at >= ops.length { return Err(tr("Выберите операцию")); }
+        const op = &ops[at];
+        const label = stepLabel(op.kind);
+        const def = new NodeDefinition {id: trim(s.nodeId.value.text()), name: trim(s.nodeName.value.text()), kind: "group",
+            mask: maskResult(ops[ops.length - 1].kind), exposed: keep ? at : -1, parameter: label, initial: op.settings.value, steps: clone(ops)};
+        writeBytesAtomic(path, nodeBytes(def, [])?, AtomicWriteMode.CreateNew)?;
+    } else if kind == "save-project" {
+        let book = s.book.value;
+        const tab = &mut book.projects[book.active];
+        tab.project.title = name;
+        saveGraphProject(path, tab.project, AtomicWriteMode.CreateNew)?;
+        tab.dirty = false;
+        tab.path = path;
+        s.book.value = book;
+        s.studio.prefs.value.last = path;
+        savePreferences(s);
+    } else if kind == "export-project" {
+        exportProject(path, activeGraphTab(s).project, keep)?;
+    } else if kind == "export-graph" || kind == "save-template" {
+        graph.title = name;
+        if kind == "save-template" { addTemplate(graph)?; }
+        else { saveTemplate(path, graph, keep)?; }
+    } else if kind == "export-image" {
+        const result = shownResult(s, graph.selected);
+        const item = result?.artifact;
+        if item == null { return Err(tr("Сначала пересчитайте результат")); }
+        exportFrame(path, loadBatchArtifact(item)?, s.studio.exportFormat.value, s.studio.exportDepth.value, s.studio.exportProfile.value)?;
+    } else { return Err(tr("Неизвестное действие")); }
+    s.modal.value = "";
+    s.notice.value = kind == "save-template" ? tr("Граф добавлен в библиотеку") : tr("Сохранено · ") + (fileName(path)? ?? "");
+    return Ok(null);
+}
+
+fn writeFile(s: &GraphWorkspace, kind: &string, extension: &string) {
+    const title = trim(s.studio.saveName.value.text());
+    if !validNodeTitle(title) || indexOf(title, "/", 0) >= 0 || indexOf(title, ":", 0) >= 0 { s.notice.value = tr("Проверьте название файла"); return; }
+    if kind == "save-template" { status(s, finishFile(s, kind, "")); return; }
+    const target = clone(s);
+    const dest = s.studio.destination.value;
+    if dest != "" {
+        match join(dest, withFileSuffix(title, extension)) {
+            Ok(path) => { status(s, finishFile(s, kind, path)); },
+            Err(error) => { s.notice.value = error; },
+        };
+        return;
+    }
+    const operation = clone(kind);
+    const ext = clone(extension);
+    dialogStatus(s, documentDialogs().withSaveFile(withFileSuffix(title, ext), path =>
+        finishFile(target, operation, withFileSuffix(path, ext))));
+}
+
+fn projectFormat(key: u64, title: &string, note: &string, symbol: &string, width: float, chosen: bool, press: fn(): void): Node {
+    const name = clone(title);
+    const info = clone(note);
+    const art = iconPath(symbol);
+    return (new Button {key: key, value: title, width: width, height: 98.0, radius: 14.0, padding: 0.0,
+        background: chosen ? tint : surface, color: ink, onClick: press, drawContent: c => {
+            const color = chosen ? accent : muted;
+            strokeRect(c.x + 1.0, c.y + 1.0, c.width - 2.0, c.height - 2.0, 14.0, 1.5, chosen ? accent : outline);
+            path(art, c.x + 14.0, c.y + 14.0, 0.85, u32(0), color, 1.5);
+            strokeRect(c.x + c.width - 30.0, c.y + 14.0, 14.0, 14.0, 7.0, 1.5, color);
+            if chosen { rect(c.x + c.width - 27.0, c.y + 17.0, 8.0, 8.0, 4.0, accent); }
+            styledText(name, c.x + 14.0, c.y + 43.0, c.width - 28.0, 14.0, ink, 0, 1);
+            styledText(info, c.x + 14.0, c.y + 65.0, c.width - 28.0, 12.0, muted, 0, 1);
+            return Ok(null);
+        }}).render();
+}
+
+fn flowOverview(graph: &ProcessingGraph, width: float, key: u64, compact: bool): Node {
+    const inner = width - 32.0;
+    const metadata = min(182.0, inner * 0.6);
+    const label = (new Text {value: graphLabel(graph.title), size: 14.0, color: ink, maxLines: 1, width: max(42.0, inner - metadata - 8.0)}).render();
+    const stats = (new Text {value: summary(graph), size: 12.0, color: muted, align: Align.End, maxLines: 1, width: metadata}).render();
+    return (new Column {width: width, height: compact ? 125.0 : 181.0, radius: 14.0, padding: 16.0, gap: 10.0, background: header,
+        children: [bar([label, stats], 8.0),
+            templateCanvas(graph, inner, compact ? 64.0 : 119.0, key)]}).render();
+}
+
+fn branchDiagram(ops: &GraphStep[], width: float, title: &string, selected: int): Node {
+    let branch = blankGraph(title);
+    branch.nodes.pushMove(new GraphNode {id: 1, kind: "source", title: tr("Исходник"), settings: new NodeSettings {}});
+    let input = 1;
+    for (let i = 0; i < ops.length; i += 1) {
+        const id = input + 1;
+        branch.edges.pushMove(new GraphEdge {from: input, to: id});
+        input = appendOperation(branch, new GraphNode {id: id, kind: ops[i].kind, title: toolName(ops[i].kind),
+            settings: clone(ops[i].settings), x: float(id - 1) * 226.0});
+    }
+    branch.selected = selected * 2 + 2;
+    return flowOverview(branch, width, 660043, true);
+}
+
+fn labeledControl(label: &string, w: float, child: Node, tall: bool = false): Node =>
+    (new Column {width: w, height: tall ? 91.0 : 65.5, gap: 8.5, children: [caption(label, 13.0, muted), child]}).render();
+
+fn fixedValue(label: &string, value: &string, w: float): Node =>
+    labeledControl(label, w, (new Column {width: w, height: 40.0, radius: 9.0, background: field, padding: 11.0,
+        children: [(new Text {value: value, width: w - 22.0, size: 14.0, color: ink, maxLines: 1}).render()]}).render());
+
+fn fileField(key: u64, label: &string, model: &Store<TextEditor>, width: float, suffix: &string): Node {
+    const end = suffix == "" ? 0.0 : min(width * 0.5, float(suffix.length) * 7.0 + 22.0);
+    let parts = [(new TextInput {key: key, label: label, model: clone(model), width: max(60.0, width - end), size: 14.0,
+        background: field, color: ink, focusColor: accent, radius: 9.0, padding: 11.0}).render()];
+    if end > 0.0 {
+        parts.pushMove((new Text {value: suffix, width: end - 18.0, size: 13.0, color: muted, align: Align.End, maxLines: 1}).render());
+    }
+    return labeledControl(label, width, (new Row {width: width, height: 40.0, align: Align.Center, radius: 9.0, gap: 7.0,
+        background: field, children: parts}).render());
+}
+
+fn fileChoice(key: u64, value: &string, icon: &string, width: float, press: fn(): void): Node {
+    const art = icon == "" ? "" : iconPath(icon);
+    const title = clone(value);
+    return (new Button {key: key, value: value, width: width, height: 40.0, radius: 9.0, background: field,
+        color: ink, onClick: press, drawContent: c => {
+            if art != "" { path(art, c.x + 12.0, c.y + 12.0, 0.67, u32(0), muted, 1.5); }
+            const inset = art == "" ? 12.0 : 38.0;
+            styledText(title, c.x + inset, c.y + 11.0, max(1.0, c.width - inset - 34.0), 14.0, ink, 0, 1);
+            path("M4 8L12 16L20 8", c.x + c.width - 28.0, c.y + 12.0, 0.65, u32(0), muted, 1.6);
+            return Ok(null);
+        }}).render();
+}
+
+fn exportChoice(s: &GraphWorkspace, depth: bool, w: float): Node {
+    const key = depth ? u64(660016) : u64(660053);
+    const label = depth ? tr("Разрядность") : tr("Цветовой профиль");
+    const target = clone(s);
+    const value = depth ? toString(s.studio.exportDepth.value) + tr(" бит на канал") : s.studio.exportProfile.value;
+    const open = s.studio.dropdown.value == key;
+    let options: Node[] = [];
+    if open {
+        const values = depth ? [tr("8 бит на канал"), tr("16 бит на канал")] : ["sRGB", "Display P3", "Adobe RGB (1998)"];
+        for (let i = 0; i < values.length; i += 1) {
+            const item = values[i];
+            const bits = i == 0 ? 8 : 16;
+            options.pushMove(menuItem(u64(663600) + u64(i), item, w - 14.0, () => {
+                if depth { target.studio.exportDepth.value = bits; }
+                else { target.studio.exportProfile.value = item; }
+                target.studio.dropdown.value = u64(0);
+            }, item == value));
+        }
+    }
+    const choice = fileChoice(key, value, "", w, () => { target.studio.dropdown.value = open ? u64(0) : key; });
+    return labeledControl(label, w, (new Popup {key: key + 100, open: open, width: w, popupWidth: w,
+        padding: 7.0, gap: 2.0, radius: 11.0, offset: 5.0, background: raised, border: outline, borderWidth: 1.0,
+        dismissLabel: tr("Закрыть список"), captureWheel: true, onDismiss: () => { target.studio.dropdown.value = u64(0); },
+        children: [choice], content: options}).render());
+}
+
+fn targetProject(s: &GraphWorkspace, w: float): Node {
+    const book = s.book.value;
+    const at = s.studio.templateTarget.value;
+    const selected = at >= 0 && at < book.projects.length ? at : book.active;
+    const target = clone(s);
+    const open = s.studio.dropdown.value == 660051;
+    let options: Node[] = [];
+    if open {
+        for (let i = 0; i < book.projects.length; i += 1) {
+            const index = i;
+            options.pushMove(menuItem(u64(663000) + u64(i), projectLabel(book.projects[i].project.title), w - 14.0, () => {
+                selectTarget(target, index);
+            }, i == selected));
+        }
+    }
+    const choice = fileChoice(660051, projectLabel(book.projects[selected].project.title), "folder", w, () => {
+        target.studio.dropdown.value = open ? u64(0) : u64(660051);
+    });
+    return labeledControl(tr("Проект"), w, (new Popup {key: 660052, open: open, width: w, popupWidth: w, padding: 7.0, gap: 2.0,
+        radius: 11.0, offset: 5.0, background: raised, border: outline, borderWidth: 1.0,
+        dismissLabel: tr("Закрыть список"), captureWheel: true, onDismiss: () => { target.studio.dropdown.value = u64(0); },
+        children: [choice], content: options}).render());
+}
+
+fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
+    const target = clone(s);
+    const graph = activeGraph(s);
+    const id = graph.selected;
+    const count = match selectionSteps(s) { Ok(steps) => steps.length, Err(_) => 0 };
+    let rows = [
+        menuItem(660001, tr("Показать превью"), w, () => { target.modal.value = ""; target.tab.value = 0; }),
+        menuItem(660002, tr("Экспорт изображения…"), w, () => startFile(target, "export-image"))];
+    if kind == "selection" {
+        if count > 0 {
+            const index = nodeIndex(graph, id);
+            const label = count > 1 || index < 0 ? tr("Мягкая проявка") : nodeLabel(graph.nodes[index]);
+            rows.pushMove(menuItem(660003, tr("Экспортировать как ноду…"), w, () => {
+                target.studio.destination.value = "";
+                resetEditor(target.studio.saveName, label);
+                resetEditor(target.nodeId, "local.branch-" + toString(id));
+                resetEditor(target.nodeName, label);
+                target.studio.exposed.value = count - 1;
+                target.studio.savePreview.value = true;
+                target.studio.showIdentifier.value = false;
+                target.studio.dropdown.value = u64(0);
+                target.notice.value = "";
+                target.modal.value = "export-node";
+            }));
+            rows.pushMove(menuItem(660029, tr("Открыть в конструкторе"), w, () => editSelection(target)));
+        }
+        if count > 1 {
+            rows.pushMove(menuItem(660030, tr("Сравнить A / B"), w, () => {
+                target.modal.value = "";
+                assignCompare(target, target.studio.rangeStart.value, true);
+                assignCompare(target, id, false);
+            }));
+        }
+        rows.pushMove(menuItem(660004, tr("Точка сравнения A"), w, () => { target.modal.value = ""; assignCompare(target, id, true); }));
+        rows.pushMove(menuItem(660005, tr("Точка сравнения B"), w, () => { target.modal.value = ""; assignCompare(target, id, false); }));
+    }
+    return rows;
+}
+
+fn graphImportDialog(s: &GraphWorkspace, kind: &string, w: float, cancel: Node, dismiss: fn(): void): Node[] {
+    const target = clone(s);
+    const graph = activeGraph(s);
+    const template = s.studio.graph.value;
+    if template == null { return [cancel]; }
+    const current = s.studio.inputFile.value;
+    const label = match fileName(current) { Ok(name) => name ?? "", Err(_) => "" };
+    const importing = kind == "import-graph";
+    let rows = [bar([(new Text {value: importing ? tr("Импорт графа") : tr("Применить к проекту"), size: 19.0,
+        width: w - 48.0, color: ink}).render(), spacer(), iconButton(660046, tr("Закрыть"), "close", 26.0, dismiss, 16.0)])];
+    if importing {
+        rows.pushMove(labeledControl(tr("Файл графа"), w, fileChoice(660050, s.studio.templateFile.value, "layout", w,
+            () => importGraph(target))));
+    }
+    rows.pushMove(flowOverview(template, w, 660042, false));
+    rows.pushMove(targetProject(s, w));
+    let source = 0;
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if graph.nodes[i].kind == "source" && graph.nodes[i].path == current { source = graph.nodes[i].id; break; }
+    }
+    const image = nodePreview(s, source);
+    const formatHint = s.studio.inputFormat.value;
+    const title = label == "" ? tr("Выбрать FITS или XISF…") : label;
+    const input = (new Button {key: 660006, value: title, width: w, height: 66.0, padding: 0.0,
+        radius: 10.0, color: ink, background: field, onClick: () => {
+            dialogStatus(target, documentDialogs().withOpenFile(path => chooseInput(target, path)));
+        }, drawContent: c => {
+            if image != null {
+                image.raster.draw(new Canvas {x: c.x + 12.0, y: c.y + 6.0, width: 56.0, height: 54.0, focused: false})?;
+                roundPhoto(c.x + 12.0, c.y + 6.0, 56.0, 54.0, 10.0, field);
+            } else { path(iconPath("folder"), c.x + 24.0, c.y + 22.0, 0.92, u32(0), muted, 1.5); }
+            styledText(formatHint, c.x + 82.0, c.y + 36.0, max(1.0, c.width - 114.0), 13.0, muted, 0, 1);
+            styledText(title, c.x + 82.0, c.y + (formatHint == "" ? 24.0 : 13.0), max(1.0, c.width - 114.0), 14.0, ink, 0, 1);
+            path("M4 8L12 16L20 8", c.x + c.width - 28.0, c.y + 25.0, 0.65, u32(0), muted, 1.6);
+            return Ok(null);
+        }}).render();
+    rows.pushMove(labeledControl(importing ? tr("Подключить ко входу") : tr("Снимок для входа"), w, input, true));
+    if !importing {
+        rows.pushMove((new Row {height: 21.0, width: w, gap: 8.0, align: Align.Center, children: [
+            glyph(current == "" ? "folder" : "check", 16.0, current == "" ? muted : green),
+            caption(current == "" ? tr("Выберите FITS или XISF") : tr("Формат снимка подходит"), 14.0, secondary)]}).render());
+        rows.pushMove((new Column {height: 40.0, width: w, children: [
+            caption(tr("В проекте появится копия графа. В библиотеке его вход останется свободным."), 13.0, muted, false, 3)]}).render());
+    }
+    rows.pushMove(bar([spacer(), cancel, action(660007, importing ? tr("Добавить в проект") : tr("Подключить и применить"), importing ? 158.0 : 203.0, () => {
+        if current == "" { chooseGraphSource(target, false, 0); } else { status(target, openGraphSource(target, current, false)); }
+    }, true)]));
+    return rows;
+}
+
+fn nodeExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, ops: &GraphStep[], selected: int) {
+    const target = clone(s);
+    const showId = s.studio.showIdentifier.value;
+    rows.pushMove(branchDiagram(ops, w, s.nodeName.value.text(), selected));
+    const name = (new TextInput {key: 660031, label: tr("Название ноды"), model: clone(s.nodeName), width: w,
+        padding: 11.0, size: 14.0, background: field, color: ink, focusColor: accent, radius: 10.0}).render();
+    rows.pushMove((new Column {width: w, height: 65.5, gap: 6.0, children: [
+        bar([caption(tr("Название ноды"), 13.0, muted), spacer(), (new Button {key: 660055,
+            value: showId ? tr("Скрыть ID") : "ID", width: showId ? 80.0 : 26.0, height: 19.5, size: 12.0, padding: 0.0, color: muted,
+            background: u32(0), align: Align.End, onClick: () => { target.studio.showIdentifier.value = !showId; }}).render()]),
+        name]}).render());
+    if showId { rows.pushMove(fileField(660032, tr("Идентификатор"), s.nodeId, w, "")); }
+    let controls: Node[] = [];
+    for (let i = 0; i < ops.length; i += 1) {
+        const step = &ops[i];
+        const at = i;
+        const label = step.title == "" ? tr(toolName(step.kind)) : step.title;
+        const value = stepLabel(step.kind) + " · " + signalValue(step.kind, step.settings.value);
+        controls.pushMove((new Button {key: u64(662000) + u64(i), value: label + " · " + value, width: w, height: 21.0,
+            padding: 0.0, radius: 5.0, background: u32(0), focusColor: outline,
+            onClick: () => { target.studio.exposed.value = at; }, drawContent: c => {
+                styledText(label, c.x, c.y + 2.0, c.width * 0.49, 14.0, ink, 0, 1);
+                styledText(value, c.x + c.width * 0.5, c.y + 2.0, c.width * 0.5, 13.0, muted, 0, 1, Align.End);
+                return Ok(null);
+            }}).render());
+    }
+    const controlsHeight: float = min(87.0, float(controls.length) * 33.0 - 12.0);
+    rows.pushMove((new Column {width: w, gap: 16.0, children: [rule(w),
+        (new Scroll {key: 660033, width: w, height: controlsHeight, padding: 0.0, gap: 12.0, children: controls}).render()]}).render());
+    const checked = s.studio.savePreview.value;
+    rows.pushMove(checkOption(660034, tr("Вывести «") + stepLabel(ops[selected].kind) + tr("» в параметры ноды"),
+        w, checked, () => { target.studio.savePreview.value = !checked; }));
+}
+
+fn imageExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, format: &string) {
+    const target = clone(s);
+    const formats = ["FITS", "XISF", "TIFF", "PNG", "JPEG"];
+    let choices: Node[] = [];
+    for (let i = 0; i < formats.length; i += 1) {
+        const option = formats[i];
+        const picked = option == format;
+        choices.pushMove((new Button {key: u64(660010) + u64(i), value: option, width: (w - 16.0) / 5.0, height: 31.0,
+            padding: 2.0, size: 13.0, radius: 7.0, align: Align.Center, color: picked ? ink : secondary,
+            background: picked ? u32(0xff31343b) : u32(0), onClick: () => { target.studio.exportFormat.value = option; }}).render());
+    }
+    rows.pushMove(labeledControl(tr("Формат"), w, (new Row {width: w, height: 39.0, padding: 4.0, gap: 2.0,
+        radius: 10.0, align: Align.Center, background: paper, children: choices}).render()));
+    const scientific = format == "FITS" || format == "XISF";
+    if format == "TIFF" || format == "PNG" { rows.pushMove(exportChoice(s, true, w)); }
+    else { rows.pushMove(fixedValue(tr("Разрядность"), scientific ? "Float32" : tr("8 бит на канал"), w)); }
+    rows.pushMove(scientific ? fixedValue(tr("Цветовой профиль"), tr("Без преобразования"), w) : exportChoice(s, false, w));
+}
+
+fn graphExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, graph: &ProcessingGraph, format: &string, archive: bool) {
+    const target = clone(s);
+    if archive {
+        const cell = (w - 8.0) * 0.5;
+        rows.pushMove(bar([projectFormat(660025, tr("Апертура · .aproj"), tr("Проект целиком"), "aperture", cell, format != "ZIP", () => { target.studio.exportFormat.value = "Апертура"; }),
+            projectFormat(660026, tr("Архив ZIP"), tr("Исходник и граф"), "package", cell, format == "ZIP", () => { target.studio.exportFormat.value = "ZIP"; })], 8.0));
+        rows.pushMove(bar([glyph("layout", 16.0), caption(tr("Граф с параметрами")), spacer(), caption(graphLabel(graph.title), 14.0, ink)]));
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            if graph.nodes[i].kind != "source" { continue; }
+            const name = match fileName(graph.nodes[i].path) { Ok(v) => v ?? "", Err(_) => "" };
+            rows.pushMove(bar([glyph("source", 16.0), caption(tr("Исходный снимок")), spacer(), caption(name, 14.0, ink)]));
+            break;
+        }
+    } else {
+        rows.pushMove(flowOverview(graph, w, 660044, false));
+    }
+    if archive {
+        const keep = s.studio.savePreview.value;
+        rows.pushMove((new Button {key: 660017, value: tr("История правок"), width: w, height: 24.0, padding: 0.0,
+            background: u32(0), onClick: () => { target.studio.savePreview.value = !keep; }, drawContent: c => {
+                styledText(tr("История правок"), c.x, c.y + 3.0, c.width - 58.0, 14.0, ink, 0, 1);
+                rect(c.x + c.width - 34.0, c.y + 3.0, 34.0, 18.0, 9.0, keep ? blue : outline);
+                rect(c.x + c.width - (keep ? 16.0 : 32.0), c.y + 5.0, 14.0, 14.0, 7.0, ink);
+                return Ok(null);
+            }}).render());
+    } else {
+        rows.pushMove((new Row {width: w, height: 62.0, gap: 12.0, align: Align.Start, children: [glyph("layout", 18.0),
+            (new Column {gap: 5.0, width: w - 30.0, children: [caption(tr("Ноды, связи и параметры"), 14.0, ink),
+                caption(tr("Вход останется свободным. Снимок, путь к нему и кэш в файл не попадут."), 13.0, muted, false, 3)]}).render()]}).render());
+    }
+}
+
+export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float): Node[] {
+    if kind == "selection" || kind == "result" { return graphSelectionMenu(s, kind, available); }
+    const target = clone(s);
+    const dismiss = () => {
+        if target.studio.page.value == "import" { target.studio.page.value = ""; target.studio.graph.value = null; }
+        target.modal.value = ""; target.notice.value = "";
+    };
+    const cancel = (new Button {key: 660000, value: tr("Отмена"), width: 80.0, height: 36.0, size: 14.0,
+        radius: 10.0, padding: 6.0, color: secondary, background: u32(0), align: Align.Center, onClick: clone(dismiss)}).render();
+    if kind == "import-graph" || kind == "apply-graph" {
+        return graphImportDialog(s, kind, available, cancel, dismiss);
+    }
+    const wide = kind == "export-image" && available > 680.0;
+    const previewWidth = wide ? (available - 28.0) / 2.12 : 0.0;
+    const w = wide ? available - previewWidth - 28.0 : available;
+    const operation = clone(kind);
+    const graph = activeGraph(s);
+    const index = nodeIndex(graph, graph.selected);
+    const saving = kind == "save-project" || kind == "save-template";
+    const title = match kind {
+        "export-node" => tr("Экспортировать как ноду"), "save-project" => tr("Сохранить проект"), "export-project" => tr("Экспорт проекта"), "save-template" => tr("Сохранить граф в библиотеку"),
+        "export-graph" => tr("Экспорт графа"), _ => tr("Экспорт изображения"),
+    };
+    const format = s.studio.exportFormat.value;
+    const ext = kind == "export-node" ? ".anode" : kind == "save-project" ? projectExtension : kind == "export-project" ? (format == "ZIP" ? ".zip" : ".aproj") :
+        kind == "export-image" ? imageSuffix(format) : ".agraph";
+    const thumb = nodePreview(s, graph.selected);
+    const closeButton = (new Button {key: 660041, value: tr("Закрыть"), width: 26.0, height: 26.0, padding: 0.0,
+        focusColor: outline, focusWidth: 1.0, background: u32(0), onClick: clone(dismiss), drawContent: c => {
+            path(iconPath("close"), c.x + 4.0, c.y + 4.0, 0.75, u32(0), muted, 1.55);
+            return Ok(null);
+        }}).render();
+    const heading = (new Column {width: available, height: 32.5, children: [
+        (new Row {width: available, height: 28.5, align: Align.Center, children: [
+            (new Text {value: title, size: 19.0, color: ink, width: available - 52.0}).render(), spacer(), closeButton]}).render()]}).render();
+    let rows: Node[] = [];
+    if !wide { rows.pushMove(clone(heading)); }
+    if !wide && thumb != null && (kind == "export-image" || kind == "save-project") {
+        rows.pushMove(bar([framePreview(thumb, 660009, 72.0, 70.0, graph.title),
+            (new Column {gap: 4.0, children: [caption(kind == "export-image" && index >= 0 ? nodeLabel(graph.nodes[index]) : graphLabel(graph.title), 15.0, ink),
+                caption(thumb.info.channels == 3 ? "RGB · Float32" : tr("Моно · Float32"))]}).render()], 14.0));
+    }
+    if kind == "export-node" {
+        const ops = match selectionSteps(s) { Ok(items) => items, Err(error) => { return [caption(error), cancel]; } };
+        const selected = s.studio.exposed.value;
+        if selected < 0 || selected >= ops.length { return [caption(tr("Выберите операцию")), cancel]; }
+        nodeExportFields(rows, s, w, ops, selected);
+    } else if kind == "export-image" {
+        imageExportFields(rows, s, w, format);
+    } else if kind != "save-project" {
+        graphExportFields(rows, s, w, graph, format, kind == "export-project");
+    }
+    rows.pushMove(fileField(660018, kind == "save-project" ? tr("Название проекта") : saving ? tr("Название") : tr("Имя файла"),
+        s.studio.saveName, w, saving ? "" : ext));
+    if kind != "save-template" {
+        const dest = s.studio.destination.value;
+        const label = match fileName(dest) { Ok(name) => name ?? dest, Err(_) => dest };
+        rows.pushMove(labeledControl(tr("Папка"), w, fileChoice(660027, dest == "" ? tr("Выбрать при сохранении…") : label, "folder", w, () => {
+            const start = target.studio.destination.value;
+            match chooseDirectory(start) {
+                Ok(path) => { if path != "" { target.studio.destination.value = path; } },
+                Err(error) => { target.notice.value = error; },
+            };
+        })));
+    }
+    if kind == "export-node" {
+        rows.pushMove((new Column {width: w, height: 40.0, children: [
+            caption(tr("В файл войдёт только выделенная ветка. Вход и выход можно подключить в другом графе."), 13.0, muted, false, 3)]}).render());
+    }
+    if kind == "save-project" {
+        rows.pushMove(caption(tr("В проекте сохранятся ссылки на снимки, графы, параметры нод и история правок."), 13.0, muted, false, 3));
+    }
+    if kind == "export-graph" {
+        const on = s.studio.savePreview.value;
+        const label = tr("Сохранить точку превью") +
+            (index >= 0 ? " «" + nodeLabel(graph.nodes[index]) + "»" : "");
+        rows.pushMove(checkOption(660017, label, w, on, () => { target.studio.savePreview.value = !on; }));
+    }
+    if wide {
+        let media: Node[] = [];
+        if thumb != null {
+            media.pushMove(framePreview(thumb, 660009, previewWidth, previewWidth * 0.96, graph.title));
+            media.pushMove(bar([caption(index >= 0 ? nodeLabel(graph.nodes[index]) : graph.title), spacer(),
+                caption(thumb.info.channels == 3 ? "RGB · Float32" : tr("Моно · Float32"))]));
+        } else { media.pushMove(caption(tr("Предпросмотр недоступен"))); }
+        const columns = (new Row {gap: 28.0, width: available, align: Align.Start, children: [
+            (new Column {width: previewWidth, gap: 12.0, children: media}).render(),
+            (new Column {width: w, gap: 16.0, children: rows}).render(),
+        ]}).render();
+        rows = [heading, (new Column {width: available, gap: 24.0, children: [columns, rule(available)]}).render()];
+    }
+    if !wide && kind != "export-graph" && kind != "export-node" && !saving && kind != "export-project" { rows.pushMove(rule(available)); }
+    let footer: Node[] = [];
+    if kind == "export-image" {
+        const note = format == "FITS" || format == "XISF" ? tr("Значения сохранятся в Float32") :
+            tr("Мастер остаётся в Float32");
+        if wide { footer.pushMove((new Text {value: note, size: 12.0, color: muted, width: available - 280.0, maxLines: 2}).render()); }
+        else { rows.pushMove(caption(note, 12.0, muted, false, 3)); }
+    }
+    footer.pushMove(spacer());
+    footer.pushMove(cancel);
+    footer.pushMove(action(660019, saving ? tr("Сохранить") : tr("Экспортировать"), saving ? 114.0 : 136.0, () => writeFile(target, operation, ext), true));
+    rows.pushMove((new Column {gap: 4.0, width: available, children: [gap(0.0), bar(footer, 8.0)]}).render());
+    return rows;
+}
+
+fn shelfProject(s: &GraphWorkspace): Node {
+    const target = clone(s);
+    const book = s.book.value;
+    const selected = s.studio.templateTarget.value;
+    const index = selected >= 0 && selected < book.projects.length ? selected : book.active;
+    const open = s.studio.dropdown.value == 660060;
+    const label = projectLabel(book.projects[index].project.title);
+    let options: Node[] = [];
+    if open {
+        for (let i = 0; i < book.projects.length; i += 1) {
+            const at = i;
+            options.pushMove(menuItem(u64(664000) + u64(i), projectLabel(book.projects[i].project.title), 240.0,
+                () => selectTarget(target, at), i == index));
+        }
+    }
+    const trigger = (new Button {key: 660060, value: label, width: 254.0, height: 32.0, padding: 0.0,
+        color: secondary, background: u32(0), onClick: () => { target.studio.dropdown.value = open ? u64(0) : u64(660060); },
+        drawContent: c => {
+            path(iconPath("folder"), c.x + 14.0, c.y + 7.0, 0.75, u32(0), muted, 1.5);
+            styledText(label, c.x + 40.0, c.y + 7.0, c.width - 64.0, 14.0, secondary, 0, 1, Align.End);
+            path("M5 9L12 16L19 9", c.x + c.width - 16.0, c.y + 8.0, 0.66, u32(0), muted, 1.6);
+            return Ok(null);
+        }}).render();
+    return (new Popup {key: 660061, open: open, width: 254.0, popupWidth: 254.0, padding: 7.0,
+        gap: 2.0, radius: 11.0, offset: 5.0, background: raised, border: outline, borderWidth: 1.0,
+        dismissLabel: tr("Закрыть список"), captureWheel: true, onDismiss: () => { target.studio.dropdown.value = u64(0); },
+        children: [trigger], content: options}).render();
+}
+
+fn shelfToolbar(s: &GraphWorkspace, w: float): Node {
+    const target = clone(s);
+    const scale = toString(int(round(100.0 * s.studio.shelfZoom.value))) + "%";
+    const controls = (new Row {width: 156.0, height: 42.0, padding: 5.0, gap: 2.0, radius: 14.0,
+        align: Align.Center, background: raised, children: [
+            iconButton(660062, tr("Уменьшить схему"), "minus", 32.0, () => zoomShelf(target, 0.8), 16.0),
+            (new Text {value: scale, size: 13.0, align: Align.Center, color: secondary, width: 44.0}).render(),
+            iconButton(660063, tr("Увеличить схему"), "plus", 32.0, () => zoomShelf(target, 1.25), 16.0),
+            iconButton(660064, tr("Вписать схему"), "fit", 32.0, () => fitShelf(target), 16.0)]}).render();
+    return (new Row {width: w, gap: 8.0, align: Align.Center, children: [glyph("info", 16.0),
+        (new Text {value: tr("Исходник выбирается при применении графа"), size: 13.0, color: muted,
+            width: max(100.0, w - 204.0), maxLines: 2}).render(), spacer(), controls]}).render();
+}
+
+fn shareTemplate(s: &GraphWorkspace, graph: &ProcessingGraph) {
+    const selected = clone(graph);
+    dialogStatus(s, documentDialogs().withSaveFile(withFileSuffix(graphLabel(graph.title), ".agraph"),
+        path => saveTemplate(withFileSuffix(path, ".agraph"), selected, true)));
+}
+
+fn shelfDetails(s: &GraphWorkspace, chosen: ProcessingGraph | null, query: &string, small: bool,
+    body: float, side: float, top: float, h: float): Node[] {
+    const target = clone(s);
+    const inner = body - side * 2.0;
+    let right: Node[] = [];
+    match chosen {
+        graph: ProcessingGraph => {
+            const head = small ? 88.0 : 104.0;
+            const ports = small ? 52.5 : 60.5;
+            const drawing = max(180.0, h - head - ports);
+            const nameWidth = inner - 235.0;
+            const title = (new Column {width: nameWidth, gap: 7.0, children: [
+                (new Text {value: graphLabel(graph.title), width: nameWidth, maxLines: 1, size: 21.0, color: ink}).render(),
+                (new Text {value: summary(graph), width: nameWidth, maxLines: 1, size: 13.0, color: muted}).render()]}).render();
+            right.pushMove((new Row {width: body, height: head, align: Align.Center, gap: 0.0, background: header, children: [
+                (new Row {width: side}).render(), title, spacer(),
+                iconButton(660065, tr("Экспорт графа из библиотеки"), "output", 32.0, () => shareTemplate(target, graph)),
+                (new Row {width: 16.0}).render(),
+                (new Button {key: 660023, value: tr("Применить к проекту"), width: 173.0, height: 38.0, radius: 10.0,
+                    size: 14.0, padding: 6.0, align: Align.Center, color: u32(0xffffffff), background: blue,
+                    onClick: () => requestInput(target, graph, false)}).render(), (new Row {width: side}).render()]}).render());
+            const legend = (new Row {width: inner, height: 19.5, gap: 17.0, align: Align.Center,
+                children: [caption(tr("Схема графа")), spacer(), caption(tr("━━   Изображение"), 13.0, secondary), caption(tr("┄┄   Маска"), 13.0, muted)]}).render();
+            const chart = shelfCanvas(s, graph, inner, drawing - top * 2.0 - 93.5);
+            const style = s.studio.prefs.value.grid;
+            right.pushMove((new Column {width: body, height: drawing, gap: 0.0, align: Align.Center,
+                drawBackground: c => { grid(c, style); return Ok(null); },
+                children: [gap(top), legend, gap(16.0), panelMotion("shelf-graph", graphLabel(graph.title), chart), gap(16.0), shelfToolbar(s, inner)]}).render());
+            right.pushMove((new Row {width: body, height: ports, background: header, gap: 12.0, align: Align.Center, children: [
+                (new Row {width: side - 12.0}).render(), glyph("source", 16.0),
+                (new Text {value: tr("Вход"), width: 35.0, size: 13.0, color: ink}).render(),
+                (new Text {value: "Float32", width: 75.0, size: 13.0, color: muted}).render(),
+                (new Row {width: 16.0}).render(), glyph("output", 16.0),
+                (new Text {value: tr("Выход"), width: 43.0, size: 13.0, color: ink}).render(),
+                (new Text {value: "Float32", width: 75.0, size: 13.0, color: muted}).render(), spacer()]}).render());
+        },
+        null => {
+            right.pushMove(gap(32.0));
+            right.pushMove(caption(s.notice.value != "" ? s.notice.value :
+                query == "" ? tr("Сохранённые графы появятся здесь") : tr("Попробуйте изменить запрос"), 14.0, muted, false, 3));
+        },
+    };
+    return right;
+}
+
+export fn shelfView(s: &GraphWorkspace, width: float, height: float): Node {
+    const target = clone(s);
+    const w = max(780.0, width);
+    const small = height <= 825.0;
+    const top = small ? 16.0 : 24.0;
+    const side = w <= 1100.0 ? 20.0 : 32.0;
+    const sidebar = w <= 1100.0 ? 288.0 : min(408.0, max(320.0, w * 0.26));
+    const h = max(260.0, height - 64.0);
+    const body = w - sidebar;
+    const entryHeight = small ? 72.0 : 80.0;
+    const thumb = min(100.0, max(64.0, w * 0.062));
+    const graphs = s.studio.shelf.value;
+    const query = toLowerCase(trim(s.studio.query.value.text()));
+    const current = s.studio.selected.value;
+    const selected = current >= 0 && current < graphs.length && indexOf(toLowerCase(graphs[current].title), query, 0) >= 0 ? current : -1;
+    let rows: Node[] = [];
+    let chosen: ProcessingGraph | null = null;
+    for (let i = 0; i < graphs.length; i += 1) {
+        if indexOf(toLowerCase(graphs[i].title), query, 0) < 0 { continue; }
+        const graph = clone(graphs[i]);
+        const index = i;
+        const on = selected == index || (selected < 0 && chosen == null);
+        if on || chosen == null { chosen = clone(graph); }
+        const title = graph.title;
+        const stamp = clone(graph);
+        const countLabel = countOperations(graph);
+        rows.pushMove((new Button {key: u64(661000) + u64(i), value: graphLabel(graph.title), width: sidebar - 33.0,
+            height: entryHeight, size: 15.0, align: Align.Start, padding: 0.0, radius: 13.0,
+            drawContent: canvas => {
+                const y = canvas.y + canvas.height * 0.5;
+                drawGraphStamp(stamp, canvas.x + 12.0, y - thumb * 0.26, thumb, thumb * 0.52);
+                styledText(title, canvas.x + thumb + 24.0, y - 21.0, canvas.width - thumb - 57.0, 15.0, on ? accent : ink, 0, 1);
+                styledText(countLabel, canvas.x + thumb + 24.0, y + 4.0, canvas.width - thumb - 46.0, 13.0, muted, 0, 1);
+                if on {
+                    strokeRect(canvas.x + 1.0, canvas.y + 1.0, canvas.width - 2.0, canvas.height - 2.0, 13.0, 1.0, 0xff435879);
+                    path(iconPath("check"), canvas.x + canvas.width - 28.0, y - 8.0, 0.7, u32(0), accent, 1.7);
+                }
+                return Ok(null);
+            },
+            color: on ? accent : ink, background: on ? u32(0xff212c3e) : u32(0), onClick: () => { fitShelf(target); target.studio.selected.value = index; target.studio.graph.value = clone(graph); }}).render());
+    }
+    const count = rows.length;
+    if count == 0 { rows.pushMove(caption(query == "" ? tr("Сохраните граф через меню «Файл».") : tr("Графы не найдены"), 13.0, muted, false, 3)); }
+    const order = s.studio.byName.value ? tr("По имени") : tr("По дате");
+    const sortChoice = (new Button {key: 660028, value: order, width: 93.0, height: 19.5, size: 13.0,
+        color: muted, background: u32(0), padding: 0.0, align: Align.End,
+        drawContent: c => {
+            const offset = order == tr("По дате") ? 75.0 : 87.0;
+            path(iconPath("sort"), c.x + c.width - offset, c.y + 2.0, 0.64, u32(0), muted, 1.6);
+            styledText(order, c.x + 18.0, c.y + 2.0, c.width - 18.0, 13.0, muted, 0, 1, Align.End);
+            return Ok(null);
+        }, onClick: () => {
+            const saved = target.studio.query.value;
+            const project = target.studio.templateTarget.value;
+            const previous = target.studio.graph.value;
+            target.studio.byName.value = !target.studio.byName.value;
+            openShelf(target);
+            target.studio.templateTarget.value = project;
+            target.studio.query.value = saved;
+            if previous != null {
+                const sorted = target.studio.shelf.value;
+                for (let i = 0; i < sorted.length; i += 1) {
+                    if sorted[i].title == previous.title {
+                        target.studio.selected.value = i;
+                        target.studio.graph.value = clone(sorted[i]);
+                        break;
+                    }
+                }
+            }
+        }}).render();
+    let searchFields = [glyph("search", 16.0, muted),
+        (new TextInput {key: 660020, label: tr("Поиск по названию"), placeholder: tr("Поиск по названию"),
+            model: clone(s.studio.query), width: sidebar - (query == "" ? 85.0 : 115.0), size: 14.0, padding: 1.0,
+            background: u32(0), color: ink, focusColor: u32(0), placeholderColor: muted}).render()];
+    if query != "" {
+        searchFields.pushMove(iconButton(660066, tr("Очистить поиск графов"), "close", 22.0,
+            () => { resetEditor(target.studio.query); }, 16.0));
+    }
+    const search = (new Row {width: sidebar - 41.0, height: 40.0, padding: 9.0, gap: 8.0, radius: 10.0, align: Align.Center,
+        background: query == "" ? u32(0xff26272a) : paper, border: accent, borderWidth: query == "" ? 0.0 : 1.0,
+        children: searchFields}).render();
+    const headerSpace = small ? 99.5 : 119.5;
+    const left = (new Column {width: sidebar, height: h, background: surface, gap: 0.0, align: Align.Center, children: [
+        gap(top), search, gap(top),
+        (new Row {width: sidebar - 57.0, height: 19.5, gap: 6.0, align: Align.Center, children: [
+            (new Text {value: (query == "" ? tr("Сохранённые · ") : tr("Найдено · ")) + toString(count), width: sidebar - 161.0,
+                maxLines: 1, size: 13.0, color: muted}).render(), spacer(), sortChoice]}).render(), gap(small ? 8.0 : 12.0),
+        (new Scroll {key: 660021, width: sidebar - 33.0, height: max(60.0, h - headerSpace - 70.0), padding: 0.0, gap: 4.0, children: rows}).render(),
+        gap(16.0), (new Button {key: 660022, value: tr("Импортировать граф"), width: sidebar - 41.0,
+            size: 14.0, height: 38.0, radius: 10.0, background: raised, color: ink, align: Align.Center,
+            drawContent: c => {
+                path(iconPath("import"), c.x + c.width * 0.5 - 85.0, c.y + 10.0, 0.75, u32(0), secondary, 1.55);
+                styledText(tr("Импортировать граф"), c.x + 24.0, c.y + 10.5, c.width - 24.0, 14.0, ink, 0, 1, Align.Center);
+                return Ok(null);
+            }, onClick: () => importGraph(target)}).render(),
+    ]}).render();
+    const right = shelfDetails(s, chosen, query, small, body, side, top, h);
+    const page = (new Column {width: w, height: height, gap: 0.0, background: paper, children: [
+        (new Row {width: w, height: 64.0, background: header, padding: 16.0, align: Align.Center, gap: 12.0,
+            children: [iconButton(660024, tr("Закрыть библиотеку"), "back", 36.0, () => leavePage(target)), caption(tr("Библиотека графов"), 16.0, ink),
+                spacer(), shelfProject(s)]}).render(),
+        bar([left, (new Column {width: body, height: h, gap: 0.0, padding: 0.0, align: Align.Center, children: right}).render()], 0.0),
+    ]}).render();
+    if w <= width { return page; }
+    return (new Scroll {key: 660025, width: width, height: height, axis: ScrollAxis.Horizontal, padding: 0.0, children: [page]}).render();
+}

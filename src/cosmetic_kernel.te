@@ -1,0 +1,274 @@
+import {absFloat, isFinite} from "std/math";
+import {Image, rowsTopDown} from "./image";
+import {median} from "./processing";
+
+export struct CosmeticKernel {
+    radius: int;
+    step: int;
+    hot: float;
+    cold: float;
+    protectStars: bool;
+}
+
+export fn cosmeticBytes(count: int): u8[] {
+    let result: u8[] = [];
+    result.reserve(count);
+    for (let i = 0; i < count; i += 1) { result.push(u8(0)); }
+    return result;
+}
+
+fn scratchFloats(count: int): float[] {
+    let result: float[] = [];
+    result.reserve(count);
+    for (let i = 0; i < count; i += 1) { result.push(0.0); }
+    return result;
+}
+
+fn inside(image: &Image, x: int, y: int): bool =>
+    x >= 0 && x < image.width && y >= 0 && y < image.height;
+
+// A preset map mark (1) excludes a neighbor from detection. New marks (2)
+// keep the same input neighborhood throughout this pass in either row order.
+fn plausibleExtremum(image: &Image, base: int, flags: &u8[], flagBase: int, x: int, y: int,
+    value: float, settings: &CosmeticKernel): bool {
+    let greaterOrEqual = 0;
+    let lessOrEqual = 0;
+    let valid = 0;
+    for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+            if dx == 0 && dy == 0 { continue; }
+            const xx = x + dx * settings.step;
+            const yy = y + dy * settings.step;
+            if !inside(image, xx, yy) { continue; }
+            const index = yy * image.width + xx;
+            if flags[flagBase + index] == u8(1) { continue; }
+            const neighbor = float(image.samples[base + index]);
+            if !isFinite(neighbor) { continue; }
+            valid += 1;
+            if neighbor >= value { greaterOrEqual += 1; }
+            if neighbor <= value { lessOrEqual += 1; }
+            if greaterOrEqual >= 2 && lessOrEqual >= 2 { return false; }
+        }
+    }
+    return valid >= 3 && (settings.hot > 0.0 && greaterOrEqual < 2 || settings.cold > 0.0 && lessOrEqual < 2);
+}
+
+// A real stellar core usually has wings in at least two directions. Test
+// both the local background and the outward slope, including the second
+// ring when a small detection radius puts the entire first ring on the PSF.
+fn hasWings(image: &Image, base: int, flags: &u8[], flagBase: int, x: int, y: int, step: int,
+    center: float, background: float, noise: float): bool {
+    const direction = center > background ? 1.0 : -1.0;
+    const contrast = absFloat(center - background);
+    let support = 0;
+    for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+            if dx == 0 && dy == 0 { continue; }
+            const xx = x + dx * step;
+            const yy = y + dy * step;
+            if !inside(image, xx, yy) { continue; }
+            const near = yy * image.width + xx;
+            if flags[flagBase + near] == u8(1) { continue; }
+            const inner = float(image.samples[base + near]);
+            if !isFinite(inner) { continue; }
+            const lift = direction * (inner - background);
+            let supported = lift > noise && lift > 0.10 * contrast;
+            const x2 = xx + dx * step;
+            const y2 = yy + dy * step;
+            if !supported && inside(image, x2, y2) {
+                const far = y2 * image.width + x2;
+                const outer = float(image.samples[base + far]);
+                if flags[flagBase + far] != u8(1) && isFinite(outer) {
+                    const span = direction * (center - outer);
+                    const slope = direction * (inner - outer);
+                    supported = span > noise && slope > noise && slope > 0.10 * span;
+                }
+            }
+            if supported { support += 1; }
+            if support >= 2 { return true; }
+        }
+    }
+    return false;
+}
+
+fn outlier(image: &Image, base: int, flags: &u8[], flagBase: int, x: int, y: int,
+    settings: &CosmeticKernel, work: &mut float[]): bool {
+    const center = float(image.samples[base + y * image.width + x]);
+    if !isFinite(center) { return false; }
+    if settings.protectStars && !plausibleExtremum(image, base, flags, flagBase, x, y, center, settings) { return false; }
+    let count = 0;
+    const reach = settings.step * settings.radius;
+    for (let yy = y - reach; yy <= y + reach; yy += settings.step) {
+        if yy < 0 || yy >= image.height { continue; }
+        const row = yy * image.width;
+        for (let xx = x - reach; xx <= x + reach; xx += settings.step) {
+            if xx < 0 || xx >= image.width || xx == x && yy == y || flags[flagBase + row + xx] == u8(1) { continue; }
+            const sample = float(image.samples[base + row + xx]);
+            if !isFinite(sample) { continue; }
+            work[count] = sample;
+            count += 1;
+        }
+    }
+    if count < 4 { return false; }
+    const background = median(work, count);
+    const delta = center - background;
+    const threshold = delta > 0.0 ? settings.hot : settings.cold;
+    if threshold == 0.0 || delta == 0.0 { return false; }
+    for (let i = 0; i < count; i += 1) { work[i] = absFloat(work[i] - background); }
+    const mad = 1.4826 * median(work, count);
+    const scale = absFloat(center) > absFloat(background) ? absFloat(center) : absFloat(background);
+    // Two Float32 ulps form a scale-sensitive floor in a perfectly flat
+    // neighborhood. There is no assumed black level or normalized range.
+    const floor = 2.384185791015625e-7 * scale + 1.401298464324817e-45;
+    const noise = mad > floor ? mad : floor;
+    if absFloat(delta) <= threshold * noise { return false; }
+    return !settings.protectStars || !hasWings(image, base, flags, flagBase, x, y, settings.step, center, background, noise);
+}
+
+export fn markCosmeticOutliers(image: &Image, plane: int, flags: &mut u8[], flagBase: int, settings: &CosmeticKernel) {
+    if settings.hot == 0.0 && settings.cold == 0.0 { return; }
+    const side = 2 * settings.radius + 1;
+    let work = scratchFloats(side * side - 1);
+    const base = plane * image.width * image.height;
+    for (let y = 0; y < image.height; y += 1) {
+        for (let x = 0; x < image.width; x += 1) {
+            const index = flagBase + y * image.width + x;
+            if flags[index] == u8(0) && outlier(image, base, flags, flagBase, x, y, settings, work) {
+                flags[index] = u8(2);
+            }
+        }
+    }
+}
+
+fn isDonor(image: &Image, base: int, flags: &u8[], at: int): bool =>
+    flags[at] == u8(0) && isFinite(image.samples[base + at]);
+
+fn directionalEstimate(image: &Image, base: int, flags: &u8[], x: int, y: int,
+    dx: int, dy: int, reach: int): float | null {
+    let left = 0;
+    let right = 0;
+    let a = 0.0;
+    let b = 0.0;
+    for (let distance = 1; distance <= reach; distance += 1) {
+        const offX = distance * dx;
+        const offY = distance * dy;
+        if left == 0 && inside(image, x - offX, y - offY) {
+            const index = (y - offY) * image.width + x - offX;
+            if isDonor(image, base, flags, index) { left = distance; a = float(image.samples[base + index]); }
+        }
+        if right == 0 && inside(image, x + offX, y + offY) {
+            const index = (y + offY) * image.width + x + offX;
+            if isDonor(image, base, flags, index) { right = distance; b = float(image.samples[base + index]); }
+        }
+        if left > 0 && right > 0 { return (float(right) * a + float(left) * b) / float(right + left); }
+    }
+    return null;
+}
+
+fn localEstimate(image: &Image, base: int, flags: &u8[], x: int, y: int, step: int, reach: int,
+    work: &mut float[]): float | null {
+    let count = 0;
+    for (let line = 0; line < 4; line += 1) {
+        const dx = line == 1 ? 0 : step;
+        const dy = line == 0 ? 0 : (line == 3 ? -step : step);
+        match directionalEstimate(image, base, flags, x, y, dx, dy, reach) {
+            v: float => { work[count] = v; count += 1; }, null => {}
+        }
+    }
+    if count > 0 { return median(work, count); }
+    for (let ring = 1; ring <= reach; ring += 1) {
+        for (let dy = -ring; dy <= ring; dy += 1) {
+            for (let dx = -ring; dx <= ring; dx += 1) {
+                if dx != -ring && dx != ring && dy != -ring && dy != ring { continue; }
+                const xx = x + step * dx;
+                const yy = y + step * dy;
+                if !inside(image, xx, yy) { continue; }
+                const at = yy * image.width + xx;
+                if isDonor(image, base, flags, at) {
+                    work[count] = float(image.samples[base + at]);
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 { return median(work, count); }
+    }
+    return null;
+}
+
+fn distance(x: int, y: int, donor: int, width: int): int {
+    const dx = donor % width - x;
+    const dy = donor / width - y;
+    return (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+}
+
+fn closer(best: int, candidate: int, x: int, y: int, width: int, topDown: bool): int {
+    if candidate < 0 { return best; }
+    if best < 0 { return candidate; }
+    const a = distance(x, y, best, width);
+    const b = distance(x, y, candidate, width);
+    if a != b { return b < a ? candidate : best; }
+    const ya = best / width;
+    const yb = candidate / width;
+    if ya == yb { return candidate < best ? candidate : best; }
+    return (topDown ? yb < ya : yb > ya) ? candidate : best;
+}
+
+// Only large holes need this field. Both passes carry original donor indices
+// along the same sampling lattice. The tie order is uppermost, then leftmost.
+fn nearestDonors(image: &Image, base: int, flags: &u8[], step: int): int[] {
+    const width = image.width;
+    const height = image.height;
+    const topDown = rowsTopDown(image);
+    let donors: int[] = [];
+    donors.reserve(width * height);
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            const i = y * width + x;
+            let donor = isDonor(image, base, flags, i) ? i : -1;
+            if donor < 0 {
+                if x >= step { donor = donors[i - step]; }
+                if y >= step { donor = closer(donor, donors[i - step * width], x, y, width, topDown); }
+            }
+            donors.push(donor);
+        }
+    }
+    for (let y = height - 1; y >= 0; y -= 1) {
+        for (let x = width - 1; x >= 0; x -= 1) {
+            const i = y * width + x;
+            if donors[i] == i { continue; }
+            let donor = donors[i];
+            if x + step < width { donor = closer(donor, donors[i + step], x, y, width, topDown); }
+            if y + step < height { donor = closer(donor, donors[i + step * width], x, y, width, topDown); }
+            donors[i] = donor;
+        }
+    }
+    return donors;
+}
+
+export struct CosmeticCounts { marked: int = 0; repaired: int = 0; }
+
+export fn finishCosmeticPlane(image: &Image, plane: int, flags: &u8[], step: int, radius: int,
+    mapOnly: bool, result: &mut f32[], counts: &mut CosmeticCounts) {
+    const base = plane * image.width * image.height;
+    const reach = radius * 2;
+    let work = scratchFloats(8 * reach);
+    let donors: int[] = [];
+    for (let y = 0; y < image.height; y += 1) {
+        for (let x = 0; x < image.width; x += 1) {
+            const at = y * image.width + x;
+            const marked = flags[at] != u8(0);
+            if marked { counts.marked += 1; }
+            if mapOnly { result.push(marked ? f32(1.0) : f32(0.0)); continue; }
+            if !marked { result.push(image.samples[base + at]); continue; }
+            match localEstimate(image, base, flags, x, y, step, reach, work) {
+                v: float => { result.push(f32(v)); counts.repaired += 1; },
+                null => {
+                    if donors.length == 0 { donors = nearestDonors(image, base, flags, step); }
+                    const nearest = donors[at];
+                    if nearest >= 0 { result.push(image.samples[base + nearest]); counts.repaired += 1; }
+                    else { result.push(image.samples[base + at]); }
+                }
+            }
+        }
+    }
+}

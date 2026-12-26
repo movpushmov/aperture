@@ -1,0 +1,125 @@
+import {Sha1} from "std/crypto/sha1";
+import {Sha256} from "std/crypto/sha256_stream";
+import {Sha512} from "std/crypto/sha512";
+import {decodeHex, encodeHex} from "std/encoding";
+import {split, trim} from "std/text";
+import {Sha3} from "./xisf_checksum_sha3";
+
+enum Hash { Sha1, Sha256, Sha512, Sha3_256, Sha3_512 }
+
+fn checksumHash(name: &string): Result<Hash, string> {
+    match name {
+        "sha1" => { return Ok(Hash.Sha1); },
+        "sha-1" => { return Ok(Hash.Sha1); },
+        "sha256" => { return Ok(Hash.Sha256); },
+        "sha-256" => { return Ok(Hash.Sha256); },
+        "sha512" => { return Ok(Hash.Sha512); },
+        "sha-512" => { return Ok(Hash.Sha512); },
+        "sha3-256" => { return Ok(Hash.Sha3_256); },
+        "sha3-512" => { return Ok(Hash.Sha3_512); },
+        _ => { return Err("Unsupported XISF checksum algorithm " + name); }
+    }
+}
+
+fn hashName(hash: Hash): string {
+    match hash {
+        Hash.Sha1 => { return "sha-1"; },
+        Hash.Sha256 => { return "sha-256"; },
+        Hash.Sha512 => { return "sha-512"; },
+        Hash.Sha3_256 => { return "sha3-256"; },
+        Hash.Sha3_512 => { return "sha3-512"; }
+    }
+}
+
+fn digestSize(hash: Hash): int {
+    if hash == Hash.Sha1 { return 20; }
+    if hash == Hash.Sha256 || hash == Hash.Sha3_256 { return 32; }
+    return 64;
+}
+
+enum DigestState { Sha1(Sha1), Sha256(Sha256), Sha512(Sha512), Sha3(Sha3) }
+
+export struct XisfHasher {
+    private hash: Hash;
+    private state: DigestState;
+}
+
+fn makeHasher(hash: Hash): Result<XisfHasher, string> {
+    const state: DigestState = match hash {
+        Hash.Sha1 => DigestState.Sha1(Sha1.make()),
+        Hash.Sha256 => DigestState.Sha256(Sha256.make()),
+        Hash.Sha512 => DigestState.Sha512(Sha512.make()),
+        Hash.Sha3_256 => DigestState.Sha3(Sha3.make(32)?),
+        Hash.Sha3_512 => DigestState.Sha3(Sha3.make(64)?),
+    };
+    return Ok(new XisfHasher {hash: hash, state: state});
+}
+
+export fn XisfHasher.make(algorithm: &string): Result<Self, string> =>
+    makeHasher(checksumHash(algorithm)?);
+
+export fn XisfHasher.update(self: &mut Self, data: &u8[]): Result<null, string> {
+    match &mut self.state {
+        DigestState.Sha1(state) => { state.update(data)?; },
+        DigestState.Sha256(state) => { state.update(data)?; },
+        DigestState.Sha512(state) => { state.update(data)?; },
+        DigestState.Sha3(state) => { state.update(data)?; },
+    }
+    return Ok(null);
+}
+
+fn finishDigest(hasher: &mut XisfHasher): Result<u8[], string> {
+    match &mut hasher.state {
+        DigestState.Sha1(state) => { return state.finish(); },
+        DigestState.Sha256(state) => { return state.finish(); },
+        DigestState.Sha512(state) => { return state.finish(); },
+        DigestState.Sha3(state) => { return state.finish(); },
+    }
+}
+
+export fn XisfHasher.finish(self: &mut Self): Result<string, string> {
+    const name = hashName(self.hash);
+    const actual = finishDigest(self)?;
+    return Ok(name + ":" + encodeHex(&actual));
+}
+
+struct Checksum {
+    hash: Hash;
+    bytes: u8[];
+}
+
+fn parseChecksum(checksum: &string): Result<Checksum, string> {
+    const fields = split(checksum, ":");
+    if fields.length != 2 { return Err("Invalid XISF checksum attribute"); }
+    const hash = checksumHash(trim(&fields[0]))?;
+    const hex = trim(&fields[1]);
+    if hex.length != digestSize(hash) * 2 { return Err("Invalid XISF checksum digest length"); }
+    match decodeHex(&hex) {
+        Ok(bytes) => { return Ok(new Checksum {hash: hash, bytes: bytes}); },
+        Err(_) => { return Err("Invalid XISF hexadecimal checksum digest"); }
+    }
+}
+
+export fn validateXisfChecksum(checksum: &string): Result<null, string> {
+    const declaration = parseChecksum(checksum)?;
+    return Ok(null);
+}
+
+export fn verifyXisfChecksum(encoded: &u8[], checksum: &string): Result<null, string> {
+    const declaration = parseChecksum(checksum)?;
+    let hasher = makeHasher(declaration.hash)?;
+    hasher.update(encoded)?;
+    const actual = finishDigest(&mut hasher)?;
+    let mismatch = 0;
+    for (let i = 0; i < actual.length; i += 1) {
+        mismatch = mismatch | (int(declaration.bytes[i]) ^ int(actual[i]));
+    }
+    if mismatch != 0 { return Err("XISF data block checksum does not match the stored bytes"); }
+    return Ok(null);
+}
+
+export fn xisfChecksum(encoded: &u8[], algorithm: &string): Result<string, string> {
+    let hasher = XisfHasher.make(algorithm)?;
+    hasher.update(encoded)?;
+    return hasher.finish();
+}

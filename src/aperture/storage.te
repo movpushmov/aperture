@@ -1,0 +1,88 @@
+import {sortBy} from "std/collections";
+import {FileKind, canonicalize, metadata, readDirectory, readFileTextBounded, removeFile} from "std/fs";
+import {Map} from "std/maps";
+import {join} from "std/path";
+import {endsWith, slice} from "std/text";
+import {unixMillis} from "std/time";
+import {BatchCache, RecipeRecord, batchSubdirectory, digestName, openBatchCache} from "../batch_cache";
+import {parseBatchJson} from "../batch_manifest";
+
+export struct CacheUsage {bytes: i64 = 0; masks: i64 = 0; count: int = 0;}
+struct ObjectFile {path: string; id: string; bytes: i64; date: i64;}
+struct RecipeFile {path: string; id: string; bytes: i64;}
+
+export fn diskCache(home: &string): Result<BatchCache, string> =>
+    openBatchCache(batchSubdirectory(home, "Cache")?);
+
+fn files(root: &string, suffix: &string): Result<ObjectFile[], string> {
+    const names = readDirectory(root)?;
+    let objects: ObjectFile[] = [];
+    for (let i = 0; i < names.length; i += 1) {
+        const name = &names[i];
+        if name.length != 64 + suffix.length || !endsWith(name, suffix) { continue; }
+        const id = slice(name, 0, 64);
+        if !digestName(id) { continue; }
+        const path = join(root, name)?;
+        const stamp = metadata(path)?;
+        if stamp == null || stamp.kind != FileKind.File || canonicalize(path)? != path { continue; }
+        objects.pushMove(new ObjectFile {path: path, id: id, bytes: stamp.size, date: stamp.modifiedSeconds});
+    }
+    return Ok(objects);
+}
+
+fn record(file: &ObjectFile): Result<RecipeRecord, string> {
+    const data = parseBatchJson<RecipeRecord>(readFileTextBounded(file.path, 4096)?)?;
+    if data.key != file.id || !digestName(data.sha256) || data.version != 1 { return Err("Invalid cache record"); }
+    return Ok(data);
+}
+
+// Oldest first. Only canonical regular files with the cache naming convention
+// are eligible. A zero quota is the explicit Clear action.
+export fn pruneCache(cache: &BatchCache, limit: i64, days: int): Result<CacheUsage, string> {
+    let entries = files(cache.objects, ".fits")?;
+    sortBy(entries, (a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+    const recipes = files(cache.recipes, ".json")?;
+    const cutoff = unixMillis() / 1000 - i64(days) * 86400;
+    let related = Map<string,i64>.make();
+    let mask = Map<string,bool>.make();
+    let present = Map<string,bool>.make();
+    let keep: RecipeFile[] = [];
+    let total: i64 = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+        present.set(entries[i].id, true);
+        total += entries[i].bytes;
+    }
+    for (let i = 0; i < recipes.length; i += 1) {
+        const file = &recipes[i];
+        match record(file) {
+            Ok(info) => {
+                const id = info.sha256;
+                if !present.has(id) { removeFile(file.path)?; continue; }
+                if info.mask { mask.set(id, true); }
+                const size = (related.get(id) ?? i64(0)) + file.bytes;
+                related.set(id, size);
+                keep.pushMove(new RecipeFile {path: file.path, id: id, bytes: file.bytes});
+                total += file.bytes;
+            },
+            Err(_) => { removeFile(file.path)?; },
+        };
+    }
+    let result = new CacheUsage {};
+    for (let i = 0; i < entries.length; i += 1) {
+        const file = &entries[i];
+        const size = file.bytes + (related.get(file.id) ?? i64(0));
+        if limit == 0 || total > limit || (days > 0 && file.date < cutoff) {
+            removeFile(file.path)?;
+            present.set(file.id, false);
+            total -= size;
+        } else {
+            result.bytes += size;
+            result.count += 1;
+            if mask.has(file.id) { result.masks += size; }
+        }
+    }
+    for (let i = 0; i < keep.length; i += 1) {
+        if !(present.get(keep[i].id) ?? false) { removeFile(keep[i].path)?; }
+    }
+    return Ok(result);
+}

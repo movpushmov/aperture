@@ -1,0 +1,401 @@
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {max} from "std/math";
+import {clone} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {BatchArtifact, loadBatchArtifact, openBatchCache} from "../src/batch_cache";
+import {saveFits} from "../src/fits";
+import {Image} from "../src/image";
+import {CameraMotion, CameraPose, FoldOffset, advanceCamera, focusMember, projectFocus, projectRows} from "../src/aperture/graph_motion";
+import {GraphReport, evaluateGraph, graphResult} from "../src/aperture/evaluate";
+import {GraphEdge, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeSettings, ProcessingGraph, arrangeGraph,
+    appendOperation, upgradeGraph, resultImage, nodeIndex, connectGraph, graphInput, groupMembers, loadGraphProject, newSourceNode, saveGraphProject, transferGraph, validateGraph} from "../src/aperture/graph";
+import {starterGraphs} from "../src/aperture/graph_presets";
+import {readTemplate, saveTemplate} from "../src/aperture/documents";
+import {runOperation, validateNodeCode} from "../src/aperture/operations";
+
+fn operation(id: int, kind: &string): GraphNode =>
+    new GraphNode {id: id, kind: kind, title: kind, settings: new NodeSettings {}};
+
+fn feed(graph: &mut ProcessingGraph, op: int, dest: int, port: &string): Result<null, string> {
+    const output = resultImage(graph, op);
+    return connectGraph(graph, output, dest, port);
+}
+
+fn expression(id: int, value: float): GraphNode =>
+    new GraphNode {id: id, kind: "custom", title: "Код", settings: new NodeSettings {value: value},
+        definition: new NodeDefinition {id: "test.code", name: "Код", kind: "expression", expression: "$T * amount - 0.125"}};
+
+fn sampleImage(): Image =>
+    new Image {width: 3, height: 2, channels: 1, samples: [f32(-0.5), f32(0.25), f32(2.0), f32(0.5), f32(1.0), f32(0.0)],
+        cards: ["ROWORDER= 'TOP-DOWN'", "CRPIX1  = 2.0"]};
+
+test "Aperture graph rejects cycles and invalid mask ports without changing the existing connections" {
+    let graph = new ProcessingGraph {title: "Graph", nodes: [], edges: []};
+    const frame = appendOperation(graph, operation(2, "curves"));
+    const mask = appendOperation(graph, operation(4, "star-mask"));
+    const output = appendOperation(graph, operation(6, "stretch"));
+    connectGraph(graph, frame, 6, "image")?;
+    connectGraph(graph, mask, 6, "mask")?;
+    expect(connectGraph(graph, output, 2, "image")).toBeErr();
+    expect(connectGraph(graph, frame, 6, "mask")).toBeErr();
+    expect(connectGraph(graph, 6, 2, "image")).toBeErr();
+    expect(graphInput(graph, 6, "image")).toBe(frame);
+    expect(graphInput(graph, 6, "mask")).toBe(mask);
+    expect(graph.edges.length).toBe(5);
+    arrangeGraph(graph)?;
+    expect(graph.nodes[4].x > graph.nodes[0].x).toBe(true);
+    expect(graph.nodes[2].y != graph.nodes[0].y).toBe(true);
+}
+
+test "Long graph layout wraps around parallel branches without changing edges or selection" {
+    let graph = new ProcessingGraph {title: "Layout", selected: 4, nodes: [
+        operation(1, "stretch"), operation(2, "background"), operation(3, "star-mask"),
+        operation(4, "deconvolution"), operation(5, "soften-mask"), operation(6, "denoise"),
+        operation(7, "stretch"), operation(8, "curves"), operation(9, "detail"), operation(10, "output")],
+        edges: [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 1, to: 3},
+            new GraphEdge {from: 2, to: 4}, new GraphEdge {from: 3, to: 4, port: "mask"},
+            new GraphEdge {from: 3, to: 5}, new GraphEdge {from: 4, to: 6},
+            new GraphEdge {from: 5, to: 6, port: "mask"}, new GraphEdge {from: 6, to: 7},
+            new GraphEdge {from: 7, to: 8}, new GraphEdge {from: 8, to: 9}, new GraphEdge {from: 9, to: 10}]};
+    graph = upgradeGraph(graph)?;
+    const saved = clone(graph.edges);
+    arrangeGraph(graph)?;
+    expect(graph.selected).toBe(4);
+    expect(graphInput(graph, 6, "mask")).toBe(resultImage(graph, 5));
+    expect(graph.nodes[16].y > graph.nodes[0].y).toBe(true);
+    expect(graph.edges.length).toBe(saved.length);
+    for (let i = 0; i < saved.length; i += 1) {
+        expect(graph.edges[i].from).toBe(saved[i].from);
+        expect(graph.edges[i].to).toBe(saved[i].to);
+    }
+    const first = clone(graph.nodes);
+    arrangeGraph(graph)?;
+    for (let i = 0; i < first.length; i += 1) {
+        expect(first[i].x).toBe(graph.nodes[i].x);
+        expect(first[i].y).toBe(graph.nodes[i].y);
+        for (let j = 0; j < i; j += 1) {
+            expect(first[i].x != first[j].x || first[i].y != first[j].y).toBe(true);
+        }
+    }
+}
+
+fn artifact(report: &GraphReport, id: int): Result<BatchArtifact, string> {
+    const row = graphResult(report, id);
+    if row == null { return Err("Missing node"); }
+    return match &row.artifact {
+        output: BatchArtifact => Ok(clone(output)), null => Err(row.detail),
+    };
+}
+
+test "Aperture graph preserves signed Float32 and reuses branches after changing a parameter" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const input = join(temp.path(), "source.fits")?;
+    saveFits(input, sampleImage(), AtomicWriteMode.CreateNew)?;
+    const cache = openBatchCache(canonicalize(temp.path())?)?;
+    let graph = new ProcessingGraph {title: "Reuse", selected: 2, nodes: [
+        newSourceNode(1, input, 0)?, expression(2, 0.5), expression(3, 1.5), operation(4, "image"), operation(5, "image")],
+        edges: [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 1, to: 3}, new GraphEdge {from: 2, to: 4}, new GraphEdge {from: 3, to: 5}]};
+    const first = evaluateGraph(graph, 0, cache, _progress => Ok(null))?;
+    expect(first.failed).toBe(0);
+    expect(first.reused).toBe(0);
+    const exact = loadBatchArtifact(artifact(first, 4)?)?;
+    expect(exact.samples[0]).toBe(f32(-0.375));
+    expect(exact.samples[2]).toBe(f32(0.875));
+    graph.nodes[1].settings.value = 0.25;
+    const second = evaluateGraph(graph, 0, cache, _progress => Ok(null))?;
+    expect(second.reused).toBe(3);
+    expect(artifact(second, 3)?.sha256).toBe(artifact(first, 3)?.sha256);
+    expect(loadBatchArtifact(artifact(second, 4)?)?.samples[0]).toBe(f32(-0.25));
+    const selective = evaluateGraph(graph, 3, cache, _progress => Ok(null))?;
+    expect(selective.total).toBe(2);
+    expect(selective.reused).toBe(2);
+    expect(graphResult(selective, 2) == null).toBe(true);
+}
+
+test "Aperture project round trips its graph and transfers the selection and links to another capture" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-transfer-"})?;
+    defer { const _ = temp.cleanup(); }
+    const source = join(temp.path(), "first.fits")?;
+    const target = join(temp.path(), "second.fits")?;
+    saveFits(source, sampleImage(), AtomicWriteMode.CreateNew)?;
+    saveFits(target, sampleImage(), AtomicWriteMode.CreateNew)?;
+    const plan = join(temp.path(), "project.aperture-project")?;
+    const graph = new ProcessingGraph {title: "Deep sky", selected: 2, nodes: [newSourceNode(1, source, 0)?, expression(2, 0.5), operation(3, "image")],
+        edges: [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 2, to: 3}]};
+    saveGraphProject(plan, new GraphProject {version: 2, title: "Orion", graphs: [clone(graph)]}, AtomicWriteMode.CreateNew)?;
+    const roundtrip = loadGraphProject(plan)?;
+    expect(roundtrip.graphs[0].selected).toBe(2);
+    const copy = transferGraph(roundtrip.graphs[0], target, 0)?;
+    expect(copy.title).toBe("Deep sky · копия");
+    expect(copy.selected).toBe(2);
+    expect(copy.nodes[0].path == graph.nodes[0].path).toBe(false);
+    expect(graphInput(copy, 2, "image")).toBe(1);
+    expect(runOperation(copy.nodes[1], sampleImage(), [])?.samples[2]).toBe(f32(0.875));
+}
+
+test "Aperture code rejects undeclared images and evaluates a reusable group with its exposed parameter" {
+    const bad = new NodeDefinition {id: "test.invalid", name: "Invalid", kind: "expression", expression: "Other + amount"};
+    expect(validateNodeCode(bad)).toBeErr();
+    const steps = [new GraphStep {kind: "builtin", command: "flip-x", settings: new NodeSettings {}},
+        new GraphStep {kind: "builtin", command: "flip-y", settings: new NodeSettings {}}];
+    const node = new GraphNode {id: 2, kind: "custom", title: "Две операции", settings: new NodeSettings {},
+        definition: new NodeDefinition {id: "test.projection", name: "Две операции", kind: "group", steps: steps, exposed: 1}};
+    const result = runOperation(node, sampleImage(), [])?;
+    expect(result.samples[0]).toBe(f32(0.0));
+    expect(result.samples[5]).toBe(f32(-0.5));
+}
+import {canonicalize, metadata, writeText} from "std/fs";
+import {batchSubdirectory} from "../src/batch_cache";
+import {diskCache, pruneCache} from "../src/aperture/storage";
+import {ExternalParameter, groupValue, stepSettings, validateDefinition} from "../src/aperture/graph";
+
+test "Persistent results survive a fresh session and safe eviction never touches a working copy" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-cache-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const home = canonicalize(temp.path())?;
+    const input = join(home, "source.fits")?;
+    saveFits(input, sampleImage(), AtomicWriteMode.CreateNew)?;
+    const disk = diskCache(home)?;
+    const first = openBatchCache(batchSubdirectory(home, "first")?)?;
+    const second = openBatchCache(batchSubdirectory(home, "second")?)?;
+    const graph = new ProcessingGraph {title: "Reuse", selected: 2, nodes: [newSourceNode(1, input, 0)?, expression(2, 0.5), operation(3, "image")],
+        edges: [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 2, to: 3}]};
+    const start = evaluateGraph(graph, 0, first, _progress => Ok(null), clone(disk), 1, true)?;
+    expect(start.failed).toBe(0);
+    expect(start.reused).toBe(0);
+    const sizes = pruneCache(disk, i64(1073741824), 30)?;
+    expect(sizes.count).toBe(2);
+    const next = evaluateGraph(graph, 0, second, _progress => Ok(null), clone(disk), 1, true)?;
+    expect(next.reused).toBe(3);
+    const note = join(disk.objects, "keep.fits")?;
+    writeText(note, "foreign")?;
+    expect(pruneCache(disk, sizes.bytes - 1, 30)?.count).toBe(1);
+    expect(pruneCache(disk, i64(0), 30)?.count).toBe(0);
+    expect(metadata(input)? != null && metadata(note)? != null).toBe(true);
+    expect(loadBatchArtifact(artifact(next, 2)?)?.samples[0]).toBe(f32(-0.375));
+    const fresh = evaluateGraph(graph, 0, second, _progress => Ok(null), null, 1, false)?;
+    expect(fresh.reused).toBe(0);
+}
+
+test "Group parameters bind to unique independent steps and use defaults for older instances" {
+    let def = new NodeDefinition {id: "test.duo", name: "Duo", kind: "group", exposed: 1,
+        steps: [new GraphStep {kind: "curves", settings: new NodeSettings {}},
+                new GraphStep {kind: "curves", settings: new NodeSettings {}}],
+        parameters: [new ExternalParameter {step: 0, label: "First", initial: 0.2}]};
+    validateDefinition(def)?;
+    const settings = new NodeSettings {value: 0.5, extra: [0.9]};
+    expect(groupValue(def, settings, 0, 0.0)).toBe(0.9);
+    expect(groupValue(def, settings, 1, 0.0)).toBe(0.5);
+    expect(groupValue(def, new NodeSettings {}, 0, 0.0)).toBe(0.2);
+    const node = new GraphNode {id: 2, kind: "custom", title: "Duo", definition: clone(def), settings: settings};
+    let curve = operation(2, "curves");
+    curve.settings.value = 0.9;
+    const direct = runOperation(curve, sampleImage(), [])?;
+    const grouped = runOperation(node, sampleImage(), [])?;
+    expect(grouped.samples[1]).toBe(direct.samples[1]);
+    def.exposed = 0;
+    expect(validateDefinition(def)).toBeErr();
+}
+
+import {intensityText, numberText} from "../src/aperture/values";
+
+test "Human readable controls preserve very small, negative and non-percent parameters" {
+    expect(numberText(0.24)).toBe("0.24");
+    expect(numberText(-1.75)).toBe("-1.75");
+    expect(numberText(0.00003125)).toBe("0.00003125");
+    expect(intensityText(0.46)).toBe("46%");
+    expect(intensityText(1.2)).toBe("1.2");
+}
+
+test "Grouping an untouched WASM node resolves every declared default without losing edits" {
+    let node = new GraphNode {id: 1, kind: "plugin", title: "Affine", settings: new NodeSettings {value: 1.2},
+        definition: new NodeDefinition {id: "test.affine", name: "Affine", kind: "wasm",
+            parameters: [new ExternalParameter {label: "Offset", initial: 0.125},
+                new ExternalParameter {label: "White", initial: 1.0}]}};
+    const defaults = stepSettings(node).extra ?? [];
+    expect(defaults.length).toBe(2);
+    expect(defaults[0]).toBe(0.125);
+    node.settings.extra = [0.75];
+    const edited = stepSettings(node).extra ?? [];
+    expect(edited[0]).toBe(0.75);
+    expect(edited[1]).toBe(1.0);
+}
+
+test "Branch highlighting and export agree in both directions and skip neighbours" {
+    let graph = new ProcessingGraph {title: "Branch", selected: 15, nodes: [
+        operation(7, "curves"), operation(2, "background"), operation(11, "star-mask"),
+        operation(15, "stretch"), operation(19, "denoise")], edges: []};
+    graph = upgradeGraph(graph)?;
+    feed(graph, 2, 7, "image")?;
+    feed(graph, 7, 15, "image")?;
+    feed(graph, 2, 19, "image")?;
+    const first = groupMembers(graph, 2, 15)?;
+    const last = groupMembers(graph, 15, 2)?;
+    expect(first.length).toBe(3);
+    expect(last.length).toBe(3);
+    expect(graph.nodes[first[0]].id).toBe(2);
+    expect(graph.nodes[first[1]].id).toBe(7);
+    expect(graph.nodes[first[2]].id).toBe(15);
+    for (let i = 0; i < first.length; i += 1) { expect(first[i]).toBe(last[i]); }
+    expect(groupMembers(graph, 15, 19)).toBeErr();
+    feed(graph, 11, 15, "mask")?;
+    expect(groupMembers(graph, 2, 15)).toBeErr();
+    expect(groupMembers(graph, 15, 2)).toBeErr();
+}
+
+test "Narrow graph layout leaves the project intact, keeps ports and isolates drag offsets" {
+    let graph = new ProcessingGraph {title: "Compact", selected: 4, nodes: [
+        operation(1,"source"), operation(2,"background"), operation(3,"star-mask"),
+        operation(4,"deconvolution"), operation(5,"stretch"), operation(6,"output")],
+        edges: [new GraphEdge {from:1,to:2}, new GraphEdge {from:1,to:3}, new GraphEdge {from:2,to:4},
+            new GraphEdge {from:3,to:4,port:"mask"}, new GraphEdge {from:4,to:5}, new GraphEdge {from:5,to:6}]};
+    graph = upgradeGraph(graph)?;
+    arrangeGraph(graph)?;
+    const before = clone(graph.nodes);
+    let copy = clone(graph);
+    expect(projectRows(copy, 1.0, [])).toBe(true);
+    expect(copy.nodes[0].y).toBe(copy.nodes[5].y);
+    expect(copy.nodes[3].y > copy.nodes[5].y && copy.nodes[3].y < copy.nodes[6].y).toBe(true);
+    expect(copy.nodes[8].x < copy.nodes[7].x && copy.nodes[8].y == copy.nodes[7].y).toBe(true);
+    expect(graphInput(copy, 4, "mask")).toBe(resultImage(copy, 3));
+    expect(copy.selected).toBe(4);
+    let shifted = clone(graph);
+    expect(projectRows(shifted, 1.0, [new FoldOffset {id: 4, x: 12.0, y: -17.0}])).toBe(true);
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        expect(graph.nodes[i].x).toBe(before[i].x);
+        expect(graph.nodes[i].y).toBe(before[i].y);
+        expect(shifted.nodes[i].x).toBe(copy.nodes[i].x + (graph.nodes[i].id == 4 ? 12.0 : 0.0));
+        expect(shifted.nodes[i].y).toBe(copy.nodes[i].y - (graph.nodes[i].id == 4 ? 17.0 : 0.0));
+    }
+    let mid = clone(graph);
+    expect(projectRows(mid, 0.5, [])).toBe(true);
+    expect(mid.nodes[5].x).toBe((before[5].x + copy.nodes[5].x) * 0.5);
+    graph.nodes.pushMove(operation(99, "source"));
+    expect(projectRows(graph, 1.0, [])).toBe(false);
+}
+
+test "Camera interpolates a folded graph and respects reduced motion" {
+    let camera = new CameraMotion {};
+    const wide = new CameraPose {};
+    const narrow = new CameraPose {zoom: 0.85, x: -226.0, y: -180.0, fold: 1.0};
+    advanceCamera(camera, wide, u64(1000000), false);
+    expect(advanceCamera(camera, narrow, u64(10000000), false).fold).toBe(0.0);
+    const mid = advanceCamera(camera, narrow, u64(143000000), false);
+    expect(mid.fold > 0.0 && mid.fold < 1.0).toBe(true);
+    expect(advanceCamera(camera, narrow, u64(300000000), false).fold).toBe(1.0);
+    expect(advanceCamera(camera, wide, u64(310000000), true).fold).toBe(0.0);
+}
+
+test "Focus projects the nearest image and mask without changing stored card coordinates" {
+    let graph = new ProcessingGraph {title: "Focus", selected: 4, nodes: [
+        operation(1, "exposure"), operation(2, "background"), operation(3, "star-mask"),
+        operation(4, "curves"), operation(5, "denoise"), operation(6, "detail")], edges: []};
+    graph = upgradeGraph(graph)?;
+    feed(graph, 1, 2, "image")?;
+    feed(graph, 1, 3, "image")?;
+    feed(graph, 2, 4, "image")?;
+    feed(graph, 3, 4, "mask")?;
+    feed(graph, 4, 5, "image")?;
+    feed(graph, 5, 6, "image")?;
+    let stage = clone(graph);
+    projectFocus(stage, 4, 1.0);
+    const a = nodeIndex(graph, resultImage(graph, 2));
+    const b = nodeIndex(graph, resultImage(graph, 3));
+    const c = nodeIndex(graph, resultImage(graph, 4));
+    const pos = nodeIndex(graph, 4);
+    expect(stage.nodes[a].x < stage.nodes[pos].x).toBe(true);
+    expect(stage.nodes[b].x).toBe(stage.nodes[a].x);
+    expect(stage.nodes[b].y > stage.nodes[a].y).toBe(true);
+    expect(stage.nodes[c].x > stage.nodes[pos].x).toBe(true);
+    expect(graph.nodes[a].x != stage.nodes[a].x).toBe(true);
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        expect(focusMember(stage, 4, graph.nodes[i].id)).toBe(i == a || i == b || i == c || i == pos);
+    }
+    let camera = new CameraMotion {};
+    const normal = new CameraPose {};
+    const focus = new CameraPose {focusId: 4, focus: 1.0, zoom: 1.25};
+    advanceCamera(camera, normal, u64(1000000), false);
+    advanceCamera(camera, focus, u64(2000000), false);
+    const mid = advanceCamera(camera, focus, u64(115000000), false);
+    expect(mid.focus > 0.0 && mid.focus < 1.0).toBe(true);
+    expect(mid.focusId).toBe(4);
+    advanceCamera(camera, focus, u64(300000000), false);
+    advanceCamera(camera, normal, u64(310000000), false);
+    expect(advanceCamera(camera, normal, u64(440000000), false).focusId).toBe(4);
+    expect(advanceCamera(camera, normal, u64(600000000), false).focusId).toBe(0);
+}
+
+test "A selected mask is exportable as a terminal operation, a second external input is rejected" {
+    let graph = new ProcessingGraph {title: "Mask", selected: 2, nodes: [
+        operation(1, "exposure"), operation(2, "midtones-mask"), operation(3, "denoise")], edges: []};
+    graph = upgradeGraph(graph)?;
+    feed(graph, 1, 2, "image")?;
+    feed(graph, 1, 3, "image")?;
+    feed(graph, 2, 3, "mask")?;
+    expect(groupMembers(graph, 1, 2)?.length).toBe(2);
+    expect(groupMembers(graph, 2, 1)?.length).toBe(2);
+    expect(groupMembers(graph, 1, 3)).toBeErr();
+}
+
+test "All starter graphs export without paths and render RGB data with the expected mask branches" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-presets-"})?;
+    defer { const _ = temp.cleanup(); }
+    const input = join(temp.path(), "frame.fits")?;
+    let data: f32[] = [];
+    for (let i = 0; i < 3 * 64 * 64; i += 1) {
+        const x = i % 64;
+        const y = (i / 64) % 64;
+        const r2 = (x - 32) * (x - 32) + (y - 32) * (y - 32);
+        data.push(f32(0.02 + 0.0002 * float(x) + 0.8 / (1.0 + float(r2))));
+    }
+    saveFits(input, new Image {width: 64, height: 64, channels: 3, samples: clone(data), cards: []}, AtomicWriteMode.CreateNew)?;
+    const cache = openBatchCache(canonicalize(temp.path())?)?;
+    const presets = starterGraphs();
+    const counts = [5, 2, 4, 3, 5];
+    expect(presets.length).toBe(counts.length);
+    for (let i = 0; i < presets.length; i += 1) {
+        for (let j = 0; j < i; j += 1) { expect(presets[i].title == presets[j].title).toBe(false); }
+        const path = join(canonicalize(temp.path())?, presets[i].title + ".agraph")?;
+        saveTemplate(path, presets[i], true)?;
+        const stored = readTemplate(path)?;
+        expect(stored.nodes.length).toBe(counts[i] * 2 + 1);
+        expect(stored.nodes[0].path).toBe("");
+        const graph = transferGraph(stored, input, 0)?;
+        if i == 2 { expect(graphInput(graph, 8, "mask")).toBe(7); }
+        if i == 4 { expect(graphInput(graph, 10, "mask")).toBe(9); expect(graphInput(graph, 8, "image")).toBe(7); }
+        const report = evaluateGraph(graph, 0, cache, _progress => Ok(null))?;
+        const rendered = loadBatchArtifact(artifact(report, graph.selected)?)?;
+        expect(report.failed).toBe(0);
+        expect(rendered.channels).toBe(3);
+        expect(rendered.samples.length).toBe(data.length);
+        expect(rendered.samples[0] == data[0]).toBe(false);
+    }
+}
+
+import {readFileBounded, writeBytes} from "std/fs";
+import {batchDigest, reusedBatchArtifact, storeBatchImage} from "../src/batch_cache";
+
+test "A damaged cache object is rejected and repaired without corrupting its mirror" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-cache-repair-"})?;
+    defer { const _ = temp.cleanup(); }
+    const home = canonicalize(temp.path())?;
+    const local = openBatchCache(batchSubdirectory(home, "current")?)?;
+    const disk = openBatchCache(batchSubdirectory(home, "disk")?)?;
+    const key = batchDigest("FITS / repair")?;
+    const original = storeBatchImage(local, key, sampleImage(), clone(disk))?;
+    let data = readFileBounded(original.path, original.bytes)?;
+    data[2880] = data[2880] ^ u8(1);
+    writeBytes(original.path, data)?;
+    expect(reusedBatchArtifact(local, key) == null).toBe(true);
+    expect(reusedBatchArtifact(disk, key) != null).toBe(true);
+    const detected = match loadBatchArtifact(original) { Ok(_) => false, Err(_) => true };
+    expect(detected).toBe(true);
+    const repaired = storeBatchImage(local, key, sampleImage(), clone(disk))?;
+    expect(repaired.sha256).toBe(original.sha256);
+    expect(reusedBatchArtifact(local, key) != null).toBe(true);
+    const frame = loadBatchArtifact(repaired)?;
+    expect(frame.samples[0]).toBe(sampleImage().samples[0]);
+}

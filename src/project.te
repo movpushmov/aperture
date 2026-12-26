@@ -1,0 +1,203 @@
+import {reportFailure} from "./diagnostics";
+import {Sha256, sameBytes} from "std/crypto/sha256_stream";
+import {FileKind, FileMetadata, appendBytes, canonicalize, metadata, readFileRange} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {TempEntry, TempOptions, createDirectory, createFile} from "std/fs/temp";
+import {min} from "std/math";
+import {clone, read, share, write, writeWith} from "std/memory";
+import {utf8Lossy} from "std/text";
+import {Checkpoint, EditHistory, appendCheckpointPixels, checkpointBlockSamples, checkpointPixelBytes,
+    closeHistory, restoreCheckpoint} from "./edit_history";
+import {Image, sampleCount, validateImage} from "./image";
+import {DocumentSpec, FrameSpec, ProjectSpec, decodeManifest, describeProject, encodeManifest, maximumManifestBytes,
+    maximumProjectBytes, projectDigestBytes, projectFileSize, projectPrefixBytes} from "./project_manifest";
+import {ProjectDocument, WorkspaceProject, closeProject} from "./project_types";
+export {ProjectDocument, WorkspaceProject, closeProject} from "./project_types";
+
+// YASIPPR1, 32-bit little-endian UTF-8 manifest length, manifest, raw planar
+// Float32 frames in manifest order, and SHA-256 of all preceding bytes.
+fn prefix(length: int): u8[] {
+    let bytes = utf8Lossy("YASIPPR1");
+    bytes.push(u8(length & 255)); bytes.push(u8((length >> 8) & 255));
+    bytes.push(u8((length >> 16) & 255)); bytes.push(u8((length >> 24) & 255));
+    return bytes;
+}
+
+fn fileSize(path: &string): Result<i64, string> {
+    const info = match metadata(path)? { file: FileMetadata => file, null => { return Err("Missing project or checkpoint file"); } };
+    if info.kind != FileKind.File { return Err("Expected a regular project or checkpoint file"); }
+    return Ok(info.size);
+}
+
+struct Writer { path: string; hash: Shared<Sha256>; }
+
+fn appendBlock(writer: &Writer, block: &u8[]): Result<null, string> {
+    appendBytes(writer.path, block)?;
+    writeWith(writer.hash, block, (digest, data) => digest.update(data))?;
+    return Ok(null);
+}
+
+fn writeCurrent(writer: &Writer, image: &Image): Result<null, string> {
+    let at = 0;
+    while at < image.samples.length {
+        const length = min(checkpointBlockSamples, image.samples.length - at);
+        appendBlock(writer, checkpointPixelBytes(image, at, length))?;
+        at += length;
+    }
+    return Ok(null);
+}
+
+fn sameCards(a: &string[], b: &string[]): bool {
+    if a.length != b.length { return false; }
+    for (let i = 0; i < a.length; i += 1) { if a[i] != b[i] { return false; } }
+    return true;
+}
+
+fn writeRevision(writer: &Writer, checkpoint: &Checkpoint, current: &Image, isCurrent: bool): Result<null, string> {
+    const size = sampleCount(checkpoint.width, checkpoint.height, checkpoint.channels)? * 4;
+    const path = checkpoint.file.path();
+    if fileSize(path)? != i64(size) { return Err("Incomplete project checkpoint"); }
+    let at = 0;
+    while at < size {
+        const length = min(checkpointBlockSamples * 4, size - at);
+        const bytes = readFileRange(path, at, length)?;
+        if bytes.length != length { return Err("Incomplete project checkpoint block"); }
+        if isCurrent {
+            const expected = checkpointPixelBytes(current, at / 4, length / 4);
+            if !sameBytes(bytes, expected) { return Err("Current image pixels differ from their history cursor"); }
+        }
+        appendBlock(writer, bytes)?;
+        at += length;
+    }
+    return Ok(null);
+}
+
+fn writeDocument(writer: &Writer, current: &Image, history: &EditHistory, spec: &DocumentSpec): Result<null, string> {
+    validateImage(current)?;
+    const frame = &spec.frames[spec.cursor];
+    if current.width != frame.width || current.height != frame.height || current.channels != frame.channels ||
+            !sameCards(current.cards, frame.cards) { return Err("Current image metadata differs from its project revision"); }
+    if !spec.history { return writeCurrent(writer, current); }
+    for (let i = 0; i < history.entries.length; i += 1) {
+        writeRevision(writer, history.entries[i], current, i == history.cursor)?;
+    }
+    return Ok(null);
+}
+
+export fn saveProject(path: &string, project: &WorkspaceProject, mode: AtomicWriteMode): Result<null, string> {
+    const spec = describeProject(project);
+    const manifest = encodeManifest(spec)?;
+    const size = projectFileSize(spec, manifest.length)?;
+    const temp = createFile(new TempOptions {prefix: "yasip-project-", suffix: ".part"})?;
+    defer { reportFailure(temp.cleanup()); }
+    const writer = new Writer {path: canonicalize(temp.path())?, hash: share(Sha256.make())};
+    appendBlock(writer, prefix(manifest.length))?;
+    appendBlock(writer, manifest)?;
+    for (let i = 0; i < project.documents.length; i += 1) {
+        const doc = &project.documents[i];
+        const history = &doc.history; const description = &spec.documents[i];
+        read(doc.image, image => writeDocument(writer, image, history, description))?;
+    }
+    const digest = write(writer.hash, hash => hash.finish())?;
+    appendBytes(writer.path, digest)?;
+    copyFileAtomic(path, writer.path, size, mode)?;
+    return Ok(null);
+}
+
+struct Reader { path: string; offset: int = 0; end: int; hash: Sha256; }
+
+fn nextBlock(reader: &mut Reader, length: int): Result<u8[], string> {
+    if length < 0 || length > reader.end - reader.offset { return Err("Truncated YASIP project"); }
+    const block = readFileRange(reader.path, reader.offset, length)?;
+    if block.length != length { return Err("Incomplete YASIP project block"); }
+    reader.hash.update(block)?;
+    reader.offset += length;
+    return Ok(block);
+}
+
+fn readSpec(reader: &mut Reader): Result<ProjectSpec, string> {
+    const head = nextBlock(reader, projectPrefixBytes)?;
+    const length = u32(head[8]) | (u32(head[9]) << 8) | (u32(head[10]) << 16) | (u32(head[11]) << 24);
+    if length == 0 || length > u32(maximumManifestBytes) { return Err("Invalid YASIP project manifest length"); }
+    if !sameBytes(head, prefix(int(length))) { return Err("Unrecognized YASIP project signature or version"); }
+    const spec = decodeManifest(nextBlock(reader, int(length))?)?;
+    if projectFileSize(spec, int(length))? != reader.end + projectDigestBytes {
+        return Err("Project length differs from its manifest");
+    }
+    return Ok(spec);
+}
+
+fn unpackRevision(reader: &mut Reader, root: &TempEntry, spec: &FrameSpec): Result<Checkpoint, string> {
+    const file = createFile(new TempOptions {directory: canonicalize(root.path())?, prefix: "revision-", suffix: ".f32"})?;
+    const path = file.path();
+    let left = sampleCount(spec.width, spec.height, spec.channels)? * 4;
+    while left > 0 {
+        const length = min(left, checkpointBlockSamples * 4);
+        appendBytes(path, nextBlock(reader, length)?)?;
+        left -= length;
+    }
+    return Ok(new Checkpoint {file: file, width: spec.width, height: spec.height, channels: spec.channels,
+        cards: share(clone(spec.cards)), label: spec.label, steps: clone(spec.steps), plugin: spec.plugin});
+}
+
+fn unpackImage(reader: &mut Reader, spec: &FrameSpec): Result<Image, string> {
+    const count = sampleCount(spec.width, spec.height, spec.channels)?;
+    let samples: f32[] = [];
+    samples.reserve(count);
+    while samples.length < count {
+        const length = min(checkpointBlockSamples, count - samples.length);
+        appendCheckpointPixels(samples, nextBlock(reader, length * 4)?);
+    }
+    return Ok(new Image {width: spec.width, height: spec.height, channels: spec.channels, cards: clone(spec.cards), samples: samples});
+}
+
+fn documentImage(reader: &mut Reader, spec: &DocumentSpec, history: &mut EditHistory): Result<Image, string> {
+    if !spec.history { return unpackImage(reader, spec.frames[0]); }
+    const root = createDirectory(new TempOptions {prefix: "yasip-history-"})?;
+    history.directory = clone(root);
+    history.cursor = spec.cursor;
+    for (let i = 0; i < spec.frames.length; i += 1) {
+        history.entries.pushMove(unpackRevision(reader, root, spec.frames[i])?);
+    }
+    return restoreCheckpoint(history, history.cursor);
+}
+
+fn unpackDocument(reader: &mut Reader, spec: &DocumentSpec): Result<ProjectDocument, string> {
+    let history = new EditHistory {};
+    const image = match documentImage(reader, spec, history) {
+        Ok(pixels) => share(pixels),
+        Err(reason) => { closeHistory(history); return Err(reason); },
+    };
+    return Ok(new ProjectDocument {id: spec.id, title: spec.title, image: image, history: history, linear: spec.linear,
+        midtone: spec.midtone, maskId: spec.maskId, maskEnabled: spec.maskEnabled, maskInverted: spec.maskInverted,
+        maskVisible: spec.maskVisible, viewState: clone(spec.viewState)});
+}
+
+fn verifyEnd(reader: &mut Reader): Result<null, string> {
+    if reader.offset != reader.end || fileSize(reader.path)? != i64(reader.end + projectDigestBytes) {
+        return Err("Unexpected or missing project data");
+    }
+    const actual = reader.hash.finish()?;
+    const stored = readFileRange(reader.path, reader.end, projectDigestBytes)?;
+    if !sameBytes(actual, stored) { return Err("YASIP project SHA-256 checksum mismatch"); }
+    return Ok(null);
+}
+
+export fn loadProject(path: &string): Result<WorkspaceProject, string> {
+    const source = canonicalize(path)?;
+    const size = fileSize(source)?;
+    if size < i64(projectPrefixBytes + projectDigestBytes) || size > i64(maximumProjectBytes) {
+        return Err("YASIP project file size is outside the supported range");
+    }
+    let reader = new Reader {path: source, end: int(size) - projectDigestBytes, hash: Sha256.make()};
+    const spec = readSpec(reader)?;
+    let project = new WorkspaceProject {activeId: spec.activeId, documents: [], syncNavigation: spec.syncNavigation};
+    for (let i = 0; i < spec.documents.length; i += 1) {
+        match unpackDocument(reader, spec.documents[i]) {
+            Ok(doc) => { project.documents.pushMove(doc); },
+            Err(reason) => { closeProject(project); return Err(reason); },
+        };
+    }
+    match verifyEnd(reader) { Ok(_) => {}, Err(reason) => { closeProject(project); return Err(reason); } };
+    return Ok(project);
+}

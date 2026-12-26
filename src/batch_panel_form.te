@@ -1,0 +1,271 @@
+import {tr} from "./localization";
+import { numericText } from "./process_field";
+import { Map } from "std/maps";
+import { clone } from "std/memory";
+import { Store, store } from "std/reactivity";
+import { parse } from "std/schema";
+import { replaceAll, toString, trim } from "std/text";
+import { Field, RecordForm, form } from "std/forms";
+import { FieldValues } from "std/types";
+import { BatchInput } from "./batch_catalog";
+import { BatchOptions, newBatchOptions, validateBatchOptions } from "./batch_options";
+
+export enum BatchPanelPhase {
+    Idle,
+    Analyzing,
+    Running,
+    Restoring,
+    Stopped,
+    Complete,
+    Failed
+}
+
+export enum BatchPanelTab {
+    Auto,
+    Inputs,
+    Groups,
+    Results,
+    Settings
+}
+
+export struct BatchPanelGroup {
+    id: string;
+    target: string;
+    filter: string;
+    nights: string[] = [];
+    exposures: float[] = [];
+    lights: int = 0;
+    complete: bool = true;
+}
+
+export struct BatchPanelDiagnostic {
+    message: string;
+    source: string = "";
+    blocking: bool = false;
+}
+
+export struct BatchPanelResult {
+    path: string;
+    target: string = "";
+    filter: string = "";
+    group: string = "";
+    reused: bool = false;
+}
+
+export struct BatchPanelState {
+    phase: BatchPanelPhase = BatchPanelPhase.Idle;
+    groups: BatchPanelGroup[] = [];
+    diagnostics: BatchPanelDiagnostic[] = [];
+    results: BatchPanelResult[] = [];
+    status: string = "";
+    error: string = "";
+    completed: int = 0;
+    total: int = 0;
+}
+
+export enum BatchPanelAction {
+    ChooseFiles,
+    ChooseOutput,
+    Restore,
+    Analyze,
+    Start,
+    Stop,
+    OpenResult(string),
+    Close
+}
+
+export struct BatchValues {
+    night: string = "";
+    target: string = "";
+    filter: string = "";
+    index: string = "";
+    output: string;
+    exposureTolerance: string;
+    temperatureTolerance: string;
+    drizzleScale: string;
+    drizzleDrop: string;
+    spacing: string;
+    rejectLow: string;
+    rejectHigh: string;
+    minStars: string;
+    maxFwhm: string;
+}
+
+export struct BatchPanelForm {
+    params: RecordForm<FieldValues<BatchValues, Field<string>>, BatchValues>;
+    inputs: Store<BatchInput[]>;
+    kind: Store<string>;
+    allImages: Store<bool>;
+    options: Store<BatchOptions>;
+    tab: Store<BatchPanelTab>;
+    page: Store<int>;
+}
+
+fn batchValues(options: &BatchOptions, output: &string): BatchValues => new BatchValues {
+    output: output,
+    exposureTolerance: toString(options.grouping.exposureTolerance),
+    temperatureTolerance: toString(options.grouping.temperatureTolerance),
+    drizzleScale: options.drizzleScale > 0 ? toString(options.drizzleScale) : "2",
+    drizzleDrop: toString(options.drizzleDrop),
+    spacing: toString(options.spacing),
+    rejectLow: numericText(options.rejectLow),
+    rejectHigh: numericText(options.rejectHigh),
+    minStars: options.minStars == 0 ? "" : toString(options.minStars),
+    maxFwhm: numericText(options.maxFwhm)
+};
+
+export fn newBatchPanelForm(): BatchPanelForm {
+    const options = newBatchOptions();
+    return new BatchPanelForm {
+        params: form(batchValues(options, "")),
+        inputs: store<BatchInput[]>([]),
+        kind: store("auto"),
+        allImages: store(false),
+        options: store(options),
+        tab: store<BatchPanelTab>(BatchPanelTab.Auto),
+        page: store(0)
+    };
+}
+
+export fn restoreBatchPanel(
+    form: &BatchPanelForm,
+    inputs: &BatchInput[],
+    options: &BatchOptions,
+    output: &string,
+    allImages: bool
+) {
+    form.inputs.value = clone(inputs);
+    form.options.value = clone(options);
+    form.params.values = batchValues(options, output);
+    form.allImages.value = allImages;
+    form.kind.value = "auto";
+    form.tab.value = BatchPanelTab.Auto;
+    form.page.value = 0;
+}
+
+export fn readBatchPanelOutput(form: &BatchPanelForm): string => form.params.fields.output.value;
+
+fn optionalFloat(field: &string, title: &string): Result<float | null, string> {
+    const value = trim(field);
+    if value == "" {
+        return Ok(null);
+    }
+
+    return match parse<float>(replaceAll(value, ",", ".")) {
+        Ok(number) => Ok(number),
+        Err(_) => Err(tr("Введите число в поле «") + title + "»"),
+    };
+}
+
+fn optionalInteger(field: &string, title: &string): Result<int | null, string> {
+    const value = trim(field);
+    if value == "" {
+        return Ok(null);
+    }
+
+    return match parse<int>(value) {
+        Ok(number) => Ok(number),
+        Err(_) => Err(tr("Введите целое число в поле «") + title + "»")
+    };
+}
+
+export fn readBatchPanelOptions(form: &BatchPanelForm): Result<BatchOptions, string> {
+    let options = form.options.value;
+    const values = form.params.values;
+    options.grouping.exposureTolerance = optionalFloat(
+        values.exposureTolerance,
+        tr("Допуск экспозиции, с")
+    )? ?? options.grouping.exposureTolerance;
+    options.grouping.temperatureTolerance = optionalFloat(
+        values.temperatureTolerance,
+        tr("Допуск температуры, °C")
+    )? ?? options.grouping.temperatureTolerance;
+    options.minStars = optionalInteger(values.minStars, tr("Звёзд от"))? ?? 0;
+    options.maxFwhm = optionalFloat(values.maxFwhm, tr("FWHM до, px"))?;
+    if options.drizzleScale > 0 {
+        options.drizzleScale = optionalInteger(values.drizzleScale, tr("Масштаб Drizzle"))?
+            ?? options.drizzleScale;
+        if options.drizzleScale == 0 {
+            return Err(tr("Для Drizzle укажите масштаб от 1"));
+        }
+
+        options.drizzleDrop = optionalFloat(values.drizzleDrop, tr("Капля Drizzle"))?
+            ?? options.drizzleDrop;
+        options.rejection = "off";
+    }
+
+    if options.normalization != "off" {
+        options.spacing = optionalInteger(values.spacing, tr("Шаг сетки, px"))? ?? options.spacing;
+    }
+
+    if options.rejection != "off" {
+        options.rejectLow = optionalFloat(values.rejectLow, tr("Нижний порог"))?;
+        options.rejectHigh = optionalFloat(values.rejectHigh, tr("Верхний порог"))?;
+    } else {
+        options.rejectLow = null;
+        options.rejectHigh = null;
+    }
+
+    validateBatchOptions(options)?;
+    return Ok(options);
+}
+
+export fn readBatchPanelIndex(form: &BatchPanelForm): Result<int | null, string> {
+    const index = optionalInteger(form.params.fields.index.value, tr("Физический индекс"))?;
+    if index != null && index < 0 {
+        return Err(tr("Физический индекс начинается с нуля"));
+    }
+
+    return Ok(index);
+}
+
+fn inputIdentity(path: &string, index: int | null): string => path + "\u0000"
+    + (index == null ? "" : toString(index));
+
+export fn appendBatchPanelPaths(form: &BatchPanelForm, paths: &string[]): Result<int, string> {
+    const index = readBatchPanelIndex(form)?;
+    const role = form.kind.value;
+    const session = trim(form.params.fields.night.value);
+    const target = trim(form.params.fields.target.value);
+    const filter = trim(form.params.fields.filter.value);
+    let staged = form.inputs.value;
+    let seen = Map<string, bool>.make();
+    for (let i = 0; i < staged.length; i += 1) {
+        seen.set(inputIdentity(staged[i].path, staged[i].index), true);
+    }
+
+    let added = 0;
+    for (let i = 0; i < paths.length; i += 1) {
+        if paths[i] == "" {
+            return Err(tr("Файл серии не выбран"));
+        }
+
+        const identity = inputIdentity(paths[i], index);
+        if seen.has(identity) {
+            continue;
+        }
+
+        seen.set(identity, true);
+        staged.pushMove(
+            new BatchInput {
+                path: paths[i],
+                index: index,
+                role: role,
+                session: session,
+                target: target,
+                filter: filter
+            }
+        );
+        added += 1;
+    }
+
+    if added > 0 {
+        form.page.value = (staged.length - added) / batchPanelPageSize;
+        form.tab.value = BatchPanelTab.Inputs;
+        form.inputs.value = staged;
+    }
+
+    return Ok(added);
+}
+
+export const batchPanelPageSize = 16;

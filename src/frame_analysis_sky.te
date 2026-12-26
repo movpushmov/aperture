@@ -1,0 +1,206 @@
+import {sort} from "std/collections";
+import {absFloat, isFinite, max, min} from "std/math";
+import {parse} from "std/schema";
+import {indexOf, replaceAll, slice, toLowerCase, trim} from "std/text";
+import {BayerPattern, bayerColor, hasBayerLayout, parseBayerPattern, storedBayerPattern} from "./debayer";
+import {cardKey} from "./fits";
+import {Image, missingSample, rowsTopDown} from "./image";
+import {sortedMedian} from "./processing";
+
+// greenParity is the x+y parity of real green detector samples, in the
+// displayed orientation. -1 denotes monochrome or linear RGB luminance.
+export struct AnalysisGuide {width: int; height: int; greenParity: int; values: f32[];}
+export fn nativeSite(g: &AnalysisGuide, x: int, y: int): bool =>
+    g.greenParity < 0 || ((x + y) & 1) == g.greenParity;
+
+fn saturationLevel(image: &Image): float | null {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const card = &image.cards[i];
+        const key = cardKey(card);
+        if (key != "SATURATE" && key != "SATLEVEL") || slice(card, 8, 10) != "= " { continue; }
+        const field = slice(card, 10, card.length);
+        const comment = indexOf(field, "/", 0);
+        const value = replaceAll(replaceAll(trim(comment < 0 ? field : slice(field, 0, comment)), "D", "E"), "d", "e");
+        match parse<float>(value) { Ok(level) => { if isFinite(level) { return level; } }, Err(_) => {}, };
+    }
+    return null;
+}
+
+fn sourceLevel(image: &Image, index: int, plane: int, saturation: float | null): f32 {
+    const r = float(image.samples[index]);
+    if !isFinite(r) || (saturation != null && r >= saturation) { return missingSample(); }
+    if image.channels == 1 { return f32(r); }
+    const g = float(image.samples[plane + index]);
+    const b = float(image.samples[2 * plane + index]);
+    if !isFinite(g) || !isFinite(b) || (saturation != null && (g >= saturation || b >= saturation)) { return missingSample(); }
+    return f32(0.2126 * r + 0.7152 * g + 0.0722 * b);
+}
+
+export fn analysisGuide(image: &Image, requested: &string): Result<AnalysisGuide,string> {
+    const mode = toLowerCase(trim(requested));
+    let pattern: BayerPattern | null = null;
+    if mode == "auto" {
+        if image.channels == 1 && hasBayerLayout(image) { pattern = storedBayerPattern(image)?; }
+    } else if mode != "none" {
+        if image.channels != 1 { return Err("Explicit CFA analysis requires a single-plane image"); }
+        pattern = parseBayerPattern(requested)?;
+    }
+    const top = rowsTopDown(image);
+    const storedFirst = top ? 0 : image.height - 1;
+    const parity = match pattern {
+        p: BayerPattern => bayerColor(p, 0, storedFirst) == 1 ? 0 : 1,
+        null => -1,
+    };
+    const saturation = saturationLevel(image);
+    const plane = image.width * image.height;
+    let values: f32[] = [];
+    values.reserve(plane);
+    for (let y = 0; y < image.height; y += 1) {
+        const row = (top ? y : image.height - 1 - y) * image.width;
+        for (let x = 0; x < image.width; x += 1) {
+            values.push(sourceLevel(image, row + x, plane, saturation));
+        }
+    }
+    if parity >= 0 {
+        for (let y = 0; y < image.height; y += 1) {
+            for (let x = ((y & 1) == parity ? 1 : 0); x < image.width; x += 2) {
+                const at = y * image.width + x;
+                let sum = 0.0;
+                let count = 0;
+                for (let d = 0; d < 4; d += 1) {
+                    const xx = x + (d == 0 ? -1 : d == 1 ? 1 : 0);
+                    const yy = y + (d == 2 ? -1 : d == 3 ? 1 : 0);
+                    if xx < 0 || xx >= image.width || yy < 0 || yy >= image.height { continue; }
+                    const v = float(values[yy * image.width + xx]);
+                    if isFinite(v) { sum += v; count += 1; }
+                }
+                values[at] = count > 0 ? f32(sum / float(count)) : missingSample();
+            }
+        }
+    }
+    return Ok(new AnalysisGuide {width:image.width,height:image.height,greenParity:parity,values:values});
+}
+
+struct SkyTile {x: float; y: float; level: float;}
+export struct AnalysisSky {
+    background: float | null = null; noise: float | null = null; gradient: float | null = null;
+    xSlope: float = 0.0; ySlope: float = 0.0; xCenter: float; yCenter: float;
+    nx: int; ny: int; local: float[];
+}
+
+fn middle(values: &mut float[]): float { sort(values); return sortedMedian(values); }
+
+fn noiseEstimate(residuals: &mut float[]): float {
+    const center = middle(residuals);
+    for (let i = 0; i < residuals.length; i += 1) { residuals[i] = absFloat(residuals[i] - center); }
+    // 1 / (normal median absolute deviation * ||[1,-2,1]||_2).
+    return 0.6052698211428428 * middle(residuals);
+}
+
+// A sample cap bounds scratch storage independently of image size. Sampling
+// on an odd stride visits both detector parities and all portions of a tile.
+fn sampleStride(w: int, h: int): int {
+    let stride = 1;
+    while i64((w+stride-1)/stride) * i64((h+stride-1)/stride) > i64(512) { stride += 2; }
+    return stride;
+}
+
+export fn analysisSky(g: &AnalysisGuide): AnalysisSky {
+    const nx = min(12, max(g.width >= 8 ? 2 : 1, g.width / 24));
+    const ny = min(12, max(g.height >= 8 ? 2 : 1, g.height / 24));
+    let tiles: SkyTile[] = [];
+    let residuals: float[] = [];
+    let positions: int[] = [];
+    let local: float[] = [];
+    const step = g.greenParity < 0 ? 1 : 2;
+    for (let j = 0; j < ny; j += 1) {
+        const y0 = j * g.height / ny;
+        const y1 = (j + 1) * g.height / ny;
+        for (let i = 0; i < nx; i += 1) {
+            const x0 = i * g.width / nx;
+            const x1 = (i + 1) * g.width / nx;
+            const stride = sampleStride(x1 - x0, y1 - y0);
+            let values: float[] = [];
+            for (let y = y0 + min((y1 - y0 - 1) / 2, stride / 2); y < y1; y += stride) {
+                for (let x = x0 + min((x1 - x0 - 1) / 2, stride / 2); x < x1; x += stride) {
+                    if !nativeSite(g, x, y) { continue; }
+                    const at = y * g.width + x;
+                    const v = float(g.values[at]);
+                    if !isFinite(v) { continue; }
+                    values.push(v);
+                    if x >= step && x + step < g.width {
+                        const d = (float(g.values[at - step]) - v) + (float(g.values[at + step]) - v);
+                        if isFinite(d) { residuals.push(d); positions.push(2*at); }
+                    }
+                    if y >= step && y + step < g.height {
+                        const k = step * g.width;
+                        const d = (float(g.values[at - k]) - v) + (float(g.values[at + k]) - v);
+                        if isFinite(d) { residuals.push(d); positions.push(2*at+1); }
+                    }
+                }
+            }
+            const level = values.length > 0 ? middle(values) : float(missingSample());
+            const tx = 0.5 * float(x0 + x1 - 1);
+            const ty = 0.5 * float(y0 + y1 - 1);
+            tiles.push(new SkyTile {x:tx,y:ty,level:level});
+            local.push(0.0);
+        }
+    }
+    let sky = new AnalysisSky {xCenter:0.5*float(g.width-1),yCenter:0.5*float(g.height-1),nx:nx,ny:ny,local:local};
+    if residuals.length >= 8 { sky.noise = noiseEstimate(residuals); }
+    let xs: float[] = [];
+    let ys: float[] = [];
+    for (let k = 0; k < tiles.length; k += 1) {
+        const t = &tiles[k];
+        if !isFinite(t.level) { continue; }
+        for (let q = k+1; q < tiles.length; q += 1) {
+            const v = &tiles[q];
+            if !isFinite(v.level) { continue; }
+            if k / nx == q / nx { xs.push((v.level-t.level)/(v.x-t.x)); }
+            if k % nx == q % nx { ys.push((v.level-t.level)/(v.y-t.y)); }
+        }
+    }
+    if xs.length > 0 { sky.xSlope = middle(xs); }
+    if ys.length > 0 { sky.ySlope = middle(ys); }
+    if (xs.length > 0 || g.width == 1) && (ys.length > 0 || g.height == 1) {
+        sky.gradient = absFloat(sky.xSlope)*float(g.width-1) + absFloat(sky.ySlope)*float(g.height-1);
+    }
+    let centers: float[] = [];
+    for (let k = 0; k < tiles.length; k += 1) {
+        const t = &tiles[k];
+        if isFinite(t.level) { centers.push(t.level - sky.xSlope*(t.x-sky.xCenter) - sky.ySlope*(t.y-sky.yCenter)); }
+    }
+    if centers.length > 0 { sky.background = middle(centers); }
+    const center = sky.background ?? 0.0;
+    for (let k = 0; k < tiles.length; k += 1) {
+        const t = &tiles[k];
+        if isFinite(t.level) { sky.local[k] = t.level - center - sky.xSlope*(t.x-sky.xCenter) - sky.ySlope*(t.y-sky.yCenter); }
+    }
+    // Repeat on sky triplets. Bright stellar wings otherwise contaminate the
+    // MAD, particularly on the wider native Bayer derivative stencil.
+    const threshold = 4.5*(sky.noise ?? 0.0);
+    if threshold > 0.0 && sky.background != null {
+        residuals.clear();
+        for (let i = 0; i < positions.length; i += 1) {
+            const at = positions[i]/2;
+            const vertical = (positions[i]&1) != 0;
+            const offset = vertical ? g.width*step : step;
+            const slope = float(step)*(vertical ? sky.ySlope : sky.xSlope);
+            const base = detectionSky(sky,g,at%g.width,at/g.width);
+            const v = float(g.values[at]);
+            const left = float(g.values[at-offset]);
+            const right = float(g.values[at+offset]);
+            if absFloat(v-base) <= threshold && absFloat(left-base+slope) <= threshold && absFloat(right-base-slope) <= threshold {
+                residuals.push((left-v)+(right-v));
+            }
+        }
+        if residuals.length >= max(16,positions.length/12) { sky.noise = noiseEstimate(residuals); }
+    }
+    return sky;
+}
+
+export fn detectionSky(sky: &AnalysisSky, g: &AnalysisGuide, x: int, y: int): float {
+    const ix = min(sky.nx - 1, ((x + 1) * sky.nx - 1) / g.width);
+    const iy = min(sky.ny - 1, ((y + 1) * sky.ny - 1) / g.height);
+    return (sky.background ?? 0.0) + sky.xSlope*(float(x)-sky.xCenter) + sky.ySlope*(float(y)-sky.yCenter) + sky.local[iy*sky.nx+ix];
+}

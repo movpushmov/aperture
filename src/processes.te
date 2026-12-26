@@ -1,0 +1,271 @@
+import {tr} from "./localization";
+import {parse} from "std/schema";
+import {toString} from "std/text";
+import {BayerPattern, DebayerMethod, debayerImageWithMethod, parseBayerPattern} from "./debayer";
+import {Image} from "./image";
+import {NamedImage} from "./image_views";
+import {PixelMathSettings, applyPixelMath, parsePixelMath, pixelMathViewIds} from "./pixelmath";
+import {RangeMaskSettings, applyRangeMask, parseRangeMask} from "./range_mask";
+import {Interpolation, Orientation, cropImage, orientImage, resizeImage} from "./spatial";
+import {BackgroundSettings, applyBackground, parseBackground} from "./background";
+import {ColorCalibrationSettings, NeutralizationSettings, applyColorCalibration, applyNeutralization, parseColorCalibration, parseNeutralization} from "./color_calibration";
+import {CurveSettings, HistogramSettings, applyCurve, applyHistogram, parseCurve, parseHistogram} from "./intensity";
+import {CosmeticOptions, applyCosmetic, cosmeticViewIds, parseCosmetic} from "./cosmetic";
+import {LocalNormalizationStep, normalizeView, parseNormalizationStep} from "./normalization_view";
+
+export enum ProcessId { Debayer, Crop, FlipX, FlipY, Rotate90, Rotate180, Rotate270, Resize,
+    Background, Neutralization, ColorCalibration, Histogram, Curves, PixelMath, RangeMask, Cosmetic, LocalNormalization }
+
+export struct ProcessChoice {
+    id: ProcessId;
+    command: string;
+    name: string;
+}
+
+export struct ProcessParameter {
+    name: string;
+    initial: string;
+    choices: string[] = [];
+}
+
+export struct DebayerSettings {
+    pattern: BayerPattern | null;
+    method: DebayerMethod = DebayerMethod.Bilinear;
+}
+
+struct CropSettings {
+    x: int;
+    y: int;
+    width: int;
+    height: int;
+}
+
+struct ResizeSettings {
+    width: int;
+    height: int;
+    interpolation: Interpolation;
+}
+
+export enum ImageProcess { Debayer(DebayerSettings), Crop(CropSettings), Orient(Orientation), Resize(ResizeSettings),
+    Background(BackgroundSettings), Neutralization(NeutralizationSettings), ColorCalibration(ColorCalibrationSettings),
+    Histogram(HistogramSettings), Curves(CurveSettings), PixelMath(PixelMathSettings), RangeMask(RangeMaskSettings), Cosmetic(CosmeticOptions),
+    LocalNormalization(LocalNormalizationStep) }
+
+export fn builtInProcesses(): ProcessChoice[] => [
+    new ProcessChoice {id: ProcessId.Debayer, command: "debayer", name: "Дебайеризация"},
+    new ProcessChoice {id: ProcessId.Cosmetic, command: "cosmetic", name: "Косметическая коррекция"},
+    new ProcessChoice {id: ProcessId.LocalNormalization, command: "local-normalization", name: "Локальная нормализация"},
+    new ProcessChoice {id: ProcessId.Crop, command: "crop", name: "Обрезка"},
+    new ProcessChoice {id: ProcessId.FlipX, command: "flip-x", name: "Зеркало по X"},
+    new ProcessChoice {id: ProcessId.FlipY, command: "flip-y", name: "Зеркало по Y"},
+    new ProcessChoice {id: ProcessId.Rotate90, command: "rotate90", name: "Поворот 90°"},
+    new ProcessChoice {id: ProcessId.Rotate180, command: "rotate180", name: "Поворот 180°"},
+    new ProcessChoice {id: ProcessId.Rotate270, command: "rotate270", name: "Поворот 270°"},
+    new ProcessChoice {id: ProcessId.Resize, command: "resize", name: "Изменение размера"},
+    new ProcessChoice {id: ProcessId.Background, command: "background", name: "Модель фона"},
+    new ProcessChoice {id: ProcessId.Neutralization, command: "background-neutralization", name: "Нейтрализация фона"},
+    new ProcessChoice {id: ProcessId.ColorCalibration, command: "color-calibration", name: "Калибровка цвета"},
+    new ProcessChoice {id: ProcessId.Histogram, command: "histogram", name: "Гистограмма"},
+    new ProcessChoice {id: ProcessId.Curves, command: "curves", name: "Кривые"},
+    new ProcessChoice {id: ProcessId.PixelMath, command: "pixelmath", name: "PixelMath"},
+    new ProcessChoice {id: ProcessId.RangeMask, command: "range-mask", name: "Маска диапазона"},
+];
+
+export fn processByCommand(command: &string): ProcessChoice | null {
+    const catalog = builtInProcesses();
+    for (let index = 0; index < catalog.length; index += 1) {
+        if catalog[index].command == command {
+            const item = &catalog[index];
+            return new ProcessChoice {id: item.id, command: item.command, name: item.name};
+        }
+    }
+    return null;
+}
+
+export fn parametersFor(id: ProcessId, width: int, height: int): ProcessParameter[] {
+    const channel = new ProcessParameter {name: tr("Канал"), initial: "rgb", choices: ["rgb", "red", "green", "blue"]};
+    const bgArea = new ProcessParameter {name: tr("Область фона · x,y,w,h / full"), initial: "full"};
+    const bgLow = new ProcessParameter {name: tr("Нижний порог фона"), initial: "0"};
+    const bgHigh = new ProcessParameter {name: tr("Верхний порог фона"), initial: "0.1"};
+    return match id {
+        ProcessId.LocalNormalization => [
+            new ProcessParameter {name: tr("Опорный кадр · ID открытого кадра"), initial: ""},
+            new ProcessParameter {name: tr("Модель поля"), initial: "affine", choices: ["affine", "offset", "scale"]},
+            new ProcessParameter {name: tr("Шаг сетки в пикселях"), initial: "128"},
+            new ProcessParameter {name: tr("Фаза Bayer"), initial: "auto", choices: ["auto", "off", "RGGB", "BGGR", "GRBG", "GBRG"]}],
+        ProcessId.Cosmetic => [
+            new ProcessParameter {name: tr("Горячие пиксели, σ (0 — выключены)"), initial: "6"},
+            new ProcessParameter {name: tr("Холодные пиксели, σ (0 — выключены)"), initial: "6"},
+            new ProcessParameter {name: tr("Матрица CFA"), initial: "auto", choices: ["auto", "off", "RGGB", "BGGR", "GRBG", "GBRG"]},
+            new ProcessParameter {name: tr("Восстанавливать пропуски"), initial: "true", choices: ["true", "false"]},
+            new ProcessParameter {name: tr("Карта дефектов · ID открытого кадра"), initial: ""},
+            new ProcessParameter {name: tr("Master dark · ID открытого кадра"), initial: ""},
+            new ProcessParameter {name: tr("Искать дефекты на целевом кадре"), initial: "true", choices: ["true", "false"]},
+            new ProcessParameter {name: tr("Радиус окна в отсчётах той же фазы"), initial: "2"},
+            new ProcessParameter {name: tr("Результат"), initial: "corrected", choices: ["corrected", "map"]}],
+        ProcessId.PixelMath => [
+            new ProcessParameter {name: tr("Выражение RGB/K или R"), initial: "$T"},
+            new ProcessParameter {name: tr("Выражение G"), initial: ""},
+            new ProcessParameter {name: tr("Выражение B"), initial: ""},
+            new ProcessParameter {name: tr("Каналы результата"), initial: "same", choices: ["same", "mono", "rgb"]},
+            new ProcessParameter {name: tr("Диапазон результата"), initial: "preserve", choices: ["preserve", "truncate", "rescale"]},
+            new ProcessParameter {name: tr("Символы (имя=значение)"), initial: ""}],
+        ProcessId.RangeMask => [
+            new ProcessParameter {name: tr("Нижняя граница"), initial: "0"}, new ProcessParameter {name: tr("Верхняя граница"), initial: "1"},
+            new ProcessParameter {name: tr("Ширина плавного перехода"), initial: "0"},
+            new ProcessParameter {name: tr("Сглаживание, σ в пикселях"), initial: "0"},
+            new ProcessParameter {name: tr("Источник"), initial: "luminance", choices: ["luminance", "lightness", "channels", "red", "green", "blue"]},
+            new ProcessParameter {name: tr("Заполнение"), initial: "binary", choices: ["binary", "screen"]},
+            new ProcessParameter {name: tr("Полярность"), initial: "normal", choices: ["normal", "invert"]}],
+        ProcessId.Background => [
+            new ProcessParameter {name: tr("Результат"), initial: "subtract", choices: ["subtract", "divide", "model"]},
+            new ProcessParameter {name: tr("Поверхность"), initial: "plane", choices: ["constant", "plane", "quadratic", "cubic", "thin-plate"]},
+            new ProcessParameter {name: tr("Число узлов по оси"), initial: "8"},
+            new ProcessParameter {name: tr("Радиус образца в пикселях / auto"), initial: "auto"},
+            new ProcessParameter {name: tr("Уровень фона"), initial: "preserve", choices: ["preserve", "raw"]},
+            new ProcessParameter {name: tr("Центры образцов · x,y;x,y / auto"), initial: "auto"},
+        ],
+        ProcessId.Neutralization => [bgArea, bgLow, bgHigh,
+            new ProcessParameter {name: tr("Диапазон"), initial: "rescale-as-needed", choices: ["rescale-as-needed", "rescale", "truncate", "target", "preserve"]},
+            new ProcessParameter {name: tr("Целевой уровень фона"), initial: "0.001"}],
+        ProcessId.ColorCalibration => [bgArea, new ProcessParameter {name: tr("Белый эталон · x,y,w,h / full"), initial: "full"},
+            bgLow, bgHigh, new ProcessParameter {name: tr("Нижний порог белого"), initial: "0"},
+            new ProcessParameter {name: tr("Верхний порог белого"), initial: "0.9"},
+            new ProcessParameter {name: tr("Коэффициенты R,G,B / auto"), initial: "auto"},
+            new ProcessParameter {name: tr("Диапазон"), initial: "preserve", choices: ["preserve", "rescale-as-needed", "rescale", "truncate"]}],
+        ProcessId.Histogram => [channel, new ProcessParameter {name: tr("Чёрная точка"), initial: "0"},
+            new ProcessParameter {name: tr("Полутона"), initial: "0.5"}, new ProcessParameter {name: tr("Белая точка"), initial: "1"},
+            new ProcessParameter {name: tr("Нижняя граница расширения"), initial: "0"},
+            new ProcessParameter {name: tr("Верхняя граница расширения"), initial: "1"}],
+        ProcessId.Curves => [channel, new ProcessParameter {name: tr("Интерполяция"), initial: "akima", choices: ["akima", "linear", "cubic", "pchip"]},
+            new ProcessParameter {name: tr("Узлы кривой · x:y,x:y"), initial: "0:0,1:1"}],
+        ProcessId.Debayer => [
+            new ProcessParameter {name: tr("Матрица CFA"), initial: "auto", choices: ["auto", "RGGB", "BGGR", "GRBG", "GBRG"]},
+            new ProcessParameter {name: tr("Метод"), initial: "bilinear", choices: ["bilinear", "vng"]},
+        ],
+        ProcessId.Crop => [
+            new ProcessParameter {name: tr("X (столбец FITS с нуля)"), initial: "0"},
+            new ProcessParameter {name: tr("Y (строка FITS с нуля)"), initial: "0"},
+            new ProcessParameter {name: tr("Ширина"), initial: toString(width)},
+            new ProcessParameter {name: tr("Высота"), initial: toString(height)},
+        ],
+        ProcessId.Resize => [
+            new ProcessParameter {name: tr("Ширина"), initial: toString(width)},
+            new ProcessParameter {name: tr("Высота"), initial: toString(height)},
+            new ProcessParameter {name: tr("Интерполяция"), initial: "bilinear", choices: ["bilinear", "nearest"]},
+        ],
+        _ => [],
+    };
+}
+
+export fn debayerSettings(value: &string): Result<DebayerSettings, string> {
+    const pattern: BayerPattern | null = value == "auto" ? null : parseBayerPattern(value)?;
+    return Ok(new DebayerSettings {pattern: pattern});
+}
+
+export fn readDebayerMethod(value: &string): Result<DebayerMethod, string> {
+    return match value {
+        "bilinear" => Ok(DebayerMethod.Bilinear),
+        "vng" => Ok(DebayerMethod.Vng),
+        _ => Err("Select bilinear or vng debayering"),
+    };
+}
+
+fn integerArgument(value: &string, name: &string): Result<int, string> {
+    return match parse<int>(value) {
+        Ok(number) => Ok(number),
+        Err(_) => Err("Invalid integer for " + name + ": " + value),
+    };
+}
+
+fn readInterpolation(value: &string): Result<Interpolation, string> {
+    return match value {
+        "bilinear" => Ok(Interpolation.Bilinear),
+        "nearest" => Ok(Interpolation.Nearest),
+        _ => Err("Select bilinear or nearest interpolation"),
+    };
+}
+
+fn readOrientation(id: ProcessId): Result<Orientation, string> {
+    return match id {
+        ProcessId.FlipX => Ok(Orientation.FlipX),
+        ProcessId.FlipY => Ok(Orientation.FlipY),
+        ProcessId.Rotate90 => Ok(Orientation.Rotate90),
+        ProcessId.Rotate180 => Ok(Orientation.Rotate180),
+        ProcessId.Rotate270 => Ok(Orientation.Rotate270),
+        _ => Err("Unknown orientation process"),
+    };
+}
+
+export fn parseImageProcess(id: ProcessId, arguments: &string[], start: int): Result<ImageProcess, string> {
+    if start < 0 || start > arguments.length { return Err("Invalid process arguments"); }
+    const count = arguments.length - start;
+    match id {
+        ProcessId.Cosmetic => { return Ok(ImageProcess.Cosmetic(parseCosmetic(arguments, start)?)); },
+        ProcessId.LocalNormalization => { return Ok(ImageProcess.LocalNormalization(parseNormalizationStep(arguments, start)?)); },
+        ProcessId.PixelMath => { return Ok(ImageProcess.PixelMath(parsePixelMath(arguments, start)?)); },
+        ProcessId.RangeMask => { return Ok(ImageProcess.RangeMask(parseRangeMask(arguments, start)?)); },
+        ProcessId.Background => { return Ok(ImageProcess.Background(parseBackground(arguments, start)?)); },
+        ProcessId.Neutralization => { return Ok(ImageProcess.Neutralization(parseNeutralization(arguments, start)?)); },
+        ProcessId.ColorCalibration => { return Ok(ImageProcess.ColorCalibration(parseColorCalibration(arguments, start)?)); },
+        ProcessId.Histogram => { return Ok(ImageProcess.Histogram(parseHistogram(arguments, start)?)); },
+        ProcessId.Curves => { return Ok(ImageProcess.Curves(parseCurve(arguments, start)?)); },
+        ProcessId.Debayer => {
+            if count > 2 { return Err("Use debayer OUTPUT INPUT [PATTERN [bilinear|vng]]"); }
+            const pattern = count == 0 ? "auto" : arguments[start];
+            let options = debayerSettings(pattern)?;
+            if count == 2 { options.method = readDebayerMethod(arguments[start + 1])?; }
+            return Ok(ImageProcess.Debayer(options));
+        },
+        ProcessId.Crop => {
+            if count != 4 { return Err("Use crop OUTPUT INPUT X Y WIDTH HEIGHT"); }
+            return Ok(ImageProcess.Crop(new CropSettings {x: integerArgument(arguments[start], "X")?,
+                y: integerArgument(arguments[start + 1], "Y")?, width: integerArgument(arguments[start + 2], "width")?,
+                height: integerArgument(arguments[start + 3], "height")?}));
+        },
+        ProcessId.Resize => {
+            if count < 2 || count > 3 { return Err("Use resize OUTPUT INPUT WIDTH HEIGHT [bilinear|nearest]"); }
+            const interpolation: Interpolation = count == 2 ? Interpolation.Bilinear : readInterpolation(arguments[start + 2])?;
+            return Ok(ImageProcess.Resize(new ResizeSettings {width: integerArgument(arguments[start], "width")?,
+                height: integerArgument(arguments[start + 1], "height")?, interpolation: interpolation}));
+        },
+        _ => {
+            if count != 0 { return Err("An orientation process takes only an input and an output"); }
+            return Ok(ImageProcess.Orient(readOrientation(id)?));
+        },
+    };
+    return Err("Unknown image process");
+}
+
+export fn processViewIds(process: &ImageProcess): string[] => match &process {
+    ImageProcess.PixelMath(settings) => pixelMathViewIds(settings),
+    ImageProcess.Cosmetic(settings) => cosmeticViewIds(settings),
+    ImageProcess.LocalNormalization(settings) => [settings.reference],
+    _ => [],
+};
+
+export fn permitsMask(id: ProcessId): bool =>
+    id == ProcessId.Background || id == ProcessId.Neutralization || id == ProcessId.ColorCalibration ||
+    id == ProcessId.Histogram || id == ProcessId.Curves || id == ProcessId.PixelMath || id == ProcessId.RangeMask ||
+    id == ProcessId.Cosmetic || id == ProcessId.LocalNormalization;
+
+export fn applyImageProcessWithViews(image: &Image, process: &ImageProcess, views: &NamedImage[], activeId: &string): Result<Image, string> {
+    return match &process {
+        ImageProcess.PixelMath(settings) => applyPixelMath(image, settings, views, activeId),
+        ImageProcess.RangeMask(settings) => applyRangeMask(image, settings),
+        ImageProcess.Cosmetic(settings) => applyCosmetic(image, settings, views, activeId),
+        ImageProcess.LocalNormalization(settings) => normalizeView(image, settings, views, activeId),
+        ImageProcess.Background(settings) => applyBackground(image, settings),
+        ImageProcess.Neutralization(settings) => applyNeutralization(image, settings),
+        ImageProcess.ColorCalibration(settings) => applyColorCalibration(image, settings),
+        ImageProcess.Histogram(settings) => applyHistogram(image, settings),
+        ImageProcess.Curves(settings) => applyCurve(image, settings),
+        ImageProcess.Debayer(settings) => debayerImageWithMethod(image, settings.pattern, settings.method),
+        ImageProcess.Crop(area) => cropImage(image, area.x, area.y, area.width, area.height),
+        ImageProcess.Orient(orientation) => orientImage(image, orientation),
+        ImageProcess.Resize(target) => resizeImage(image, target.width, target.height, target.interpolation),
+    };
+}
+
+export fn applyImageProcess(image: &Image, process: &ImageProcess): Result<Image, string> =>
+    applyImageProcessWithViews(image, process, [], "");

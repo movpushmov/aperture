@@ -1,0 +1,403 @@
+import {isFinite} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {codeUnitAt, endsWith, indexOf, padEnd, padStart, replaceAll, slice, startsWith, toString, trim} from "std/text";
+import {cardKey} from "./fits";
+import {Image} from "./image";
+import {bayerBottomUp, bayerColor, storedBayerPattern} from "./debayer";
+
+// FITS storage coordinates, zero-based pixel centers. The map goes from
+// output to input. Each input axis depends on exactly one output axis.
+export struct PixelTransform {
+    swap: bool = false;
+    scaleX: float = 1.0;
+    scaleY: float = 1.0;
+    offsetX: float = 0.0;
+    offsetY: float = 0.0;
+}
+
+export fn pixelX(mapping: &PixelTransform, x: float, y: float): float =>
+    mapping.scaleX * (mapping.swap ? y : x) + mapping.offsetX;
+
+export fn pixelY(mapping: &PixelTransform, x: float, y: float): float =>
+    mapping.scaleY * (mapping.swap ? x : y) + mapping.offsetY;
+
+fn translationOnly(mapping: &PixelTransform): bool =>
+    !mapping.swap && mapping.scaleX == 1.0 && mapping.scaleY == 1.0;
+
+export fn hasSameGrid(mapping: &PixelTransform): bool =>
+    translationOnly(mapping) && mapping.offsetX == 0.0 && mapping.offsetY == 0.0;
+
+enum WcsKind { Other, Marker, Pixel, Delta, Pc, Cd, Rotation, Type }
+
+struct WcsKey {
+    kind: WcsKind = WcsKind.Other;
+    version: int = 0;
+    row: int = 0;
+    column: int = 0;
+}
+
+struct WcsRow {
+    first: float | null = null;
+    second: float | null = null;
+}
+
+struct WcsVersion {
+    active: bool = false;
+    hasPc: bool = false;
+    hasCd: bool = false;
+    hasRotation: bool = false;
+    referenceX: float | null = null;
+    referenceY: float | null = null;
+    rows: WcsRow[] = [];
+}
+
+fn code(text: &string, at: int): int =>
+    match codeUnitAt(text, at) { Ok(value) => value, Err(_) => -1 };
+
+// Keyword axis indices are one based. Two digits fit all primary and
+// alternate WCS axis-marker keywords without an extended-keyword convention.
+fn axisNumber(text: &string): int {
+    if text.length < 1 || text.length > 2 { return -1; }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const digit = code(text, index) - 48;
+        if digit < 0 || digit > 9 { return -1; }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    return value;
+}
+
+fn describeKey(key: &string): WcsKey {
+    if key == "WCSAXES" { return new WcsKey {kind: WcsKind.Marker}; }
+    const last = code(key, key.length - 1);
+    const version = last >= 65 && last <= 90 ? last - 64 : 0;
+    const stem = version == 0 ? key : slice(key, 0, key.length - 1);
+    if stem == "WCSAXES" { return new WcsKey {kind: WcsKind.Marker, version: version}; }
+    let split = 0;
+    while split < stem.length {
+        const digit = code(stem, split);
+        if digit >= 48 && digit <= 57 { break; }
+        split += 1;
+    }
+    if split == stem.length { return new WcsKey {}; }
+    const root = slice(stem, 0, split);
+    const separator = indexOf(stem, "_", split);
+    const end = separator < 0 ? stem.length : separator;
+    const row = axisNumber(slice(stem, split, end));
+    if row <= 0 { return new WcsKey {}; }
+    if separator >= 0 {
+        const column = axisNumber(slice(stem, separator + 1, stem.length));
+        if column < 0 { return new WcsKey {}; }
+        if root == "PV" || root == "PS" { return new WcsKey {kind: WcsKind.Marker, version: version, row: row}; }
+        if column == 0 || (root != "PC" && root != "CD") { return new WcsKey {}; }
+        const kind: WcsKind = root == "PC" ? WcsKind.Pc : WcsKind.Cd;
+        return new WcsKey {kind: kind, version: version, row: row, column: column};
+    }
+    const kind: WcsKind = match root {
+        "CRPIX" => WcsKind.Pixel,
+        "CTYPE" => WcsKind.Type,
+        "CDELT" => WcsKind.Delta,
+        "CROTA" => WcsKind.Rotation,
+        "CRVAL" => WcsKind.Marker,
+        "CUNIT" => WcsKind.Marker,
+        "CNAME" => WcsKind.Marker,
+        "CRDER" => WcsKind.Marker,
+        "CSYER" => WcsKind.Marker,
+        _ => WcsKind.Other,
+    };
+    return new WcsKey {kind: kind, version: version, row: row};
+}
+
+fn cardNumber(card: &string, key: &string): Result<float, string> {
+    if slice(card, 8, 10) != "= " { return Err("Missing FITS value for " + key); }
+    const field = slice(card, 10, card.length);
+    const comment = indexOf(field, "/", 0);
+    let number = trim(comment < 0 ? field : slice(field, 0, comment));
+    number = replaceAll(replaceAll(number, "D", "E"), "d", "e");
+    if startsWith(number, "+") { number = slice(number, 1, number.length); }
+    if startsWith(number, ".") { number = "0" + number; }
+    if startsWith(number, "-.") { number = "-0" + slice(number, 1, number.length); }
+    if endsWith(number, ".") { number += "0"; }
+    number = replaceAll(replaceAll(number, ".E", ".0E"), ".e", ".0e");
+    return match parse<float>(number) {
+        Ok(value) => isFinite(value) ? Ok(value) : Err("Nonfinite FITS WCS value for " + key),
+        Err(_) => Err("Invalid FITS WCS value for " + key),
+    };
+}
+
+fn appendNumber(cards: &mut string[], key: &string, value: float): Result<null, string> {
+    if !isFinite(value) { return Err("Transformed FITS WCS value is nonfinite for " + key); }
+    const text = replaceAll(toString(value), "e", "E");
+    cards.push(padEnd(key, 8) + "= " + padStart(text, 20));
+    return Ok(null);
+}
+
+fn readVersion(version: &mut WcsVersion, field: &WcsKey, key: &string, card: &string): Result<null, string> {
+    if field.kind == WcsKind.Other { return Ok(null); }
+    version.active = true;
+    if field.kind == WcsKind.Pixel && field.row <= 2 {
+        if field.row == 1 {
+            if version.referenceX != null { return Err("Duplicate FITS WCS keyword " + key); }
+            version.referenceX = cardNumber(card, key)?;
+        } else {
+            if version.referenceY != null { return Err("Duplicate FITS WCS keyword " + key); }
+            version.referenceY = cardNumber(card, key)?;
+        }
+    }
+    if field.kind == WcsKind.Rotation { version.hasRotation = true; }
+    if field.kind != WcsKind.Pc && field.kind != WcsKind.Cd { return Ok(null); }
+    if field.kind == WcsKind.Pc { version.hasPc = true; }
+    else { version.hasCd = true; }
+    if version.hasPc && version.hasCd { return Err("A FITS WCS version mixes CD and PC matrices"); }
+    if field.column > 2 { return Ok(null); }
+    while version.rows.length < field.row { version.rows.pushMove(new WcsRow {}); }
+    const row = field.row - 1;
+    if field.column == 1 {
+        if version.rows[row].first != null { return Err("Duplicate FITS WCS keyword " + key); }
+        version.rows[row].first = cardNumber(card, key)?;
+    } else {
+        if version.rows[row].second != null { return Err("Duplicate FITS WCS keyword " + key); }
+        version.rows[row].second = cardNumber(card, key)?;
+    }
+    return Ok(null);
+}
+
+fn replaceKey(field: &WcsKey, version: &WcsVersion, translate: bool): bool {
+    if field.kind == WcsKind.Pixel && field.row <= 2 { return true; }
+    if translate { return false; }
+    if (field.kind == WcsKind.Pc || field.kind == WcsKind.Cd) && field.column <= 2 { return true; }
+    return version.hasCd && (field.kind == WcsKind.Delta || field.kind == WcsKind.Rotation);
+}
+
+fn writeVersion(cards: &mut string[], version: &WcsVersion, suffix: &string, mapping: &PixelTransform): Result<null, string> {
+    if !version.active { return Ok(null); }
+    const x = ((version.referenceX ?? 0.0) - 1.0 - mapping.offsetX) / mapping.scaleX + 1.0;
+    const y = ((version.referenceY ?? 0.0) - 1.0 - mapping.offsetY) / mapping.scaleY + 1.0;
+    appendNumber(cards, "CRPIX1" + suffix, mapping.swap ? y : x)?;
+    appendNumber(cards, "CRPIX2" + suffix, mapping.swap ? x : y)?;
+    if translationOnly(mapping) { return Ok(null); }
+    if version.hasRotation && !version.hasCd { return Err("Rotate or resize a legacy CROTA WCS after converting it to CD"); }
+    const prefix = version.hasCd ? "CD" : "PC";
+    const count = version.rows.length < 2 ? 2 : version.rows.length;
+    let index = 0;
+    while index < count {
+        const baseX = !version.hasCd && index == 0 ? 1.0 : 0.0;
+        const baseY = !version.hasCd && index == 1 ? 1.0 : 0.0;
+        let oldX = baseX;
+        let oldY = baseY;
+        if index < version.rows.length {
+            oldX = version.rows[index].first ?? baseX;
+            oldY = version.rows[index].second ?? baseY;
+        }
+        const inputX = oldX * mapping.scaleX;
+        const inputY = oldY * mapping.scaleY;
+        const outputX = mapping.swap ? inputY : inputX;
+        const outputY = mapping.swap ? inputX : inputY;
+        const stem = prefix + toString(index + 1) + "_";
+        if outputX != baseX || (version.hasCd && index == 0) {
+            appendNumber(cards, stem + "1" + suffix, outputX)?;
+        }
+        if outputY != baseY || (version.hasCd && index == 1) {
+            appendNumber(cards, stem + "2" + suffix, outputY)?;
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+fn coordinateType(card: &string): string {
+    const field = trim(slice(card, 10, card.length));
+    if !startsWith(field, "'") { return field; }
+    const end = indexOf(field, "'", 1);
+    return end < 0 ? field : trim(slice(field, 1, end));
+}
+
+fn unsupportedConvention(key: &string): bool =>
+    startsWith(key, "CPDIS") || startsWith(key, "CQDIS") || startsWith(key, "D2IM") ||
+    startsWith(key, "DET2IM") || startsWith(key, "WAT") || startsWith(key, "LTM") ||
+    startsWith(key, "LTV") || startsWith(key, "CNPIX") || startsWith(key, "AMDX") ||
+    startsWith(key, "AMDY") || startsWith(key, "SIPREF") || startsWith(key, "SIPSCL");
+
+enum SipKind { Other, Order, Term, Bound }
+
+struct SipKey {
+    kind: SipKind = SipKind.Other;
+    component: int = 0;
+    xOrder: int = 0;
+    yOrder: int = 0;
+}
+
+fn describeSip(key: &string, prefixes: &string[]): SipKey {
+    for (let index = 0; index < prefixes.length; index += 1) {
+        const prefix = prefixes[index];
+        if !startsWith(key, prefix) { continue; }
+        const item = slice(key, prefix.length, key.length);
+        if item == "ORDER" { return new SipKey {kind: SipKind.Order, component: index}; }
+        if item == "DMAX" { return new SipKey {kind: SipKind.Bound, component: index}; }
+        const separator = indexOf(item, "_", 0);
+        if separator < 0 { return new SipKey {}; }
+        const x = axisNumber(slice(item, 0, separator));
+        const y = axisNumber(slice(item, separator + 1, item.length));
+        if x < 0 || y < 0 { return new SipKey {}; }
+        return new SipKey {kind: SipKind.Term, component: index, xOrder: x, yOrder: y};
+    }
+    return new SipKey {};
+}
+
+fn integerPower(base: float, degree: int): float {
+    let value = 1.0;
+    for (let index = 0; index < degree; index += 1) { value *= base; }
+    return value;
+}
+
+fn writeSip(result: &mut string[], cards: &string[], fields: &SipKey[], prefixes: &string[],
+    mapping: &PixelTransform): Result<null, string> {
+    let degree = [-1, -1, -1, -1];
+    for (let index = 0; index < fields.length; index += 1) {
+        const record = &fields[index];
+        if record.kind != SipKind.Order { continue; }
+        const card = cards[index];
+        const name = cardKey(card);
+        const order = cardNumber(card, name)?;
+        const minimum = record.component < 2 ? 2.0 : 0.0;
+        if degree[record.component] >= 0 || order < minimum || order > 9.0 || order != float(int(order)) {
+            return Err("Invalid or duplicate FITS SIP order " + name);
+        }
+        degree[record.component] = int(order);
+    }
+    if degree[0] < 0 || degree[1] < 0 || (degree[2] < 0) != (degree[3] < 0) {
+        return Err("FITS SIP distortion requires a pair of forward polynomials and paired inverse polynomials if present");
+    }
+    let seen: bool[] = [];
+    seen.reserve(400);
+    for (let index = 0; index < 400; index += 1) { seen.push(false); }
+    const translate = translationOnly(mapping);
+    for (let index = 0; index < fields.length; index += 1) {
+        const record = &fields[index];
+        if record.kind == SipKind.Other || record.kind == SipKind.Bound { continue; }
+        const card = cards[index];
+        const component = record.component;
+        const outputComponent: int = mapping.swap ? component ^ 1 : component;
+        const prefix = prefixes[outputComponent];
+        if record.kind == SipKind.Order {
+            if translate { result.push(card); }
+            else { result.push(padEnd(prefix + "ORDER", 8) + "= " + padStart(toString(degree[component]), 20)); }
+            continue;
+        }
+        const key = cardKey(card);
+        const value = cardNumber(card, key)?;
+        const total = record.xOrder + record.yOrder;
+        if total > degree[component] || (total < 2 && component < 2 && value != 0.0) {
+            return Err("Invalid FITS SIP coefficient degree for " + key);
+        }
+        const term = component * 100 + record.xOrder * 10 + record.yOrder;
+        if seen[term] { return Err("Duplicate FITS SIP coefficient " + key); }
+        seen[term] = true;
+        if translate { result.push(card); continue; }
+        // The affine linear part L maps relative output pixels to old
+        // pixels. The new SIP polynomial is L^-1 * f(L*p). The same
+        // change of basis applies to the optional inverse polynomial.
+        // https://science.data.nasa.gov/sites/default/files/2026-06/SIP_distortion_v1_0.pdf
+        const xOrder = mapping.swap ? record.yOrder : record.xOrder;
+        const yOrder = mapping.swap ? record.xOrder : record.yOrder;
+        const axisScale = component % 2 == 0 ? mapping.scaleX : mapping.scaleY;
+        const coefficient = value * integerPower(mapping.scaleX, record.xOrder) *
+            integerPower(mapping.scaleY, record.yOrder) / axisScale;
+        appendNumber(result, prefix + toString(xOrder) + "_" + toString(yOrder), coefficient)?;
+    }
+    return Ok(null);
+}
+
+fn cfaKey(key: &string): bool =>
+    key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF" || key == "BAYOFFX" || key == "BAYOFFY";
+
+fn bayerCard(image: &Image, height: int, mapping: &PixelTransform): Result<string, string> {
+    const source = storedBayerPattern(image)?;
+    const bottomUp = bayerBottomUp(image)?;
+    const rowsReversed = bottomUp && height % 2 == 0;
+    const names = "RGB";
+    let result = "";
+    let row = 0;
+    while row < 2 {
+        const storageRow: int = rowsReversed ? 1 - row : row;
+        const y = float(storageRow);
+        let column = 0;
+        while column < 2 {
+            const x = float(column);
+            const color = bayerColor(source, int(pixelX(mapping, x, y)), int(pixelY(mapping, x, y)));
+            result += slice(names, color, color + 1);
+            column += 1;
+        }
+        row += 1;
+    }
+    return Ok("BAYERPAT= '" + result + "'");
+}
+
+export fn transformedCards(image: &Image, width: int, height: int, mapping: &PixelTransform, resampling: bool): Result<string[], string> {
+    if hasSameGrid(mapping) && width == image.width && height == image.height { return Ok(clone(image.cards)); }
+    let versions: WcsVersion[] = [];
+    let index = 0;
+    while index < 27 { versions.pushMove(new WcsVersion {}); index += 1; }
+    let fields: WcsKey[] = [];
+    fields.reserve(image.cards.length);
+    let sip: SipKey[] = [];
+    sip.reserve(image.cards.length);
+    const sipPrefixes = ["A_", "B_", "AP_", "BP_"];
+    let hasSip = false;
+    let hasCfa = false;
+    let hasOtherOffset = false;
+    index = 0;
+    while index < image.cards.length {
+        const card = image.cards[index];
+        const key = cardKey(card);
+        if cfaKey(key) { hasCfa = true; }
+        if key == "BAYOFFX" || key == "BAYOFFY" { hasOtherOffset = true; }
+        if unsupportedConvention(key) { return Err("Unsupported FITS pixel-coordinate convention " + key); }
+        const field = describeKey(key);
+        if field.kind == WcsKind.Type {
+            const coordinate = coordinateType(card);
+            if endsWith(coordinate, "-TAB") { return Err("FITS WCS lookup table cannot be updated by this operation"); }
+            if endsWith(coordinate, "-SIP") {
+                if field.version != 0 || field.row > 2 { return Err("Unsupported alternate or higher-axis FITS SIP convention"); }
+                hasSip = true;
+            }
+        }
+        const polynomial = describeSip(key, sipPrefixes);
+        if polynomial.kind == SipKind.Order || polynomial.kind == SipKind.Term { hasSip = true; }
+        sip.pushMove(polynomial);
+        readVersion(versions[field.version], field, key, card)?;
+        fields.pushMove(field);
+        index += 1;
+    }
+    let cfa: string | null = null;
+    if hasCfa && image.channels == 1 {
+        if resampling { return Err("Debayer the CFA mosaic before resizing"); }
+        if hasOtherOffset { return Err("Unsupported FITS Bayer offset convention"); }
+        cfa = bayerCard(image, height, mapping)?;
+    }
+    let result: string[] = [];
+    const translate = translationOnly(mapping);
+    index = 0;
+    while index < fields.length {
+        const field = &fields[index];
+        const card = image.cards[index];
+        if sip[index].kind == SipKind.Other && !replaceKey(field, versions[field.version], translate) && !cfaKey(cardKey(card)) {
+            result.push(card);
+        }
+        index += 1;
+    }
+    if cfa != null { result.push(cfa); }
+    if hasSip { versions[0].active = true; }
+    const versionsText = " ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    index = 0;
+    while index < versions.length {
+        const suffix = index == 0 ? "" : slice(versionsText, index, index + 1);
+        writeVersion(result, versions[index], suffix, mapping)?;
+        index += 1;
+    }
+    if hasSip { writeSip(result, image.cards, sip, sipPrefixes, mapping)?; }
+    return Ok(result);
+}

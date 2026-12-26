@@ -1,0 +1,45 @@
+import {tr} from "./localization";
+import {DocumentPickerMode, DocumentPickerRequest} from "std/system/documents";
+import {DocumentDialogError, DocumentDialogs, documentDialogsWithProvider} from "std/system/documents/dialogs";
+import {outputLimited} from "std/process";
+import {split, slice, endsWith} from "std/text";
+
+fn panel(mode: int, title: &string, name: &string, start: &string): Result<string[], string> {
+    let args = ["--file-selection", "--title=" + title];
+    if mode == 1 { args.pushAll(["--save", "--confirm-overwrite"]); }
+    if mode == 2 { args.push("--directory"); }
+    if mode == 3 { args.pushAll(["--multiple", "--separator=\n"]); }
+    if name != "" || start != "" { args.push("--filename=" + (start == "" ? "" : start + "/") + name); }
+    const result = outputLimited("/usr/bin/zenity", args, ".", 3600000, 1048576)?;
+    if result.status == 1 { return Ok([]); }
+    if result.status != 0 || result.timedOut { return Err(tr("Не удалось открыть диалог выбора файлов")); }
+    let data = result.stdout;
+    if endsWith(data, "\n") { data = slice(data, 0, data.length - 1); }
+    if data == "" { return Ok([]); }
+    if mode == 3 { return Ok(split(data, "\n")); }
+    return Ok([data]);
+}
+
+fn choose(request: &DocumentPickerRequest, selected: fn(&string): void): Result<null, DocumentDialogError> {
+    const save = request.mode == DocumentPickerMode.SaveFile;
+    match panel(save ? 1 : 0, save ? tr("Сохранить") : tr("Открыть"), request.suggestedName ?? "", request.startDirectory ?? "") {
+        Ok(paths) => {
+            if paths.length == 0 { return Err(DocumentDialogError.Cancelled); }
+            selected(paths[0]);
+            return Ok(null);
+        },
+        Err(reason) => { return Err(DocumentDialogError.Failed(reason)); },
+    }
+}
+
+export fn documentDialogs(): DocumentDialogs => documentDialogsWithProvider(true, true, choose);
+
+export fn pickFiles(title: &string): Result<string[], string> {
+    const paths = panel(3, title, "", "")?;
+    return paths.length == 0 ? Err("cancelled") : Ok(paths);
+}
+
+export fn pickFolder(initial: &string): Result<string, string> {
+    const paths = panel(2, tr("Выберите папку"), "", initial)?;
+    return Ok(paths.length == 0 ? "" : paths[0]);
+}

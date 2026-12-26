@@ -1,0 +1,217 @@
+import {clone, read, share, write} from "std/memory";
+import {expect} from "std/testing";
+import {Button, Column, Event, EventKind, Node, Text, UiRect, UiRenderBackend, UiRenderDrawing, UiRenderInput,
+    WindowSize, prepareUiRenderer, withUiRenderInput} from "std/ui";
+import {FrameMetrics} from "../src/frame_analysis";
+import {QualityPanelAction, QualityPanelState, newQualityPanelForm, qualityPageForFrame, qualityPanel, readQualityThresholds,
+    restoreQualityExpressions, restoreQualityThresholds} from "../src/quality_panel";
+import {QualityPlotMode} from "../src/quality_plot";
+import {QualityColumn, QualitySort} from "../src/quality_plot_data";
+import {QualityFrame, QualityReport, QualitySource} from "../src/quality_report_types";
+import {QualityThresholds} from "../src/quality_selection";
+
+fn source(): QualitySource => new QualitySource {path: "/night/exposure.fits", index: 2, format: "FITS", byteCount: 5760,
+    sha256: "", width: 20, height: 20, channels: 1, topDown: true};
+
+fn review(): QualityReport => new QualityReport {reference: 0, frames: [
+    new QualityFrame {source: source(), metrics: new FrameMetrics {stars: 15, fwhm: 2.25, eccentricity: 0.31,
+        noise: 0.005, background: 0.04, gradient: 0.019, snr: 13.0}, weight: 1.3},
+    new QualityFrame {source: source(), metrics: new FrameMetrics {stars: 10, fwhm: 3.25}, weight: 0.8},
+    new QualityFrame {source: source(), metrics: null, error: "Ошибка заголовка FITS", accepted: false},
+]};
+
+fn childrenButton(children: &Node[], key: u64): Button | null {
+    for (let i = 0; i < children.length; i += 1) {
+        const candidate = findButton(children[i], key);
+        if candidate != null { return candidate; }
+    }
+    return null;
+}
+
+fn findButton(node: &Node, key: u64): Button | null {
+    return match &node {
+        Node.Button(button) => button.key == key ? clone(button) : null,
+        Node.Dialog(dialog) => childrenButton(dialog.children, key),
+        Node.Column(column) => childrenButton(column.children, key),
+        Node.Row(row) => childrenButton(row.children, key),
+        Node.Scroll(scroll) => childrenButton(scroll.children, key),
+        _ => null,
+    };
+}
+
+fn press(node: &Node, key: u64): Result<null, string> {
+    return match findButton(node, key) {
+        button: Button => { button.onClick(); return Ok(null); },
+        null => Err("Expected a quality review control"),
+    };
+}
+
+fn preview(_index: int, _key: u64, width: float, _height: float): Node =>
+    (new Text {value: "Preview sample", width: width}).render();
+
+fn uiEvent(kind: int, key: u64): Event => new Event {kind: kind, key: key, code: 0, x: 0.0, y: 0.0,
+    width: 1180.0, height: 760.0, scale: 1.0, seconds: 0.0, text: "", flags: 0, selectionAnchor: 0, selectionFocus: 0};
+
+test "Quality review reapplies the current editor values, requests preview and exposes export and Blink actions" {
+    const form = newQualityPanelForm(new QualityThresholds {});
+    const state = new QualityPanelState {report: review(), selected: 1};
+    const actions = share<QualityPanelAction[]>([]);
+    const captures = share<float[]>([]);
+    const layout = qualityPanel(form, state, new WindowSize {width: 1180.0, height: 760.0}, (index, key, width, height) => {
+        write(captures, values => { values.push(float(index)); values.push(float(key)); values.push(width); values.push(height); });
+        return preview(index, key, width, height);
+    }, event => write(actions, values => { values.pushMove(clone(event)); }));
+    const dimensions = read(captures, values => clone(values));
+    expect(dimensions.length).toBe(4);
+    expect(dimensions[0]).toBe(1.0);
+    expect(dimensions[1]).toBe(8250.0);
+    expect(dimensions[2] > 300.0 && dimensions[3] > 175.0).toBe(true);
+
+    form.limits.values.maxFwhm = "2,75";
+    form.limits.values.minStars = "12";
+    press(layout, u64(8220))?;
+    form.limits.values.maxFwhm = "3.4";
+    press(layout, u64(8220))?;
+    form.limits.values.maxNoise = "много";
+    expect(readQualityThresholds(form)).toBeErr();
+    press(layout, u64(8220))?;
+    press(layout, u64(9000))?;
+    press(layout, u64(9005))?;
+    press(layout, u64(8214))?;
+    press(layout, u64(8212))?;
+    press(layout, u64(8211))?;
+    press(layout, u64(8210))?;
+    press(layout, u64(8221))?;
+    press(layout, u64(8222))?;
+    press(layout, u64(8223))?;
+    press(layout, u64(8201))?;
+    const result = read(actions, values => clone(values));
+    expect(result.length).toBe(13);
+    match &result[0] {
+        QualityPanelAction.ApplyThresholds(rules) => { expect(rules.maxFwhm ?? 0.0).toBe(2.75); expect(rules.minStars).toBe(12); },
+        _ => { return Err("Expected first threshold action"); },
+    };
+    expect(match &result[1] { QualityPanelAction.ApplyThresholds(rules) => (rules.maxFwhm ?? 0.0) == 3.4, _ => false }).toBe(true);
+    expect(match &result[2] { QualityPanelAction.InvalidThresholds(_) => true, _ => false }).toBe(true);
+    expect(match &result[3] { QualityPanelAction.SelectFrame(index) => index == 0, _ => false }).toBe(true);
+    expect(match &result[4] { QualityPanelAction.ToggleFrame(index) => index == 1, _ => false }).toBe(true);
+    expect(match &result[5] { QualityPanelAction.SetReference(index) => index == 1, _ => false }).toBe(true);
+    expect(match &result[6] { QualityPanelAction.Playback(active) => active, _ => false }).toBe(true);
+    expect(match &result[7] { QualityPanelAction.Next => true, _ => false }).toBe(true);
+    expect(match &result[8] { QualityPanelAction.Previous => true, _ => false }).toBe(true);
+    expect(match &result[9] { QualityPanelAction.SaveReport => true, _ => false }).toBe(true);
+    expect(match &result[10] { QualityPanelAction.ExportCsv => true, _ => false }).toBe(true);
+    expect(match &result[11] { QualityPanelAction.Attach => true, _ => false }).toBe(true);
+    expect(match &result[12] { QualityPanelAction.Close => true, _ => false }).toBe(true);
+}
+
+test "Failed frames remain browsable, saveable and excluded from attaching" {
+    const form = newQualityPanelForm(new QualityThresholds {});
+    const onlyFailure = new QualityReport {frames: [new QualityFrame {source: source(), metrics: null, accepted: false, error: "Нет данных"}]};
+    const state = new QualityPanelState {report: onlyFailure, selected: 0};
+    const layout = qualityPanel(form, state, new WindowSize {width: 660.0, height: 480.0}, preview, _ => {});
+    expect(findButton(layout, u64(9000)) != null).toBe(true);
+    expect(findButton(layout, u64(9001)) == null).toBe(true);
+    expect(findButton(layout, u64(8223)) == null).toBe(true);
+    expect(findButton(layout, u64(8225)) == null).toBe(true);
+    expect(findButton(layout, u64(8221)) != null).toBe(true);
+    expect(findButton(layout, u64(8222)) != null).toBe(true);
+}
+
+test "The mounted review routes its actual controls through native renderer activation" {
+    const form = newQualityPanelForm(new QualityThresholds {});
+    const state = new QualityPanelState {report: review(), selected: 0, playing: true};
+    const received = share<QualityPanelAction[]>([]);
+    const renderer = prepareUiRenderer(new WindowSize {width: 1180.0, height: 760.0}, size => {
+        const view = qualityPanel(form, state, size, preview, event => write(received, list => { list.pushMove(clone(event)); }));
+        // An attached drawing backend supplies drawing and input regions,
+        // while the modal surface itself belongs to the desktop host.
+        return match &view {
+            Node.Dialog(dialog) => (new Column {width: dialog.width, padding: dialog.padding, gap: dialog.gap,
+                children: clone(dialog.children)}).render(),
+            _ => clone(view),
+        };
+    }, () => true)?;
+    defer { const _ = renderer.close(); }
+    const basic = share(new UiRenderBackend {clear: _ => true,
+        rect: (_x, _y, _w, _h, _r, _c) => true, text: (_v, _x, _y, _w, _s, _c) => true,
+        measureText: (_v, _w, _s, _c) => 15.0, semanticText: (_k, _v, _x, _y, _w, _h) => true,
+        buttonRegion: (_k, _v, _x, _y, _w, _h) => true, buttonFocused: _ => false});
+    const drawing = share(new UiRenderDrawing {styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true,
+        measureStyled: (_v, _w, _s, _style, _n) => 15.0, pushClip: (_x, _y, _w, _h) => true, popClip: () => true});
+    const input = share(new UiRenderInput {
+        region: (_key, _label, _value, _x, _y, _w, _h, _cx, _cy, _ch) => true,
+        layout: (_key, _x, _y, _w, _size, _color) => true,
+        caret: (_v, _w, _s, _c, _start, _end, _trail) => new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0},
+        selection: (_v, _x, _y, _w, _s, _c, _sel, _start, _end) => true,
+        accessible: (_key, _value, _bounds, _anchor, _focus) => true});
+    withUiRenderInput(basic, drawing, input, () => renderer.dispatch(uiEvent(EventKind.Draw, u64(0))))?;
+    expect(renderer.visibleButtonBounds(u64(8212)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(8220)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(8223)) != null).toBe(true);
+    renderer.dispatch(uiEvent(EventKind.Activate, u64(8212)))?;
+    renderer.dispatch(uiEvent(EventKind.Activate, u64(8223)))?;
+    const events = read(received, list => clone(list));
+    expect(events.length).toBe(2);
+    expect(match &events[0] { QualityPanelAction.Playback(active) => !active, _ => false }).toBe(true);
+    expect(match &events[1] { QualityPanelAction.Attach => true, _ => false }).toBe(true);
+    let narrow = uiEvent(EventKind.Draw, u64(0));
+    narrow.width = 500.0;
+    narrow.height = 470.0;
+    withUiRenderInput(basic, drawing, input, () => renderer.dispatch(narrow))?;
+    expect(renderer.visibleButtonBounds(u64(8220)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(8221)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(8222)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(8225)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(8201)) != null).toBe(true);
+}
+
+test "Review restores rules, clears saved formulas explicitly and keeps plot and table actions independent" {
+    const form = newQualityPanelForm(new QualityThresholds {});
+    restoreQualityThresholds(form, new QualityThresholds {minStars: 5, maxFwhm: 3.5, minSnr: 10.0, weighted: false});
+    restoreQualityExpressions(form, "Stars > 8", "2 / Noise");
+    const draft = readQualityThresholds(form)?;
+    expect(draft.minStars).toBe(5);
+    expect(draft.maxFwhm ?? 0.0).toBe(3.5);
+    expect(draft.minSnr ?? 0.0).toBe(10.0);
+    expect(draft.weighted).toBe(false);
+    const state = new QualityPanelState {report: review(), selected: 0, approval: "Stars > 8", weighting: "2 / Noise"};
+    const events = share<QualityPanelAction[]>([]);
+    const window = new WindowSize {width: 1180.0, height: 760.0};
+    const dispatch: fn(QualityPanelAction):void = action => { write(events, values => { values.pushMove(clone(action)); }); };
+    const table = qualityPanel(form, state, window, preview, clone(dispatch));
+    press(table, u64(8220))?;
+    form.approval.value = "  ";
+    form.weighting.value = "";
+    press(table, u64(8220))?;
+    press(table, u64(8321))?;
+    expect(form.ordering.get().column).toBe(QualityColumn.Fwhm);
+    press(table, u64(8321))?;
+    expect(form.ordering.get().descending).toBe(true);
+    press(table, u64(8215))?;
+    press(table, u64(8225))?;
+    press(table, u64(8301))?;
+    expect(form.mode.get()).toBe(QualityPlotMode.Sequence);
+    const chart = qualityPanel(form, state, window, preview, clone(dispatch));
+    press(chart, u64(8343))?;
+    expect(form.metric.get()).toBe(QualityColumn.Snr);
+    press(chart, u64(8302))?;
+    expect(form.mode.get()).toBe(QualityPlotMode.Distribution);
+    const all = read(events, values => clone(values));
+    expect(all.length).toBe(6);
+    expect(match &all[0] { QualityPanelAction.ApplyExpressions(rules) => rules.approval == "Stars > 8" && rules.weighting == "2 / Noise"
+        && rules.thresholds.minStars == 5, _ => false }).toBe(true);
+    expect(match &all[1] { QualityPanelAction.ApplyExpressions(rules) => rules.approval == "" && rules.weighting == "", _ => false }).toBe(true);
+    expect(match &all[2] { QualityPanelAction.Page(index) => index == 0, _ => false }).toBe(true);
+    expect(match &all[4] { QualityPanelAction.ToggleLock(index) => index == 0, _ => false }).toBe(true);
+    expect(match &all[5] { QualityPanelAction.ExportXisf => true, _ => false }).toBe(true);
+
+    let frames: QualityFrame[] = [];
+    for (let i = 0; i < 25; i += 1) {
+        frames.pushMove(new QualityFrame {source: source(), metrics: new FrameMetrics {stars: i}});
+    }
+    form.ordering.set(new QualitySort {column: QualityColumn.Stars, descending: true})?;
+    const large = new QualityReport {frames: frames, reference: 0};
+    expect(qualityPageForFrame(form, large, 24)).toBe(0);
+    expect(qualityPageForFrame(form, large, 0)).toBe(1);
+}

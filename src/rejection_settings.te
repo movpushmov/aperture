@@ -1,0 +1,22 @@
+import {RejectionMethod, RejectionSettings, defaultRejection} from "./stack_rejection";
+import {StackProduct} from "./processing";
+
+export fn rejectionSettings(method: RejectionMethod, low: float | null, high: float | null): RejectionSettings {
+    const defaults = defaultRejection(method);
+    return new RejectionSettings {method: method, low: low ?? defaults.low, high: high ?? defaults.high};
+}
+
+export fn stackProductName(product: StackProduct): string => match product {
+    StackProduct.Integrated => "image",
+    StackProduct.RejectedSamples => "rejected",
+    StackProduct.LowRejectedSamples => "low",
+    StackProduct.HighRejectedSamples => "high",
+};
+
+export fn parseStackProduct(name: &string): Result<StackProduct, string> => match name {
+    "image" => Ok(StackProduct.Integrated),
+    "rejected" => Ok(StackProduct.RejectedSamples),
+    "low" => Ok(StackProduct.LowRejectedSamples),
+    "high" => Ok(StackProduct.HighRejectedSamples),
+    _ => Err("Unknown integration output " + name),
+};

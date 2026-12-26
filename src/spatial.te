@@ -1,0 +1,159 @@
+import {isFinite} from "std/math";
+import {toString} from "std/text";
+import {Image, missingSample, sampleCount, validateImage} from "./image";
+import {PixelTransform, hasSameGrid, pixelX, pixelY, transformedCards} from "./wcs_geometry";
+
+export enum Orientation { FlipX, FlipY, Rotate90, Rotate180, Rotate270 }
+export enum Interpolation { Nearest, Bilinear }
+
+struct ResizedSample {
+    sum: float = 0.0;
+    weight: float = 0.0;
+}
+
+struct ResizeAxis {
+    lower: int;
+    upper: int;
+    fraction: float = 0.0;
+}
+
+fn resizeAxis(inputSize: int, outputSize: int, position: int): ResizeAxis {
+    // Compute the center mapping as an exact rational to resolve half-way
+    // ties and keep zero-weight neighbors out of a missing source sample.
+    const numerator = (i64(position) * 2 + 1) * i64(inputSize) - i64(outputSize);
+    const denominator = i64(outputSize) * 2;
+    if numerator <= i64(0) { return new ResizeAxis {lower: 0, upper: 0}; }
+    const lower = int(numerator / denominator);
+    const last = inputSize - 1;
+    if lower >= last { return new ResizeAxis {lower: last, upper: last}; }
+    return new ResizeAxis {lower: lower, upper: lower + 1,
+        fraction: float(numerator % denominator) / float(denominator)};
+}
+
+fn addFinite(value: f32, weight: float, sample: &mut ResizedSample) {
+    if weight <= 0.0 || !isFinite(value) { return; }
+    sample.sum += float(value) * weight;
+    sample.weight += weight;
+}
+
+fn bilinear(samples: &f32[], width: int, start: int, x: &ResizeAxis, y: &ResizeAxis): f32 {
+    const dx = x.fraction;
+    const dy = y.fraction;
+    const first = start + y.lower * width;
+    const second = start + y.upper * width;
+    let sample = new ResizedSample {};
+    addFinite(samples[first + x.lower], (1.0 - dx) * (1.0 - dy), sample);
+    addFinite(samples[first + x.upper], dx * (1.0 - dy), sample);
+    addFinite(samples[second + x.lower], (1.0 - dx) * dy, sample);
+    addFinite(samples[second + x.upper], dx * dy, sample);
+    return sample.weight == 0.0 ? missingSample() : f32(sample.sum / sample.weight);
+}
+
+fn resizeSample(image: &Image, start: int, x: &ResizeAxis, y: &ResizeAxis, method: Interpolation): f32 {
+    if method == Interpolation.Nearest {
+        const column = x.fraction < 0.5 ? x.lower : x.upper;
+        const row = y.fraction < 0.5 ? y.lower : y.upper;
+        return image.samples[start + row * image.width + column];
+    }
+    return bilinear(image.samples, image.width, start, x, y);
+}
+
+fn transform(image: &Image, width: int, height: int, mapping: &PixelTransform, method: Interpolation | null,
+    history: &string): Result<Image, string> {
+    const count = sampleCount(width, height, image.channels)?;
+    const resampling = method != null && !hasSameGrid(mapping);
+    let cards = transformedCards(image, width, height, mapping, resampling)?;
+    cards.push(history);
+    let samples: f32[] = [];
+    samples.reserve(count);
+    const plane = image.width * image.height;
+    let channel = 0;
+    while channel < image.channels {
+        const start = channel * plane;
+        let y = 0;
+        while y < height {
+            let x = 0;
+            while x < width {
+                if resampling {
+                    samples.push(resizeSample(image, start, resizeAxis(image.width, width, x),
+                        resizeAxis(image.height, height, y), method ?? Interpolation.Bilinear));
+                } else {
+                    const inputX = pixelX(mapping, float(x), float(y));
+                    const inputY = pixelY(mapping, float(x), float(y));
+                    samples.push(image.samples[start + int(inputY) * image.width + int(inputX)]);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        channel += 1;
+    }
+    return Ok(new Image {width: width, height: height, channels: image.channels, samples: samples, cards: cards});
+}
+
+export fn cropImage(image: &Image, x: int, y: int, width: int, height: int): Result<Image, string> {
+    validateImage(image)?;
+    if x < 0 || y < 0 || width <= 0 || height <= 0 ||
+        width > image.width || height > image.height ||
+        x > image.width - width || y > image.height - height {
+        return Err("Crop must be a positive rectangle within the image");
+    }
+    const mapping = new PixelTransform {offsetX: float(x), offsetY: float(y)};
+    return transform(image, width, height, mapping, null,
+        "HISTORY YASIP: crop " + toString(x) + "," + toString(y) + " " + toString(width) + "x" + toString(height));
+}
+
+// Positive rotation takes +x toward +y in FITS storage coordinates.
+export fn orientImage(image: &Image, orientation: Orientation): Result<Image, string> {
+    validateImage(image)?;
+    const lastX = float(image.width - 1);
+    const lastY = float(image.height - 1);
+    let mapping = new PixelTransform {};
+    let name = "";
+    match orientation {
+        Orientation.FlipX => {
+            mapping.scaleX = -1.0;
+            mapping.offsetX = lastX;
+            name = "flip x";
+        },
+        Orientation.FlipY => {
+            mapping.scaleY = -1.0;
+            mapping.offsetY = lastY;
+            name = "flip y";
+        },
+        Orientation.Rotate90 => {
+            mapping.swap = true;
+            mapping.scaleY = -1.0;
+            mapping.offsetY = lastY;
+            name = "rotate 90 deg";
+        },
+        Orientation.Rotate180 => {
+            mapping.scaleX = -1.0;
+            mapping.scaleY = -1.0;
+            mapping.offsetX = lastX;
+            mapping.offsetY = lastY;
+            name = "rotate 180 deg";
+        },
+        Orientation.Rotate270 => {
+            mapping.swap = true;
+            mapping.scaleX = -1.0;
+            mapping.offsetX = lastX;
+            name = "rotate 270 deg";
+        },
+    };
+    const width = mapping.swap ? image.height : image.width;
+    const height = mapping.swap ? image.width : image.height;
+    return transform(image, width, height, mapping, null, "HISTORY YASIP: " + name);
+}
+
+export fn resizeImage(image: &Image, width: int, height: int, method: Interpolation): Result<Image, string> {
+    validateImage(image)?;
+    sampleCount(width, height, image.channels)?;
+    const scaleX = float(image.width) / float(width);
+    const scaleY = float(image.height) / float(height);
+    const mapping = new PixelTransform {scaleX: scaleX, scaleY: scaleY,
+        offsetX: (scaleX - 1.0) * 0.5, offsetY: (scaleY - 1.0) * 0.5};
+    const methodName = method == Interpolation.Nearest ? "nearest" : "bilinear";
+    return transform(image, width, height, mapping, method,
+        "HISTORY YASIP: resize " + toString(width) + "x" + toString(height) + " " + methodName);
+}

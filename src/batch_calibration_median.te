@@ -1,0 +1,110 @@
+import {sort} from "std/collections";
+import {addressOf,loadU64} from "std/raw";
+import {float64FromBits} from "./image";
+import {median} from "./processing";
+
+// Exact positive medians of the calibrated Float64 response. A small flat
+// uses order selection. Larger flats use four radix passes over the input,
+// bounding normalization scratch independently of the camera resolution.
+const directLimit=262144;
+const digitCount=65536;
+struct FlatRank {
+    count:int=0; low:int=0; high:int=0; lowPrefix:u64=u64(0); highPrefix:u64=u64(0); samples:float[]=[];
+}
+export struct BatchFlatStats {direct:bool; ranks:FlatRank[]; bins:int[];}
+
+export fn newFlatStats(count:int,groups:int):BatchFlatStats {
+    let ranks:FlatRank[]=[];
+    for(let i=0;i<groups;i+=1) { ranks.push(new FlatRank {}); }
+    let bins:int[]=[];
+    if count>directLimit {
+        const n=2*groups*digitCount;
+        bins.reserve(n);
+        for(let i=0;i<n;i+=1) { bins.push(0); }
+    }
+    return new BatchFlatStats {direct:count<=directLimit,ranks:ranks,bins:bins};
+}
+
+fn responseBits(value:float):u64 {
+    let stored=value;
+    return unsafe loadU64(unsafe addressOf(stored));
+}
+
+fn positiveMidpoint(lo:float,hi:float):float =>
+    hi>8.9884656743115785e307 ? lo*0.5+hi*0.5 : (lo+hi)*0.5;
+
+export fn recordFlatValue(stats:&mut BatchFlatStats,group:int,value:float,pass:int) {
+    if stats.direct { stats.ranks[group].samples.push(value); return; }
+    const bits=responseBits(value);
+    const shift=u64(48-16*pass);
+    const prefix=pass==0 ? u64(0) : bits>>(shift+u64(16));
+    const digit=int((bits>>shift)&u64(65535));
+    const low=stats.ranks[group].lowPrefix;
+    const high=stats.ranks[group].highPrefix;
+    const at=2*group*digitCount+digit;
+    if prefix==low { stats.bins[at]+=1; }
+    else if prefix==high { const second=at+digitCount; stats.bins[second]+=1; }
+    if pass==0 { stats.ranks[group].count+=1; }
+}
+
+struct SelectedDigit {value:int; rank:int;}
+fn selectDigit(bins:&int[],start:int,rank:int):SelectedDigit {
+    let remaining=rank;
+    for(let i=0;i<digitCount;i+=1) {
+        const n=bins[start+i];
+        if remaining<n { return new SelectedDigit {value:i,rank:remaining}; }
+        remaining-=n;
+    }
+    return new SelectedDigit {value:-1,rank:0};
+}
+
+export fn finishRadixPass(stats:&mut BatchFlatStats,pass:int):Result<null,string> {
+    for(let g=0;g<stats.ranks.length;g+=1) {
+        const count=stats.ranks[g].count;
+        if count==0 { return Err("Flat has no positive finite response in a channel or Bayer phase"); }
+        if pass==0 { stats.ranks[g].low=(count-1)/2; stats.ranks[g].high=count/2; }
+        const lowPrefix=stats.ranks[g].lowPrefix;
+        const highPrefix=stats.ranks[g].highPrefix;
+        const base=2*g*digitCount;
+        const lo=selectDigit(stats.bins,base,stats.ranks[g].low);
+        const hi=selectDigit(stats.bins,base+(lowPrefix==highPrefix ? 0 : digitCount),stats.ranks[g].high);
+        if lo.value<0 || hi.value<0 { return Err("Flat response changed during normalization"); }
+        stats.ranks[g].lowPrefix=(lowPrefix<<u64(16))|u64(lo.value);
+        stats.ranks[g].highPrefix=(highPrefix<<u64(16))|u64(hi.value);
+        stats.ranks[g].low=lo.rank;
+        stats.ranks[g].high=hi.rank;
+    }
+    if pass<3 { for(let i=0;i<stats.bins.length;i+=1) { stats.bins[i]=0; } }
+    return Ok(null);
+}
+
+export fn flatCenters(stats:&mut BatchFlatStats):Result<float[],string> {
+    let centers:float[]=[];
+    for(let g=0;g<stats.ranks.length;g+=1) {
+        if stats.direct {
+            const n=stats.ranks[g].samples.length;
+            if n==0 { return Err("Flat has no positive finite response in a channel or Bayer phase"); }
+            // Rescale first only in the rare case where the median of two
+            // finite positive binary64 values would overflow the usual sum.
+            let largest=0.0;
+            for(let i=0;i<n;i+=1) {
+                const x=stats.ranks[g].samples[i];
+                if x>largest { largest=x; }
+            }
+            if n%2==0 && largest>8.9884656743115785e307 {
+                // Use two exact ranks to avoid losing small values to a scale
+                // chosen by a single extreme outlier.
+                let values=&mut stats.ranks[g].samples;
+                sort(values);
+                const lo=values[n/2-1];
+                const hi=values[n/2];
+                centers.push(positiveMidpoint(lo,hi));
+            } else { centers.push(median(stats.ranks[g].samples,n)); }
+        } else {
+            const lo=float64FromBits(stats.ranks[g].lowPrefix);
+            const hi=float64FromBits(stats.ranks[g].highPrefix);
+            centers.push(positiveMidpoint(lo,hi));
+        }
+    }
+    return Ok(centers);
+}

@@ -1,0 +1,12 @@
+import {Pointer, free, fromAddress, utf8} from "std/ffi";
+import native fn open(path: Pointer, mode: int): Pointer from "c" as "dlopen";
+import native fn close(handle: Pointer): int from "c" as "dlclose";
+import native fn lookup(handle: Pointer, name: Pointer): Pointer from "c" as "dlsym";
+
+export fn codecHandle(path: &string): Result<u64, string> {
+    const text = utf8(path)?.address();
+    defer { unsafe free(unsafe fromAddress(text)); }
+    return Ok((unsafe open(unsafe fromAddress(text), 2)).address());
+}
+export unsafe fn closeLibrary(handle: Pointer): int => close(handle);
+export unsafe fn findSymbol(handle: Pointer, name: Pointer): Pointer => lookup(handle, name);

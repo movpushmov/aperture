@@ -1,0 +1,261 @@
+import {tr} from "../localization";
+import {absFloat, max, min} from "std/math";
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {Canvas, Custom, Event, EventKind, Node, TextInput, Column, UiRect, line, rect, strokeRect, text} from "std/ui";
+import {curveValue, histogramValue} from "../intensity";
+import {accent, amber, fault, green, ink, muted, outline, paper, portTint, purple} from "./appearance";
+import {autoClip} from "./tone-histogram";
+import {ToneLayer, byLuminance, compileCurve, layerIndex, levelSettings, toneChannels} from "./tone-map";
+import {ToneEditor, currentLayer, dragTone, endToneDrag, moveSelection, readToneNumbers, removePoint, resetLayers,
+    saveLayer, selectTone, startCurveDrag} from "./tone-state";
+import {action, bar, caption, checkOption, spacer} from "./widgets";
+
+fn bounds(c: &Canvas): UiRect => new UiRect {x: c.x + 10.0, y: c.y + 10.0,
+    width: max(1.0, c.width - 20.0), height: c.height - 34.0};
+
+fn markers(layer: &ToneLayer): float[] => [layer.shadows,
+    layer.shadows + (layer.highlights - layer.shadows) * layer.midtones, layer.highlights];
+
+export fn distribution(box: &UiRect, bins: &int[], tint: u32) {
+    let peak = 0;
+    for (let i = 0; i < bins.length; i += 1) { peak = max(peak, bins[i]); }
+    if peak == 0 { return; }
+    const step = box.width / float(bins.length);
+    for (let i = 0; i < bins.length; i += 1) {
+        if bins[i] == 0 { continue; }
+        const h = max(1.0, box.height * float(bins[i]) / float(peak));
+        rect(box.x + step * float(i), box.y + box.height - h, max(1.0, step), h, 0.0, tint);
+    }
+}
+
+export fn trace(box: &UiRect, color: u32, evaluate: &fn(float):float) {
+    const steps = max(32, min(300, int(box.width)));
+    let last = box.y + box.height * (1.0 - evaluate(0.0));
+    for (let i = 1; i <= steps; i += 1) {
+        const t = float(i) / float(steps);
+        const next = box.y + box.height * (1.0 - evaluate(t));
+        line(box.x + box.width * float(i - 1) / float(steps), last, box.x + box.width * t, next, 1.8, color);
+        last = next;
+    }
+}
+
+fn plot(canvas: &Canvas, layer: &ToneLayer, selected: int, bins: &int[]) {
+    const box = bounds(canvas);
+    const bottom = box.y + box.height;
+    const right = box.x + box.width;
+    const color = layer.channel == "sat" ? purple : layer.channel == "gm" ? green :
+        layer.channel == "rb" ? amber : portTint(layer.channel);
+    rect(canvas.x, canvas.y, canvas.width, canvas.height, 9.0, paper);
+    distribution(box, bins, 0xff324457);
+    for (let i = 1; i < 4; i += 1) {
+        const t = float(i) / 4.0;
+        line(box.x + box.width * t, box.y, box.x + box.width * t, bottom, 1.0, outline);
+        line(box.x, box.y + box.height * t, right, box.y + box.height * t, 1.0, outline);
+    }
+    strokeRect(box.x, box.y, box.width, box.height, 1.0, 1.0, outline);
+    if byLuminance(layer.channel) { line(box.x, bottom - box.height * 0.5, right, bottom - box.height * 0.5, 1.0, muted); }
+    else { line(box.x, bottom, right, box.y, 1.0, 0xff565c66); }
+    if layer.points.length == 0 {
+        const levels = levelSettings(layer);
+        trace(box, color, x => histogramValue(levels, x));
+        const handles = markers(layer);
+        for (let i = 0; i < handles.length; i += 1) {
+            const x = box.x + handles[i] * box.width;
+            line(x, box.y, x, bottom, 1.0, i == 1 ? accent : muted);
+            rect(x - 5.0, bottom + 4.0, 10.0, 12.0, 3.0, i == 0 ? paper : i == 1 ? accent : ink);
+            strokeRect(x - 5.0, bottom + 4.0, 10.0, 12.0, 3.0, 1.0, muted);
+        }
+        return;
+    }
+    match compileCurve(layer) {
+        Ok(curve) => { trace(box, color, x => curveValue(curve, x)); },
+        Err(_) => { return; },
+    };
+    for (let i = 0; i < layer.points.length; i += 1) {
+        const x = box.x + layer.points[i].x * box.width;
+        const y = bottom - layer.points[i].y * box.height;
+        const r = i == selected ? 5.0 : 3.8;
+        rect(x - r, y - r, r * 2.0, r * 2.0, r, i == selected ? ink : paper);
+        strokeRect(x - r, y - r, r * 2.0, r * 2.0, r, 1.6, color);
+    }
+    text("0", box.x, bottom + 5.0, 20.0, 11.0, muted);
+    text(byLuminance(layer.channel) ? tr("Яркость") : tr("Вход"), box.x + box.width * 0.5 - 17.0, bottom + 5.0, 70.0, 11.0, muted);
+    text("1", right - 6.0, bottom + 5.0, 16.0, 11.0, muted);
+}
+
+export fn handleTone(editor: &ToneEditor, event: &Event, canvas: &Canvas): bool {
+    const box = bounds(canvas);
+    const x = (event.x - box.x) / box.width;
+    const y = 1.0 - (event.y - box.y) / box.height;
+    if event.kind == EventKind.PointerDown {
+        const layer = currentLayer(editor);
+        let hit = -1;
+        if layer.points.length == 0 {
+            if event.code != 0 { return false; }
+            const handles = markers(layer);
+            let distance = 2.0;
+            for (let i = 0; i < handles.length; i += 1) {
+                const dx = absFloat(x - handles[i]);
+                if dx < distance { distance = dx; hit = i; }
+            }
+            startCurveDrag(editor, x, y, hit);
+            dragTone(editor, x, y);
+            return true;
+        }
+        let distance = 100.0;
+        for (let i = 0; i < layer.points.length; i += 1) {
+            const dx = (layer.points[i].x - x) * box.width;
+            const dy = (layer.points[i].y - y) * box.height;
+            if dx * dx + dy * dy < distance { hit = i; distance = dx * dx + dy * dy; }
+        }
+        if event.code == 1 { removePoint(editor, hit); return true; }
+        if event.code != 0 || (hit < 0 && (x <= 0.0 || x >= 1.0 || y < 0.0 || y > 1.0)) { return false; }
+        startCurveDrag(editor, x, y, hit);
+        return true;
+    }
+    if editor.dragging.value < 0 { return false; }
+    if event.kind == EventKind.PointerMove { dragTone(editor, x, y); return true; }
+    if event.kind == EventKind.PointerUp { endToneDrag(editor, false); return true; }
+    if event.kind == EventKind.PointerCancel || (event.kind == EventKind.Focus && event.code == 0) {
+        endToneDrag(editor, true);
+        return true;
+    }
+    return false;
+}
+
+fn channelTitle(key: &string): string => match key {
+    "rgb" => "RGB/K", "r" => "R", "g" => "G", "b" => "B", "L" => "L*", "a" => "a*",
+    "C" => "C*", "sat" => tr("Цвет"), "rb" => "R/B", "gm" => "G/M", _ => clone(key),
+};
+
+fn description(channel: &string): string => match channel {
+    "sat" => tr("Насыщенность по яркости · 0,5 без изменений"),
+    "rb" => tr("Баланс по яркости · выше красный, ниже синий"),
+    "gm" => tr("Баланс по яркости · выше зелёный, ниже пурпурный"),
+    "L" => tr("Светлота L*"),"a" => tr("Ось a* · зелёный — красный"), "b*" => tr("Ось b* · синий — жёлтый"),
+    "C" => tr("Цветность C*"), "H" => tr("Цветовой тон"), "S" => tr("Насыщенность по исходной насыщенности"),
+    _ => tr("Клик добавляет точку, правый клик удаляет"),
+};
+
+export fn numbers(editor: &ToneEditor, width: float, names: &string[], offset: int): Node {
+    const cell = (width + 6.0) / float(names.length) - 6.0;
+    const target = clone(editor);
+    const commit: fn():Result<null, string> = () => {
+        match readToneNumbers(target) { Ok(_) => {}, Err(reason) => { target.issue.value = reason; } };
+        return Ok(null);
+    };
+    let list: Node[] = [];
+    for (let i = 0; i < names.length; i += 1) {
+        const input = clone(editor.inputs[offset + i]);
+        const label = names[i];
+        const key = u64(685100) + u64(offset + i);
+        list.pushMove(<Column gap={4.0} width={cell}>
+            {caption(label, 12.0)}
+            <TextInput background={paper} color={ink} field={input} focusColor={accent} key={key}
+                label={label} onBlur={clone(commit)} onSubmit={clone(commit)} padding={6.0} radius={7.0} size={12.0} width={cell} />
+        </Column>);
+    }
+    return bar(list);
+}
+
+fn levelControls(editor: &ToneEditor, width: float, bins: &int[]): Node[] {
+    const target = clone(editor);
+    const layer = currentLayer(editor);
+    let rows = [numbers(editor, width, [tr("Тени"), tr("Полутона"), tr("Света")], 0)];
+    if layer.channel == "rgb" {
+        rows.pushMove(checkOption(685110, tr("Автодиапазон исходника"), width, layer.autoLevels, () => {
+            let edited = currentLayer(target);
+            edited.autoLevels = !edited.autoLevels;
+            saveLayer(target, edited, 0);
+        }));
+    }
+    if bins.length > 0 && !layer.autoLevels {
+        const source = clone(bins);
+        const half = (width - 6.0) * 0.5;
+        rows.pushMove(bar([action(685111, tr("Авто тени"), half, () => {
+            let edited = currentLayer(target);
+            autoClip(edited, source, true);
+            saveLayer(target, edited, 0);
+        }), action(685112, tr("Авто света"), half, () => {
+            let edited = currentLayer(target);
+            autoClip(edited, source, false);
+            saveLayer(target, edited, 0);
+        })]));
+    }
+    rows.pushMove(numbers(editor, width, [tr("Нижняя граница"), tr("Верхняя граница")], 3));
+    return rows;
+}
+
+fn curveControls(editor: &ToneEditor, width: float): Node[] {
+    const target = clone(editor);
+    const layer = currentLayer(editor);
+    const point = editor.point.value;
+    const count = layer.points.length;
+    const methods = ["linear", "akima", "cubic", "pchip"];
+    const labels = [tr("Линии"), "Akima", tr("Куб"), "PCHIP"];
+    let buttons: Node[] = [];
+    for (let i = 0; i < methods.length; i += 1) {
+        const method = methods[i];
+        buttons.pushMove(action(u64(685150) + u64(i), labels[i], (width - 18.0) / 4.0, () => {
+            let edited = currentLayer(target);
+            edited.method = method;
+            saveLayer(target, edited, target.point.value);
+        }, false, layer.method == method));
+    }
+    let points = [action(685120, "‹", 34.0, () => moveSelection(target, -1)),
+        caption(toString(point + 1) + " / " + toString(count), 13.0, ink),
+        action(685121, "›", 34.0, () => moveSelection(target, 1))];
+    if point > 0 && point + 1 < count {
+        points.pushMove(spacer());
+        points.pushMove(action(685122, tr("Удалить"), 84.0, () => removePoint(target, target.point.value)));
+    }
+    return [bar(points), numbers(editor, width, [tr("Вход X"), tr("Выход Y")], 0), bar(buttons)];
+}
+
+export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], output: int[]): Node[] {
+    const target = clone(editor);
+    const layer = currentLayer(editor);
+    const stretch = editor.kind.value == "stretch";
+    const point = editor.point.value;
+    const channels = toneChannels(editor.kind.value);
+    const layers = clone(editor.settings.value.tones) ?? [];
+    let rows: Node[] = [];
+    let first = 0;
+    while first < channels.length {
+        let list: Node[] = [];
+        const perRow = channels.length == 7 && first == 0 ? 2 : first == 4 && channels.length == 13 ? 6 :
+            first == 2 && channels.length == 7 ? 5 : 4;
+        const count = min(channels.length - first, perRow);
+        const w = (width + 6.0) / float(count) - 6.0;
+        for (let i = first; i < first + count; i += 1) {
+            const channel = channels[i];
+            const marked = layerIndex(layers, channel) >= 0 && channel != layer.channel;
+            list.pushMove(action(u64(685000) + u64(i), channelTitle(channel) + (marked ? "·" : ""), w,
+                () => selectTone(target, channel), false, channel == layer.channel));
+        }
+        rows.pushMove(bar(list));
+        first += count;
+    }
+    if stretch {
+        if output.length > 0 {
+            rows.pushMove(caption(tr("Выход · гистограмма превью"), 12.0));
+            rows.pushMove(Node.Custom(new Custom {key: 685031, width: width, height: 48.0, flex: 0.0, label: tr("Выход"),
+                draw: c => {
+                    rect(c.x, c.y, c.width, c.height, 6.0, paper);
+                    distribution(new UiRect {x: c.x, y: c.y, width: c.width, height: c.height}, output, 0xff5077a0);
+                }}));
+        }
+        rows.pushMove(caption(tr("Вход · тени, полутона и света"), 12.0));
+    } else { rows.pushMove(caption(description(layer.channel), 12.0, muted, false, 2)); }
+    rows.pushMove(Node.Custom(new Custom {key: 685030, width: width, height: min(224.0, width * 0.77),
+        flex: 0.0, capturePointer: true, label: tr("Тоновая кривая"),
+        draw: c => plot(c, layer, point, bins), handle: (event, canvas) => handleTone(target, event, canvas)}));
+    if stretch { rows.pushAll(levelControls(editor, width, bins)); }
+    else { rows.pushAll(curveControls(editor, width)); }
+    if editor.issue.value != "" { rows.pushMove(caption(editor.issue.value, 12.0, fault, false, 2)); }
+    const half = (width - 6.0) * 0.5;
+    rows.pushMove(bar([action(685140, tr("Сброс канала"), half, () => resetLayers(target, false)),
+        action(685141, tr("Сброс всех"), half, () => resetLayers(target, true))]));
+    return rows;
+}

@@ -1,0 +1,247 @@
+import {canonicalize, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {Json, JsonEntry, parse, real, stringify} from "std/json";
+import {isFinite} from "std/math";
+import {clone} from "std/memory";
+import {codeUnitAt, slice, startsWith, toString, trim, utf8} from "std/text";
+import {Image} from "./image";
+import {ViewMask, validViewId} from "./image_views";
+import {ProcessChoice, ProcessId, parseImageProcess, permitsMask, processByCommand, processViewIds} from "./processes";
+import {jsonValue, stringField, validPluginId} from "./plugins/bundle";
+import {parse as parseNumber} from "std/schema";
+
+export struct ProcessStep { command: string; parameters: string[] = []; mask: ViewMask | null = null; targetId: string | null = null; }
+export struct PluginStep { id: string; value: float | null = null; moduleSha256: string | null = null; mask: ViewMask | null = null; }
+export enum RecipeStep { Process(ProcessStep), Plugin(PluginStep) }
+
+export fn stepMask(step: &RecipeStep): ViewMask | null => match &step {
+    RecipeStep.Process(process) => clone(process.mask), RecipeStep.Plugin(plugin) => clone(plugin.mask),
+};
+
+export fn defaultMask(steps: &RecipeStep[], mask: ViewMask | null): RecipeStep[] {
+    let result: RecipeStep[] = [];
+    for (let i = 0; i < steps.length; i += 1) {
+        match &steps[i] {
+            RecipeStep.Process(process) => {
+                let item = clone(process);
+                if item.mask == null { item.mask = clone(mask); }
+                result.pushMove(RecipeStep.Process(item));
+            },
+            RecipeStep.Plugin(plugin) => {
+                let item = clone(plugin);
+                if item.mask == null { item.mask = clone(mask); }
+                result.pushMove(RecipeStep.Plugin(item));
+            },
+        }
+    }
+    return result;
+}
+
+export fn executedProcess(step: &ProcessStep, activeId: &string): Result<RecipeStep, string> {
+    let item = clone(step);
+    if step.targetId == null && activeId != "" && step.command == "pixelmath" {
+        const names = processViewIds(parseImageProcess(ProcessId.PixelMath, step.parameters, 0)?);
+        for (let i = 0; i < names.length; i += 1) {
+            if names[i] == activeId { item.targetId = activeId; break; }
+        }
+    }
+    return Ok(RecipeStep.Process(item));
+}
+
+fn addView(names: &mut string[], id: &string) {
+    for (let i = 0; i < names.length; i += 1) { if names[i] == id { return; } }
+    names.push(id);
+}
+
+export fn referencedViews(steps: &RecipeStep[], activeId: &string): Result<string[], string> {
+    let names: string[] = [];
+    for (let i = 0; i < steps.length; i += 1) {
+        match &steps[i] {
+            RecipeStep.Process(step) => {
+                const choice = resolveProcess(step)?;
+                const refs = processViewIds(parseImageProcess(choice.id, step.parameters, 0)?);
+                const alias = step.targetId ?? activeId;
+                for (let j = 0; j < refs.length; j += 1) { if refs[j] != alias { addView(names, refs[j]); } }
+            },
+            RecipeStep.Plugin(_) => {},
+        }
+        match stepMask(steps[i]) { mask: ViewMask => { addView(names, mask.id); }, null => {} }
+    }
+    return Ok(names);
+}
+
+fn keys(value: &Json, allowed: &string[]): Result<null, string> =>
+    match value.checkRecordKeys(allowed) { Ok(_) => Ok(null), Err(error) => Err(error.message) };
+
+fn validDigest(value: &string): bool {
+    if value.length != 64 { return false; }
+    for (let i = 0; i < value.length; i += 1) {
+        const c = match codeUnitAt(value, i) { Ok(unit) => unit, Err(_) => -1 };
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false; }
+    }
+    return true;
+}
+
+export fn resolveProcess(step: &ProcessStep): Result<ProcessChoice, string> =>
+    match processByCommand(step.command) {
+        choice: ProcessChoice => Ok(choice),
+        null => Err("Unknown recipe process " + step.command),
+    };
+
+fn validate(step: &RecipeStep): Result<null, string> {
+    match stepMask(step) {
+        mask: ViewMask => { if !validViewId(mask.id) { return Err("Invalid mask view ID"); } },
+        null => {},
+    }
+    match &step {
+        RecipeStep.Process(process) => {
+            const choice = resolveProcess(process)?;
+            if process.mask != null && !permitsMask(choice.id) { return Err("This geometric process requires the mask to be disabled"); }
+            if process.targetId != null && (choice.id != ProcessId.PixelMath || !validViewId(process.targetId ?? "")) {
+                return Err("A valid targetId is supported for PixelMath steps");
+            }
+            parseImageProcess(choice.id, process.parameters, 0)?;
+        },
+        RecipeStep.Plugin(plugin) => {
+            if !validPluginId(plugin.id) { return Err("Invalid recipe plug-in ID"); }
+            if !isFinite(plugin.value ?? 0.0) { return Err("Invalid recipe plug-in value"); }
+            if plugin.moduleSha256 != null && !validDigest(plugin.moduleSha256 ?? "") {
+                return Err("Expected a lowercase SHA-256 module digest");
+            }
+        },
+    };
+    return Ok(null);
+}
+
+fn decodeStep(value: &Json): Result<RecipeStep, string> {
+    let mask: ViewMask | null = null;
+    if value.has("mask") {
+        const data = jsonValue(value.get("mask"))?;
+        keys(data, ["view", "inverted"])?;
+        const inverted = data.has("inverted") ? jsonValue(jsonValue(data.get("inverted"))?.asBool())? : false;
+        mask = new ViewMask {id: stringField(data, "view")?, inverted: inverted};
+    }
+    if value.has("process") {
+        keys(value, ["process", "parameters", "mask", "targetId"])?;
+        const command = stringField(value, "process")?;
+        let parameters: string[] = [];
+        if value.has("parameters") {
+            const items = jsonValue(jsonValue(value.get("parameters"))?.asArray())?;
+            for (let i = 0; i < items.length; i += 1) { parameters.push(jsonValue(items[i].asString())?); }
+        }
+        const alias: string | null = value.has("targetId") ? stringField(value, "targetId")? : null;
+        return Ok(RecipeStep.Process(new ProcessStep {command: command, parameters: parameters, mask: mask, targetId: alias}));
+    }
+    keys(value, ["plugin", "value", "moduleSha256", "mask"])?;
+    const id = stringField(value, "plugin")?;
+    let parameter: float | null = null;
+    if value.has("value") { parameter = jsonValue(jsonValue(value.get("value"))?.asFloat())?; }
+    const digest: string | null = value.has("moduleSha256") ? stringField(value, "moduleSha256")? : null;
+    return Ok(RecipeStep.Plugin(new PluginStep {id: id, value: parameter, moduleSha256: digest, mask: mask}));
+}
+
+fn readStep(value: &Json): Result<RecipeStep, string> {
+    const step = decodeStep(value)?;
+    validate(step)?;
+    return Ok(step);
+}
+
+export fn decodeRecipe(text: &string): Result<RecipeStep[], string> {
+    const document = parse(text)?;
+    keys(document, ["version", "steps"])?;
+    const version = jsonValue(jsonValue(document.get("version"))?.asInt())?;
+    if version != 1 && version != 2 { return Err("Unsupported YASIP recipe version"); }
+    const entries = jsonValue(jsonValue(document.get("steps"))?.asArray())?;
+    if entries.length == 0 { return Err("The recipe has no steps"); }
+    let steps: RecipeStep[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+        if version == 1 && (entries[i].has("mask") || entries[i].has("targetId")) { return Err("View masks and targetId require recipe version 2"); }
+        match readStep(entries[i]) {
+            Ok(step) => { steps.pushMove(step); },
+            Err(reason) => { return Err("Recipe step " + toString(i + 1) + ": " + reason); },
+        };
+    }
+    return Ok(steps);
+}
+
+export fn readProcessStep(value: &Json): Result<ProcessStep, string> =>
+    match readStep(value)? {
+        RecipeStep.Process(process) => Ok(process),
+        RecipeStep.Plugin(_) => Err("A workspace process button requires a built-in process"),
+    };
+
+fn appendMask(fields: &mut JsonEntry[], mask: &ViewMask | null) {
+    match &mask {
+        m: ViewMask => {
+            fields.pushMove(new JsonEntry {key: "mask", value: Json.Object([
+                new JsonEntry {key: "view", value: Json.String(m.id)}, new JsonEntry {key: "inverted", value: Json.Boolean(m.inverted)}])});
+        }, null => {},
+    }
+}
+
+fn encodeStep(step: &RecipeStep): Result<Json, string> {
+    validate(step)?;
+    match &step {
+        RecipeStep.Process(process) => {
+            let parameters: Json[] = [];
+            for (let i = 0; i < process.parameters.length; i += 1) { parameters.pushMove(Json.String(process.parameters[i])); }
+            let fields = [new JsonEntry {key: "process", value: Json.String(process.command)},
+                new JsonEntry {key: "parameters", value: Json.Array(parameters)}];
+            if process.targetId != null { fields.pushMove(new JsonEntry {key: "targetId", value: Json.String(process.targetId ?? "")}); }
+            appendMask(fields, process.mask);
+            return Ok(Json.Object(fields));
+        },
+        RecipeStep.Plugin(plugin) => {
+            let fields = [new JsonEntry {key: "plugin", value: Json.String(plugin.id)}];
+            if plugin.value != null { fields.pushMove(new JsonEntry {key: "value", value: real(plugin.value ?? 0.0)?}); }
+            if plugin.moduleSha256 != null { fields.pushMove(new JsonEntry {key: "moduleSha256", value: Json.String(plugin.moduleSha256 ?? "")}); }
+            appendMask(fields, plugin.mask);
+            return Ok(Json.Object(fields));
+        },
+    };
+    return Err("Unknown recipe operation");
+}
+
+export fn encodeRecipe(steps: &RecipeStep[]): Result<string, string> {
+    if steps.length == 0 { return Err("The recipe has no steps"); }
+    let items: Json[] = [];
+    let version = "1";
+    for (let i = 0; i < steps.length; i += 1) {
+        const item = encodeStep(steps[i])?;
+        if item.has("mask") || item.has("targetId") { version = "2"; }
+        items.pushMove(item);
+    }
+    return stringify(Json.Object([new JsonEntry {key: "version", value: Json.Number(version)},
+        new JsonEntry {key: "steps", value: Json.Array(items)}]));
+}
+
+const maxRecipeBytes = 16 * 1024 * 1024;
+export fn loadRecipe(path: &string): Result<RecipeStep[], string> => decodeRecipe(readFileTextBounded(canonicalize(path)?, maxRecipeBytes)?);
+export fn saveRecipe(path: &string, steps: &RecipeStep[]): Result<null, string> {
+    const text = encodeRecipe(steps)? + "\n";
+    if utf8(text)?.length > maxRecipeBytes { return Err("The process recipe exceeds the file size limit"); }
+    writeTextAtomic(path, text, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+// The worker appends the effective value and module digest after every successful run.
+export fn executedPlugin(step: &PluginStep, output: &Image): Result<RecipeStep, string> {
+    const valuePrefix = "HISTORY Plug-in value ";
+    const hashPrefix = "HISTORY SHA256 ";
+    let digest: string | null = null;
+    let effective: float | null = null;
+    for (let i = output.cards.length - 1; i >= 0; i -= 1) {
+        const card = &output.cards[i];
+        if digest == null && startsWith(card, hashPrefix) { digest = trim(slice(card, hashPrefix.length, card.length)); }
+        if effective == null && startsWith(card, valuePrefix) {
+            effective = match parseNumber<float>(trim(slice(card, valuePrefix.length, card.length))) {
+                Ok(number) => number, Err(_) => { return Err("Invalid parameter in plug-in output history"); },
+            };
+        }
+        if digest != null && effective != null { break; }
+    }
+    if !validDigest(digest ?? "") || effective == null || !isFinite(effective) {
+        return Err("The plug-in result is missing its execution record");
+    }
+    return Ok(RecipeStep.Plugin(new PluginStep {id: step.id, value: effective, moduleSha256: digest, mask: clone(step.mask)}));
+}

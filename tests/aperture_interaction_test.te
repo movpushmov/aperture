@@ -1,0 +1,192 @@
+import { expect } from "std/testing";
+import { absFloat } from "std/math";
+import { clone, read } from "std/memory";
+import { Canvas, Event, EventKind } from "std/ui";
+import { newViewportPointer, trackViewportPointer } from "../src/viewport_geometry";
+import { processParameter } from "../src/process_field";
+import { handleGraph } from "../src/aperture/canvas";
+import {
+    GraphNavigation,
+    activeGraph,
+    activeGraphTab,
+    newGraphWorkspace,
+    publishGraph
+} from "../src/aperture/session";
+import { GraphNode, NodeSettings } from "../src/aperture/graph";
+
+fn input(kind: int, x: float, y: float): Event => new Event {
+    kind: kind,
+    key: 610100,
+    code: 0,
+    x: x,
+    y: y,
+    width: 900.0,
+    height: 700.0,
+    scale: 1.0,
+    seconds: 0.0,
+    text: "",
+    flags: 0,
+    selectionAnchor: 0,
+    selectionFocus: 0
+};
+
+test "Dragging a card previews positions and commits only on release" {
+    const session = newGraphWorkspace();
+    const pointer = newViewportPointer();
+    const canvas = new Canvas {
+        x: 0.0,
+        y: 0.0,
+        width: 900.0,
+        height: 700.0,
+        focused: true
+    };
+
+    session.reducedMotion.value = true;
+    let graph = activeGraph(session);
+    graph.nodes = [
+        new GraphNode {
+            id: 7,
+            kind: "source",
+            title: "Star",
+            x: 0.0,
+            y: 0.0,
+            settings: new NodeSettings {}
+        }
+    ];
+    graph.selected = 7;
+    publishGraph(session, graph, false, true);
+    session.nav.value = new GraphNavigation {
+        zoom: 1.0,
+        fold: 0.0
+    };
+
+    for (let run = 0; run < 2; run += 1) {
+        expect(handleGraph(session, pointer, input(EventKind.PointerDown, 569.0, 396.0), canvas))
+            .toBe(true);
+        for (let step = 1; step <= 8; step += 1) {
+            handleGraph(
+                session,
+                pointer,
+                input(EventKind.PointerMove, 569.0 + float(step) * 5.0, 406.0),
+                canvas
+            );
+        }
+
+        expect(read(session.drag, value => value.active && value.x == 40.0 && value.y == 10.0))
+            .toBe(true);
+        expect(activeGraph(session).nodes[0].x).toBe(0.0);
+        expect(activeGraphTab(session).dirty).toBe(false);
+        if run == 0 {
+            handleGraph(session, pointer, input(EventKind.PointerCancel, 650.0, 440.0), canvas);
+            expect(activeGraphTab(session).dirty).toBe(false);
+            expect(session.foldOffsets.value.length).toBe(0);
+        } else {
+            handleGraph(session, pointer, input(EventKind.PointerUp, 618.0, 418.0), canvas);
+            expect(activeGraphTab(session).dirty).toBe(true);
+            expect(activeGraph(session).nodes[0].x).toBe(49.0);
+            expect(activeGraph(session).nodes[0].y).toBe(22.0);
+            expect(session.foldOffsets.value.length).toBe(1);
+        }
+
+        expect(read(session.drag, value => value.mode)).toBe("");
+    }
+}
+
+test "Wheel events before the next draw keep the cursor over the same graph point" {
+    const session = newGraphWorkspace();
+    const pointer = newViewportPointer();
+    const canvas = new Canvas {
+        x: 0.0,
+        y: 0.0,
+        width: 900.0,
+        height: 700.0,
+        focused: true
+    };
+
+    session.nav.value = new GraphNavigation {
+        zoom: 1.0,
+        fold: 0.0
+    };
+
+    trackViewportPointer(pointer, input(EventKind.PointerMove, 582.0, 302.0));
+    for (let i = 0; i < 2; i += 1) {
+        handleGraph(session, pointer, input(EventKind.Scroll, 0.0, 15.0), canvas);
+        const nav = session.nav.peek();
+        expect(absFloat(nav.centerX + 100.0 / nav.zoom - 100.0) < 0.00001).toBe(true);
+        expect(absFloat(nav.centerY - 40.0 / nav.zoom + 40.0) < 0.00001).toBe(true);
+    }
+
+    expect(absFloat(session.nav.peek().zoom - 1.21) < 0.00001).toBe(true);
+    expect(activeGraphTab(session).dirty).toBe(false);
+}
+
+test "Draft signature reacts to controls, edits inside a field and replacement fields" {
+    const session = newGraphWorkspace();
+    const original = session.draftSignature.get();
+    session.number.value = "6";
+    const changed = session.draftSignature.get();
+    expect(original != changed).toBe(true);
+    const control = processParameter("Threshold", "0.6");
+    const field = clone(control.input);
+    session.fields.value = [control];
+    const withControl = session.draftSignature.get();
+    expect(withControl != changed).toBe(true);
+    field.value = "0.9";
+    expect(withControl != session.draftSignature.get()).toBe(true);
+    session.fields.value = [];
+    expect(session.draftSignature.get()).toBe(changed);
+    session.parameters.value.radius = 7.0;
+    expect(session.draftSignature.get() != changed).toBe(true);
+}
+
+import { isGraphWorker } from "../src/aperture/worker";
+
+test "Both the editor and CLI recognize grouped thumbnail requests" {
+    expect(isGraphWorker(["--aperture-thumbnails", "job"])).toBe(true);
+    expect(isGraphWorker(["--aperture-graph-preview", "in", "info", "out"])).toBe(true);
+    expect(isGraphWorker(["graph", "run", "file"])).toBe(false);
+}
+
+import {Modifier} from "std/ui";
+import {PreviewNav, navigatePreview, previewBounds, stfShortcut} from "../src/aperture/preview-nav";
+import {ViewportPoint} from "../src/viewport_geometry";
+import {RegionPick} from "../src/aperture/session";
+import {pickArea} from "../src/aperture/snr-panel";
+
+test "Ctrl wheel keeps the image under the cursor, ordinary wheel scrolls the pane, Ctrl A skips composition" {
+    const canvas = new Canvas {x: 20.0, y: 40.0, width: 300.0, height: 240.0, focused: false};
+    const mouse = new ViewportPoint {x: 120.0, y: 120.0};
+    let nav = new PreviewNav {};
+    let event = input(EventKind.Scroll, 0.0, 32.0);
+    expect(navigatePreview(nav, canvas, 1.25, event, mouse)).toBe(false);
+    event.flags = Modifier.Control;
+    expect(navigatePreview(nav, canvas, 1.25, event, mouse)).toBe(true);
+    expect(nav.factor).toBe(1.25);
+    const area = previewBounds(canvas, 1.25, nav);
+    expect(absFloat((mouse.x - area.x) / area.width - 1.0 / 3.0) < 0.000001).toBe(true);
+    expect(navigatePreview(nav, canvas, 1.25, input(EventKind.PointerDown, 120.0, 120.0), mouse)).toBe(true);
+    expect(navigatePreview(nav, canvas, 1.25, input(EventKind.PointerMove, 105.0, 120.0), mouse)).toBe(true);
+    expect(nav.x > 0.5).toBe(true);
+    event.y = -32.0;
+    expect(navigatePreview(nav, canvas, 1.25, event, mouse)).toBe(true);
+    expect(nav.factor).toBe(1.0);
+    expect(nav.x).toBe(0.5);
+    event.kind = EventKind.KeyDown;
+    event.code = 65;
+    expect(stfShortcut(event, Modifier.Control)).toBe(true);
+    event.flags = Modifier.Control | Modifier.Composing;
+    expect(stfShortcut(event, Modifier.Control)).toBe(false);
+}
+
+test "Manual sky and signal boxes follow reverse drags on the reference image" {
+    const session = newGraphWorkspace();
+    session.region.value = new RegionPick {mode: 1};
+    const canvas = new Canvas {x: 30.0, y: 30.0, width: 200.0, height: 160.0, focused: false};
+    expect(pickArea(session, canvas, input(EventKind.PointerDown, 80.0, 110.0))).toBe(true);
+    expect(pickArea(session, canvas, input(EventKind.PointerUp, 30.0, 30.0))).toBe(true);
+    expect(session.region.value.mode).toBe(2);
+    expect(pickArea(session, canvas, input(EventKind.PointerDown, 130.0, 110.0))).toBe(true);
+    expect(pickArea(session, canvas, input(EventKind.PointerUp, 180.0, 150.0))).toBe(true);
+    expect(session.parameters.value.snr?.background?.w ?? 0.0).toBe(0.25);
+    expect(session.parameters.value.snr?.signal?.x ?? 0.0).toBe(0.5);
+}

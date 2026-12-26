@@ -1,0 +1,109 @@
+import {tr} from "../localization";
+// Authored channel maps are part of the recipe. Polynomial segments, view
+// selection and drag state are deliberately absent from the saved project.
+import {isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {CurveInterpolation, CurvePoint, CurveSettings, HistogramSettings, IntensityChannel,
+    makeCurve, parseIntensityChannel} from "../intensity";
+
+export struct ToneLayer {
+    channel: string;
+    method: string = "pchip";
+    points: CurvePoint[];
+    shadows: float = 0.0;
+    midtones: float = 0.5;
+    highlights: float = 1.0;
+    low: float = 0.0;
+    high: float = 1.0;
+    autoLevels: bool = false;
+}
+
+export fn toneTool(kind: &string): bool =>
+    kind == "stretch" || kind == "curves" || kind == "saturation" || kind == "red-blue";
+
+export fn toneChannels(kind: &string): string[] => match kind {
+    "stretch" => ["rgb", "r", "g", "b"],
+    "curves" => ["rgb", "r", "g", "b", "L", "a", "b*", "C", "H", "S", "sat", "rb", "gm"],
+    "saturation" => ["sat", "S"],
+    "red-blue" => ["rb", "gm", "r", "g", "b", "a", "b*"],
+    _ => [],
+};
+
+export fn byLuminance(channel: &string): bool => channel == "sat" || channel == "rb" || channel == "gm";
+
+export fn flatChannel(kind: &string, channel: &string): ToneLayer {
+    let layer = new ToneLayer {channel: clone(channel), points: []};
+    if kind != "stretch" {
+        const neutral = byLuminance(channel);
+        layer.points = [new CurvePoint {x: 0.0, y: neutral ? 0.5 : 0.0}, new CurvePoint {x: 1.0, y: neutral ? 0.5 : 1.0}];
+    }
+    return layer;
+}
+
+// Scalar projects keep their exact transfer until the first edit.
+export fn originalLayer(kind: &string, amount: float): ToneLayer {
+    const value = min(1.0, max(0.0, amount));
+    const channel = kind == "saturation" ? "sat" : kind == "red-blue" ? "rb" : "rgb";
+    let layer = flatChannel(kind, channel);
+    if kind == "stretch" {
+        layer.autoLevels = true;
+        layer.midtones = 0.5 - 0.46 * value;
+    } else if kind == "curves" {
+        const shift = 0.24 * (value - 0.5) * 2.0;
+        layer.points = [new CurvePoint {x: 0.0, y: 0.0}, new CurvePoint {x: 0.25, y: 0.25 - shift},
+            new CurvePoint {x: 0.5, y: 0.5}, new CurvePoint {x: 0.75, y: 0.75 + shift}, new CurvePoint {x: 1.0, y: 1.0}];
+    } else {
+        layer.points[0].y = value;
+        layer.points[1].y = value;
+    }
+    return layer;
+}
+
+export fn layerIndex(layers: &ToneLayer[], channel: &string): int {
+    for (let i = 0; i < layers.length; i += 1) {
+        if layers[i].channel == channel { return i; }
+    }
+    return -1;
+}
+
+export fn levelSettings(layer: &ToneLayer): HistogramSettings {
+    const axis = match parseIntensityChannel(layer.channel) { Ok(c) => c, Err(_) => IntensityChannel.RGBK };
+    return new HistogramSettings {channel: axis, shadows: layer.shadows, midtones: layer.midtones,
+        highlights: layer.highlights, low: layer.low, high: layer.high};
+}
+
+export fn compileCurve(layer: &ToneLayer): Result<CurveSettings, string> {
+    const method = match layer.method {
+        "akima" => CurveInterpolation.Akima, "cubic" => CurveInterpolation.Cubic, "linear" => CurveInterpolation.Linear,
+        "pchip" => CurveInterpolation.Pchip, _ => { return Err(tr("Неизвестная интерполяция кривой")); },
+    };
+    return makeCurve(levelSettings(layer).channel, method, layer.points);
+}
+
+export fn validTone(kind: &string, layers: &ToneLayer[] | null): bool {
+    if layers == null { return true; }
+    const allowed = toneChannels(kind);
+    if allowed.length == 0 || layers.length > allowed.length { return false; }
+    for (let i = 0; i < layers.length; i += 1) {
+        const layer = &layers[i];
+        let known = false;
+        for (let j = 0; j < allowed.length; j += 1) {
+            if allowed[j] == layer.channel { known = true; break; }
+        }
+        if !known || layerIndex(layers, layer.channel) != i { return false; }
+        if !isFinite(layer.shadows) || !isFinite(layer.highlights) || !isFinite(layer.midtones) ||
+            !isFinite(layer.low) || !isFinite(layer.high) || layer.shadows < 0.0 || layer.shadows >= layer.highlights ||
+            layer.highlights > 1.0 || layer.low > 0.0 || layer.high < 1.0 ||
+            layer.midtones <= 0.0 || layer.midtones >= 1.0 { return false; }
+        if kind == "stretch" {
+            if layer.points.length != 0 || (layer.autoLevels && layer.channel != "rgb") { return false; }
+        } else {
+            if layer.points.length > 128 || layer.autoLevels { return false; }
+            for (let k = 1; k < layer.points.length; k += 1) {
+                if layer.points[k].x - layer.points[k - 1].x < 0.0000001 { return false; }
+            }
+            match compileCurve(layer) { Ok(_) => {}, Err(_) => { return false; } };
+        }
+    }
+    return true;
+}

@@ -1,0 +1,29 @@
+import {absFloat, isFinite, round} from "std/math";
+import {slice, toString} from "std/text";
+
+// Remove representation noise from common decimal inputs only if the
+// shorter spelling converts to exactly the same value.
+export fn numberText(value: float): string {
+    const magnitude = absFloat(value);
+    if !isFinite(value) || magnitude > 1000000.0 { return toString(value); }
+    if magnitude == 0.0 { return "0"; }
+    const prefix = value < 0.0 ? "-" : "";
+    let scale = 1;
+    for (let digits = 0; digits <= 9; digits += 1) {
+        const scaled = magnitude * float(scale);
+        if scaled > 1000000000.0 { break; }
+        const units = int(round(scaled));
+        if float(units) / float(scale) == magnitude {
+            if digits == 0 { return prefix + toString(units); }
+            const part = toString(scale + units % scale);
+            return prefix + toString(units / scale) + "." + slice(part, 1, part.length);
+        }
+        if digits != 9 { scale *= 10; }
+    }
+    return toString(value);
+}
+
+export fn intensityText(value: float): string {
+    if value < 0.0 || value > 1.0 { return numberText(value); }
+    return toString(int(round(value * 100.0))) + "%";
+}

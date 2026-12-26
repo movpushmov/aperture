@@ -1,0 +1,196 @@
+import gainModule from "./fixtures/linear-gain.wasm" with {type: "bytes"};
+import {canonicalize, createDirectory, readFileBounded, writeBytes, writeText} from "std/fs";
+import {TempOptions, createDirectory as temporaryDirectory} from "std/fs/temp";
+import {join} from "std/path";
+import {environment} from "std/platform";
+import {expect} from "std/testing";
+import {slice} from "std/text";
+import {extension, inspectBundle, maxBundleBytes, packBundle} from "../src/plugins/bundle";
+import {ExampleSelection, PluginReplacement, installPlugin, listPlugins, removePlugin, replaceBundledPlugin,
+    pluginUpgrade, selectBundledPlugin, setPluginEnabled} from "../src/plugins/catalog";
+import {BundledExample, bundledExamplesAt} from "../src/plugins/examples";
+
+test "Catalog upgrade labels respect numeric version order, prereleases and build metadata" {
+    expect(pluginUpgrade("1.9.4", "1.10.0")).toBe(true);
+    expect(pluginUpgrade("1.10.0", "1.9.4")).toBe(false);
+    expect(pluginUpgrade("2.0.0-rc.1", "2.0.0")).toBe(true);
+    expect(pluginUpgrade("2.0.0", "2.0.0-rc.3")).toBe(false);
+    expect(pluginUpgrade("1.3.0+mine", "1.3.0+bundle")).toBe(false);
+    expect(pluginUpgrade("1.0", "1.0.0")).toBe(false);
+    expect(pluginUpgrade("1.0", "2")).toBe(true);
+    expect(pluginUpgrade("nightly", "2.0.0")).toBe(false);
+    expect(pluginUpgrade("", "2.0.0")).toBe(false);
+}
+
+fn sampleArchive(name: &string): Result<u8[], string> =>
+    readFileBounded("examples/" + name + "/" + name + extension, maxBundleBytes);
+
+fn exampleById(items: &BundledExample[], id: &string): string {
+    for (let i = 0; i < items.length; i += 1) { if items[i].id == id { return items[i].name; } }
+    return "";
+}
+
+test "source and packaged example catalogs read their own resources and use Russian bundle names" {
+    const temporary = temporaryDirectory(new TempOptions {prefix: "yasip-examples-"})?;
+    defer { const _ = temporary.cleanup(); }
+    const root = canonicalize(temporary.path())?;
+    const source = join(root, "examples")?;
+    createDirectory(source)?;
+    const nested = join(source, "plugins")?;
+    createDirectory(nested)?;
+    const curveArchive = sampleArchive("curve-workspace")?;
+    writeBytes(join(nested, "linear-gain" + extension)?, sampleArchive("linear-gain")?)?;
+    writeBytes(join(nested, "workspace-toolbox" + extension)?, sampleArchive("workspace-toolbox")?)?;
+    writeBytes(join(nested, "workbench-designer" + extension)?, sampleArchive("workbench-designer")?)?;
+    writeBytes(join(nested, "curve-workspace" + extension)?, curveArchive)?;
+    writeBytes(join(nested, "window-layout" + extension)?, sampleArchive("window-layout")?)?;
+    const examples = bundledExamplesAt("/tmp/source-program", root)?;
+    expect(examples.length).toBe(5);
+    expect(exampleById(examples, "yasip.linear-gain")).toBe("Линейное усиление");
+    expect(exampleById(examples, "yasip.workspace-toolbox")).toBe("Панель астронома");
+    expect(exampleById(examples, "yasip.workbench-designer")).toBe("Студия наблюдений");
+    expect(exampleById(examples, "yasip.curve-workspace")).toBe("Панель растяжки");
+    expect(exampleById(examples, "yasip.window-layout")).toBe("Компоновка окна");
+
+    const app = join(root, "YASIP.app")?;
+    createDirectory(app)?;
+    const contents = join(app, "Contents")?;
+    createDirectory(contents)?;
+    const executable = join(contents, "MacOS/YASIP")?;
+    expect(bundledExamplesAt(executable, root)?.length).toBe(0);
+    const resources = join(contents, "Resources")?;
+    createDirectory(resources)?;
+    const flat = join(resources, "Examples")?;
+    createDirectory(flat)?;
+    writeBytes(join(flat, "example.yasip-plugin")?, curveArchive)?;
+    const installed = bundledExamplesAt(executable, root)?;
+    expect(installed.length).toBe(1);
+    expect(installed[0].name).toBe("Панель растяжки");
+    expect(installed[0].path).toBe(join(flat, "example.yasip-plugin")?);
+    expect(bundledExamplesAt("/tmp/source-program", flat)?.length).toBe(0);
+    writeBytes(join(flat, "duplicate.yasip-plugin")?, curveArchive)?;
+    expect(bundledExamplesAt(executable, root)).toBeErr();
+}
+
+@cfg(os == "macos") {
+    import {Pointer, free, fromAddress, utf8} from "std/ffi";
+    import native fn testSetenv(key: Pointer, value: Pointer, replace: int): int from "c" as "setenv";
+    import native fn testUnsetenv(key: Pointer): int from "c" as "unsetenv";
+    import native fn testSymlink(target: Pointer, link: Pointer): int from "c" as "symlink";
+
+    fn linkTo(target: &string, path: &string): Result<null, string> {
+        const source = utf8(target)?;
+        const sourceAddress = source.address();
+        defer { unsafe free(unsafe fromAddress(sourceAddress)); }
+        const link = utf8(path)?;
+        const linkAddress = link.address();
+        defer { unsafe free(unsafe fromAddress(linkAddress)); }
+        return unsafe testSymlink(unsafe fromAddress(sourceAddress), unsafe fromAddress(linkAddress)) == 0
+            ? Ok(null) : Err("Cannot create test symlink");
+    }
+
+    fn testCatalog(path: string | null): Result<null, string> {
+        const key = utf8("YASIP_PLUGIN_DIR")?;
+        const address = key.address();
+        defer { unsafe free(unsafe fromAddress(address)); }
+        if path == null {
+            if unsafe testUnsetenv(unsafe fromAddress(address)) != 0 { return Err("Cannot restore test environment"); }
+        } else {
+            const value = utf8(path)?;
+            const data = value.address();
+            defer { unsafe free(unsafe fromAddress(data)); }
+            if unsafe testSetenv(unsafe fromAddress(address), unsafe fromAddress(data), 1) != 0 { return Err("Cannot select test catalog"); }
+        }
+        return Ok(null);
+    }
+
+    fn variant(directory: &string, filename: &string, name: &string, version: &string, leadingSpace: &string): Result<BundledExample, string> {
+        const manifest = join(directory, "manifest.json")?;
+        const wasm = join(directory, "module.wasm")?;
+        writeBytes(wasm, gainModule)?;
+        writeText(manifest, leadingSpace + "{\"api\":1,\"kind\":\"image.tile\",\"id\":\"yasip.linear-gain\",\"name\":\""
+            + name + "\",\"version\":\"" + version + "\"}")?;
+        const path = join(directory, filename + extension)?;
+        writeBytes(path, packBundle(manifest, wasm)?)?;
+        return Ok(new BundledExample {path: path, id: "yasip.linear-gain", name: name, version: version});
+    }
+
+    fn replacement(choice: ExampleSelection): Result<PluginReplacement, string> => match choice {
+        ExampleSelection.Confirm(change) => Ok(change), _ => Err("Expected an explicit version confirmation"),
+    };
+
+    test "a repeated example preserves custom bytes and preferences, and switching versions requires the reviewed archives" {
+        const temporary = temporaryDirectory(new TempOptions {prefix: "yasip-catalog-update-"})?;
+        defer { const _ = temporary.cleanup(); }
+        const root = canonicalize(temporary.path())?;
+        const catalog = join(root, "catalog")?;
+        const previous = environment("YASIP_PLUGIN_DIR")?;
+        testCatalog(catalog)?;
+        defer { const _ = testCatalog(previous); }
+        const own = variant(root, "custom", "Моё усиление", "1.0", "")?;
+        const first = variant(root, "bundled", "Усиление", "1.0", "")?;
+        const next = variant(root, "next", "Усиление", "2.0", "")?;
+        const installedPath = join(catalog, own.id + extension)?;
+        installPlugin(own.path)?;
+        setPluginEnabled(own.id, false)?;
+        match selectBundledPlugin(first)? {
+            ExampleSelection.Present(item) => { expect(item.name).toBe(own.name); },
+            _ => { panic("Selecting a matching version should preserve the user-installed copy"); },
+        }
+        expect(installPlugin(first.path)).toBeErr();
+        expect(inspectBundle(readFileBounded(installedPath, maxBundleBytes)?)?.manifest.name).toBe(own.name);
+        const changedSource = replacement(selectBundledPlugin(next)?)?;
+        variant(root, "next", "Усиление", "2.0", " ")?;
+        expect(replaceBundledPlugin(changedSource)).toBeErr();
+        const changedInstalled = replacement(selectBundledPlugin(next)?)?;
+        const edited = variant(root, "custom", "Моё уточнённое усиление", "1.0", "")?;
+        writeBytes(installedPath, readFileBounded(edited.path, maxBundleBytes)?)?;
+        expect(replaceBundledPlugin(changedInstalled)).toBeErr();
+        const approved = replacement(selectBundledPlugin(next)?)?;
+        expect(approved.installedVersion).toBe("1.0");
+        expect(replaceBundledPlugin(approved)?.version).toBe("2.0");
+        const catalogAfter = listPlugins()?;
+        expect(catalogAfter.length).toBe(1);
+        expect(catalogAfter[0].enabled).toBe(false);
+        expect(catalogAfter[0].manifest.version).toBe("2.0");
+        const stale = replacement(selectBundledPlugin(first)?)?;
+        removePlugin(own.id)?;
+        expect(replaceBundledPlugin(stale)).toBeErr();
+        expect(listPlugins()?.length).toBe(0);
+        match selectBundledPlugin(first)? {
+            ExampleSelection.Installed(item) => { expect(item.version).toBe("1.0"); },
+            _ => { panic("Expected explicit installation of the selected example"); },
+        }
+        expect(listPlugins()?.length).toBe(1);
+    }
+
+    test "macOS system aliases resolve missing catalog parents while linked catalog and archive leaves are refused" {
+        const temporary = temporaryDirectory(new TempOptions {directory: "/private/tmp", prefix: "yasip-example-alias-"})?;
+        defer { const _ = temporary.cleanup(); }
+        const root = canonicalize(temporary.path())?;
+        const alias = slice(root, 8, root.length);
+        const relative = "new-parent/new-child/plugins";
+        const selected = join(alias, relative)?;
+        const physical = join(root, relative)?;
+        const previous = environment("YASIP_PLUGIN_DIR")?;
+        testCatalog(selected)?;
+        defer { const _ = testCatalog(previous); }
+        const sample = variant(root, "candidate", "Усиление", "1.0", "")?;
+        expect(listPlugins()?.length).toBe(0);
+        installPlugin(sample.path)?;
+        setPluginEnabled(sample.id, false)?;
+        expect(listPlugins()?.length).toBe(1);
+        expect(listPlugins()?[0].enabled).toBe(false);
+        const linkedDirectory = join(root, "linked-catalog")?;
+        linkTo(physical, linkedDirectory)?;
+        testCatalog(linkedDirectory)?;
+        expect(listPlugins()).toBeErr();
+        expect(selectBundledPlugin(sample)).toBeErr();
+        testCatalog(selected)?;
+        removePlugin(sample.id)?;
+        linkTo(sample.path, join(physical, sample.id + extension)?)?;
+        expect(listPlugins()).toBeErr();
+        expect(selectBundledPlugin(sample)).toBeErr();
+        expect(removePlugin(sample.id)).toBeErr();
+    }
+}

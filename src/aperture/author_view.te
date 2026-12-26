@@ -1,0 +1,592 @@
+import {extensionLabel, tr} from "../localization";
+import {graphLabel} from "./graph";
+import {reportFailure} from "../diagnostics";
+import {chainLayout, chainSlot, chainGap, chainCenter, chainOffset, chainHit} from "./author_layout";
+import {signalIndex, signalTools, signalValue} from "./signal_tools";
+import {absFloat, max, min, round} from "std/math";
+import {clone, read, write} from "std/memory";
+import {fileName} from "std/path";
+import {slice, startsWith, indexOf, split, toLowerCase, toString, trim} from "std/text";
+import {Align, Button, Column, Custom, Dialog, Font, Node, Popup, Row, UiPoint, Scroll, ScrollAxis, Slider, Text, TextInput, TextInputMode,
+    Event, EventKind, UiRenderer, line, path, rect, strokeRect, styledText} from "std/ui";
+import {accent, activeWire, field, green, header, ink, muted, outline, paper, raised, secondary, surface, tint} from "./appearance";
+import {supportsImage} from "../plugins/admission";
+import {addControl, removeControl, makePrimary, addPluginStep, addStep, buildNode, changeEditorMode, leavePage, removeStep, selectSource} from "./author";
+import {grid} from "./canvas";
+import {GraphStep, maskResult, stepLabel, toolName} from "./graph";
+import {panelMotion} from "./motion";
+import {activeGraph, GraphWorkspace} from "./session";
+import {action, bar, caption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, rule, spacer} from "./widgets";
+
+fn stepName(step: &GraphStep): string =>
+    step.title != "" ? step.title : step.kind == "builtin" ? step.command : tr(toolName(step.kind));
+
+const palette = ["background", "stretch", "curves", "star-mask", "detail", "deconvolution", "denoise"];
+
+fn insideButton(renderer: &UiRenderer, key: u64, event: &Event): bool {
+    const box = renderer.visibleButtonBounds(key);
+    return box != null && event.x >= box.x && event.x < box.x + box.width && event.y >= box.y && event.y < box.y + box.height;
+}
+
+export fn trackAuthorDrag(s: &GraphWorkspace, renderer: &UiRenderer, event: &Event) {
+    const a = &s.studio;
+    if a.mode.value != 0 || s.modal.value != "" || a.insertMenu.value >= 0 || a.dropdown.value != 0 { return; }
+    if event.kind == EventKind.PointerCancel || event.kind == EventKind.Resized ||
+        (event.kind == EventKind.Focus && event.key == 0 && event.code == 0) {
+        a.dragging.value = ""; a.insertion.value = -1; return;
+    }
+    if event.kind == EventKind.PointerDown && event.code == 0 {
+        a.insertion.value = -1; a.dragging.value = "";
+        for (let i = 0; i < palette.length; i += 1) {
+            if insideButton(renderer, u64(640020) + u64(i), event) { a.dragging.value = palette[i]; return; }
+        }
+        for (let i = 0; i < signalTools.length; i += 1) {
+            if insideButton(renderer, u64(645000) + u64(i), event) { a.dragging.value = signalTools[i].kind; return; }
+        }
+        const plugins = s.plugins.value;
+        for (let i = 0; i < min(256, plugins.length); i += 1) {
+            if insideButton(renderer, u64(642000) + u64(i), event) { a.dragging.value = "@" + plugins[i].manifest.id; return; }
+        }
+    }
+    if event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp { return; }
+    const item = a.dragging.value;
+    if item == "" { return; }
+    const area = read(a.dropArea, value => clone(value));
+    let at = -1;
+    if event.y >= area.y && event.y < area.y + area.height && event.x >= area.x && event.x < area.x + area.width &&
+        renderer.pointerCaptureAt(event.x, event.y) == u64(640030) {
+        const count = a.steps.value.length;
+        at = chainSlot(chainLayout(area.view, area.height, count, a.chainZoom.value), event.x - area.x);
+    }
+    if a.insertion.value != at { a.insertion.value = at; }
+    if event.kind == EventKind.PointerUp {
+        if at >= 0 {
+            if startsWith(item, "@") { addPluginStep(s, slice(item, 1, item.length)); }
+            else { addStep(s, item); }
+        }
+        a.dragging.value = ""; a.insertion.value = -1;
+    }
+}
+
+fn paletteChoice(key: u64, name: &string, kind: &string, width: float, press: fn(): void, mask: bool = false): Node {
+    const shape = iconPath(kind);
+    const title = clone(name);
+    return (new Button {key: key, value: title, width: width, height: 40.0, padding: 0.0, background: u32(0),
+        radius: 8.0, onClick: press, drawContent: c => {
+            path(shape, c.x, c.y + 10.0, 0.83, u32(0), mask ? u32(0xffb0a1d2) : secondary, 1.8);
+            const handle = c.width >= 160.0;
+            const label = c.width - (handle ? 50.0 : 32.0);
+            styledText(title, c.x + 30.0, c.y + 11.5, label, c.width < 170.0 ? 12.8 : 13.5, ink, 0, 1);
+            if handle {
+                for (let i = 0; i < 3; i += 1) {
+                    const y = c.y + 14.0 + float(i) * 4.8;
+                    rect(c.x + c.width - 11.0, y, 2.0, 2.0, 1.0, muted);
+                    rect(c.x + c.width - 6.5, y, 2.0, 2.0, 1.0, muted);
+                }
+            }
+            return Ok(null);
+        }}).render();
+}
+
+fn graphParts(s: &GraphWorkspace, width: float, h: float): Node {
+    const target = clone(s);
+    const w = width - 40.0;
+    const tools = palette;
+    const query = toLowerCase(trim(s.studio.query.value.text()));
+    let rows: Node[] = [];
+    for (let i = 0; i < tools.length; i += 1) {
+        const kind = tools[i];
+        if query != "" && indexOf(toLowerCase(tr(toolName(kind))), query, 0) < 0 { continue; }
+        rows.pushMove(paletteChoice(u64(640020) + u64(i), tr(toolName(kind)), kind, w, () => addStep(target, kind)));
+    }
+    const plugins = s.plugins.value;
+    let first = true;
+    for (let i = 0; i < min(256, plugins.length); i += 1) {
+        const p = &plugins[i];
+        if !p.enabled || !supportsImage(p.manifest.profile) || p.manifest.mask { continue; }
+        const id = p.manifest.id;
+        if indexOf(toLowerCase(extensionLabel(p.manifest.id, p.manifest.name) + " " + id), query, 0) < 0 { continue; }
+        if first { rows.pushMove(rule(w)); rows.pushMove(caption(tr("Плагины"), 14.0, ink)); first = false; }
+        rows.pushMove(paletteChoice(u64(642000) + u64(i), extensionLabel(p.manifest.id, p.manifest.name), "plugin", w, () => addPluginStep(target, id)));
+    }
+    let section = "";
+    const entries = signalTools;
+    for (let i = 0; i < entries.length; i += 1) {
+        const item = &entries[i];
+        if indexOf(toLowerCase(tr(item.title) + " " + tr(item.category) + " " + item.title + " " + item.search + " " + item.kind), query, 0) < 0 { continue; }
+        if section != item.category { rows.pushMove(rule(w)); rows.pushMove(caption(item.category)); section = item.category; }
+        const kind = item.kind;
+        rows.pushMove(paletteChoice(u64(645000) + u64(i), tr(item.title), kind, w, () => addStep(target, kind), item.mask));
+    }
+    if rows.length == 0 { rows.pushMove(caption(tr("Ноды не найдены"), 13.0, muted)); }
+    return (new Column {width: width, height: h, gap: 8.0, padding: 20.0, background: surface, children: [
+        caption(tr("Библиотека"), 15.0, ink), gap(5.0),
+        (new TextInput {key: 640015, label: tr("Поиск нод"), placeholder: tr("Поиск нод"), model: clone(s.studio.query),
+            width: w, size: 13.0, padding: 10.0, background: raised, radius: 10.0, color: ink}).render(),
+        (new Scroll {key: 640017, width: w, height: max(70.0, h - 169.0), padding: 0.0, gap: 2.0, children: rows}).render(),
+        bar([glyph("copy", 16.0, muted), (new Text {value: tr("Перетащите ноду на холст"), size: 12.5, width: w - 23.0, color: muted, maxLines: 2}).render()]),
+    ]}).render();
+}
+
+fn graphPin(x: float, y: float, scale: float) {
+    const r = 4.6 * scale;
+    rect(x - r, y - r, 2.0 * r, 2.0 * r, r, activeWire);
+    strokeRect(x - r, y - r, 2.0 * r, 2.0 * r, r, 1.4 * scale, paper);
+}
+
+fn graphLink(x0: float, y0: float, x1: float, y1: float, scale: float) {
+    let px = x0;
+    let py = y0;
+    const tip = x1 - 7.0 * scale;
+    for (let part = 1; part <= 28; part += 1) {
+        const t = float(part) / 28.0;
+        const eased = t * t * (3.0 - 2.0 * t);
+        const nx = x0 + (tip - x0) * (1.5 * t - 0.5 * eased);
+        const ny = y0 + (y1 - y0) * eased;
+        line(px, py, nx, ny, 2.0 * scale, activeWire);
+        px = nx;
+        py = ny;
+    }
+    path("M0 0L7 4L0 8Z", tip - 7.0 * scale, y1 - 4.0 * scale, scale, activeWire, activeWire, 0.5);
+    graphPin(x0, y0, scale);
+    graphPin(x1, y1, scale);
+}
+
+fn operationCount(n: int): string {
+    const tens = n % 100;
+    const tail = n % 10;
+    return toString(n) + (tens >= 11 && tens <= 14 ? tr(" операций") : tail == 1 ? tr(" операция") :
+        tail >= 2 && tail <= 4 ? tr(" операции") : tr(" операций"));
+}
+
+fn innerGraph(s: &GraphWorkspace, w: float, h: float): Node {
+    const target = clone(s);
+    const steps = s.studio.steps.value;
+    const selected = s.studio.selected.value;
+    const n = steps.length;
+    const g = chainLayout(w, h, n, s.studio.chainZoom.value);
+    const k = g.scale;
+    const area = clone(s.studio.dropArea);
+    const drop = s.studio.insertion.value;
+    const menu = s.studio.insertMenu.value;
+    const edit = s.currentCode.value != 0;
+    const mid = h * 0.5 - 12.0;
+    const style = s.studio.prefs.value.grid;
+    const diagram = (new Custom {key: 640030, width: g.width, height: h, label: tr("Внутренний граф"), capturePointer: true,
+        handle: (event, canvas) => {
+            if event.kind != EventKind.PointerDown || event.code != 0 { return false; }
+            const x = event.x - canvas.x;
+            const y = event.y - canvas.y - mid;
+            const index = chainHit(g, x, y);
+            if index >= 0 { target.studio.selected.value = index; return true; }
+            const slot = chainSlot(g, x);
+            const point = chainGap(g, slot);
+            const offset = (chainOffset(g, slot - 1) + chainOffset(g, slot)) * 0.5;
+            if absFloat(x - point) > 17.0 || absFloat(y - offset) > 18.0 { return false; }
+            target.studio.menuX.value = canvas.x + point - 12.0;
+            target.studio.menuY.value = canvas.y + mid + offset + 18.0;
+            target.studio.insertMenu.value = slot;
+            return true;
+        },
+        drawResult: canvas => {
+            write(area, box => { box.x = canvas.x; box.y = canvas.y; box.view = w; box.width = g.width; box.height = h; });
+            grid(canvas, style);
+            const center = canvas.y + mid;
+            for (let i = 0; i < 2; i += 1) {
+                const x = canvas.x + (i == 0 ? g.left - g.port : g.right);
+                rect(x, center - 22.0 * k, g.port, 44.0 * k, 22.0 * k, raised);
+                strokeRect(x, center - 22.0 * k, g.port, 44.0 * k, 22.0 * k, 1.0, outline);
+                const icon = n < 3 && k > 0.55;
+                const add = icon ? 23.0 * k : 0.0;
+                if icon {
+                    path(iconPath(i == 0 ? "source" : "output"), x + (i == 0 ? 17.0 : 61.0) * k, center - 8.5 * k, 0.71 * k, u32(0), secondary, 1.8);
+                }
+                if k > 0.45 {
+                    styledText(i == 0 ? tr("Вход") : tr("Выход"), x + (i == 0 ? add : 0.0), center - 8.5 * k,
+                        g.port - add, 14.0 * k, ink, 0, 1, Align.Center);
+                }
+            }
+            for (let i = 0; i < n; i += 1) {
+                const x = canvas.x + chainCenter(g, i) - g.card * 0.5;
+                const y = center + chainOffset(g, i);
+                const op = &steps[i];
+                const value = max(0.0, min(1.0, op.settings.value));
+                const top = y - g.halfHeight;
+                const r = 16.0 * k;
+                if i == selected { rect(x - 3.0, top - 3.0, g.card + 6.0, 2.0 * g.halfHeight + 6.0, r + 3.0, 0xff1b2330); }
+                rect(x, top, g.card, g.halfHeight * 2.0, r, i == selected ? u32(0xff223047) : raised);
+                strokeRect(x, top, g.card, g.halfHeight * 2.0, r, i == selected ? 1.5 : 1.0, i == selected ? activeWire : outline);
+                if k < 0.39 { continue; }
+                const inset = (n > 2 ? 14.0 : 16.0) * k;
+                const left = x + inset;
+                const title = stepName(op);
+                const label = op.kind == "stretch" ? tr("Интенсивность") : tr("Сила");
+                const barWidth = g.card - inset * 2.0;
+                const trackY = y + g.halfHeight - 22.0 * k;
+                path(iconPath(op.kind), left, top + inset, 0.83 * k, u32(0), accent, 1.65);
+                styledText(title, left + 27.0 * k, top + inset, barWidth - 27.0 * k,
+                    (n > 2 ? 14.0 : 15.4) * k, ink, 0, 1);
+                const digits = signalValue(op.kind, op.settings.value);
+                const digitsWidth = (signalIndex(op.kind) >= 0 ? 65.0 : 43.0) * k;
+                styledText(label, left, y - 3.0 * k, barWidth - digitsWidth, 13.0 * k, secondary, 0, 1);
+                styledText(digits, left, y - 3.0 * k, barWidth, 13.0 * k, secondary, 0, 1, Align.End);
+                rect(left, trackY, barWidth, 3.4 * k, 1.7 * k, outline);
+                rect(left, trackY, value * barWidth, 3.4 * k, 1.7 * k, activeWire);
+                rect(left + value * barWidth - 5.2 * k, trackY - 3.5 * k, 10.4 * k, 10.4 * k, 5.2 * k, ink);
+            }
+            for (let i = 0; i <= n; i += 1) {
+                const x0 = canvas.x + (i == 0 ? g.left : chainCenter(g, i - 1) + g.card * 0.5);
+                const x1 = canvas.x + (i == n ? g.right : chainCenter(g, i) - g.card * 0.5);
+                const y0 = center + chainOffset(g, i - 1);
+                const y1 = center + chainOffset(g, i);
+                graphLink(x0, y0, x1, y1, k);
+                const x = canvas.x + chainGap(g, i);
+                const y = (y0 + y1) * 0.5;
+                if drop == i || menu == i || (edit && selected + 1 == i && k > 0.6) {
+                    const hot = drop == i || menu == i;
+                    rect(x - 13.0, y - 13.0, 26.0, 26.0, 13.0, hot ? u32(0xff2966ca) : tint);
+                    strokeRect(x - 13.0, y - 13.0, 26.0, 26.0, 13.0, 1.0, activeWire);
+                    path(iconPath("plus"), x - 10.0, y - 10.0, 0.84, u32(0), ink, 1.75);
+                }
+            }
+            styledText(tr("Внутренний граф"), canvas.x + 24.0, canvas.y + 24.0, 170.0, 13.0, muted, 0, 1);
+            styledText(operationCount(n), canvas.x + g.width - 164.0, canvas.y + 24.0, 140.0, 13.0, muted, 0, 1, Align.End);
+            if n > 0 { path(iconPath("check"), canvas.x + g.width - 172.0, canvas.y + h - 55.0, 0.72, u32(0), green, 2.0); }
+            styledText(n > 0 ? tr("Порты подключены") : tr("Добавьте операцию"), canvas.x + g.width - 150.0, canvas.y + h - 55.0,
+                138.0, 13.0, muted, 0, 1);
+            return Ok(null);
+        }}).render();
+    return (new Scroll {key: 640031, width: w, height: h, axis: ScrollAxis.Horizontal, padding: 0.0,
+        background: paper, children: [diagram]}).render();
+}
+
+fn graphNavigation(s: &GraphWorkspace, x: float, w: float, height: float): Node {
+    const owner = clone(s.studio.chainZoom);
+    const g = chainLayout(w, height - 66.0, s.studio.steps.value.length, owner.value);
+    const zoom = g.zoom;
+    return (new Dialog {key: 640061, modal: false, open: true, anchorPoint: new UiPoint {x: x + 22.0, y: height - 66.0},
+        width: 158.0, padding: 5.0, radius: 14.0, background: raised, border: outline, borderWidth: 1.0,
+        children: [bar([
+            iconButton(640062, tr("Уменьшить"), "minus", 32.0, () => { owner.value = max(0.08, zoom * 0.8); }),
+            (new Text {value: toString(int(round(zoom * 100.0))) + "%", width: 44.0, size: 13.0, color: ink,
+                align: Align.Center, maxLines: 1}).render(),
+            iconButton(640063, tr("Увеличить"), "plus", 32.0, () => { owner.value = min(2.5, zoom * 1.25); }),
+            iconButton(640064, tr("Вписать граф"), "fit", 32.0, () => { owner.value = 0.0; }),
+        ], 2.0)]}).render();
+}
+
+fn insertOperation(s: &GraphWorkspace, kind: &string, plugin: bool) {
+    const at = s.studio.insertMenu.value;
+    s.studio.insertMenu.value = -1;
+    if at < 0 || at > s.studio.steps.value.length { return; }
+    s.studio.insertion.value = at;
+    if plugin { addPluginStep(s, kind); } else { addStep(s, kind); }
+    s.studio.insertion.value = -1;
+}
+
+fn insertPopup(s: &GraphWorkspace, w: float, h: float): Node {
+    const target = clone(s);
+    const steps = s.studio.steps.value;
+    const at = s.studio.insertMenu.value;
+    const label = at == 0 || at > steps.length ? tr("После входа") : tr("После «") + stepName(steps[at - 1]) + "»";
+    const plugins = s.plugins.value;
+    let items: Node[] = [];
+    for (let i = 0; i < min(256, plugins.length); i += 1) {
+        const p = &plugins[i];
+        if !p.enabled || !supportsImage(p.manifest.profile) || p.manifest.mask { continue; }
+        const id = p.manifest.id;
+        items.pushMove(menuItem(u64(646000) + u64(i), extensionLabel(p.manifest.id, p.manifest.name), 195.0, () => insertOperation(target, id, true)));
+    }
+    const tools = palette;
+    for (let i = 0; i < tools.length; i += 1) {
+        const kind = tools[i];
+        items.pushMove(menuItem(u64(647000) + u64(i), tr(toolName(kind)), 195.0, () => insertOperation(target, kind, false)));
+    }
+    const more = signalTools;
+    for (let i = 0; i < more.length; i += 1) {
+        const kind = more[i].kind;
+        items.pushMove(menuItem(u64(648000) + u64(i), tr(more[i].title), 195.0, () => insertOperation(target, kind, false)));
+    }
+    const listHeight = min(172.0, max(80.0, h * 0.26));
+    return (new Dialog {key: 640065, open: true, dim: u32(0), width: 217.0, radius: 13.0, padding: 10.0,
+        anchorPoint: new UiPoint {x: max(10.0, min(w - 227.0, s.studio.menuX.value)),
+            y: max(10.0, min(h - listHeight - 69.0, s.studio.menuY.value))},
+        background: raised, border: outline, borderWidth: 1.0,
+        onDismiss: () => { target.studio.insertMenu.value = -1; },
+        children: [caption(label, 12.0), (new Scroll {key: 640066, width: 195.0, height: listHeight,
+            gap: 2.0, padding: 0.0, children: items}).render()]}).render();
+}
+
+fn codePanel(s: &GraphWorkspace, w: float, h: float): Node {
+    const a = &s.studio;
+    const target = clone(s);
+    const raw = a.mode.value == 2;
+    const file = match fileName(a.inputFile.value) { Ok(name) => name ?? "", Err(_) => "" };
+    const label = raw ? (file == "" ? tr("Модуль WASM") : file) : "node.te";
+    const busy = s.importTask.value != null;
+    const head = (new Row {width: w, height: 62.0, padding: 14.0, gap: 10.0, align: Align.Center, children: [
+        glyph("code", 18.0), (new Text {value: label, font: Font.Mono, color: ink, width: max(80.0, w - 340.0), size: 13.0, maxLines: 1}).render(),
+        spacer(), action(640032, raw ? tr("Открыть модуль…") : tr("Открыть .te"), 144.0, () => selectSource(target, raw)),
+        action(640033, busy ? tr("Проверка…") : tr("Проверить"), 114.0, () => buildNode(target, "check")),
+    ]}).render();
+    let source: Node[] = [];
+    if raw {
+        const instructions = a.listing.value;
+        if file == "" || instructions.length == 0 {
+            source.pushMove(caption(file == "" ? "WebAssembly" : file, 18.0, ink));
+            source.pushMove(caption(file == "" ? tr("Откройте модуль .wasm или бандл .aplugin с обработчиком изображения.") :
+                tr("Нажмите «Проверить», чтобы выполнить пробный запуск и просмотреть инструкции."), 14.0, muted, false, 3));
+        } else {
+            for (let i = 0; i < instructions.length; i += 1) {
+                const row = instructions[i];
+                const functionLabel = startsWith(row, "<");
+                const color = functionLabel ? accent : startsWith(row, "f32.") ? u32(0xffc7b9ec) :
+                    startsWith(row, "call") ? green : secondary;
+                source.pushMove((new Row {width: w - 40.0, height: 21.0, gap: 24.0, align: Align.Center, children: [
+                    (new Text {value: toString(i + 1), width: 25.0, size: 13.0, color: muted, font: Font.Mono,
+                        align: Align.End, maxLines: 1}).render(),
+                    (new Text {value: functionLabel ? row : "    " + row, width: w - 98.0,
+                        size: 14.0, font: Font.Mono, color: color, maxLines: 1}).render()
+                ]}).render());
+            }
+        }
+    } else {
+        let numbers = "";
+        const count = min(500, max(14, split(a.source.value.text(), "\n").length));
+        for (let i = 0; i < count; i += 1) { numbers += toString(i + 1) + "\n"; }
+        source.pushMove((new Row {width: w - 40.0, gap: 20.0, align: Align.Start, children: [
+            (new Text {value: numbers, width: 35.0, size: 14.0, font: Font.Mono, color: muted, align: Align.End, maxLines: count}).render(),
+            (new TextInput {key: 640034, label: tr("Код Teyra"), model: clone(a.source), mode: TextInputMode.Multiline, disabled: busy,
+                width: w - 96.0, padding: 2.0, size: 15.0, color: u32(0xffc4cbd8), background: u32(0xff15161a), radius: 4.0, focusColor: outline}).render(),
+        ]}).render());
+    }
+    const notice = s.notice.value;
+    const passed = a.trial.value != "" && notice == tr("Модуль прошёл проверку");
+    const signature = raw && file != "" && indexOf(a.inputFile.value, ".wasm", 0) < 0 ? tr("Бандл плагина  ·  Float32") :
+        tr("Точка входа    process_channel   ·   f32");
+    return (new Column {width: w, height: h, gap: 0.0, background: 0xff15161a, children: [
+        head, rule(w),
+        (new Scroll {key: 640035, width: w, height: max(60.0, h - 159.0), padding: 20.0, gap: raw && file != "" ? 3.0 : 16.0, children: source}).render(),
+        (new Scroll {key: 640036, width: w, height: 96.0, padding: 20.0, gap: 9.0, background: header, children: [
+            bar([glyph(passed ? "check" : "code", 18.0, passed ? green : accent),
+                (new Text {value: passed ? notice : raw ? "WebAssembly" : "Teyra", width: w - 232.0, size: 14.0, color: ink}).render(),
+                spacer(), caption(tr("API нод v1"), 12.0)]),
+            caption(passed || notice == "" ? signature : notice, 13.0, passed ? accent : muted, false, 48),
+        ]}).render(),
+    ]}).render();
+}
+
+fn operationMenu(s: &GraphWorkspace, w: float): Node {
+    const a = &s.studio;
+    const target = clone(s);
+    const steps = a.steps.value;
+    const index = a.selected.value;
+    const open = a.dropdown.value == 640069;
+    let choices: Node[] = [];
+    if open {
+        for (let i = 0; i < steps.length; i += 1) {
+            const at = i;
+            choices.pushMove(menuItem(u64(649000) + u64(i), toString(i + 1) + "   " + stepName(steps[i]),
+                w - 16.0, () => { target.studio.selected.value = at; target.studio.dropdown.value = u64(0); }, index == at));
+        }
+    }
+    const title = stepName(steps[index]);
+    const button = (new Button {key: 640068, value: title, width: w, height: 38.0, padding: 0.0,
+        radius: 9.0, background: field, onClick: () => { target.studio.dropdown.value = open ? u64(0) : u64(640069); },
+        drawContent: c => {
+            styledText(title, c.x + 11.0, c.y + 10.0, c.width - 41.0, 14.0, ink, 0, 1);
+            path(iconPath("down"), c.x + c.width - 26.0, c.y + 11.0, 0.7, u32(0), muted, 2.0);
+            return Ok(null);
+        }}).render();
+    const listHeight: float = min(176.0, float(steps.length) * 30.0);
+    const popup = (new Popup {key: 640069, open: open, width: w, popupWidth: w, padding: 7.0, radius: 11.0, offset: 4.0,
+        background: raised, border: outline, borderWidth: 1.0, dismissLabel: tr("Закрыть список операций"), captureWheel: true,
+        onDismiss: () => { target.studio.dropdown.value = u64(0); }, children: [button],
+        content: open ? [(new Scroll {key: 640070, width: w - 16.0, height: listHeight, padding: 0.0,
+            gap: 2.0, children: choices}).render()] : []}).render();
+    return (new Column {width: w, gap: 7.0, children: [caption(tr("Операция")), popup]}).render();
+}
+
+fn portRow(width: float, title: &string, format: &string, output: bool): Node {
+    const dot = (new Column {width: 9.0, height: 9.0, background: output ? accent : surface, border: accent,
+        borderWidth: 2.0, radius: 4.5}).render();
+    return (new Row {width: width, gap: 8.0, align: Align.Center, children: [
+        dot, (new Text {value: title, width: 54.0, color: secondary, size: 13.5, maxLines: 1}).render(),
+        (new Text {value: format, width: width - 79.0, color: muted, size: 13.0, align: Align.End, maxLines: 1}).render()
+    ]}).render();
+}
+
+fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
+    const a = &s.studio;
+    const target = clone(s);
+    const w = width - 40.0;
+    const port = group || (a.mode.value == 2 && a.inputFile.value != "" && indexOf(a.inputFile.value, ".wasm", 0) < 0)
+        ? tr("Изображение · Float32") : tr("Канал · f32");
+    const steps = a.steps.value;
+    const index = a.selected.value;
+    const edit = group && s.currentCode.value != 0;
+    const mask = group && steps.length > 0 && maskResult(steps[steps.length - 1].kind);
+    let rows: Node[] = [];
+    if !edit || a.showIdentifier.value {
+        rows.pushMove(caption(tr("Свойства ноды"), 16.0, ink));
+        rows.pushMove(fieldEditor(640040, tr("Название"), s.nodeName, w));
+        if a.showIdentifier.value { rows.pushMove(fieldEditor(640041, tr("Идентификатор"), s.nodeId, w)); }
+        rows.pushMove(gap(1.0));
+        rows.pushMove(rule(w));
+        rows.pushMove(caption(tr("Порты"), 14.0, ink));
+        rows.pushMove(portRow(w, tr("Вход"), port, false));
+        rows.pushMove(portRow(w, tr("Выход"), mask ? tr("Маска · Float32") : port, true));
+        rows.pushMove(gap(1.0));
+        rows.pushMove(rule(w));
+        rows.pushMove(caption(tr("Внешние параметры"), 14.0, ink));
+    }
+    if group {
+        if index >= 0 && index < steps.length {
+            const op = &steps[index];
+            const primary = a.exposed.value == index;
+            if edit { rows.pushMove(bar([glyph(op.kind, 18.0, accent), caption(stepName(op), 16.0, ink)])); }
+            else { rows.pushMove(operationMenu(s, w)); }
+            if primary && !edit { rows.pushMove(fieldEditor(640042, tr("Параметр"), a.parameter, w)); }
+            const parameter = stepLabel(op.kind);
+            rows.pushMove(bar([(new Text {value: edit ? parameter : tr("По умолчанию"), width: w - 104.0, size: 13.0, color: secondary}).render(),
+                (new Text {value: signalValue(op.kind, op.settings.value), width: 98.0, size: 13.0, color: secondary, align: Align.End}).render()]));
+            const tool = signalIndex(op.kind);
+            if tool >= 0 { rows.pushMove(caption(tr(signalTools[tool].note), 12.0, muted, false, 4)); }
+            let low = 0.0;
+            let high = 1.0;
+            if op.kind == "plugin" {
+                const plugins = s.plugins.value;
+                for (let i = 0; i < plugins.length; i += 1) {
+                    if plugins[i].manifest.id != op.command { continue; }
+                    const parameter = clone(plugins[i].manifest.parameter);
+                    if parameter != null {
+                        low = max(parameter.minimum, min(0.0, op.settings.value));
+                        high = min(parameter.maximum, max(2.0, op.settings.value * 2.0));
+                        if low >= high { low = parameter.minimum; high = parameter.maximum; }
+                    }
+                }
+            }
+            rows.pushMove((new Slider {key: 640043, label: tr("Сила"), width: w, min: low, max: high,
+                step: 0.01, value: min(high, max(low, op.settings.value)), accent: accent, track: field,
+                onChange: value => { reportFailure(target.studio.steps.update(ops => { if index < ops.length { ops[index].settings.value = round(value * 100.0) / 100.0; } })); }}).render());
+            if !primary {
+                rows.pushMove(action(640044, tr("Сделать основным параметром"), w, () => makePrimary(target, index)));
+            }
+            if edit && primary { rows.pushMove(fieldEditor(640042, tr("Название параметра"), a.parameter, w)); }
+            const controls = a.groupControls.value;
+            const exposed = a.exposed.value;
+            if edit || !primary || controls.length > 0 {
+                rows.pushMove(rule(w));
+                rows.pushMove(caption(edit ? tr("Внешние параметры") : tr("Основной параметр"), 14.0, ink));
+                if exposed >= 0 && exposed < steps.length {
+                    const base = &steps[exposed];
+                    rows.pushMove(bar([glyph(base.kind, 16.0), menuItem(640071, a.parameter.value.text(), w - 103.0,
+                        () => { target.studio.selected.value = exposed; }), spacer(),
+                        caption(signalValue(base.kind, base.settings.value), 13.0, secondary)]));
+                }
+            }
+            for (let i = 0; i < controls.length; i += 1) {
+                const pos = i;
+                const step = controls[i].step;
+                if step < 0 || step >= steps.length { continue; }
+                const key = u64(643000) + u64(i) * 4;
+                rows.pushMove(rule(w));
+                rows.pushMove(bar([action(key, stepName(steps[step]), w - 40.0, () => { target.studio.selected.value = step; }, false, step == index),
+                    iconButton(key + 1, tr("Убрать параметр"), "close", 32.0, () => removeControl(target, pos, true))]));
+                rows.pushMove(fieldEditor(key + 2, tr("Название параметра ") + toString(i + 2), controls[i].label, w));
+            }
+            if primary && controls.length == 0 && edit {
+                rows.pushMove(menuItem(640073, tr("Скрыть внешний параметр"), w, () => { target.studio.exposed.value = -1; }));
+            }
+            if exposed >= 0 && controls.length + 1 < steps.length {
+                rows.pushMove((new Button {key: 640050, value: tr("Добавить параметр"), width: w, height: 28.0, padding: 0.0, size: 13.0, color: accent, background: u32(0), onClick: () => addControl(target)}).render());
+            }
+
+        }
+        if edit {
+            if index >= 0 && index < steps.length {
+                const before = index > 0 ? stepName(steps[index - 1]) : tr("Вход");
+                const after = index + 1 < steps.length ? stepName(steps[index + 1]) : tr("Выход");
+                rows.pushMove(rule(w));
+                rows.pushMove(caption(tr("Связи"), 14.0, ink));
+                rows.pushMove(portRow(w, tr("Откуда"), before, false));
+                rows.pushMove(portRow(w, tr("Куда"), after, true));
+            }
+            rows.pushMove(caption(tr("Область изменений"), 14.0, ink));
+            rows.pushMove(caption(tr("Только этот граф. Нода в библиотеке останется прежней."), 13.0, muted, false, 2));
+        }
+        if index >= 0 && index < steps.length {
+            rows.pushMove(menuItem(640045, tr("Удалить операцию"), w, () => removeStep(target)));
+        }
+        if s.notice.value != "" { rows.pushMove(caption(s.notice.value, 13.0, accent, false, 5)); }
+    } else {
+        rows.pushMove(fieldEditor(640042, tr("Параметр 0 · f32"), a.parameter, w));
+        rows.pushMove(fieldEditor(640046, tr("По умолчанию"), a.initial, w));
+        const controls = a.wasmControls.value;
+        for (let i = 0; i < controls.length; i += 1) {
+            const pos = i;
+            const key = u64(644000) + u64(i) * 4;
+            rows.pushMove(rule(w));
+            rows.pushMove(bar([caption(tr("Параметр ") + toString(i + 1) + " · f32", 14.0, accent), spacer(),
+                iconButton(key, tr("Убрать параметр"), "close", 32.0, () => removeControl(target, pos, false))]));
+            rows.pushMove(fieldEditor(key + 1, tr("Название параметра ") + toString(i + 2), controls[i].label, w));
+            rows.pushMove(fieldEditor(key + 2, tr("По умолчанию ") + toString(i + 2), controls[i].initial, w));
+        }
+        if controls.length < 31 { rows.pushMove((new Button {key: 640050, value: tr("Добавить параметр"), width: w, height: 28.0, padding: 0.0, size: 13.0, color: accent, background: u32(0), onClick: () => addControl(target)}).render()); }
+        rows.pushMove(rule(w));
+        rows.pushMove(caption(tr("Пробный запуск"), 14.0, ink));
+        rows.pushMove(fieldEditor(640047, tr("Вход"), a.sample, w));
+        rows.pushMove(bar([caption(tr("Выход")), spacer(), caption(a.trial.value == "" ? "—" : a.trial.value, 15.0, green)]));
+    }
+    rows.pushMove(menuItem(640072, a.showIdentifier.value ? tr("Скрыть реквизиты") : edit ? tr("Свойства ноды…") : tr("Идентификатор…"), w,
+        () => { target.studio.showIdentifier.value = !target.studio.showIdentifier.value; }));
+    return (new Scroll {key: 640049, width: width, height: h, background: surface, gap: 15.0, padding: 20.0, children: rows}).render();
+}
+
+export fn authorView(s: &GraphWorkspace, width: float, height: float): Node {
+    const target = clone(s);
+    const mode = s.studio.mode.value;
+    const group = mode == 0;
+    const edit = s.currentCode.value != 0;
+    const busy = s.importTask.value != null;
+    const w = max(862.0, width);
+    const h = height - 66.0;
+    const titleWidth: float = min(470.0, w - 420.0);
+    let headerItems = [iconButton(640001, tr("Отмена"), "back", 36.0, () => leavePage(target)),
+        (new Text {value: edit ? graphLabel(activeGraph(s).title) + "   /   " + s.nodeName.value.text() : tr("Новая нода"), width: edit ? titleWidth : 142.0, size: 16.0, color: ink}).render(), spacer()];
+    const names = [tr("Конструктор"), "Teyra", "WASM"];
+    if !edit {
+        let switches: Node[] = [];
+        for (let i = 0; i < names.length; i += 1) {
+            const index = i;
+            switches.pushMove((new Button {key: u64(640002) + u64(i), value: names[i], width: i == 0 ? 136.0 : 78.0, height: 32.0,
+                size: 13.5, padding: 3.0, align: Align.Center, color: index == mode ? ink : muted, background: index == mode ? field : u32(0),
+                radius: 8.0, onClick: () => changeEditorMode(target, index)}).render());
+        }
+        headerItems.pushMove((new Row {width: 304.0, padding: 4.0, gap: 2.0, background: paper, radius: 11.0, children: switches}).render());
+    }
+    headerItems.pushMove(spacer());
+    headerItems.pushMove(iconButton(640048, tr("Экспортировать .anode…"), "output", 32.0, () => buildNode(target, "export")));
+    if edit { headerItems.pushMove(action(640007, tr("Отмена"), 90.0, () => leavePage(target))); }
+    headerItems.pushMove(action(640005, busy ? tr("Проверка…") : edit ? tr("Сохранить изменения") : tr("Сохранить в библиотеку"), 190.0, () => buildNode(target, "save"), true));
+    const right = w <= 1040.0 ? 264.0 : group ? min(384.0, max(304.0, w * 0.2325)) : min(384.0, max(320.0, w * 0.25));
+    const left = group ? (w <= 1040.0 ? 188.0 : min(264.0, max(204.0, w * 0.165))) : 0.0;
+    const center = w - right - left;
+    let columns: Node[] = [];
+    if group {
+        columns.pushMove(graphParts(s, left, h));
+        columns.pushMove(panelMotion("author-steps", toString(s.studio.steps.value.length) + "/" + toString(s.studio.chainZoom.value), innerGraph(s, center, h)));
+    }
+    else { columns.pushMove(codePanel(s, center, h)); }
+    columns.pushMove(properties(s, right, h, group));
+    let layers = [
+        (new Row {width: w, height: 66.0, padding: 14.0, gap: 8.0, background: header, align: Align.Center, children: headerItems}).render(),
+        panelMotion("author-mode", toString(mode), bar(columns, 0.0))];
+    if group {
+        layers.pushMove(graphNavigation(s, left, center, height));
+        if s.studio.insertMenu.value >= 0 { layers.pushMove(insertPopup(s, width, height)); }
+    }
+    const page = (new Column {width: w, height: height, gap: 0.0, background: paper, children: layers}).render();
+    if w <= width { return page; }
+    return (new Scroll {key: 640006, width: width, height: height, padding: 0.0, axis: ScrollAxis.Horizontal, children: [page]}).render();
+}

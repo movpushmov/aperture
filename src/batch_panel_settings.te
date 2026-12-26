@@ -1,0 +1,139 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {min} from "std/math";
+import {clone} from "std/memory";
+import {Column, Node, Text} from "std/ui";
+import {BatchOptions} from "./batch_options";
+import {BatchPanelForm} from "./batch_panel_form";
+import {BatchChoice, batchCard, batchChoices, batchInk, batchInput, batchMuted, batchRow, batchSwitch, batchText} from "./batch_panel_widgets";
+
+const calibrationModes: BatchChoice[] = [new BatchChoice {value: "off", label: "Выкл."},
+    new BatchChoice {value: "optional", label: "Если есть"}, new BatchChoice {value: "required", label: "Обязательно"}];
+
+const colorModes: BatchChoice[] = [new BatchChoice {value: "auto", label: "Авто CFA"}, new BatchChoice {value: "none", label: "Без CFA"},
+    new BatchChoice {value: "RGGB", label: "RGGB"}, new BatchChoice {value: "BGGR", label: "BGGR"},
+    new BatchChoice {value: "GRBG", label: "GRBG"}, new BatchChoice {value: "GBRG", label: "GBRG"}];
+
+const demosaicModes: BatchChoice[] = [new BatchChoice {value: "bilinear", label: "Билинейная"}, new BatchChoice {value: "vng", label: "VNG"}];
+
+const normalizationModes: BatchChoice[] = [new BatchChoice {value: "off", label: "Выкл."},
+    new BatchChoice {value: "affine", label: "Фон и масштаб"}, new BatchChoice {value: "offset", label: "Фон"},
+    new BatchChoice {value: "scale", label: "Масштаб"}];
+
+const rejectionModes: BatchChoice[] = [new BatchChoice {value: "off", label: "Выкл."}, new BatchChoice {value: "sigma", label: "Sigma"},
+    new BatchChoice {value: "winsorized", label: "Winsorized"}, new BatchChoice {value: "percentile", label: "Percentile"},
+    new BatchChoice {value: "minmax", label: "MinMax"}];
+
+fn sectionHeading(text: &string): Node => batchText(text, 15.0, batchInk);
+
+fn calibrationMode(key: u64, title: &string, selected: &string, width: float, set: fn(string):void): Node {
+    if width < 295.0 { return batchChoices(key, title, calibrationModes, selected, width, 3, set); }
+    const name = (new Text {value: title, width: 41.0, size: 13.0, color: batchInk, maxLines: 1}).render();
+    return batchRow([name, batchChoices(key, "", calibrationModes, selected, width - 47.0, 3, set)]);
+}
+
+fn calibrationSettings(form: &BatchPanelForm, options: &BatchOptions, width: float): Node {
+    const fields = form.params.fields;
+    const inner = width - 20.0;
+    const half = (inner - 6.0) * 0.5;
+    const state = clone(form.options);
+    return batchCard(width, [sectionHeading(tr("Калибровка")),
+        calibrationMode(120100, "Bias", options.grouping.bias, inner, choice => { state.value.grouping.bias = choice; }),
+        calibrationMode(120110, "Dark", options.grouping.dark, inner, choice => { state.value.grouping.dark = choice; }),
+        calibrationMode(120120, "Flat", options.grouping.flat, inner, choice => { state.value.grouping.flat = choice; }),
+        batchSwitch(120130, tr("Общие флэты между ночами"), inner, options.grouping.sharedFlats,
+            checked => { state.value.grouping.sharedFlats = checked; }),
+        batchRow([batchInput(120131, tr("Допуск экспозиции, с"), fields.exposureTolerance, half),
+            batchInput(120132, tr("Допуск температуры, °C"), fields.temperatureTolerance, half)]),
+        batchSwitch(120133, tr("Косметическая коррекция"), inner, options.cosmetic,
+            checked => { state.value.cosmetic = checked; }),
+    ]);
+}
+
+fn registrationSettings(form: &BatchPanelForm, options: &BatchOptions, width: float): Node {
+    const state = clone(form.options);
+    const inner = width - 20.0;
+    let rows: Node[] = [sectionHeading(tr("Регистрация")),
+        batchSwitch(120140, tr("Выравнивание по звёздам"), inner, options.align, checked => { state.value.align = checked; })];
+    if options.align { rows.pushMove(batchSwitch(120141, tr("Общая опора для фильтров"), inner, options.sharedReference,
+        checked => { state.value.sharedReference = checked; })); }
+    return batchCard(width, rows);
+}
+
+fn reconstructionSettings(form: &BatchPanelForm, options: &BatchOptions, width: float): Node {
+    const fields = form.params.fields;
+    const state = clone(form.options);
+    const inner = width - 20.0;
+    const half = (inner - 6.0) * 0.5;
+    const drizzle = options.drizzleScale > 0;
+    let rows: Node[] = [sectionHeading(tr("Цвет и дискретизация")),
+        batchChoices(120150, tr("Матрица сенсора"), colorModes, options.cfa, inner, 3, choice => {
+            reportFailure(state.update(value => { value.cfa = choice; if choice == "none" { value.cfaDrizzle = false; } }));
+        }),
+    ];
+    if options.cfa != "none" && !options.cfaDrizzle {
+        rows.pushMove(batchChoices(120156, tr("Дебайеризация"), demosaicModes, options.debayerMethod, inner, 2,
+            choice => { state.value.debayerMethod = choice; }));
+    }
+    rows.pushMove(batchSwitch(120158, tr("Интеграция Drizzle"), inner, drizzle, checked => {
+        reportFailure(state.update(value => {
+            if checked { value.drizzleScale = 2; }
+            else { value.drizzleScale = 0; value.cfaDrizzle = false; value.coverage = false; }
+        }));
+    }));
+    if drizzle {
+        rows.pushMove(batchRow([batchInput(120159, tr("Масштаб Drizzle"), fields.drizzleScale, half),
+            batchInput(120160, tr("Капля Drizzle"), fields.drizzleDrop, half)]));
+        if options.cfa != "none" {
+            rows.pushMove(batchSwitch(120161, "CFA Drizzle", inner, options.cfaDrizzle,
+                checked => { state.value.cfaDrizzle = checked; }));
+        }
+        rows.pushMove(batchSwitch(120162, tr("Карта покрытия"), inner, options.coverage,
+            checked => { state.value.coverage = checked; }));
+    }
+    return batchCard(width, rows);
+}
+
+fn integrationSettings(form: &BatchPanelForm, options: &BatchOptions, width: float): Node {
+    const fields = form.params.fields;
+    const state = clone(form.options);
+    const inner = width - 20.0;
+    const half = (inner - 6.0) * 0.5;
+    let rows: Node[] = [sectionHeading(tr("Нормализация и сложение")),
+        batchChoices(120170, tr("Локальная нормализация"), normalizationModes, options.normalization, inner, 3,
+            choice => { state.value.normalization = choice; }),
+    ];
+    if options.normalization != "off" { rows.pushMove(batchInput(120174, tr("Шаг сетки, px"), fields.spacing, min(inner, 240.0))); }
+    if options.drizzleScale == 0 {
+        rows.pushMove(batchChoices(120180, tr("Отбраковка пикселей"), rejectionModes, options.rejection, inner, 3,
+            choice => { state.value.rejection = choice; }));
+        if options.rejection != "off" {
+            const unit = match options.rejection {
+                "minmax" => tr("Число отсчётов"), "percentile" => tr("Доля от модуля медианы"), _ => tr("Пороги в σ"),
+            };
+            rows.pushMove(batchText(unit, 12.0, batchMuted));
+            rows.pushMove(batchRow([batchInput(120185, tr("Нижний порог"), fields.rejectLow, half, tr("По умолчанию")),
+                batchInput(120186, tr("Верхний порог"), fields.rejectHigh, half, tr("По умолчанию"))]));
+        }
+    }
+    return batchCard(width, rows);
+}
+
+fn qualitySettings(form: &BatchPanelForm, options: &BatchOptions, width: float): Node {
+    const fields = form.params.fields;
+    const state = clone(form.options);
+    const inner = width - 20.0;
+    const half = (inner - 6.0) * 0.5;
+    return batchCard(width, [sectionHeading(tr("Автоматический отбор")),
+        batchRow([batchInput(120190, tr("Звёзд от"), fields.minStars, half, "0"), batchInput(120191, tr("FWHM до, px"), fields.maxFwhm, half, "—")]),
+        batchSwitch(120192, tr("Взвешивать по качеству"), inner, options.qualityWeights,
+            checked => { state.value.qualityWeights = checked; }),
+    ]);
+}
+
+export fn batchPanelSettings(form: &BatchPanelForm, width: float): Node {
+    const options = form.options.value;
+    return (new Column {width: width, gap: 7.0, children: [calibrationSettings(form, options, width),
+        registrationSettings(form, options, width), qualitySettings(form, options, width), reconstructionSettings(form, options, width),
+        integrationSettings(form, options, width)]}).render();
+}

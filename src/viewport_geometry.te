@@ -1,0 +1,233 @@
+import {absFloat, ceil, floor, isFinite, max, min} from "std/math";
+import {clone, read, share, write} from "std/memory";
+import {Event, EventKind, Modifier, UiRect} from "std/ui";
+import {maximumSamples} from "./image";
+import {ImageNavigation, PreviewRect, validateNavigation, validatePreviewRect} from "./image_view_state";
+
+const minZoom = 1.0 / 64.0;
+const maxZoom = 64.0;
+
+export struct ViewportPoint { x: float; y: float; }
+export struct ViewportPixel { x: int; y: int; }
+
+export struct ViewportPointer { private location: Shared<ViewportPoint | null>; }
+
+export fn newViewportPointer(): ViewportPointer =>
+    new ViewportPointer {location: share<ViewportPoint | null>(null)};
+
+export fn trackViewportPointer(pointer: &ViewportPointer, event: &Event): void {
+    if event.kind == EventKind.PointerMove || event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp {
+        if isFinite(event.x) && isFinite(event.y) {
+            const position = new ViewportPoint {x: event.x, y: event.y};
+            write(pointer.location, value => { value = clone(position); });
+        }
+    } else if event.kind == EventKind.Focus && event.code == 0 {
+        write(pointer.location, value => { value = null; });
+    }
+}
+
+export fn viewportPointerLocation(pointer: &ViewportPointer): ViewportPoint | null => read(pointer.location, value => clone(value));
+
+export struct ViewportGeometry {
+    region: PreviewRect;
+    canvas: UiRect;
+    navigation: ImageNavigation;
+    scale: float;
+    imageX: float;
+    imageY: float;
+}
+
+export enum ViewportAction { Navigate(ImageNavigation), Select(PreviewRect), Pick(ViewportPixel) }
+
+export struct ViewportGesture {
+    private origin: ViewportGeometry | null = null;
+    private anchor: ViewportPixel = new ViewportPixel {x: 0, y: 0};
+    private x: float = 0.0;
+    private y: float = 0.0;
+    private selecting: bool = false;
+    private moved: bool = false;
+    selection: PreviewRect | null = null;
+}
+
+export struct ViewportUpdate {
+    handled: bool = false;
+    action: ViewportAction | null = null;
+}
+
+export fn viewportFit(): ImageNavigation => new ImageNavigation {};
+
+export fn viewportActualSize(navigation: &ImageNavigation): ImageNavigation =>
+    new ImageNavigation {zoom: 1.0, centerX: navigation.centerX, centerY: navigation.centerY};
+
+export fn sameViewportRegion(a: &PreviewRect, b: &PreviewRect): bool =>
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+
+export fn sameViewportBounds(a: &UiRect, b: &UiRect): bool =>
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+
+export fn intersectViewport(a: &UiRect, b: &UiRect): UiRect {
+    const x = max(a.x, b.x);
+    const y = max(a.y, b.y);
+    return new UiRect {x: x, y: y, width: max(0.0, min(a.x + a.width, b.x + b.width) - x),
+        height: max(0.0, min(a.y + a.height, b.y + b.height) - y)};
+}
+
+fn center(value: float, image: float, window: float): float {
+    const half = min(0.5, window / (2.0 * image));
+    return max(half, min(value, 1.0 - half));
+}
+
+fn navigationAt(region: &PreviewRect, canvas: &UiRect, scale: float, x: float, y: float): ImageNavigation =>
+    new ImageNavigation {zoom: scale, centerX: center(x, float(region.width) * scale, canvas.width),
+        centerY: center(y, float(region.height) * scale, canvas.height)};
+
+export fn viewportGeometry(region: &PreviewRect, nav: &ImageNavigation, canvas: &UiRect): Result<ViewportGeometry, string> {
+    validatePreviewRect(region, maximumSamples, maximumSamples)?;
+    validateNavigation(nav)?;
+    if !isFinite(canvas.x) || !isFinite(canvas.y) || !isFinite(canvas.width) || !isFinite(canvas.height)
+        || canvas.width <= 0.0 || canvas.height <= 0.0 || canvas.width > 1000000.0 || canvas.height > 1000000.0 {
+        return Err("Invalid image viewport bounds");
+    }
+    const fitting = nav.zoom == 0.0;
+    const scale = fitting ? min(canvas.width / float(region.width), canvas.height / float(region.height)) : nav.zoom;
+    if scale <= 0.0 { return Err("The image viewport is too small"); }
+    const arranged = fitting ? viewportFit() : navigationAt(region, canvas, scale, nav.centerX, nav.centerY);
+    return Ok(new ViewportGeometry {region: clone(region), canvas: clone(canvas), navigation: clone(arranged), scale: scale,
+        imageX: canvas.x + canvas.width * 0.5 - arranged.centerX * float(region.width) * scale,
+        imageY: canvas.y + canvas.height * 0.5 - arranged.centerY * float(region.height) * scale});
+}
+
+export fn projectViewportRect(view: &ViewportGeometry, region: &PreviewRect): UiRect =>
+    new UiRect {x: view.imageX + float(region.x - view.region.x) * view.scale,
+        y: view.imageY + float(region.y - view.region.y) * view.scale,
+        width: float(region.width) * view.scale, height: float(region.height) * view.scale};
+
+export fn visibleViewport(view: &ViewportGeometry): UiRect => intersectViewport(view.canvas, projectViewportRect(view, view.region));
+
+export fn insideViewport(bounds: &UiRect, x: float, y: float): bool =>
+    x >= bounds.x && y >= bounds.y && x < bounds.x + bounds.width && y < bounds.y + bounds.height;
+
+fn regionCoordinate(position: float, origin: float, scale: float, extent: int): float =>
+    max(0.0, min(float(extent), (position - origin) / scale));
+
+export fn viewportPixel(view: &ViewportGeometry, x: float, y: float): ViewportPixel | null {
+    if !insideViewport(visibleViewport(view), x, y) { return null; }
+    return new ViewportPixel {
+        x: view.region.x + min(view.region.width - 1, int(regionCoordinate(x, view.imageX, view.scale, view.region.width))),
+        y: view.region.y + min(view.region.height - 1, int(regionCoordinate(y, view.imageY, view.scale, view.region.height))),
+    };
+}
+
+export fn zoomViewport(view: &ViewportGeometry, x: float, y: float, factor: float): ImageNavigation {
+    if !isFinite(factor) || factor <= 0.0 || !insideViewport(visibleViewport(view), x, y) {
+        return clone(view.navigation);
+    }
+    const wanted = view.scale * factor;
+    if factor == 1.0 || (wanted < minZoom && view.scale < minZoom) || (wanted > maxZoom && view.scale > maxZoom) {
+        return clone(view.navigation);
+    }
+    const scale = max(minZoom, min(maxZoom, wanted));
+    const centerX = view.canvas.x + view.canvas.width * 0.5;
+    const centerY = view.canvas.y + view.canvas.height * 0.5;
+    return navigationAt(view.region, view.canvas, scale,
+        ((x - view.imageX) / view.scale - (x - centerX) / scale) / float(view.region.width),
+        ((y - view.imageY) / view.scale - (y - centerY) / scale) / float(view.region.height));
+}
+
+export fn panViewport(view: &ViewportGeometry, dx: float, dy: float): ImageNavigation {
+    if view.navigation.zoom == 0.0 || !isFinite(dx) || !isFinite(dy) { return clone(view.navigation); }
+    return navigationAt(view.region, view.canvas, view.scale,
+        view.navigation.centerX - dx / (float(view.region.width) * view.scale),
+        view.navigation.centerY - dy / (float(view.region.height) * view.scale));
+}
+
+fn selectionPixel(view: &ViewportGeometry, x: float, y: float): ViewportPixel {
+    const visible = visibleViewport(view);
+    const left = int(floor(regionCoordinate(visible.x, view.imageX, view.scale, view.region.width)));
+    const top = int(floor(regionCoordinate(visible.y, view.imageY, view.scale, view.region.height)));
+    const right = int(ceil(regionCoordinate(visible.x + visible.width, view.imageX, view.scale, view.region.width))) - 1;
+    const bottom = int(ceil(regionCoordinate(visible.y + visible.height, view.imageY, view.scale, view.region.height))) - 1;
+    const column = int(regionCoordinate(x, view.imageX, view.scale, view.region.width));
+    const row = int(regionCoordinate(y, view.imageY, view.scale, view.region.height));
+    return new ViewportPixel {x: view.region.x + max(left, min(right, column)),
+        y: view.region.y + max(top, min(bottom, row))};
+}
+
+fn selectionRect(anchor: &ViewportPixel, end: &ViewportPixel): PreviewRect =>
+    new PreviewRect {x: min(anchor.x, end.x), y: min(anchor.y, end.y),
+        width: max(anchor.x, end.x) - min(anchor.x, end.x) + 1,
+        height: max(anchor.y, end.y) - min(anchor.y, end.y) + 1};
+
+fn navigationUpdate(current: &ImageNavigation, next: ImageNavigation): ViewportUpdate {
+    if current.zoom == next.zoom && current.centerX == next.centerX && current.centerY == next.centerY {
+        return new ViewportUpdate {handled: true};
+    }
+    return new ViewportUpdate {handled: true, action: ViewportAction.Navigate(next)};
+}
+
+export fn cancelViewportGesture(gesture: &mut ViewportGesture): bool {
+    const active = gesture.origin != null;
+    gesture.origin = null;
+    gesture.selection = null;
+    gesture.moved = false;
+    return active;
+}
+
+export fn viewportGesture(gesture: &mut ViewportGesture, view: &ViewportGeometry, event: &Event,
+    wheelAnchor: &ViewportPoint): ViewportUpdate {
+    if event.kind == EventKind.PointerCancel || (event.kind == EventKind.Focus && event.code == 0) {
+        return new ViewportUpdate {handled: cancelViewportGesture(gesture)};
+    }
+    if event.kind == EventKind.Scroll {
+        if !isFinite(event.y) || event.y == 0.0 || !insideViewport(visibleViewport(view), wheelAnchor.x, wheelAnchor.y) {
+            return new ViewportUpdate {};
+        }
+        if gesture.origin != null { return new ViewportUpdate {handled: true}; }
+        // AppKit sends 32 logical units for one wheel notch and continuous trackpad deltas.
+        const magnitude = 1.0 + min(absFloat(event.y), 512.0) / 128.0;
+        const factor = event.y > 0.0 ? magnitude : 1.0 / magnitude;
+        return navigationUpdate(view.navigation, zoomViewport(view, wheelAnchor.x, wheelAnchor.y, factor));
+    }
+    if event.kind == EventKind.PointerDown && event.code == 0 {
+        cancelViewportGesture(gesture);
+        match viewportPixel(view, event.x, event.y) {
+            point: ViewportPixel => {
+                gesture.origin = clone(view);
+                gesture.anchor = point;
+                gesture.selecting = (event.flags & Modifier.Shift) != 0;
+                gesture.x = event.x;
+                gesture.y = event.y;
+                return new ViewportUpdate {handled: true};
+            },
+            null => { return new ViewportUpdate {}; },
+        };
+    }
+    const released = event.kind == EventKind.PointerUp && event.code == 0;
+    if !released && event.kind != EventKind.PointerMove { return new ViewportUpdate {}; }
+    const origin = match &gesture.origin {
+        start: ViewportGeometry => clone(start),
+        null => { return new ViewportUpdate {}; },
+    };
+    if !sameViewportRegion(origin.region, view.region) || !sameViewportBounds(origin.canvas, view.canvas)
+        || !isFinite(event.x) || !isFinite(event.y) {
+        return new ViewportUpdate {handled: cancelViewportGesture(gesture)};
+    }
+    const dx = event.x - gesture.x;
+    const dy = event.y - gesture.y;
+    gesture.moved = gesture.moved || dx * dx + dy * dy >= 9.0;
+    let update = new ViewportUpdate {handled: true};
+    if gesture.moved && gesture.selecting {
+        const area = selectionRect(gesture.anchor, selectionPixel(view, event.x, event.y));
+        if released { update.action = ViewportAction.Select(area); }
+        else { gesture.selection = area; }
+    } else if gesture.moved {
+        update = navigationUpdate(view.navigation, panViewport(origin, dx, dy));
+    } else if released {
+        match viewportPixel(view, event.x, event.y) {
+            point: ViewportPixel => { update.action = ViewportAction.Pick(point); },
+            null => {},
+        };
+    }
+    if released { cancelViewportGesture(gesture); }
+    return update;
+}

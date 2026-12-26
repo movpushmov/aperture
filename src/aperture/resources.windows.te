@@ -1,0 +1,24 @@
+import {tr} from "../localization";
+import {Pointer, free, fromAddress, utf16} from "std/ffi";
+import native fn setSearch(flags: u32): int from "kernel32.dll" as "SetDefaultDllDirectories";
+import native fn addSearch(folder: Pointer): Pointer from "kernel32.dll" as "AddDllDirectory";
+import {join, parent} from "std/path";
+import {executablePath} from "std/platform";
+
+export fn appContents(): Result<string, string> {
+    const folder = parent(executablePath()?)? ?? "";
+    if folder == "" { return Err(tr("Не удалось найти папку приложения")); }
+    return Ok(folder);
+}
+
+// All processes, including graph workers, use the runtime of their own
+// portable installation, independently of the current working directory.
+export fn configureRuntime(): Result<null, string> {
+    const dir = join(appContents()?, "Resources/Runtime")?;
+    const path = utf16(dir)?.address();
+    defer { unsafe free(unsafe fromAddress(path)); }
+    if unsafe setSearch(u32(0x1000)) == 0 || (unsafe addSearch(unsafe fromAddress(path))).isNull() {
+        return Err(tr("Не удалось подключить библиотеки приложения"));
+    }
+    return Ok(null);
+}

@@ -1,0 +1,23 @@
+import {EditHistory, closeHistory} from "./edit_history";
+import {Image} from "./image";
+import {ViewState} from "./image_view_state";
+
+export struct ProjectDocument {
+    id: string;
+    title: string;
+    image: Shared<Image>;
+    history: EditHistory;
+    linear: bool;
+    midtone: float;
+    maskId: string | null = null;
+    maskEnabled: bool = false;
+    maskInverted: bool = false;
+    maskVisible: bool = false;
+    viewState: ViewState = new ViewState {};
+}
+
+export struct WorkspaceProject { activeId: string; documents: ProjectDocument[]; syncNavigation: bool = false; }
+
+export fn closeProject(project: &WorkspaceProject) {
+    for (let i = 0; i < project.documents.length; i += 1) { closeHistory(project.documents[i].history); }
+}

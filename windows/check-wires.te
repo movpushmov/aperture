@@ -1,0 +1,133 @@
+import {clone} from "std/memory";
+// Build with the release cross-compiler and run beside Aperture.exe.
+// Samples measure command submission for six changing cables, excluding
+// presentation, shader warm-up and the pixel readback below.
+import {graphCanvas} from "../src/aperture/canvas";
+import {newGraphWorkspace, stopGraphWorkspace, publishGraph} from "../src/aperture/session";
+import {GraphEdge, GraphNode, ProcessingGraph, NodeSettings} from "../src/aperture/graph";
+import {newViewportPointer} from "../src/viewport_geometry";
+import {Canvas, Node} from "std/ui";
+import {configureRuntime} from "../src/aperture/resources";
+import {wire} from "../src/aperture/graph-wire";
+import {window, UiRect, withClip, clear, EventKind, WindowControl} from "std/ui";
+import {monotonicNanos} from "std/time";
+import {toString} from "std/text";
+import {store} from "std/reactivity";
+import native fn submitWire(x: float, y: float, dx: float, dy: float, a: float, b: float,
+    progress: float, width: float, color: u32, dashed: int): int from "teyra_ui_native.dll" as "ap_ui_wire";
+import {Pointer, nullPointer, fromAddress} from "std/ffi";
+import {loadU64} from "std/raw";
+import {print, eprint} from "std/io";
+
+import native fn windows(count: &mut int): Pointer from "SDL3.dll" as "SDL_GetWindows";
+import native fn release(p: Pointer): void from "SDL3.dll" as "SDL_free";
+import native fn renderer(w: Pointer): Pointer from "SDL3.dll" as "SDL_GetRenderer";
+import native fn pixels(r: Pointer, region: Pointer): Pointer from "SDL3.dll" as "SDL_RenderReadPixels";
+import native fn destroy(surface: Pointer): void from "SDL3.dll" as "SDL_DestroySurface";
+import native fn pixel(surface: Pointer, x: int, y: int, red: &mut u8, green: &mut u8, blue: &mut u8, alpha: &mut u8): bool from "SDL3.dll" as "SDL_ReadSurfacePixel";
+unsafe fn verify(scale: float): bool {
+    let count = 0;
+    const list = windows(count).address();
+    if list == 0 { return false; }
+    defer release(fromAddress(list));
+    if count != 1 { return false; }
+    const gpu = renderer(fromAddress(loadU64(fromAddress(list))));
+    if gpu.isNull() { eprint("SDL GPU renderer required"); return false; }
+    const frame = pixels(gpu, nullPointer()).address();
+    if frame == 0 { return false; }
+    defer destroy(fromAddress(frame));
+    for (let i = 0; i < 4; i += 1) {
+        let r: u8 = 0;
+        let g: u8 = 0;
+        let b: u8 = 0;
+        let a: u8 = 0;
+        const sampleX = [20, 80, 420, 580];
+        if !pixel(fromAddress(frame), int(f64(sampleX[i]) * scale), int(15.0 * scale), r, g, b, a) { return false; }
+        // x=20 clipped, 80 on the line, 420 past the half-drawn tip, 580 past the end.
+        if (b > 120) != (i == 1) { return false; }
+    }
+    return true;
+}
+
+fn run(): Result<null, string> {
+    configureRuntime()?;
+    // Exercise the actual viewport callback, including the clip and the
+    // settled frame, with the same inputs on every machine.
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    let nodes: GraphNode[] = [];
+    let edges: GraphEdge[] = [];
+    for (let i = 0; i < 19; i += 1) {
+        nodes.pushMove(new GraphNode {id: i + 1, title: "Operation " + toString(i + 1),
+            x: f64(i % 7) * 215.0, y: f64(i / 7) * 160.0, kind: i == 0 ? "source" : i % 2 == 1 ? "stretch" : "image",
+            settings: new NodeSettings {}});
+        if i > 0 { edges.push(new GraphEdge {from: i, to: i + 1}); }
+    }
+    publishGraph(session, new ProcessingGraph {title: "Graph", nodes: nodes, edges: edges, selected: 7}, false, true);
+    session.reducedMotion.value = true;
+    const draw = match graphCanvas(session, newViewportPointer(), 1050.0, 640.0) {
+        Node.Custom(value) => clone(value.drawResult),
+        _ => { return Err("Graph no longer uses a custom canvas"); },
+    };
+    const callback = match draw {
+        renderer: fn(&Canvas): Result<null, string> => renderer,
+        null => { return Err("Missing draw callback"); },
+    };
+    const step = store(0);
+    return window("Aperture wire check", 1050, 640, event => {
+        if event.kind == EventKind.Frame { return WindowControl.Redraw; }
+        if event.kind != EventKind.Draw { return WindowControl.None; }
+        if !clear(u32(0xff191b20)) { return -1; }
+        const index = step.get();
+        if index >= 27 {
+            const frame = index - 27;
+            if frame <= 28 {
+                session.nav.value.zoom = 0.55 + f64(frame) * 0.003;
+                session.nav.value.centerX = 680.0 + f64(frame) * 3.0;
+                session.nav.value.centerY = 230.0;
+            }
+            const began = monotonicNanos();
+            match callback(new Canvas {x: 0.0, y: 0.0, width: 1050.0, height: 640.0, focused: false}) {
+                Ok(_) => {},
+                Err(reason) => { eprint(reason); return -1; },
+            }
+            const duration = int(monotonicNanos() - began);
+            if frame >= 5 && frame <= 28 { print("GRAPH_NS " + toString(duration)); }
+            if frame > 28 { return WindowControl.Close; }
+            step.value = index + 1;
+            return WindowControl.RequestFrame;
+        }
+        const start = monotonicNanos();
+        for (let i = 0; i < 6; i += 1) {
+            const left = new UiRect {x: 20.0, y: 50.0 + f64(i) * 48.0, width: 25.0, height: 15.0};
+            const right = new UiRect {x: 425.0 + f64(index) * 4.3, y: 325.0 - f64(i) * 47.0,
+                width: 15.0, height: 15.0};
+            wire(left, right, 0.5, 0.5, i == 2, i == 3, 1.0, i == 4, i == 5, 1.0, u32(0));
+        }
+        const elapsed = int(monotonicNanos() - start);
+        if index >= 3 { print("WIRES_NS " + toString(elapsed)); }
+        if index < 26 {
+            step.value = index + 1;
+            return WindowControl.RequestFrame;
+        }
+        match withClip(40.0, 0.0, 430.0, 32.0, () => {
+            if unsafe submitWire(0.0, 15.0, 500.0, 0.0, 80.0, -80.0, 0.5, 4.0, u32(0xff3388ff), 0) != 1 {
+                return Err("Accelerated wire path unavailable");
+            }
+            return Ok(null);
+        }) {
+            Ok(_) => {},
+            Err(reason) => { eprint(reason); return -1; },
+        }
+        if !unsafe verify(event.scale) { eprint("Unexpected wire coverage"); return -1; }
+        step.value = 27;
+        return WindowControl.RequestFrame;
+    });
+}
+
+fn main(): int {
+    match run() {
+        Ok(_) => { print("APERTURE_WIRES_OK"); return 0; },
+        Err(error) => { eprint(error); return 1; },
+    }
+}

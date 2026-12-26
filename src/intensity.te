@@ -1,0 +1,400 @@
+import {PixelPass, pixelPass, pointRecipe} from "./aperture/pixels";
+import {absFloat, isFinite} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {split, toLowerCase, toString, trim} from "std/text";
+import {Image, validateImage} from "./image";
+import {midtonesTransfer} from "./tone";
+
+export enum IntensityChannel { RGBK, Red, Green, Blue }
+export enum CurveInterpolation { Linear, Akima, Cubic, Pchip }
+
+export struct HistogramSettings {
+    channel: IntensityChannel = IntensityChannel.RGBK;
+    shadows: float = 0.0;
+    midtones: float = 0.5;
+    highlights: float = 1.0;
+    low: float = 0.0;
+    high: float = 1.0;
+}
+
+export struct IntensityHistogram {
+    bins: int[];
+    finite: int = 0;
+    below: int = 0;
+    above: int = 0;
+    missing: int = 0;
+}
+
+export struct CurvePoint { x: float; y: float; }
+
+struct CurveSegment { linear: float; quadratic: float = 0.0; cubic: float = 0.0; }
+
+export struct CurveSettings {
+    channel: IntensityChannel;
+    private method: CurveInterpolation;
+    private points: CurvePoint[];
+    private segments: CurveSegment[];
+    private identity: bool;
+}
+
+export fn curvePoints(settings: &CurveSettings): CurvePoint[] => clone(settings.points);
+export fn curveInterpolation(settings: &CurveSettings): CurveInterpolation => settings.method;
+
+export fn parseIntensityChannel(value: &string): Result<IntensityChannel, string> {
+    const name = toLowerCase(trim(value));
+    if name == "rgb" || name == "rgb/k" || name == "rgbk" || name == "k" {
+        return Ok(IntensityChannel.RGBK);
+    }
+    return match name {
+        "red" => Ok(IntensityChannel.Red), "r" => Ok(IntensityChannel.Red),
+        "green" => Ok(IntensityChannel.Green), "g" => Ok(IntensityChannel.Green),
+        "blue" => Ok(IntensityChannel.Blue), "b" => Ok(IntensityChannel.Blue),
+        _ => Err("Select RGB/K, red, green or blue"),
+    };
+}
+
+fn channelName(channel: IntensityChannel): string => match channel {
+    IntensityChannel.RGBK => "RGB/K", IntensityChannel.Red => "red",
+    IntensityChannel.Green => "green", IntensityChannel.Blue => "blue",
+};
+
+struct Selection { first: int; end: int; }
+
+fn selection(image: &Image, channel: IntensityChannel): Result<Selection, string> {
+    const count = validateImage(image)?;
+    if channel == IntensityChannel.RGBK { return Ok(new Selection {first: 0, end: count}); }
+    if image.channels != 3 { return Err("An individual RGB channel requires a three-plane image"); }
+    const plane = image.width * image.height;
+    const first = match channel {
+        IntensityChannel.Green => plane, IntensityChannel.Blue => 2 * plane, _ => 0,
+    };
+    return Ok(new Selection {first: first, end: first + plane});
+}
+
+/// Samples in [0,1] are assigned to the nearest center i/(binCount-1).
+/// Physical outliers and nonfinite samples are counted separately.
+export fn intensityHistogram(image: &Image, channel: IntensityChannel, binCount: int): Result<IntensityHistogram, string> {
+    if binCount < 2 || binCount > 65536 { return Err("Choose a histogram resolution from 2 to 65536 bins"); }
+    const region = selection(image, channel)?;
+    let bins: int[] = [];
+    bins.reserve(binCount);
+    for (let i = 0; i < binCount; i += 1) { bins.push(0); }
+    let histogram = new IntensityHistogram {bins: bins};
+    for (let i = region.first; i < region.end; i += 1) {
+        const value = float(image.samples[i]);
+        if !isFinite(value) { histogram.missing += 1; continue; }
+        histogram.finite += 1;
+        if value < 0.0 { histogram.below += 1; continue; }
+        if value > 1.0 { histogram.above += 1; continue; }
+        const bin = int(value * float(binCount - 1) + 0.5);
+        histogram.bins[bin] += 1;
+    }
+    return Ok(histogram);
+}
+
+fn finiteNumber(text: &string): Result<float, string> {
+    return match parse<float>(trim(text)) {
+        Ok(value) => isFinite(value) ? Ok(value) : Err("Expected a finite number: " + text),
+        Err(_) => Err("Invalid number: " + text),
+    };
+}
+
+fn checkHistogram(settings: &HistogramSettings): Result<null, string> {
+    if !isFinite(settings.shadows) || !isFinite(settings.highlights) || settings.shadows < 0.0 ||
+        settings.highlights > 1.0 || settings.shadows > settings.highlights {
+        return Err("Clipping levels must satisfy 0 <= shadows <= highlights <= 1");
+    }
+    if !isFinite(settings.midtones) || settings.midtones < 0.0 || settings.midtones > 1.0 {
+        return Err("Midtones must be in [0,1]");
+    }
+    if !isFinite(settings.low) || !isFinite(settings.high) || settings.low > 0.0 || settings.high < 1.0 {
+        return Err("Range expansion needs finite bounds with low <= 0 and high >= 1");
+    }
+    return Ok(null);
+}
+
+export fn parseHistogram(arguments: &string[], start: int): Result<HistogramSettings, string> {
+    if start < 0 || start > arguments.length { return Err("Invalid histogram arguments"); }
+    const count = arguments.length - start;
+    if count != 0 && count != 1 && count != 4 && count != 6 {
+        return Err("Use histogram OUTPUT INPUT [channel [shadows midtones highlights [low high]]]");
+    }
+    let settings = new HistogramSettings {};
+    if count > 0 { settings.channel = parseIntensityChannel(arguments[start])?; }
+    if count >= 4 {
+        settings.shadows = finiteNumber(arguments[start + 1])?;
+        settings.midtones = finiteNumber(arguments[start + 2])?;
+        settings.highlights = finiteNumber(arguments[start + 3])?;
+    }
+    if count == 6 {
+        settings.low = finiteNumber(arguments[start + 4])?;
+        settings.high = finiteNumber(arguments[start + 5])?;
+    }
+    checkHistogram(settings)?;
+    return Ok(settings);
+}
+
+fn isIdentityHistogram(settings: &HistogramSettings): bool =>
+    settings.shadows == 0.0 && settings.midtones == 0.5 && settings.highlights == 1.0 &&
+    settings.low == 0.0 && settings.high == 1.0;
+
+fn normalized(value: float): float {
+    if value <= 0.0 { return 0.0; }
+    return value >= 1.0 ? 1.0 : value;
+}
+
+/// The display transfer graph and the full-resolution process use the same mapping.
+export fn histogramValue(settings: &HistogramSettings, value: float): float {
+    if !isFinite(value) { return value; }
+    let result = value;
+    if settings.shadows != 0.0 || settings.highlights != 1.0 {
+        const width = settings.highlights - settings.shadows;
+        if 1.0 + width == 1.0 { result = settings.shadows; }
+        else { result = normalized((value - settings.shadows) / width); }
+    }
+    if settings.midtones != 0.5 { result = midtonesTransfer(result, settings.midtones); }
+    if settings.low != 0.0 || settings.high != 1.0 {
+        const width = settings.high - settings.low;
+        const shifted = result - settings.low;
+        if isFinite(width) && isFinite(shifted) { return shifted / width; }
+        return (result * 0.5 - settings.low * 0.5) / (settings.high * 0.5 - settings.low * 0.5);
+    }
+    return result;
+}
+
+export fn applyHistogram(image: &Image, settings: &HistogramSettings): Result<Image, string> {
+    checkHistogram(settings)?;
+    const region = selection(image, settings.channel)?;
+    let output = clone<Image>(image);
+    if isIdentityHistogram(settings) { return Ok(output); }
+    for (let i = region.first; i < region.end; i += 1) {
+        const value = float(image.samples[i]);
+        if isFinite(value) { output.samples[i] = f32(histogramValue(settings, value)); }
+    }
+    output.cards.push("HISTORY YASIP HistogramTransformation " + channelName(settings.channel));
+    output.cards.push("HISTORY Clipping " + toString(settings.shadows) + " " + toString(settings.highlights));
+    output.cards.push("HISTORY Midtones " + toString(settings.midtones));
+    output.cards.push("HISTORY Expansion " + toString(settings.low) + " " + toString(settings.high));
+    return Ok(output);
+}
+
+fn methodName(method: CurveInterpolation): string => match method {
+    CurveInterpolation.Linear => "linear", CurveInterpolation.Akima => "akima",
+    CurveInterpolation.Cubic => "cubic", CurveInterpolation.Pchip => "pchip",
+};
+
+fn readMethod(value: &string): Result<CurveInterpolation, string> => match toLowerCase(trim(value)) {
+    "linear" => Ok(CurveInterpolation.Linear), "akima" => Ok(CurveInterpolation.Akima),
+    "cubic" => Ok(CurveInterpolation.Cubic), "pchip" => Ok(CurveInterpolation.Pchip),
+    _ => Err("Select linear, akima, cubic or pchip curve interpolation"),
+};
+
+struct Tangent { incoming: float; outgoing: float; }
+fn smoothTangent(value: float): Tangent => new Tangent {incoming: value, outgoing: value};
+
+// Solve for the first derivative at each knot under natural endpoint conditions.
+// Each interior equation enforces equal second derivatives on the two sides.
+fn naturalTangents(points: &CurvePoint[], slopes: &float[]): Tangent[] {
+    const last = points.length - 1;
+    let upper = [0.5];
+    let derivative = [1.5 * slopes[0]];
+    upper.reserve(last);
+    derivative.reserve(last + 1);
+    for (let i = 1; i < last; i += 1) {
+        const span = points[i + 1].x - points[i - 1].x;
+        const left = (points[i + 1].x - points[i].x) / span;
+        const right = (points[i].x - points[i - 1].x) / span;
+        const pivot = 2.0 - left * upper[i - 1];
+        upper.push(right / pivot);
+        const rhs = (3.0 * (left * slopes[i - 1] + right * slopes[i]) - left * derivative[i - 1]) / pivot;
+        derivative.push(rhs);
+    }
+    const endpoint = (3.0 * slopes[last - 1] - derivative[last - 1]) / (2.0 - upper[last - 1]);
+    derivative.push(endpoint);
+    for (let i = last - 1; i >= 0; i -= 1) {
+        const next = derivative[i + 1];
+        derivative[i] -= upper[i] * next;
+    }
+    let result: Tangent[] = [];
+    result.reserve(last + 1);
+    for (let i = 0; i <= last; i += 1) { result.push(smoothTangent(derivative[i])); }
+    return result;
+}
+
+fn sameSign(a: float, b: float): bool => (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0);
+
+fn pchipEndpoint(width: float, nextWidth: float, slope: float, nextSlope: float): float {
+    const derivative = slope + width / (width + nextWidth) * (slope - nextSlope);
+    if !sameSign(derivative, slope) { return 0.0; }
+    if !sameSign(slope, nextSlope) && absFloat(derivative) > 3.0 * absFloat(slope) { return 3.0 * slope; }
+    return derivative;
+}
+
+// Fritsch-Butland weighted harmonic slopes preserve monotonicity also on
+// unequal intervals. A reversal or a plateau gets a horizontal tangent.
+fn pchipTangents(points: &CurvePoint[], slopes: &float[]): Tangent[] {
+    const last = points.length - 1;
+    let result: Tangent[] = [smoothTangent(pchipEndpoint(points[1].x - points[0].x,
+        points[2].x - points[1].x, slopes[0], slopes[1]))];
+    result.reserve(last + 1);
+    for (let i = 1; i < last; i += 1) {
+        const a = slopes[i - 1];
+        const b = slopes[i];
+        let derivative = 0.0;
+        if sameSign(a, b) {
+            const h0 = points[i].x - points[i - 1].x;
+            const h1 = points[i + 1].x - points[i].x;
+            const w0 = 2.0 * h1 + h0;
+            const w1 = 2.0 * h0 + h1;
+            const scale = absFloat(a) < absFloat(b) ? absFloat(a) : absFloat(b);
+            derivative = scale / ((w0 / (w0 + w1)) * (scale / a) + (w1 / (w0 + w1)) * (scale / b));
+        }
+        result.push(smoothTangent(derivative));
+    }
+    result.push(smoothTangent(pchipEndpoint(points[last].x - points[last - 1].x,
+        points[last - 1].x - points[last - 2].x, slopes[last - 1], slopes[last - 2])));
+    return result;
+}
+
+fn akimaTangents(slopes: &float[]): Tangent[] {
+    const last = slopes.length - 1;
+    let extended: float[] = [];
+    extended.reserve(slopes.length + 4);
+    extended.push(3.0 * slopes[0] - 2.0 * slopes[1]);
+    extended.push(2.0 * slopes[0] - slopes[1]);
+    for (let i = 0; i <= last; i += 1) { extended.push(slopes[i]); }
+    extended.push(2.0 * slopes[last] - slopes[last - 1]);
+    extended.push(3.0 * slopes[last] - 2.0 * slopes[last - 1]);
+    let result: Tangent[] = [];
+    result.reserve(slopes.length + 1);
+    for (let i = 0; i <= slopes.length; i += 1) {
+        const before = extended[i + 1];
+        const after = extended[i + 2];
+        const leftChange = absFloat(before - extended[i]);
+        const rightChange = absFloat(extended[i + 3] - after);
+        const weight = leftChange + rightChange;
+        if 1.0 + weight == 1.0 {
+            // Both adjacent pieces are straight. Their slopes can differ at the knot.
+            result.push(new Tangent {incoming: before, outgoing: after});
+        } else {
+            result.push(smoothTangent(before + (after - before) * (leftChange / weight)));
+        }
+    }
+    return result;
+}
+
+export fn makeCurve(channel: IntensityChannel, method: CurveInterpolation, points: &CurvePoint[]): Result<CurveSettings, string> {
+    if points.length < 2 { return Err("A curve needs at least two points"); }
+    const last = points.length - 1;
+    if points[0].x != 0.0 || points[last].x != 1.0 { return Err("Curve input endpoints must be 0 and 1"); }
+    let identity = true;
+    for (let i = 0; i <= last; i += 1) {
+        const point = &points[i];
+        if !isFinite(point.x) || !isFinite(point.y) || point.y < 0.0 || point.y > 1.0 {
+            return Err("Curve point coordinates must be finite and in [0,1]");
+        }
+        if i > 0 && point.x <= points[i - 1].x { return Err("Curve inputs must be strictly increasing"); }
+        if point.x != point.y { identity = false; }
+    }
+    let segments: CurveSegment[] = [];
+    segments.reserve(last);
+    if !identity {
+        let tangents: Tangent[] = [];
+        if method != CurveInterpolation.Linear && last > 1 {
+            let slopes: float[] = [];
+            slopes.reserve(last);
+            for (let i = 0; i < last; i += 1) {
+                const slope = (points[i + 1].y - points[i].y) / (points[i + 1].x - points[i].x);
+                if !isFinite(slope) { return Err("Curve input knots are too close for spline interpolation"); }
+                slopes.push(slope);
+            }
+            if method == CurveInterpolation.Akima && points.length >= 5 { tangents = akimaTangents(slopes); }
+            else if method == CurveInterpolation.Pchip { tangents = pchipTangents(points, slopes); }
+            else { tangents = naturalTangents(points, slopes); }
+        }
+        for (let i = 0; i < last; i += 1) {
+            const rise = points[i + 1].y - points[i].y;
+            let segment = new CurveSegment {linear: rise};
+            if tangents.length > 0 {
+                const width = points[i + 1].x - points[i].x;
+                const first = width * tangents[i].outgoing;
+                const end = width * tangents[i + 1].incoming;
+                segment.linear = first;
+                segment.quadratic = 3.0 * rise - 2.0 * first - end;
+                segment.cubic = first + end - 2.0 * rise;
+                if !isFinite(first) || !isFinite(segment.quadratic) || !isFinite(segment.cubic) {
+                    return Err("Curve input knots are too close for spline interpolation");
+                }
+            }
+            segments.push(segment);
+        }
+    }
+    return Ok(new CurveSettings {channel: channel, method: method, points: clone<CurvePoint[]>(points),
+        segments: segments, identity: identity});
+}
+
+export fn parseCurve(arguments: &string[], start: int): Result<CurveSettings, string> {
+    if start < 0 || start > arguments.length { return Err("Invalid curve arguments"); }
+    const count = arguments.length - start;
+    if count > 3 { return Err("Use curves OUTPUT INPUT [channel [interpolation [x:y,...]]]"); }
+    const channel = count >= 1 ? parseIntensityChannel(arguments[start])? : IntensityChannel.RGBK;
+    const method = count >= 2 ? readMethod(arguments[start + 1])? : CurveInterpolation.Akima;
+    const text = count == 3 ? arguments[start + 2] : "0:0,1:1";
+    const pairs = split(text, ",");
+    let points: CurvePoint[] = [];
+    points.reserve(pairs.length);
+    for (let i = 0; i < pairs.length; i += 1) {
+        const pair = split(pairs[i], ":");
+        if pair.length != 2 { return Err("Write each curve point as input:output"); }
+        const x = finiteNumber(pair[0])?;
+        const y = finiteNumber(pair[1])?;
+        points.push(new CurvePoint {x: x, y: y});
+    }
+    return makeCurve(channel, method, points);
+}
+
+export fn curveValue(settings: &CurveSettings, value: float): float {
+    if settings.identity || !isFinite(value) { return value; }
+    let left = 0;
+    let right = settings.points.length - 1;
+    if value <= 0.0 { return settings.points[left].y; }
+    if value >= 1.0 { return settings.points[right].y; }
+    while right - left > 1 {
+        const middle = left + (right - left) / 2;
+        if value < settings.points[middle].x { right = middle; } else { left = middle; }
+    }
+    const first = &settings.points[left];
+    const t = (value - first.x) / (settings.points[right].x - first.x);
+    const segment = &settings.segments[left];
+    return normalized(first.y + t * (segment.linear + t * (segment.quadratic + t * segment.cubic)));
+}
+
+export fn applyCurve(image: &Image, settings: &CurveSettings, fast: bool = false): Result<Image, string> {
+    const region = selection(image, settings.channel)?;
+    let output = clone<Image>(image);
+    if settings.identity { return Ok(output); }
+    let applied = false;
+    if fast && settings.channel == IntensityChannel.RGBK && settings.points.length == 5 && pointRecipe() == 4 {
+        let coefficients: float[] = [];
+        for (let i = 0; i < 4; i += 1) {
+            if settings.points[i].x != float(i) * 0.25 { break; }
+            const segment = &settings.segments[i];
+            coefficients.pushAll([settings.points[i].y, segment.linear, segment.quadratic, segment.cubic]);
+        }
+        if coefficients.length == 16 && settings.points[4].x == 1.0 {
+            applied = pixelPass(PixelPass.Curve, output.samples, coefficients);
+        }
+    }
+    if !applied {
+        for (let i = region.first; i < region.end; i += 1) {
+            const value = float(image.samples[i]);
+            if isFinite(value) { output.samples[i] = f32(curveValue(settings, value)); }
+        }
+    }
+    output.cards.push("HISTORY YASIP CurvesTransformation " + channelName(settings.channel) + " " + methodName(settings.method));
+    for (let i = 0; i < settings.points.length; i += 1) {
+        output.cards.push("HISTORY Curve point " + toString(settings.points[i].x) + " " + toString(settings.points[i].y));
+    }
+    return Ok(output);
+}

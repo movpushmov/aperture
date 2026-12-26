@@ -1,0 +1,9 @@
+{
+  "api": 2,
+  "kind": "workspace.ui",
+  "id": "yasip.workspace-toolbox",
+  "name": "Панель астронома",
+  "version": "1.0.0",
+  "image": true,
+  "parameter": {"label": "Коэффициент", "min": 0.25, "max": 4, "default": 1.5}
+}

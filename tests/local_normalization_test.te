@@ -1,0 +1,172 @@
+import {absFloat, isFinite} from "std/math";
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {Similarity} from "../src/geometry";
+import {Image, float32Bits, float32FromBits, missingSample, rowsTopDown} from "../src/image";
+import {NormalizationMode, NormalizationModel, NormalizationOptions, estimateNormalization, normalizationAt,
+    normalizeImage, normalizeImageOwned, validateNormalizationModel} from "../src/local_normalization";
+import {StackFrame} from "../src/processing";
+
+fn near(actual: float, expected: float, tolerance: float): void {
+    expect(absFloat(actual - expected) < tolerance).toBe(true);
+}
+
+fn texture(x: int, y: int, channel: int): float => float((x * 17 + y * 31 + x * y * 7 + channel * 19) % 127 - 63) * 0.064;
+
+fn gain(x: int, y: int, channel: int): float => 1.08 + 0.007 * float(x) + 0.003 * float(y) + 0.19 * float(channel);
+
+fn sky(x: int, y: int, channel: int): float => -0.9 + 0.03 * float(x) - 0.019 * float(y) + 0.23 * float(channel);
+
+test "Locally affine normalization recovers planar gain and sky despite severe reference and target outliers" {
+    const width = 33;
+    const height = 25;
+    let moving: f32[] = [];
+    let fixed: f32[] = [];
+    let expected: f32[] = [];
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            const value = texture(x, y, 0);
+            const desired = gain(x, y, 0) * value + sky(x, y, 0);
+            const at = y * width + x;
+            moving.push(at % 17 == 3 ? f32(1.0e20) : f32(value));
+            fixed.push(at % 19 == 4 ? f32(-2.0e22) : f32(desired));
+            expected.push(f32(desired));
+        }
+    }
+    const cards = ["ROWORDER= 'TOP-DOWN'", "CRPIX1  = 17.25", "CRPIX2  = 12.25", "BUNIT   = 'adu'"];
+    const reference = new Image {width: width, height: height, channels: 1, samples: fixed};
+    const frame = new StackFrame {image: new Image {width: width, height: height, channels: 1, samples: moving, cards: cards}};
+    const model = estimateNormalization(reference, frame, new NormalizationOptions {spacing: 8})?;
+    expect(model.columns).toBe(5);
+    expect(model.rows).toBe(4);
+    expect(model.planes).toBe(1);
+    expect(model.support[0] > 20).toBe(true);
+    near(normalizationAt(model, 0, 0.0, 0.0)?.gain, 1.08, 0.00002);
+    near(normalizationAt(model, 0, 32.0, 24.0)?.offset, sky(32, 24, 0), 0.00002);
+    const result = normalizeImage(frame.image, model)?;
+    for (let at = 0; at < result.samples.length; at += 1) {
+        if at % 17 != 3 { near(float(result.samples[at]), float(expected[at]), 0.00003); }
+    }
+    expect(result.cards[0]).toBe("ROWORDER= 'TOP-DOWN'");
+    expect(result.cards[1]).toBe("CRPIX1  = 17.25");
+    expect(result.cards[2]).toBe("CRPIX2  = 12.25");
+    expect(result.cards[3]).toBe("BUNIT   = 'adu'");
+}
+
+test "Three RGB fields are fitted in reference coordinates and applied through the explicit inverse storage transform" {
+    const width = 25;
+    const height = 17;
+    const widthMax = width - 1;
+    const heightMax = height - 1;
+    let referenceSamples: f32[] = [];
+    let targetSamples: f32[] = [];
+    for (let channel = 0; channel < 3; channel += 1) {
+        for (let y = 0; y < height; y += 1) {
+            for (let x = 0; x < width; x += 1) {
+                referenceSamples.push(f32(gain(x, y, channel) * texture(x, y, channel) + sky(x, y, channel)));
+                targetSamples.push(f32(texture(widthMax - x, heightMax - y, channel)));
+            }
+        }
+    }
+    const reference = new Image {width: width, height: height, channels: 3, samples: referenceSamples,
+        cards: ["ROWORDER= 'TOP-DOWN'"]};
+    const target = new Image {width: width, height: height, channels: 3, samples: targetSamples,
+        cards: ["ROWORDER= 'BOTTOM-UP'", "CD1_2   = 0.004"]};
+    const mapping = new Similarity {real: -1.0, offsetX: float(widthMax), offsetY: float(heightMax)};
+    const model = estimateNormalization(reference, target, mapping, new NormalizationOptions {spacing: 8})?;
+    const result = normalizeImageOwned(target, model)?;
+    expect(model.planes).toBe(3);
+    expect(result.width).toBe(width);
+    expect(result.height).toBe(height);
+    expect(rowsTopDown(result)).toBe(false);
+    expect(result.cards[1]).toBe("CD1_2   = 0.004");
+    for (let channel = 0; channel < 3; channel += 1) {
+        for (let y = 0; y < height; y += 1) {
+            for (let x = 0; x < width; x += 1) {
+                const here = channel * width * height + y * width + x;
+                const there = channel * width * height + (heightMax - y) * width + widthMax - x;
+                near(float(result.samples[here]), float(reference.samples[there]), 0.000025);
+            }
+        }
+    }
+}
+
+test "If a target contains only a plane, affine normalization leaves gain at one and still matches the planar sky" {
+    const width = 17;
+    const height = 17;
+    let moving: f32[] = [];
+    let fixed: f32[] = [];
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            moving.push(f32(1.0 + float(x) * 0.125 - float(y) * 0.25));
+            fixed.push(f32(3.0 - float(x) * 0.25 + float(y) * 0.5));
+        }
+    }
+    const source = new Image {width: width, height: height, channels: 1, samples: moving};
+    const reference = new Image {width: width, height: height, channels: 1, samples: fixed};
+    const model = estimateNormalization(reference, source, new Similarity {}, new NormalizationOptions {spacing: 8})?;
+    for (let i = 0; i < model.gains.length; i += 1) { expect(model.gains[i]).toBe(1.0); }
+    const result = normalizeImage(source, model)?;
+    for (let i = 0; i < result.samples.length; i += 1) { near(float(result.samples[i]), float(reference.samples[i]), 0.000001); }
+}
+
+test "Scale mode has no additive term, including outside overlap where nearby fitted nodes extend the field" {
+    const width = 33;
+    const height = 17;
+    let moving: f32[] = [];
+    let fixed: f32[] = [];
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            moving.push(f32(3.0 * texture(x - 21, y, 0)));
+            fixed.push(f32(6.0 * texture(x, y, 0)));
+        }
+    }
+    const image = new Image {width: width, height: height, channels: 1, samples: moving};
+    const reference = new Image {width: width, height: height, channels: 1, samples: fixed};
+    const model = estimateNormalization(reference, image, new Similarity {offsetX: 21.0},
+        new NormalizationOptions {spacing: 8, mode: NormalizationMode.Scale})?;
+    expect(model.support[0] > 0).toBe(true);
+    expect(model.support[model.columns - 1]).toBe(0);
+    for (let i = 0; i < model.gains.length; i += 1) {
+        near(model.gains[i], 2.0, 0.000001);
+        expect(model.offsets[i]).toBe(0.0);
+    }
+    const result = normalizeImage(image, model)?;
+    for (let i = 0; i < result.samples.length; i += 1) { near(float(result.samples[i]), 2.0 * float(image.samples[i]), 0.000005); }
+}
+
+fn scalarModel(scale: float, offset: float): NormalizationModel {
+    return new NormalizationModel {referenceWidth: 3, referenceHeight: 1, width: 3, height: 1, channels: 1,
+        topDown: false, mapping: new Similarity {}, columns: 2, rows: 1, planes: 1,
+        gains: [scale, scale], offsets: [offset, offset], support: [8, 0]};
+}
+
+test "Apply retains signed HDR, non-finite bit patterns and fails on a Float32 overflow" {
+    const source = new Image {width: 3, height: 1, channels: 1,
+        samples: [f32(-1.0e34), float32FromBits(u32(0x7fc01528)), float32FromBits(u32(0xff800000))]};
+    const result = normalizeImage(source, scalarModel(2.0, 1.0e30))?;
+    expect(isFinite(result.samples[0])).toBe(true);
+    expect(float(result.samples[0]) < -1.9e34).toBe(true);
+    expect(float32Bits(result.samples[1])).toBe(u32(0x7fc01528));
+    expect(float32Bits(result.samples[2])).toBe(u32(0xff800000));
+    let overflow = clone(source);
+    overflow.samples[0] = f32(-3.0e38);
+    expect(normalizeImage(overflow, scalarModel(2.0, 0.0))).toBeErr();
+    expect(overflow.samples[0]).toBe(f32(-3.0e38));
+    expect(validateNormalizationModel(scalarModel(0.0, 0.0))).toBeErr();
+    expect(validateNormalizationModel(scalarModel(1.0, float(missingSample())))).toBeErr();
+}
+
+test "Estimation rejects missing overlap and incompatible images and model dimensions" {
+    const blank = missingSample();
+    const missing = new Image {width: 3, height: 3, channels: 1, samples: [blank, blank, blank, blank, blank, blank, blank, blank, blank]};
+    const valid = new Image {width: 3, height: 3, channels: 1, samples: [f32(1.0), f32(2.0), f32(3.0),
+        f32(4.0), f32(5.0), f32(6.0), f32(7.0), f32(8.0), f32(9.0)]};
+    expect(estimateNormalization(valid, missing, new Similarity {}, new NormalizationOptions {})).toBeErr();
+    expect(estimateNormalization(valid, valid, new Similarity {offsetX: 90.0}, new NormalizationOptions {})).toBeErr();
+    expect(estimateNormalization(valid, valid, new Similarity {}, new NormalizationOptions {spacing: 7})).toBeErr();
+    expect(normalizeImage(valid, scalarModel(1.0, 0.0))).toBeErr();
+    let wrong = scalarModel(1.0, 0.0);
+    wrong.columns = 1;
+    expect(validateNormalizationModel(wrong)).toBeErr();
+}

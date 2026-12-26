@@ -1,0 +1,114 @@
+import {parse} from "std/schema";
+import {expect} from "std/testing";
+import {slice, trim} from "std/text";
+import {bayerColor, storedBayerPattern} from "../src/debayer";
+import {cardKey} from "../src/fits";
+import {Image, missingSample, rowsTopDown} from "../src/image";
+import {ImageNavigation, PreviewRect, ViewState, activeNavigation, activePreviewRect, createPreview, extractPreview,
+    reconcileViewState, removePreview, renamePreview, selectPreview, setActiveNavigation, validateNavigation,
+    validatePreviewRect, validateViewState} from "../src/image_view_state";
+
+test "Named previews and the full image retain independent immutable navigation" {
+    const full = setActiveNavigation(new ViewState {}, new ImageNavigation {zoom: 2.0, centerX: 0.25, centerY: 0.75})?;
+    const first = createPreview(full, "Core", new PreviewRect {x: 1, y: 2, width: 8, height: 5}, 12, 12)?;
+    const second = createPreview(first, "Rim", new PreviewRect {x: 9, y: 8, width: 3, height: 4}, 12, 12)?;
+    expect(first.previews.length).toBe(1);
+    expect(second.selected).toBe("");
+    expect(activePreviewRect(second, 12, 12).width).toBe(12);
+    const opened = selectPreview(second, "Core")?;
+    expect(activePreviewRect(opened, 12, 12).y).toBe(2);
+    expect(activeNavigation(opened).zoom).toBe(0.0);
+    const zoomed = setActiveNavigation(opened, new ImageNavigation {zoom: 7.5, centerX: 1.0, centerY: 0.0})?;
+    expect(activeNavigation(opened).zoom).toBe(0.0);
+    expect(activeNavigation(selectPreview(zoomed, "Rim")?).zoom).toBe(0.0);
+    expect(activeNavigation(selectPreview(zoomed, "")?).centerY).toBe(0.75);
+    const renamed = renamePreview(zoomed, "Core", "Central")?;
+    expect(renamed.selected).toBe("Central");
+    expect(activeNavigation(renamed).zoom).toBe(7.5);
+    expect(removePreview(renamed, "Rim")?.selected).toBe("Central");
+    const deleted = removePreview(renamed, "Central")?;
+    expect(deleted.selected).toBe("");
+    expect(activeNavigation(deleted).zoom).toBe(2.0);
+    expect(renamed.previews.length).toBe(2);
+}
+
+test "View-state validation rejects duplicate or invalid names and out-of-bounds navigation and rectangles" {
+    const area = new PreviewRect {x: 0, y: 0, width: 2, height: 2};
+    const state = createPreview(new ViewState {}, "A", area, 2, 2)?;
+    expect(createPreview(state, "A", area, 2, 2)).toBeErr();
+    expect(createPreview(state, "0bad", area, 2, 2)).toBeErr();
+    expect(selectPreview(state, "missing")).toBeErr();
+    expect(renamePreview(state, "A", "")).toBeErr();
+    expect(validateViewState(state, 1, 2)).toBeErr();
+    expect(validatePreviewRect(new PreviewRect {x: 2147483647, y: 0, width: 1, height: 1}, 2, 2)).toBeErr();
+    expect(validateNavigation(new ImageNavigation {zoom: 64.0, centerX: 0.0, centerY: 1.0})).toBeOk();
+    expect(validateNavigation(new ImageNavigation {zoom: 1.0 / 64.0})).toBeOk();
+    expect(validateNavigation(new ImageNavigation {zoom: 0.01})).toBeErr();
+    expect(validateNavigation(new ImageNavigation {zoom: 64.1})).toBeErr();
+    expect(validateNavigation(new ImageNavigation {centerY: -0.01})).toBeErr();
+    expect(validateNavigation(new ImageNavigation {centerX: float(missingSample())})).toBeErr();
+}
+
+test "Changed dimensions clip previews by display coordinates and release a selection outside the image" {
+    const first = createPreview(new ViewState {}, "Fit", new PreviewRect {x: 2, y: 3, width: 5, height: 5}, 12, 12)?;
+    const both = createPreview(first, "Far", new PreviewRect {x: 10, y: 10, width: 2, height: 2}, 12, 12)?;
+    const selected = selectPreview(both, "Fit")?;
+    const zoomed = setActiveNavigation(selected, new ImageNavigation {zoom: 4.0, centerY: 0.25})?;
+    const clipped = reconcileViewState(zoomed, 6, 7);
+    expect(clipped.previews.length).toBe(1);
+    expect(clipped.selected).toBe("Fit");
+    expect(clipped.previews[0].rect.x).toBe(2);
+    expect(clipped.previews[0].rect.y).toBe(3);
+    expect(clipped.previews[0].rect.width).toBe(4);
+    expect(clipped.previews[0].rect.height).toBe(4);
+    expect(activeNavigation(clipped).centerY).toBe(0.25);
+    expect(activeNavigation(clipped).zoom).toBe(4.0);
+    const removed = reconcileViewState(selectPreview(zoomed, "Far")?, 6, 7);
+    expect(removed.selected).toBe("");
+    expect(validateViewState(removed, 6, 7)).toBeOk();
+}
+
+fn headerValue(image: &Image, key: &string): string {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const card = image.cards[i];
+        if cardKey(card) == key { return trim(slice(card, 10, card.length)); }
+    }
+    return "";
+}
+
+fn reference(image: &Image, key: &string): float =>
+    match parse<float>(headerValue(image, key)) { Ok(value) => value, Err(_) => -1000.0 };
+
+test "Visual preview extraction preserves full-resolution pixels, WCS, and Bayer alignment in both row orders" {
+    const bottom = new Image {width: 4, height: 4, channels: 1, samples: [
+        f32(0.0), f32(1.0), f32(2.0), f32(3.0), f32(10.0), f32(11.0), f32(12.0), f32(13.0),
+        f32(20.0), f32(21.0), f32(22.0), f32(23.0), f32(30.0), f32(31.0), f32(32.0), f32(33.0)],
+        cards: ["ROWORDER= 'BOTTOM-UP'", "BAYERPAT= 'RGGB'", "CRPIX1  = 2.0", "CRPIX2  = 3.0"]};
+    const top = new Image {width: 4, height: 4, channels: 1, samples: [
+        f32(30.0), f32(31.0), f32(32.0), f32(33.0), f32(20.0), f32(21.0), f32(22.0), f32(23.0),
+        f32(10.0), f32(11.0), f32(12.0), f32(13.0), f32(0.0), f32(1.0), f32(2.0), f32(3.0)],
+        cards: ["ROWORDER= 'TOP-DOWN'", "BAYERPAT= 'RGGB'", "CRPIX1  = 2.0", "CRPIX2  = 3.0"]};
+    const rect = new PreviewRect {x: 1, y: 0, width: 2, height: 3};
+    const a = extractPreview(bottom, rect)?;
+    const b = extractPreview(top, rect)?;
+    expect(rowsTopDown(a)).toBe(false);
+    expect(rowsTopDown(b)).toBe(true);
+    expect(a.samples).toBe([f32(11.0), f32(12.0), f32(21.0), f32(22.0), f32(31.0), f32(32.0)]);
+    expect(b.samples).toBe([f32(31.0), f32(32.0), f32(21.0), f32(22.0), f32(11.0), f32(12.0)]);
+    expect(reference(a, "CRPIX1")).toBe(1.0);
+    expect(reference(a, "CRPIX2")).toBe(2.0);
+    expect(reference(b, "CRPIX1")).toBe(1.0);
+    expect(reference(b, "CRPIX2")).toBe(3.0);
+    expect(headerValue(a, "BAYERPAT")).toBe("'GRBG'");
+    expect(headerValue(b, "BAYERPAT")).toBe("'GRBG'");
+    const sourceA = storedBayerPattern(bottom)?;
+    const sourceB = storedBayerPattern(top)?;
+    const extractedA = storedBayerPattern(a)?;
+    const extractedB = storedBayerPattern(b)?;
+    for (let y = 0; y < rect.height; y += 1) {
+        for (let x = 0; x < rect.width; x += 1) {
+            expect(bayerColor(extractedA, x, y)).toBe(bayerColor(sourceA, x + 1, y + 1));
+            expect(bayerColor(extractedB, x, y)).toBe(bayerColor(sourceB, x + 1, y));
+        }
+    }
+}

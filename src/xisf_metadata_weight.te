@@ -1,0 +1,91 @@
+import {XmlElement, XmlNode} from "std/data/xml";
+import {Map} from "std/maps";
+import {trim} from "std/text";
+import {parseXisfImageWeight, xisfImageWeightId} from "./xisf_image_weight";
+
+fn isWeightProperty(element: &XmlElement): bool =>
+    element.localName == "Property" && (element.findAttribute("id") ?? "") == xisfImageWeightId;
+
+fn scalarWeight(element: &XmlElement): Result<float, string> {
+    if (element.findAttribute("type") ?? "") != "Float64" || element.findAttribute("location") != null
+        || element.findAttribute("length") != null || element.findAttribute("rows") != null
+        || element.findAttribute("columns") != null || element.findAttribute("compression") != null
+        || element.findAttribute("checksum") != null || element.findAttribute("byteOrder") != null
+        || element.findAttribute("subblocks") != null {
+        return Err("XISF PCL:ImageWeight must be a single Float64 scalar property");
+    }
+    for (let i = 0; i < element.children.length; i += 1) {
+        const hasContent = match &element.children[i] {
+            XmlNode.Element(_) => true,
+            XmlNode.Text(text) => trim(text) != "",
+            XmlNode.CData(text) => trim(text) != "",
+            _ => false,
+        };
+        if hasContent { return Err("XISF PCL:ImageWeight must use a scalar value attribute"); }
+    }
+    return parseXisfImageWeight(element.findAttribute("value") ?? "");
+}
+
+struct WeightReference {count: int = 0; weight: float | null = null; error: string = "";}
+
+fn indexWeightReferences(element: &XmlElement, namespaceUri: &string, wanted: &mut Map<string, WeightReference>) {
+    if element.namespaceUri == namespaceUri {
+        const uid = element.findAttribute("uid") ?? "";
+        match wanted.get(uid) {
+            found: WeightReference => {
+                let record = found;
+                record.count += 1;
+                if isWeightProperty(element) {
+                    match scalarWeight(element) {
+                        Ok(value) => { record.weight = value; },
+                        Err(error) => { record.error = error; },
+                    };
+                }
+                wanted.set(uid, record);
+            }, null => {},
+        };
+    }
+    for (let i = 0; i < element.children.length; i += 1) {
+        match &element.children[i] {
+            XmlNode.Element(child) => { indexWeightReferences(child, namespaceUri, wanted); },
+            _ => {},
+        };
+    }
+}
+
+export fn imageWeightProperty(root: &XmlElement, image: &XmlElement): Result<float | null, string> {
+    let weight: float | null = null;
+    let refs: string[] = [];
+    let wanted = Map<string, WeightReference>.make();
+    for (let i = 0; i < image.children.length; i += 1) {
+        match &image.children[i] {
+            XmlNode.Element(element) => {
+                if element.namespaceUri != image.namespaceUri { continue; }
+                if isWeightProperty(element) {
+                    if weight != null { return Err("Duplicate XISF PCL:ImageWeight on the same image"); }
+                    weight = scalarWeight(element)?;
+                } else if element.localName == "Reference" {
+                    const ref = element.findAttribute("ref") ?? "";
+                    if ref != "" {
+                        wanted.set(ref, new WeightReference {});
+                        refs.push(ref);
+                    }
+                }
+            }, _ => {},
+        };
+    }
+    if refs.length == 0 { return Ok(weight); }
+    indexWeightReferences(root, image.namespaceUri, wanted);
+    for (let i = 0; i < refs.length; i += 1) {
+        match wanted.get(refs[i]) {
+            record: WeightReference => {
+                if record.weight == null && record.error == "" { continue; }
+                if record.count != 1 { return Err("Ambiguous XISF PCL:ImageWeight reference: " + refs[i]); }
+                if record.error != "" { return Err(record.error); }
+                if weight != null { return Err("Duplicate XISF PCL:ImageWeight on the same image"); }
+                weight = record.weight;
+            }, null => {},
+        };
+    }
+    return Ok(weight);
+}

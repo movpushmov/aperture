@@ -1,0 +1,32 @@
+import {tr} from "../localization";
+import {ZipArchive, ZipCompressionMethod, ZipError, ZipLimits, ZipWriteEntry, ZipWriteOptions, ZipWriter} from "std/archive/zip";
+import {clone} from "std/memory";
+
+export struct Member {name: string; bytes: u8[];}
+
+fn checked<T>(result: Result<T, ZipError>): Result<T, string> =>
+    match result {Ok(value) => Ok(value), Err(error) => Err(tr("Архив · ") + error.message)};
+
+fn limits(total: int, item: int, count: int): ZipLimits => new ZipLimits {
+    maxBytes: total, maxEntryBytes: item, maxTotalUncompressedBytes: total, maxEntries: count, maxNameBytes: 160};
+
+export fn packFiles(files: &Member[], total: int, item: int, count: int): Result<u8[], string> {
+    if files.length == 0 { return Err(tr("Выберите содержимое пакета")); }
+    let writer = checked(ZipWriter.make(new ZipWriteOptions {sorted: true}, limits(total, item, count)))?;
+    for (let i = 0; i < files.length; i += 1) {
+        checked(writer.add(new ZipWriteEntry {name: files[i].name, data: clone(files[i].bytes), method: ZipCompressionMethod.Stored}))?;
+    }
+    return checked(writer.build());
+}
+
+export fn unpackFiles(bytes: &u8[], total: int, item: int, count: int): Result<Member[], string> {
+    const archive = checked(ZipArchive.parse(bytes, limits(total, item, count)))?;
+    let files: Member[] = [];
+    for (let i = 0; i < archive.entryCount(); i += 1) {
+        const entry = archive.entryAt(i);
+        if entry == null || entry.isDirectory || entry.uncompressedSize == 0 { return Err(tr("Недопустимая запись архива")); }
+        files.pushMove(new Member {name: entry.name, bytes: checked(archive.readEntry(entry))?});
+    }
+    if files.length == 0 { return Err(tr("Пустой архив")); }
+    return Ok(files);
+}

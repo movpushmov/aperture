@@ -1,0 +1,170 @@
+import {toString} from "std/text";
+
+export enum PMOp {
+    Literal, Read, JumpFalse, Jump, Negate, Complement, LogicalNot,
+    LogicalOr, LogicalAnd, BitOr, BitNor, BitXor, BitXnor, BitAnd, BitNand,
+    Equal, Unequal, Less, LessEqual, Greater, GreaterEqual, Add, Subtract,
+    Difference, Multiply, Divide, Remainder, Power, Pi, E, X, Y, NormalizedX,
+    NormalizedY, Width, Height, Area, Channels, Absolute, Sqrt, Exp, Ln, Log10,
+    Log2, Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh,
+    Atanh, Floor, Ceil, Trunc, Round, Frac, Sign, IsNan, IsFinite, Minimum,
+    Maximum, Mean, Median, Sum, Modulus, Range, Rescale, Mtf, Conditional,
+    Statistic, ColorConstant, Variance, StdDev, Mad
+}
+
+export struct PMInstruction {
+    op: PMOp;
+    pos: int;
+    n: int = 0;
+    value: float = 0.0;
+    view: int = -1;
+    channel: int = -1;
+    query: int = -1;
+    planeOffset: int = 0;
+    flipRows: bool = false;
+    jump: int = 0;
+    end: int = 0;
+}
+
+export struct PMProgram {
+    code: PMInstruction[];
+    names: string[];
+    queries: PMQuery[];
+    stackSize: int;
+}
+
+export struct PMConstant {
+    name: string;
+    pos: int;
+    value: float;
+    green: float = 0.0;
+    blue: float = 0.0;
+    rgb: bool = false;
+}
+
+export struct PMQuery {
+    op: PMOp;
+    region: bool = false;
+    x: int = 0;
+    y: int = 0;
+    width: int = 0;
+    height: int = 0;
+    geometry: PMCoordinate[] = [];
+}
+
+export struct PMCoordinate { code: PMInstruction[]; origin: int; }
+
+export fn statistical(op: PMOp): bool =>
+    op == PMOp.Minimum || op == PMOp.Maximum || op == PMOp.Mean || op == PMOp.Median ||
+    op == PMOp.Sum || op == PMOp.Modulus || op == PMOp.StdDev || op == PMOp.Variance || op == PMOp.Mad;
+
+export struct PMSpec {
+    op: PMOp;
+    minimum: int;
+    maximum: int;
+    precedence: int;
+}
+
+fn spec(op: PMOp, minimum: int, maximum: int, precedence: int = 0): PMSpec =>
+    new PMSpec {op: op, minimum: minimum, maximum: maximum, precedence: precedence};
+
+export fn pmError(pos: int, message: &string): string =>
+    "PixelMath [" + toString(pos + 1) + "]: " + message;
+
+// The PixelMath operator table assigns unary operators the tightest binding.
+// Every binary level, including exponentiation, groups from left to right.
+export fn pmBinary(token: &string): PMSpec | null {
+    return match token {
+        "||" => spec(PMOp.LogicalOr, 2, 2, 1),
+        "&&" => spec(PMOp.LogicalAnd, 2, 2, 2),
+        "|" => spec(PMOp.BitOr, 2, 2, 3),
+        "!|" => spec(PMOp.BitNor, 2, 2, 3),
+        "&|" => spec(PMOp.BitXor, 2, 2, 4),
+        "!&|" => spec(PMOp.BitXnor, 2, 2, 4),
+        "&" => spec(PMOp.BitAnd, 2, 2, 5),
+        "!&" => spec(PMOp.BitNand, 2, 2, 5),
+        "==" => spec(PMOp.Equal, 2, 2, 6),
+        "!=" => spec(PMOp.Unequal, 2, 2, 6),
+        "<" => spec(PMOp.Less, 2, 2, 7),
+        "<=" => spec(PMOp.LessEqual, 2, 2, 7),
+        ">" => spec(PMOp.Greater, 2, 2, 7),
+        ">=" => spec(PMOp.GreaterEqual, 2, 2, 7),
+        "+" => spec(PMOp.Add, 2, 2, 8),
+        "-" => spec(PMOp.Subtract, 2, 2, 8),
+        "--" => spec(PMOp.Difference, 2, 2, 8),
+        "*" => spec(PMOp.Multiply, 2, 2, 9),
+        "/" => spec(PMOp.Divide, 2, 2, 9),
+        "%" => spec(PMOp.Remainder, 2, 2, 9),
+        "^" => spec(PMOp.Power, 2, 2, 10),
+        _ => null
+    };
+}
+
+export fn pmFunction(name: &string): PMSpec | null {
+    return match name {
+        "pi" => spec(PMOp.Pi, 0, 0),
+        "e" => spec(PMOp.E, 0, 0),
+        "x" => spec(PMOp.X, 0, 0),
+        "y" => spec(PMOp.Y, 0, 0),
+        "X" => spec(PMOp.NormalizedX, 0, 0),
+        "Y" => spec(PMOp.NormalizedY, 0, 0),
+        "width" => spec(PMOp.Width, 0, 0),
+        "w" => spec(PMOp.Width, 0, 0),
+        "height" => spec(PMOp.Height, 0, 0),
+        "h" => spec(PMOp.Height, 0, 0),
+        "area" => spec(PMOp.Area, 0, 0),
+        "channels" => spec(PMOp.Channels, 0, 0),
+        "n" => spec(PMOp.Channels, 0, 0),
+        "numberOfChannels" => spec(PMOp.Channels, 0, 0),
+        "abs" => spec(PMOp.Absolute, 1, 1),
+        "sqrt" => spec(PMOp.Sqrt, 1, 1),
+        "exp" => spec(PMOp.Exp, 1, 1),
+        "ln" => spec(PMOp.Ln, 1, 1),
+        "log" => spec(PMOp.Log10, 1, 1),
+        "log2" => spec(PMOp.Log2, 1, 1),
+        "sin" => spec(PMOp.Sin, 1, 1),
+        "cos" => spec(PMOp.Cos, 1, 1),
+        "tan" => spec(PMOp.Tan, 1, 1),
+        "asin" => spec(PMOp.Asin, 1, 1),
+        "acos" => spec(PMOp.Acos, 1, 1),
+        "atan" => spec(PMOp.Atan, 1, 2),
+        "sinh" => spec(PMOp.Sinh, 1, 1),
+        "cosh" => spec(PMOp.Cosh, 1, 1),
+        "tanh" => spec(PMOp.Tanh, 1, 1),
+        "asinh" => spec(PMOp.Asinh, 1, 1),
+        "acosh" => spec(PMOp.Acosh, 1, 1),
+        "atanh" => spec(PMOp.Atanh, 1, 1),
+        "floor" => spec(PMOp.Floor, 1, 1),
+        "ceil" => spec(PMOp.Ceil, 1, 1),
+        "trunc" => spec(PMOp.Trunc, 1, 1),
+        "round" => spec(PMOp.Round, 1, 2),
+        "frac" => spec(PMOp.Frac, 1, 1),
+        "sign" => spec(PMOp.Sign, 1, 1),
+        "isnan" => spec(PMOp.IsNan, 1, 1),
+        "isfinite" => spec(PMOp.IsFinite, 1, 1),
+        "pow" => spec(PMOp.Power, 2, 2),
+        "min" => spec(PMOp.Minimum, 1, 32),
+        "minimum" => spec(PMOp.Minimum, 1, 32),
+        "max" => spec(PMOp.Maximum, 1, 32),
+        "maximum" => spec(PMOp.Maximum, 1, 32),
+        "mean" => spec(PMOp.Mean, 1, 32),
+        "avg" => spec(PMOp.Mean, 1, 32),
+        "med" => spec(PMOp.Median, 1, 32),
+        "median" => spec(PMOp.Median, 1, 32),
+        "sum" => spec(PMOp.Sum, 1, 32),
+        "mod" => spec(PMOp.Modulus, 1, 32),
+        "sdev" => spec(PMOp.StdDev, 1, 32),
+        "stdDev" => spec(PMOp.StdDev, 1, 32),
+        "StdDev" => spec(PMOp.StdDev, 1, 32),
+        "var" => spec(PMOp.Variance, 1, 32),
+        "variance" => spec(PMOp.Variance, 1, 32),
+        "mdev" => spec(PMOp.Mad, 1, 32),
+        "MAD" => spec(PMOp.Mad, 1, 32),
+        "medDev" => spec(PMOp.Mad, 1, 32),
+        "range" => spec(PMOp.Range, 3, 3),
+        "rescale" => spec(PMOp.Rescale, 3, 3),
+        "mtf" => spec(PMOp.Mtf, 2, 2),
+        "iif" => spec(PMOp.Conditional, 3, 3),
+        _ => null
+    };
+}

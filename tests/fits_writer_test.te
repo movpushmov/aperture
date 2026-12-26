@@ -1,0 +1,153 @@
+import {canonicalize, readFileBounded} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {clone, share} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {indexOf, padEnd} from "std/text";
+import {listFitsImages, loadFitsImage} from "../src/fits";
+import {FitsChecksumStatus, verifyFitsChecksums, verifyFitsFile} from "../src/fits_checksum";
+import {fitsChecksum} from "../src/fits_checksum_core";
+import {emptyFitsPrimary, encodeFitsHeader, saveFitsSet, saveFitsWithChecksums} from "../src/fits_write";
+import {fitsNameAlias, restoreFitsName} from "../src/fits_write_names";
+import {Image, float32Bits, float32FromBits} from "../src/image";
+import {LiveImage} from "../src/image_views";
+
+const blockSize = 2880;
+const longName = padEnd("Hydrogen", 128, "X");
+const longAlias = "HydrogenXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX_8fcc6a5672f9be1b38f2";
+
+fn containsCard(cards: &string[], search: &string): bool {
+    for (let i = 0; i < cards.length; i += 1) {
+        if indexOf(&cards[i], search, 0) == 0 { return true; }
+    }
+    return false;
+}
+
+fn append(source: &u8[], destination: &mut u8[]): void {
+    for (let at = 0; at < source.length; at += 1) { destination.push(source[at]); }
+}
+
+test "MEF Float32 science exports preserve sampling and WCS with explicit physical HDU indexes" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-mef-test-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const directory = canonicalize(folder.path())?;
+    const path = join(directory, "frames.fits")?;
+    const quietNan = u32(0x7fc01002);
+    const signedZero = u32(0x80000000);
+    const luminance = share(new Image {width: 2, height: 1, channels: 1,
+        samples: [float32FromBits(signedZero), float32FromBits(quietNan)], cards: [
+            "EXTNAME = 'STALE_NAME&'", "CONTINUE  'SHOULD_BE_REMOVED'", "EXTVER  = 3", "BSCALE  = 8.0", "DATASUM = '1'",
+            "CRPIX1  = 1.25", "CD1_1   = -0.0001", "CD2_2   = 0.0001",
+            "OBJECT  = 'Observation from&'", "CONTINUE  'a dark site'",
+        ]});
+    const color = share(new Image {width: 1, height: 1, channels: 3, samples: [f32(1.0), f32(2.0), f32(-3.0)]});
+    const frames = [new LiveImage {id: "Luminance", image: clone(luminance)}, new LiveImage {id: longName, image: clone(color)}];
+    saveFitsSet(path, frames, AtomicWriteMode.CreateNew, true)?;
+    const listed = listFitsImages(path)?;
+    expect(listed.length).toBe(2);
+    expect(listed[0].name).toBe("Luminance");
+    expect(listed[0].index).toBe(1);
+    expect(listed[0].bitpix).toBe(-32);
+    expect(listed[1].name).toBe(longName);
+    expect(listed[1].index).toBe(2);
+    expect(listed[1].channels).toBe(3);
+
+    const science = loadFitsImage(path, 1)?;
+    expect(float32Bits(science.samples[0])).toBe(signedZero);
+    expect(float32Bits(science.samples[1])).toBe(quietNan);
+    expect(containsCard(science.cards, "CRPIX1  = 1.25")).toBe(true);
+    expect(containsCard(science.cards, "CD2_2   = 0.0001")).toBe(true);
+    expect(containsCard(science.cards, "CONTINUE  'a dark site'")).toBe(true);
+    expect(containsCard(science.cards, "CONTINUE  'SHOULD_BE_REMOVED'")).toBe(false);
+    expect(containsCard(science.cards, "EXTVER")).toBe(false);
+    const rgb = loadFitsImage(path, 2)?;
+    expect(rgb.samples).toBe([f32(1.0), f32(2.0), f32(-3.0)]);
+    expect(containsCard(rgb.cards, "EXTNAME = '" + longAlias + "'")).toBe(true);
+    expect(containsCard(rgb.cards, "LONGSTRN= 'OGIP 1.0'")).toBe(true);
+    expect(containsCard(rgb.cards, "YASIPID = 'Hydrogen")).toBe(true);
+
+    const reports = verifyFitsFile(path)?;
+    expect(reports.length).toBe(3);
+    for (let index = 0; index < reports.length; index += 1) {
+        expect(reports[index].index).toBe(index);
+        expect(reports[index].data).toBe(FitsChecksumStatus.Valid);
+        expect(reports[index].header).toBe(FitsChecksumStatus.Valid);
+    }
+    let bytes = readFileBounded(path, 5 * blockSize)?;
+    expect(bytes.length).toBe(5 * blockSize);
+    bytes[bytes.length - 1] = u8(1);
+    const corrupt = join(directory, "padding-damaged.fits")?;
+    writeBytesAtomic(corrupt, bytes, AtomicWriteMode.CreateNew)?;
+    expect(match verifyFitsFile(corrupt) {
+        Err(error) => indexOf(error, "FITS HDU 2 (\"" + longName + "\"): FITS DATASUM mismatch", 0) == 0,
+        Ok(_) => false,
+    }).toBe(true);
+    expect(loadFitsImage(corrupt, 2)).toBeErr();
+    expect(loadFitsImage(corrupt, 1)).toBeOk();
+
+    expect(saveFitsSet(path, frames, AtomicWriteMode.CreateNew, false)).toBeErr();
+    const invalidRaster = share(new Image {width: 128, height: 2, channels: 1, samples: []});
+    const invalidFrames = [new LiveImage {id: "Luminance", image: clone(luminance)}, new LiveImage {id: "Invalid", image: invalidRaster}];
+    expect(saveFitsSet(path, invalidFrames, AtomicWriteMode.Replace, false)).toBeErr();
+    const collision = [new LiveImage {id: longName, image: color}, new LiveImage {id: longAlias, image: luminance}];
+    expect(match saveFitsSet(path, collision, AtomicWriteMode.Replace, false) {
+        Err(error) => indexOf(error, "Duplicate FITS EXTNAME", 0) == 0,
+        Ok(_) => false,
+    }).toBe(true);
+    const stillValid = verifyFitsFile(path)?;
+    expect(stillValid[2].header).toBe(FitsChecksumStatus.Valid);
+}
+
+test "Long FITS identifiers are restored only from their matching standard EXTNAME" {
+    expect(fitsNameAlias(longName)?).toBe(longAlias);
+    expect(fitsNameAlias(longAlias)?).toBe(longAlias);
+    expect(restoreFitsName(longAlias, longName)).toBe(longName);
+    expect(restoreFitsName("Unrelated", longName)).toBe("Unrelated");
+    expect(restoreFitsName(longAlias, longName + "!")).toBe(longAlias);
+}
+
+test "Single FITS checksum export preserves the source EXTNAME" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-fits-checksum-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "single.fits")?;
+    const image = new Image {width: 1, height: 1, channels: 1, samples: [f32(13.0)],
+        cards: ["EXTNAME = ' O''Brien/SII ' / original name", "CHECKSUM= 'stale'"]};
+    saveFitsWithChecksums(path, image, AtomicWriteMode.CreateNew, true)?;
+    const reports = verifyFitsFile(path)?;
+    expect(reports.length).toBe(1);
+    expect(reports[0].name).toBe(" O'Brien/SII");
+    expect(reports[0].data).toBe(FitsChecksumStatus.Valid);
+    expect(reports[0].header).toBe(FitsChecksumStatus.Valid);
+    saveFitsWithChecksums(path, image, AtomicWriteMode.Replace, false)?;
+    const unchecked = verifyFitsFile(path)?;
+    expect(unchecked[0].name).toBe(" O'Brien/SII");
+    expect(unchecked[0].data).toBe(FitsChecksumStatus.Missing);
+    expect(unchecked[0].header).toBe(FitsChecksumStatus.Missing);
+}
+
+test "FITS file verifier includes a binary table heap and reports independent presence" {
+    let bytes = emptyFitsPrimary(false)?;
+    let tableData: u8[] = [];
+    for (let index = 0; index < blockSize; index += 1) { tableData.push(u8(0)); }
+    tableData[3] = u8(1); // One byte in the variable-length column, at heap offset zero.
+    tableData[8] = u8(17);
+    const table = encodeFitsHeader([
+        "XTENSION= 'BINTABLE'", "BITPIX  =                    8", "NAXIS   =                    2", "NAXIS1  =                    8",
+        "NAXIS2  =                    1", "PCOUNT  =                    1", "GCOUNT  =                    1", "TFIELDS =                    1",
+        "TTYPE1  = 'Payload'", "TFORM1  = '1PB(1)'", "EXTNAME = 'Catalog'",
+    ], fitsChecksum(tableData)?)?;
+    append(table, bytes);
+    append(tableData, bytes);
+    const reports = verifyFitsChecksums(bytes)?;
+    expect(reports.length).toBe(2);
+    expect(reports[0].header).toBe(FitsChecksumStatus.Missing);
+    expect(reports[1].name).toBe("Catalog");
+    expect(reports[1].data).toBe(FitsChecksumStatus.Valid);
+    expect(reports[1].header).toBe(FitsChecksumStatus.Valid);
+    bytes[2 * blockSize + 8] = u8(18);
+    expect(match verifyFitsChecksums(bytes) {
+        Err(error) => indexOf(error, "FITS HDU 1 (\"Catalog\"): FITS DATASUM mismatch", 0) == 0,
+        Ok(_) => false,
+    }).toBe(true);
+}

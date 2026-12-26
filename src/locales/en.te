@@ -1,0 +1,2016 @@
+import {Map} from "std/maps";
+
+// Messages use the original Russian UI copy as their keys.
+// Each key has one translation, shared across screens.
+export fn englishCatalog(): Map<string, string> {
+    let messages = Map<string, string>.make();
+    messages.reserve(1571);
+    addArchives(messages);
+    addAuthor(messages);
+    addAuthorView(messages);
+    addAuthorView2(messages);
+    addCanvas(messages);
+    addCommands(messages);
+    addCompiler(messages);
+    addComposite(messages);
+    addCompute(messages);
+    addDemo(messages);
+    addDocuments(messages);
+    addEvaluate(messages);
+    addExtensions(messages);
+    addFilesView(messages);
+    addFilesView2(messages);
+    addFilesView3(messages);
+    addFilters(messages);
+    addGhsPanel(messages);
+    addGhs(messages);
+    addGraph(messages);
+    addGraph2(messages);
+    addGraphPresets(messages);
+    addImageCodecLinux(messages);
+    addImageCodec(messages);
+    addImageExport(messages);
+    addInspector(messages);
+    addInspector2(messages);
+    addLibrary(messages);
+    addLiveWorker(messages);
+    addOperations(messages);
+    addPackages(messages);
+    addRepository(messages);
+    addResourcesLinux(messages);
+    addResourcesWindows(messages);
+    addSession(messages);
+    addSettings(messages);
+    addSettings2(messages);
+    addSettings3(messages);
+    addSettings4(messages);
+    addSignal(messages);
+    addSignalTools(messages);
+    addSignalTools2(messages);
+    addSnrPanel(messages);
+    addSnr(messages);
+    addSources(messages);
+    addToneMap(messages);
+    addTonePanel(messages);
+    addToneProcess(messages);
+    addToneState(messages);
+    addWidgets(messages);
+    addWinProcessWindows(messages);
+    addWiring(messages);
+    addWorker(messages);
+    addWorkspace(messages);
+    addWorkspace2(messages);
+    addWorkspace3(messages);
+    addBatchPanel(messages);
+    addBatchPanel2(messages);
+    addBatchPanelForm(messages);
+    addBatchPanelSettings(messages);
+    addBatchPipeline(messages);
+    addBatchWorker(messages);
+    addBatchWorkspace(messages);
+    addCliProject(messages);
+    addDesktopWindowLinux(messages);
+    addDesktopWindowMacos(messages);
+    addDocumentNavigation(messages);
+    addDocumentsProject(messages);
+    addEditHistory(messages);
+    addExportForm(messages);
+    addFilePanelsLinux(messages);
+    addFilePanelsWindows(messages);
+    addFormats(messages);
+    addIntensityPlot(messages);
+    addNavigationForm(messages);
+    addNavigationMeasure(messages);
+    addNormalizationParameters(messages);
+    addNormalizationView(messages);
+    addAdmission(messages);
+    addCatalog(messages);
+    addCatalogLock(messages);
+    addCatalogLockWindows(messages);
+    addExamples(messages);
+    addRunner(messages);
+    addWasmEngineMacos(messages);
+    addWasmtime(messages);
+    addWorkspaceNavigation(messages);
+    addWorkspaceView(messages);
+    addProcesses(messages);
+    addProcesses2(messages);
+    addQualityExpressions(messages);
+    addQualityExpressionsCompile(messages);
+    addQualityJob(messages);
+    addQualityPanel(messages);
+    addQualityPanel2(messages);
+    addQualityPlot(messages);
+    addQualityPlotData(messages);
+    addQualityReview(messages);
+    addQualitySelection(messages);
+    addStackForm(messages);
+    addStackJob(messages);
+    addStackPanel(messages);
+    addStatisticsJob(messages);
+    addViewer(messages);
+    addViewer2(messages);
+    addViewer3(messages);
+    addViewer4(messages);
+    addLanguage(messages);
+    addBundledExtensions(messages);
+    return messages;
+}
+
+fn addArchives(messages: &mut Map<string, string>) {
+    messages.set("Архив · ", "Archive · ");
+    messages.set("Выберите содержимое пакета", "Choose what to include in the pack");
+    messages.set("Недопустимая запись архива", "Invalid archive entry");
+    messages.set("Пустой архив", "Empty archive");
+}
+
+fn addAuthor(messages: &mut Map<string, string>) {
+    messages.set("Мягкая проявка", "Gentle stretch");
+    messages.set("Усиление сигнала", "Signal gain");
+    messages.set("Интенсивность", "Intensity");
+    messages.set("Усиление", "Gain");
+    messages.set("Не более 32 внешних параметров", "Up to 32 exposed parameters");
+    messages.set("Параметр ", "Parameter ");
+    messages.set("Все операции уже имеют внешний параметр", "All operations already have an exposed parameter");
+    messages.set("В ноде может быть до 32 операций", "A node can contain up to 32 operations");
+    messages.set("Плагин не обрабатывает изображения", "This plugin does not process images");
+    messages.set("Введите конечное число", "Enter a finite number");
+    messages.set("Нода больше не существует", "This node no longer exists");
+    messages.set("Изменения сохранены в этом графе", "Changes saved to this graph");
+    messages.set("Операция для параметра не найдена", "Operation for this parameter not found");
+    messages.set("Добавьте операцию в ноду", "Add an operation to the node");
+    messages.set("Откройте .wasm или .aplugin", "Open a .wasm or .aplugin file");
+    messages.set("Нужен WASM-модуль для изображения", "An image processing WASM module is required");
+    messages.set("Инструкции недоступны", "Instructions unavailable");
+    messages.set("Модуль прошёл проверку", "Module verified");
+    messages.set("В библиотеку добавлена нода «", "Added node «");
+    messages.set("Компиляция Teyra → WASM…", "Compiling Teyra → WASM…");
+    messages.set("Проверка…", "Checking…");
+}
+
+fn addAuthorView(messages: &mut Map<string, string>) {
+    messages.set("Плагины", "Plugins");
+    messages.set("Ноды не найдены", "No nodes found");
+    messages.set("Библиотека", "Library");
+    messages.set("Поиск нод", "Search nodes");
+    messages.set("Перетащите ноду на холст", "Drag a node onto the canvas");
+    messages.set(" операций", " operations");
+    messages.set(" операция", " operation");
+    messages.set(" операции", " operations");
+    messages.set("Внутренний граф", "Internal graph");
+    messages.set("Вход", "Input");
+    messages.set("Выход", "Output");
+    messages.set("Сила", "Strength");
+    messages.set("Порты подключены", "Ports connected");
+    messages.set("Добавьте операцию", "Add an operation");
+    messages.set("Уменьшить", "Zoom out");
+    messages.set("Увеличить", "Zoom in");
+    messages.set("Вписать граф", "Fit graph");
+    messages.set("После входа", "After input");
+    messages.set("После «", "After «");
+    messages.set("Модуль WASM", "WASM module");
+    messages.set("Открыть модуль…", "Open module…");
+    messages.set("Открыть .te", "Open .te");
+    messages.set("Проверить", "Check");
+    messages.set("Откройте модуль .wasm или бандл .aplugin с обработчиком изображения.", "Open a .wasm module or an .aplugin bundle with an image processor.");
+    messages.set("Нажмите «Проверить», чтобы выполнить пробный запуск и просмотреть инструкции.", "Click “Check” to run a test and view the instructions.");
+    messages.set("Код Teyra", "Teyra code");
+    messages.set("Бандл плагина  ·  Float32", "Plugin bundle  ·  Float32");
+    messages.set("Точка входа    process_channel   ·   f32", "Entry point    process_channel   ·   f32");
+    messages.set("API нод v1", "Node API v1");
+    messages.set("Закрыть список операций", "Close operation list");
+    messages.set("Операция", "Operation");
+    messages.set("Изображение · Float32", "Image · Float32");
+    messages.set("Канал · f32", "Channel · f32");
+    messages.set("Свойства ноды", "Node properties");
+    messages.set("Название", "Name");
+    messages.set("Идентификатор", "Identifier");
+    messages.set("Порты", "Ports");
+    messages.set("Маска · Float32", "Mask · Float32");
+    messages.set("Внешние параметры", "Exposed parameters");
+    messages.set("Параметр", "Parameter");
+    messages.set("По умолчанию", "Default");
+    messages.set("Сделать основным параметром", "Set as main parameter");
+    messages.set("Название параметра", "Parameter name");
+    messages.set("Основной параметр", "Main parameter");
+    messages.set("Убрать параметр", "Remove parameter");
+}
+
+fn addAuthorView2(messages: &mut Map<string, string>) {
+    messages.set("Название параметра ", "Parameter name ");
+    messages.set("Скрыть внешний параметр", "Hide exposed parameter");
+    messages.set("Добавить параметр", "Add parameter");
+    messages.set("Связи", "Connections");
+    messages.set("Откуда", "From");
+    messages.set("Куда", "To");
+    messages.set("Область изменений", "Scope");
+    messages.set("Только этот граф. Нода в библиотеке останется прежней.", "Only this graph changes. The library node stays the same.");
+    messages.set("Удалить операцию", "Remove operation");
+    messages.set("Параметр 0 · f32", "Parameter 0 · f32");
+    messages.set("По умолчанию ", "Default ");
+    messages.set("Пробный запуск", "Test run");
+    messages.set("Скрыть реквизиты", "Hide details");
+    messages.set("Свойства ноды…", "Node properties…");
+    messages.set("Идентификатор…", "Identifier…");
+    messages.set("Отмена", "Cancel");
+    messages.set("Новая нода", "New node");
+    messages.set("Конструктор", "Builder");
+    messages.set("Экспортировать .anode…", "Export .anode…");
+    messages.set("Сохранить изменения", "Save changes");
+    messages.set("Сохранить в библиотеку", "Save to library");
+}
+
+fn addCanvas(messages: &mut Map<string, string>) {
+    messages.set("Обработанный снимок", "Processed image");
+    messages.set("Уровни каналов", "Channel levels");
+    messages.set("Кривые каналов", "Channel curves");
+    messages.set("Веса SNR²", "SNR² weights");
+    messages.set("Гиперболическое", "Hyperbolic");
+    messages.set("По звёздам", "By stars");
+    messages.set("Доля B · ", "B weight · ");
+    messages.set(" итераций", " iterations");
+    messages.set("Растушёвка · ", "Feather · ");
+    messages.set("Параметры внутри ноды", "Internal parameters");
+    messages.set("Значение", "Value");
+    messages.set("Сила коррекции", "Correction strength");
+    messages.set(" ит.", " iter.");
+    messages.set("Кадр", "Frame");
+    messages.set("  ·  тяните ко входу", "  ·  drag to an input");
+    messages.set("  ·  тяните к выходу", "  ·  drag to an output");
+    messages.set("  ·  правая кнопка для отключения", "  ·  right-click to disconnect");
+    messages.set("Выберите вход  ·  Esc отменить", "Select an input  ·  Esc to cancel");
+    messages.set("Выберите выход  ·  Esc отменить", "Select an output  ·  Esc to cancel");
+    messages.set("Подключить · ", "Connect · ");
+    messages.set("Ошибка", "Error");
+    messages.set("Пересчёт", "Recomputing");
+    messages.set("Из кэша", "Cached");
+    messages.set("В очереди", "Queued");
+    messages.set(" нод", " nodes");
+    messages.set(" нода", " node");
+    messages.set(" ноды", " nodes");
+    messages.set("Граф обработки", "Processing graph");
+    messages.set("Схема графа", "Graph overview");
+    messages.set("Порог", "Threshold");
+    messages.set("Итерации", "Iterations");
+}
+
+fn addCommands(messages: &mut Map<string, string>) {
+    messages.set("В паке может быть до 64 файлов", "A pack can contain up to 64 files");
+}
+
+fn addCompiler(messages: &mut Map<string, string>) {
+    messages.set("Введите код Teyra длиной до 32 768 символов", "Enter up to 32,768 characters of Teyra code");
+    messages.set("Не найден встроенный компилятор. Проверьте целостность папки Resources рядом с приложением.", "Bundled compiler not found. Check the Resources folder next to the app.");
+    messages.set("Неверный размер WASM", "Invalid WASM size");
+    messages.set("Не удалось прочитать инструкции", "Could not read instructions");
+    messages.set("… Показаны первые 512 строк", "… Showing the first 512 lines");
+    messages.set("Секция кода недоступна", "Code section unavailable");
+}
+
+fn addComposite(messages: &mut Map<string, string>) {
+    messages.set("Результат выходит за диапазон Float32", "Result outside the Float32 range");
+    messages.set("На опорном кадре нужны хотя бы четыре различимые звезды", "The reference frame needs at least four distinct stars");
+    messages.set("Не удалось совместить звёзды. Проверьте размеры, ориентацию и общие звёзды. ", "Star alignment failed. Check dimensions, orientation and overlapping stars. ");
+    messages.set("Подключите опору и кадр", "Connect the reference and target frames");
+    messages.set("Подключите опорный канал ", "Connect reference channel ");
+    messages.set("Проверьте число входов ноды", "Check the number of node inputs");
+    messages.set("Укажите долю от 0 до 1", "Enter a weight from 0 to 1");
+    messages.set("Для входа ", "Input ");
+    messages.set(" нужен монохромный кадр", " requires a monochrome frame");
+    messages.set("Для смешивания нужны два моно или два RGB-кадра", "Mixing requires two mono or two RGB frames");
+    messages.set("Вход ", "Input ");
+    messages.set(" отличается размером или порядком строк. Сначала выровняйте кадры.", " has different dimensions or row order. Align the frames first.");
+}
+
+fn addCompute(messages: &mut Map<string, string>) {
+    messages.set("Встроенная библиотека вычислений недоступна", "Bundled compute library unavailable");
+    messages.set("Не найдена функция ", "Function not found ");
+    messages.set("Выбор папки недоступен", "Folder picker unavailable");
+    messages.set("Недостаточно памяти для фильтра", "Not enough memory for this filter");
+    messages.set("Не удалось выполнить фильтр", "Filter failed");
+    messages.set("Видеодрайвер недоступен", "Graphics driver unavailable");
+    messages.set("Не удалось создать программу фильтра", "Could not create filter program");
+    messages.set("Видеокарта не прошла проверку фильтра", "The GPU failed the filter test");
+    messages.set("Нет доступной видеокарты с Vulkan, Direct3D 12 или 11", "No compatible Vulkan, Direct3D 12 or 11 GPU found");
+    messages.set("Не удалось запустить проверку обновлений", "Could not start the update check");
+}
+
+fn addDemo(messages: &mut Map<string, string>) {
+    messages.set("Демонстрация этого инструмента недоступна", "Preview unavailable for this tool");
+    messages.set("Некорректный набор кадров демонстрации", "Invalid demo frame set");
+    messages.set("Некорректная длина демонстрации", "Invalid demo length");
+    messages.set("До", "Before");
+    messages.set("После", "After");
+    messages.set("После · 24%", "After · 24%");
+}
+
+fn addDocuments(messages: &mut Map<string, string>) {
+    messages.set("Для шаблона нужен один исходник", "The template requires one source");
+    messages.set("Граф превышает 8 МиБ", "Graph exceeds 8 MiB");
+    messages.set("Этот граф уже есть в библиотеке", "This graph is already in the library");
+    messages.set("Описание проекта превышает 8 МиБ", "Project metadata exceeds 8 MiB");
+    messages.set("Неизвестный файл проекта", "Unknown project file");
+    messages.set("В проекте отсутствует исходник", "Missing project source");
+    messages.set("Сохранённый исходник изменился", "A saved source has changed");
+}
+
+fn addEvaluate(messages: &mut Map<string, string>) {
+    messages.set("Выбранный выход отсутствует", "Selected output missing");
+    messages.set("Изменились настройки обработки WASM-модуля", "The WASM processing settings have changed");
+    messages.set("Установленный WASM-модуль отличается от сохранённой версии ноды", "The installed WASM module differs from the saved node version");
+    messages.set("Подключите входы ", "Connect inputs ");
+    messages.set("Ветка ", "Branch ");
+    messages.set(" не рассчитана", " has not been computed");
+    messages.set("Подключите вход изображения", "Connect an image input");
+    messages.set("Исходная ветка не рассчитана", "Source branch has not been computed");
+    messages.set("Ветка маски не рассчитана", "Mask branch has not been computed");
+    messages.set("Превышено время ожидания операции", "Operation timed out");
+    messages.set("Нет результата для этого выхода", "No result for this output");
+}
+
+fn addExtensions(messages: &mut Map<string, string>) {
+    messages.set("Кэш очищен", "Cache cleared");
+    messages.set("Установлено · ", "Installed · ");
+    messages.set("Плагин установлен, отключение не удалось · ", "Plugin installed but could not be disabled · ");
+    messages.set("Установлен · ", "Installed · ");
+    messages.set("Уже установлен · ", "Already installed · ");
+    messages.set("Установка · ", "Installing · ");
+    messages.set("Обновлён", "Updated");
+    messages.set("Заменён", "Replaced");
+    messages.set("Обновление", "Update");
+    messages.set("Замена", "Replace");
+    messages.set("Выберите ноды или плагины для экспорта", "Select nodes or plugins to export");
+    messages.set("Экспортировано · ", "Exported · ");
+}
+
+fn addFilesView(messages: &mut Map<string, string>) {
+    messages.set("операций", "operations");
+    messages.set("операция", "operation");
+    messages.set("операции", "operations");
+    messages.set(" · 1 исходник", " · 1 source");
+    messages.set("В файле нет подходящих кадров", "No compatible frames in this file");
+    messages.set("Кадров в файле · ", "Frames in file · ");
+    messages.set("Моно · Float32", "Mono · Float32");
+    messages.set("Выберите доступный снимок для входа", "Choose an available image for this input");
+    messages.set("Апертура", "Aperture");
+    messages.set("Выберите операцию", "Select an operation");
+    messages.set("Сначала пересчитайте результат", "Recompute the result first");
+    messages.set("Неизвестное действие", "Unknown action");
+    messages.set("Граф добавлен в библиотеку", "Graph added to library");
+    messages.set("Сохранено · ", "Saved · ");
+    messages.set("Проверьте название файла", "Check the file name");
+    messages.set("Исходник", "Source");
+    messages.set("Разрядность", "Bit depth");
+    messages.set("Цветовой профиль", "Color profile");
+    messages.set(" бит на канал", " bits per channel");
+    messages.set("8 бит на канал", "8 bits per channel");
+    messages.set("16 бит на канал", "16 bits per channel");
+    messages.set("Закрыть список", "Close list");
+    messages.set("Проект", "Project");
+    messages.set("Показать превью", "Show preview");
+    messages.set("Экспорт изображения…", "Export image…");
+    messages.set("Экспортировать как ноду…", "Export as node…");
+    messages.set("Открыть в конструкторе", "Open in builder");
+    messages.set("Сравнить A / B", "Compare A / B");
+    messages.set("Точка сравнения A", "Comparison point A");
+    messages.set("Точка сравнения B", "Comparison point B");
+    messages.set("Импорт графа", "Import graph");
+    messages.set("Применить к проекту", "Apply to project");
+    messages.set("Закрыть", "Close");
+    messages.set("Файл графа", "Graph file");
+    messages.set("Выбрать FITS или XISF…", "Choose FITS or XISF…");
+    messages.set("Подключить ко входу", "Connect to input");
+    messages.set("Снимок для входа", "Input image");
+    messages.set("Выберите FITS или XISF", "Select a FITS or XISF file");
+    messages.set("Формат снимка подходит", "Compatible image format");
+    messages.set("В проекте появится копия графа. В библиотеке его вход останется свободным.", "A copy of this graph will appear in the project. Its library input will stay empty.");
+    messages.set("Добавить в проект", "Add to project");
+    messages.set("Подключить и применить", "Connect and apply");
+    messages.set("Название ноды", "Node name");
+    messages.set("Скрыть ID", "Hide ID");
+    messages.set("Вывести «", "Expose «");
+}
+
+fn addFilesView2(messages: &mut Map<string, string>) {
+    messages.set("» в параметры ноды", "» as a node parameter");
+    messages.set("Формат", "Format");
+    messages.set("Без преобразования", "No conversion");
+    messages.set("Апертура · .aproj", "Aperture · .aproj");
+    messages.set("Проект целиком", "Entire project");
+    messages.set("Архив ZIP", "ZIP archive");
+    messages.set("Исходник и граф", "Source and graph");
+    messages.set("Граф с параметрами", "Graph with parameters");
+    messages.set("Исходный снимок", "Source image");
+    messages.set("История правок", "Edit history");
+    messages.set("Ноды, связи и параметры", "Nodes, connections and parameters");
+    messages.set("Вход останется свободным. Снимок, путь к нему и кэш в файл не попадут.", "The input stays empty. The image, file path and cache are excluded.");
+    messages.set("Экспортировать как ноду", "Export as node");
+    messages.set("Сохранить проект", "Save project");
+    messages.set("Экспорт проекта", "Export project");
+    messages.set("Сохранить граф в библиотеку", "Save graph to library");
+    messages.set("Экспорт графа", "Export graph");
+    messages.set("Экспорт изображения", "Export image");
+    messages.set("Название проекта", "Project name");
+    messages.set("Имя файла", "File name");
+    messages.set("Папка", "Folder");
+    messages.set("Выбрать при сохранении…", "Choose when saving…");
+    messages.set("В файл войдёт только выделенная ветка. Вход и выход можно подключить в другом графе.", "Only the selected branch will be saved. Connect its input and output in another graph.");
+    messages.set("В проекте сохранятся ссылки на снимки, графы, параметры нод и история правок.", "The project stores links to images, graphs, node parameters and edit history.");
+    messages.set("Сохранить точку превью", "Save preview point");
+    messages.set("Предпросмотр недоступен", "Preview unavailable");
+    messages.set("Значения сохранятся в Float32", "Values will be saved in Float32");
+    messages.set("Мастер остаётся в Float32", "The master stays in Float32");
+    messages.set("Сохранить", "Save");
+    messages.set("Экспортировать", "Export");
+    messages.set("Уменьшить схему", "Zoom out");
+    messages.set("Увеличить схему", "Zoom in");
+    messages.set("Вписать схему", "Fit diagram");
+    messages.set("Исходник выбирается при применении графа", "Select a source when applying the graph");
+    messages.set("Экспорт графа из библиотеки", "Export library graph");
+    messages.set("━━   Изображение", "━━   Image");
+    messages.set("┄┄   Маска", "┄┄   Mask");
+    messages.set("Сохранённые графы появятся здесь", "Saved graphs will appear here");
+    messages.set("Попробуйте изменить запрос", "Try a different search");
+    messages.set("Сохраните граф через меню «Файл».", "Save a graph from the File menu.");
+    messages.set("Графы не найдены", "No graphs found");
+    messages.set("По имени", "By name");
+    messages.set("По дате", "By date");
+    messages.set("Поиск по названию", "Search by name");
+    messages.set("Очистить поиск графов", "Clear graph search");
+}
+
+fn addFilesView3(messages: &mut Map<string, string>) {
+    messages.set("Сохранённые · ", "Saved · ");
+    messages.set("Найдено · ", "Found · ");
+    messages.set("Импортировать граф", "Import graph");
+    messages.set("Закрыть библиотеку", "Close library");
+    messages.set("Библиотека графов", "Graph library");
+}
+
+fn addFilters(messages: &mut Map<string, string>) {
+    messages.set("Радиус размытия должен быть от 0 до 12 px", "Blur radius must be between 0 and 12 px");
+    messages.set("Деконволюция вышла за диапазон Float32", "Deconvolution exceeded the Float32 range");
+    messages.set("Не удалось измерить PSF. Выберите ручной радиус", "Could not measure the PSF. Set the radius manually");
+    messages.set("Укажите радиус PSF от 0,35 до 12 px", "Enter a PSF radius from 0.35 to 12 px");
+}
+
+fn addGhsPanel(messages: &mut Map<string, string>) {
+    messages.set("Ярк.", "Lum.");
+    messages.set("Сбросить", "Reset");
+    messages.set("Кривая GHS", "GHS curve");
+    messages.set("Сила ln(D+1)", "Strength ln(D+1)");
+    messages.set("Локальная сила b", "Local intensity b");
+    messages.set("Симметрия SP", "Symmetry SP");
+    messages.set("Тени LP", "Shadows LP");
+    messages.set("Света HP", "Highlights HP");
+    messages.set("Обратное преобразование", "Inverse transform");
+}
+
+fn addGhs(messages: &mut Map<string, string>) {
+    messages.set("Проверьте GHS. Требуется 0 ≤ LP ≤ SP ≤ HP ≤ 1", "Check GHS settings. Requires 0 ≤ LP ≤ SP ≤ HP ≤ 1");
+    messages.set("Вырожденный диапазон GHS", "Degenerate GHS range");
+    messages.set("Для выбора канала нужен кадр RGB", "Select an RGB frame to choose a channel");
+}
+
+fn addGraph(messages: &mut Map<string, string>) {
+    messages.set("Опора", "Reference");
+    messages.set("Маска", "Mask");
+    messages.set("минимум два кадра", "at least two frames");
+    messages.set("L, R, G или B (хотя бы один)", "L, R, G or B (at least one)");
+    messages.set("Сборка RGB", "Combine RGB");
+    messages.set("Сборка LRGB", "Combine LRGB");
+    messages.set("Выравнивание по звёздам", "Star alignment");
+    messages.set("Растяжение GHS", "GHS stretch");
+    messages.set("Усреднение SNR²", "SNR² average");
+    messages.set("Смешивание", "Blend");
+    messages.set("Изображение", "Image");
+    messages.set("Удаление звёзд", "Remove stars");
+    messages.set("Коррекция фона", "Background correction");
+    messages.set("Растяжение", "Stretch");
+    messages.set("Кривые", "Curves");
+    messages.set("Маска звёзд", "Star mask");
+    messages.set("Маска диапазона", "Range mask");
+    messages.set("Локальные детали", "Local detail");
+    messages.set("Деконволюция", "Deconvolution");
+    messages.set("Шумоподавление", "Denoise");
+    messages.set("Уточнение маски", "Refine mask");
+    messages.set("Контраст", "Contrast");
+    messages.set("Порог выделения", "Selection threshold");
+    messages.set("Некорректный манифест ноды", "Invalid node manifest");
+    messages.set("Недопустимая ширина перекрытия", "Invalid overlap width");
+    messages.set("Некорректный исходный код Teyra", "Invalid Teyra source code");
+    messages.set("Недопустимое число внешних параметров", "Invalid number of exposed parameters");
+    messages.set("Проверьте название и значение внешнего параметра", "Check the exposed parameter name and value");
+    messages.set("Укажите отдельную операцию для каждого параметра", "Choose a different operation for each parameter");
+    messages.set("Параметр операции уже добавлен", "Operation parameter already added");
+    messages.set("Недопустимая привязка параметра WASM", "Invalid WASM parameter binding");
+    messages.set("Укажите основной параметр группы", "Select the main group parameter");
+    messages.set("В группе отсутствует версия WASM-плагина", "Group is missing the WASM plugin version");
+    messages.set("Недопустимая операция внутри группы", "Invalid operation in group");
+    messages.set("Манифест должен содержать выражение, последовательность операций или путь к WASM-бандлу", "The manifest must contain an expression, a sequence of operations or a WASM bundle path");
+    messages.set("Операция группы отсутствует", "Group operation missing");
+    messages.set("Нет операции для изображения", "No operation for this image");
+    messages.set("Выберите последовательность операций и плагинов с одним входом изображения", "Select a sequence of operations and plugins with one image input");
+    messages.set("Цикл в выделенной ветке", "Cycle in the selected branch");
+    messages.set("Свяжите выбранные операции последовательно", "Connect the selected operations in sequence");
+    messages.set("Некорректные свойства ноды", "Invalid node properties");
+    messages.set("Слишком много параметров ноды", "Too many node parameters");
+    messages.set("Слишком длинный параметр ноды", "Node parameter too long");
+    messages.set("Слишком много ревизий ноды", "Too many node revisions");
+    messages.set("Некорректная история ноды", "Invalid node history");
+}
+
+fn addGraph2(messages: &mut Map<string, string>) {
+    messages.set("Укажите абсолютный путь и физический кадр исходника", "Specify an absolute path and physical source frame");
+    messages.set("Неизвестный штатный процесс ", "Unknown built-in process ");
+    messages.set("Неизвестный идентификатор WASM", "Unknown WASM identifier");
+    messages.set("В ноде отсутствует код или описание группы", "Missing node code or group definition");
+    messages.set("WASM-ноду нужно связать с установленным бандлом", "Link the WASM node to an installed bundle");
+    messages.set("Неверное число входов SNR", "Invalid number of SNR inputs");
+    messages.set("Неизвестная интерполяция", "Unknown interpolation method");
+    messages.set("Неизвестный опорный канал", "Unknown reference channel");
+    messages.set("Доля смешивания должна быть от 0 до 1", "Blend weight must be between 0 and 1");
+    messages.set("Неизвестный вид ноды ", "Unknown node type ");
+    messages.set("Укажите другую ноду", "Choose a different node");
+    messages.set("У исходного кадра нет входа", "A source frame has no input");
+    messages.set("Соедините изображение с операцией", "Connect an image to an operation");
+    messages.set("У изображения только один вход", "An image has only one input");
+    messages.set("У этой ноды нет входа маски", "This node has no mask input");
+    messages.set("К ромбу подключается только маска", "Only a mask can connect to a diamond port");
+    messages.set("Неизвестный вход SNR", "Unknown SNR input");
+    messages.set("Неизвестный вход ноды", "Unknown node input");
+    messages.set("Слишком много нод или связей", "Too many nodes or connections");
+    messages.set("Некорректная форма ноды", "Invalid node shape");
+    messages.set("Повторяющийся идентификатор ноды", "Duplicate node identifier");
+    messages.set("Связь ссылается на недоступную ноду", "Connection refers to an unavailable node");
+    messages.set("Такого порта нет", "Port does not exist");
+    messages.set("Изображение уже подключено к этой операции", "This image is already connected to this operation");
+    messages.set("Выход операции уже связан с изображением", "Operation output already connected to an image");
+    messages.set("Тип результата не совпадает с выходом операции", "Result type does not match the operation output");
+    messages.set("К входу уже подключена нода", "This input is already connected");
+    messages.set("У результата должна быть одна операция", "A result must come from one operation");
+    messages.set("У каждого выхода операции должно быть своё изображение", "Each operation output needs its own image");
+    messages.set("Связь замкнула цикл обработки", "This connection creates a cycle");
+    messages.set("Для сборки каналов нужен монохромный кадр", "Channel combination requires a monochrome frame");
+    messages.set("Проверьте имя графа и выбранную ноду", "Check the graph name and selected node");
+    messages.set("Некорректный проект «Апертуры»", "Invalid Aperture project");
+    messages.set("Проект превышает допустимый размер", "Project exceeds the size limit");
+    messages.set("Тяните связь от изображения к операции", "Drag a connection from an image to an operation");
+    messages.set("Вход занят. Отключите его правой кнопкой", "Input in use. Right-click to disconnect");
+    messages.set("Сократите название графа перед копированием", "Shorten the graph name before copying");
+    messages.set(" · копия", " · copy");
+    messages.set("Для переноса на другой снимок в графе должен быть один исходник", "A graph needs one source to apply it to another image");
+    messages.set("Слишком большой граф", "Graph too large");
+    messages.set("Некорректная нода старого графа", "Invalid node in legacy graph");
+    messages.set("После переноса в графе слишком много нод", "Too many nodes after import");
+    messages.set("Потеряна связь старого проекта", "A legacy project connection was lost");
+    messages.set("Неверный вход результата", "Invalid result input");
+}
+
+fn addGraphPresets(messages: &mut Map<string, string>) {
+    messages.set("Цвет LRGB", "LRGB color");
+    messages.set("Детали туманности", "Nebula detail");
+    messages.set("Звёзды и фон", "Stars and background");
+}
+
+fn addImageCodecLinux(messages: &mut Map<string, string>) {
+    messages.set("Неизвестный цветовой профиль", "Unknown color profile");
+    messages.set("Не удалось записать ", "Could not write ");
+}
+
+fn addImageCodec(messages: &mut Map<string, string>) {
+    messages.set("Ошибка экспорта · ", "Export failed · ");
+}
+
+fn addImageExport(messages: &mut Map<string, string>) {
+    messages.set("Выберите 8 или 16 бит", "Choose 8 or 16 bits");
+    messages.set("Неизвестный формат изображения", "Unknown image format");
+    messages.set("Системный кодировщик изменил разрядность PNG", "The system encoder changed the PNG bit depth");
+}
+
+fn addInspector(messages: &mut Map<string, string>) {
+    messages.set("Ctrl + колесо", "Ctrl + wheel");
+    messages.set("Вписать", "Fit");
+    messages.set("Разделитель сравнения", "Comparison divider");
+    messages.set("Не выбрана", "None selected");
+    messages.set("Рядом", "Side by side");
+    messages.set("Разделитель", "Split");
+    messages.set("Сравнение", "Compare");
+    messages.set("Рассчитайте обе ноды для сравнения", "Compute both nodes to compare them");
+    messages.set("Для разделителя нужны кадры одного размера", "Split view requires frames of the same size");
+    messages.set("RGB / Моно · Float32", "RGB / Mono · Float32");
+    messages.set("Выберите ноду на графе", "Select a node in the graph");
+    messages.set("Результат появится после пересчёта", "The result will appear after processing");
+    messages.set("Моно", "Mono");
+    messages.set("В A", "Set A");
+    messages.set("В B", "Set B");
+    messages.set("Экспорт…", "Export…");
+    messages.set("Применить", "Apply");
+    messages.set("Опора задаёт сетку. Второй кадр совмещается по звёздам со сдвигом, поворотом и масштабом.", "The reference defines the grid. Stars in the second frame determine the shift, rotation and scale.");
+    messages.set("Интерполяция", "Interpolation");
+    messages.set("Билинейная", "Bilinear");
+    messages.set("Ближайшая", "Nearest");
+    messages.set("Нужны одинаковые размеры, порядок строк и минимум четыре общие звезды.", "Frames must have the same dimensions and row order, with at least four stars in common.");
+    messages.set("Выравнивать по каналу", "Align to channel");
+    messages.set("Нет", "None");
+    messages.set("Звёзды остальных каналов совмещаются с опорным перед сборкой.", "Align stars in the other channels to the reference before combining.");
+    messages.set("Нужен хотя бы один канал. Пустые R, G и B берутся из L или заполняются нулём. Без L яркость RGB сохраняется.", "Choose at least one channel. Missing R, G or B uses L or zero. Without L, RGB luminance is preserved.");
+    messages.set("0% оставляет кадр A, 100% — кадр B.", "0% keeps frame A. 100% keeps frame B.");
+    messages.set("Модель PSF", "PSF model");
+    messages.set("Ручная PSF", "Manual PSF");
+    messages.set("Регуляризация", "Regularization");
+    messages.set("Плоскость", "Plane");
+    messages.set("Степень 2", "Degree 2");
+    messages.set("Степень 3", "Degree 3");
+    messages.set("Открыть внутренний граф", "Open internal graph");
+    messages.set("Значения операций заданы внутри ноды.", "The node defines its own operation values.");
+    messages.set("Или дважды щёлкните по ноде", "Or double-click the node");
+    messages.set("Редактировать код", "Edit code");
+    messages.set("Редактировать Teyra", "Edit Teyra");
+    messages.set("Доля B", "B weight");
+    messages.set("Доля L", "L weight");
+    messages.set("Радиус", "Radius");
+    messages.set("Предыдущий выход", "Previous output");
+    messages.set(" из ", " of ");
+    messages.set("Следующий выход", "Next output");
+    messages.set("Входы", "Inputs");
+}
+
+fn addInspector2(messages: &mut Map<string, string>) {
+    messages.set("Необязательно…", "Optional…");
+    messages.set("Подключить…", "Connect…");
+    messages.set("Отсоединить ", "Disconnect ");
+    messages.set("Добавить исходники…", "Add sources…");
+    messages.set("Заменить исходник…", "Replace source…");
+    messages.set("Создано операцией «", "Created by «");
+    messages.set("К параметрам операции", "Operation parameters");
+    messages.set("Тяните связь от выхода изображения к каждой нужной операции.", "Drag from the image output to each operation you need.");
+    messages.set("Экспорт результата…", "Export result…");
+    messages.set("Быстрое превью", "Quick preview");
+    messages.set("Обновление…", "Updating…");
+    messages.set("Удалить исходник", "Remove source");
+    messages.set("Удалить операцию и результаты", "Remove operation and results");
+    messages.set("У ноды пока нет сохранённых изменений", "No saved changes for this node yet");
+    messages.set("Восстановить параметры", "Restore parameters");
+    messages.set("Превью", "Preview");
+    messages.set("Параметры", "Parameters");
+    messages.set("История", "History");
+}
+
+fn addLibrary(messages: &mut Map<string, string>) {
+    messages.set("Укажите абсолютный путь APERTURE_NODE_DIR", "Set an absolute path for APERTURE_NODE_DIR");
+    messages.set("Нет папки LOCALAPPDATA", "LOCALAPPDATA folder missing");
+    messages.set("Не удалось найти папку библиотеки нод", "Could not find the node library folder");
+    messages.set("Нода библиотеки должна быть обычным файлом", "A library node must be a regular file");
+    messages.set("В запиcи WASM-ноды отсутствует проверенный модуль", "Missing verified module in WASM node");
+    messages.set("Имя ноды не совпадает с её идентификатором", "Node name does not match its identifier");
+    messages.set("Нода ", "Node ");
+    messages.set(" уже установлена. Выберите другой идентификатор", " is already installed. Choose another identifier");
+    messages.set("Описание ноды слишком большое", "Node definition too large");
+    messages.set("Этот WASM-плагин расширяет только интерфейс", "This WASM plugin only extends the interface");
+    messages.set("Некорректный идентификатор ноды", "Invalid node identifier");
+}
+
+fn addLiveWorker(messages: &mut Map<string, string>) {
+    messages.set("Не удалось выполнить операцию графа", "Graph operation failed");
+    messages.set("Рабочий процесс не сообщает о ходе расчёта", "Worker is not reporting progress");
+}
+
+fn addOperations(messages: &mut Map<string, string>) {
+    messages.set("В коде ноды доступны вход $T, связанная Mask и параметр amount", "Node code can use input $T, a connected Mask and the amount parameter");
+    messages.set("Неизвестный процесс ", "Unknown process ");
+    messages.set("Проверьте версию плагина в группе · ", "Check the plugin version in the group · ");
+    messages.set("Исходный код ноды недоступен", "Node source code unavailable");
+    messages.set("Группа операций пуста", "Empty operation group");
+}
+
+fn addPackages(messages: &mut Map<string, string>) {
+    messages.set("Пак · ", "Pack · ");
+    messages.set(" расширений", " extensions");
+    messages.set("Повтор идентификатора плагина ", "Duplicate plugin identifier ");
+    messages.set("Повтор идентификатора ноды ", "Duplicate node identifier ");
+    messages.set("Ноде нужен модуль обработки изображения", "Node requires an image processing module");
+    messages.set("Лишний модуль внутри ноды", "Unexpected extra module in node");
+    messages.set("Нет встроенного модуля ", "Embedded module missing ");
+    messages.set("Описание ноды превышает 128 КиБ", "Node definition exceeds 128 KiB");
+    messages.set("Модуль ноды изменился", "The node module has changed");
+    messages.set("В паке допустимы только файлы .anode и .aplugin", "Packs can contain only .anode and .aplugin files");
+    messages.set("Некорректный состав файла .anode", "Invalid .anode file contents");
+    messages.set("Ожидается встроенный module.aplugin", "Expected an embedded module.aplugin");
+    messages.set("Лишний плагин в группе", "Unexpected extra plugin in group");
+    messages.set("Группе не хватает модуля ", "Group is missing module ");
+    messages.set("Проверьте путь к бандлу", "Check the bundle path");
+    messages.set("Бандл должен находиться рядом с манифестом", "Place the bundle next to the manifest");
+    messages.set("Запись превышает ограничение размера", "Entry exceeds the size limit");
+    messages.set("Уже установлена другая версия «", "Another version is already installed for «");
+    messages.set("Пустой пакет", "Empty package");
+}
+
+fn addRepository(messages: &mut Map<string, string>) {
+    messages.set("В репозитории нужен путь к файлу .aplugin", "Provide the path to an .aplugin file in the repository");
+    messages.set("Укажите относительный путь к бандлу внутри репозитория", "Enter a relative path to a bundle inside the repository");
+    messages.set("Недопустимый адрес Git", "Invalid Git URL");
+    messages.set("Укажите HTTPS-адрес или абсолютный путь к локальному репозиторию", "Enter an HTTPS URL or an absolute local repository path");
+    messages.set("В HTTPS-адресе есть недопустимый символ", "Invalid character in HTTPS URL");
+    messages.set("Вывод Git превышает допустимый объём", "Git output exceeds the size limit");
+    messages.set("Истекло время загрузки из Git", "Git download timed out");
+    messages.set("Git не вернул результат", "Git returned no result");
+    messages.set("Репозиторий не вернул запрошенный SHA коммита", "The repository did not return the requested commit SHA");
+    messages.set("Укажите полный SHA коммита Git", "Enter the full Git commit SHA");
+    messages.set("В корне репозитория нужен один .apack, .anode, .aplugin или aperture-node.json", "Put one .apack, .anode, .aplugin or aperture-node.json at the repository root");
+    messages.set("Импорт из Git доступен на macOS и Linux", "Git import is available on macOS and Linux");
+}
+
+fn addResourcesLinux(messages: &mut Map<string, string>) {
+    messages.set("Не удалось найти папку приложения", "Could not find the application folder");
+}
+
+fn addResourcesWindows(messages: &mut Map<string, string>) {
+    messages.set("Не удалось подключить библиотеки приложения", "Could not load application libraries");
+}
+
+fn addSession(messages: &mut Map<string, string>) {
+    messages.set("Новый проект", "New project");
+    messages.set("Системный диалог недоступен", "System dialog unavailable");
+    messages.set("Кэш недоступен", "Cache unavailable");
+    messages.set("Ошибок в графе · ", "Graph errors · ");
+    messages.set("Готово · ", "Ready · ");
+    messages.set("   Ждут входов · ", "   Waiting for inputs · ");
+    messages.set("В кэше · ", "Cached · ");
+    messages.set("Пересчитано ", "Computed ");
+    messages.set(" · из кэша ", " · cached ");
+    messages.set("Пересчёт графа", "Recompute graph");
+    messages.set("Автораскладка · ", "Auto layout · ");
+    messages.set("Связь удалена", "Connection removed");
+    messages.set("Удалите операцию, которая создаёт это изображение", "Remove the operation that creates this image");
+    messages.set("Невозможно добавить операцию в этот граф", "Cannot add an operation to this graph");
+    messages.set("Перетащите связь от изображения ко входу операции", "Drag a connection from an image to an operation input");
+    messages.set("Выберите ноду", "Select a node");
+    messages.set("Отметьте две отдельные области фона и сигнала", "Mark separate background and signal regions");
+    messages.set("Укажите числовой параметр ноды", "Enter a numeric node parameter");
+    messages.set("Изменены параметры", "Parameters changed");
+    messages.set("Восстановлены параметры", "Parameters restored");
+    messages.set("Введите название длиной до 120 символов", "Enter a name of up to 120 characters");
+    messages.set("Открыто слишком много проектов", "Too many projects open");
+    messages.set("В проекте уже 32 графа", "This project already has 32 graphs");
+    messages.set("Проект сохранён", "Project saved");
+    messages.set("Выберите целевой проект", "Select a destination project");
+    messages.set("В целевом проекте уже 32 графа", "The destination already has 32 graphs");
+    messages.set("Выберите доступный проект", "Choose an available project");
+    messages.set("Выберите граф для переноса", "Select a graph to transfer");
+    messages.set("Выберите один кадр", "Select one frame");
+    messages.set("Слишком много кадров", "Too many frames");
+    messages.set("Нет доступных кадров в ", "No available frames in ");
+    messages.set("Выберите кадры", "Select frames");
+    messages.set("Выберите доступный кадр", "Choose an available frame");
+    messages.set("Добавить исходники FITS/XISF", "Add FITS/XISF sources");
+    messages.set("Последовательность сохранена в библиотеке", "Sequence saved to library");
+    messages.set("Клонирование репозитория", "Cloning repository");
+    messages.set("Импорт остановлен", "Import stopped");
+    messages.set("Кэш сеанса очищен", "Session cache cleared");
+}
+
+fn addSettings(messages: &mut Map<string, string>) {
+    messages.set("Основные", "General");
+    messages.set("Вычисления", "Processing");
+    messages.set("Кэш", "Cache");
+    messages.set("Интерфейс", "Interface");
+    messages.set("Все плагины", "All plugins");
+    messages.set("Включённые", "Enabled");
+    messages.set("Отключённые", "Disabled");
+    messages.set("Авто · ", "Auto · ");
+    messages.set("Автоматически", "Automatic");
+    messages.set("Никогда", "Never");
+    messages.set("Через ", "After ");
+    messages.set(" дней", " days");
+    messages.set(" мин", " min");
+    messages.set(" ГБ", " GB");
+    messages.set("Максимальный объём", "Maximum size");
+    messages.set("Лимит памяти", "Memory limit");
+    messages.set(" Б", " B");
+    messages.set(" КБ", " KB");
+    messages.set(" МБ", " MB");
+    messages.set("Апертура ", "Aperture ");
+    messages.set("Обновления из GitHub Releases", "Updates from GitHub Releases");
+    messages.set("Проверить обновления", "Check for updates");
+    messages.set("Проекты", "Projects");
+    messages.set("Открывать последний проект", "Reopen last project");
+    messages.set("При запуске приложения", "When the application starts");
+    messages.set("Папка проектов", "Projects folder");
+    messages.set("Выбрать папку…", "Choose folder…");
+    messages.set("Автосохранение", "Autosave");
+    messages.set("Сохранять правки в текущем проекте", "Save changes to the current project");
+    messages.set("Интервал", "Interval");
+    messages.set("Формат по умолчанию", "Default format");
+    messages.set("Разрядность TIFF", "TIFF bit depth");
+    messages.set("Пространственные фильтры", "Spatial filters");
+    messages.set("Обработка", "Processing");
+    messages.set("Рабочая точность", "Working precision");
+    messages.set("Для всех этапов графа", "For every stage of the graph");
+    messages.set("Ускорение", "Acceleration");
+    messages.set("Потоки процессора", "CPU threads");
+    messages.set("Только зависимые ноды", "Dependent nodes only");
+    messages.set("После правки обновлять ноду и все следующие за ней ветки", "After an edit, recompute the node and its downstream branches");
+    messages.set("Превью при изменении параметров", "Preview parameter changes");
+    messages.set("Масштаб быстрого превью", "Quick preview scale");
+    messages.set("из ", "of ");
+    messages.set("●  Ноды · ", "●  Nodes · ");
+    messages.set("●  Маски · ", "●  Masks · ");
+}
+
+fn addSettings2(messages: &mut Map<string, string>) {
+    messages.set("●  Превью в памяти · ", "●  In-memory previews · ");
+    messages.set("Хранилище", "Storage");
+    messages.set("Кэш на диске", "Disk cache");
+    messages.set("Сохранять результаты между запусками", "Keep results between sessions");
+    messages.set("Папка кэша", "Cache folder");
+    messages.set("Апертура / Cache", "Aperture / Cache");
+    messages.set("Очистка", "Cleanup");
+    messages.set("Удалять старые данные", "Remove old data");
+    messages.set("Очистить кэш", "Clear cache");
+    messages.set("Исходники и графы останутся в проектах", "Sources and graphs stay in your projects");
+    messages.set("Очистить ", "Clear ");
+    messages.set("Точки", "Dots");
+    messages.set("Линии", "Lines");
+    messages.set("Оформление", "Appearance");
+    messages.set("Тема", "Theme");
+    messages.set("Тёмная", "Dark");
+    messages.set("Масштаб интерфейса", "UI scale");
+    messages.set("Запоминать ширину панели превью", "Remember preview panel width");
+    messages.set("Анимации", "Animations");
+    messages.set("Учитывают системное уменьшение движения", "Respects the system’s reduced motion setting");
+    messages.set("Холст", "Canvas");
+    messages.set("Сетка", "Grid");
+    messages.set("Миникарта", "Minimap");
+    messages.set("Подсветка зависимостей", "Highlight dependencies");
+    messages.set("Включая ветки масок", "Include mask branches");
+    messages.set("Подсказки инструментов", "Tooltips");
+    messages.set("Показывать пример до и после обработки", "Show a before and after example");
+    messages.set("Все", "All");
+    messages.set("Детали", "Detail");
+    messages.set("Маски", "Masks");
+    messages.set("Цвет", "Color");
+    messages.set("Анализ", "Analysis");
+    messages.set("Выделяет мелкие детали в туманностях", "Brings out fine detail in nebulae");
+    messages.set("Отделяет свечение вокруг ярких звёзд", "Isolates halos around bright stars");
+    messages.set("Усиливает объём на крупных масштабах", "Adds depth to large-scale structures");
+    messages.set("Собирает цвет из каналов S II, Hα и O III", "Combines S II, Hα and O III into a color image");
+    messages.set("Показывает локальную резкость звёзд", "Shows local star sharpness");
+    messages.set("Умножает значения каналов на коэффициент", "Multiplies channel values by a factor");
+    messages.set("Добавляет интерактивную кривую растяжения", "Adds an interactive stretch curve");
+    messages.set("Меняет компоновку окна и панелей", "Changes the window and panel layout");
+    messages.set("Настраивает рабочую область наблюдений", "Configures an observing workspace");
+    messages.set("Добавляет инструменты обработки и управления кадром", "Adds processing and frame controls");
+    messages.set("Замена · ", "Replace · ");
+    messages.set("Обновление · ", "Update · ");
+    messages.set("Замена на ", "Replacing with ");
+}
+
+fn addSettings3(messages: &mut Map<string, string>) {
+    messages.set("Обновление до ", "Updating to ");
+    messages.set("Установка…", "Installing…");
+    messages.set("Установлен", "Installed");
+    messages.set("Установить", "Install");
+    messages.set("Обновить до ", "Update to ");
+    messages.set("Заменить на ", "Replace with ");
+    messages.set("  ·  Версия ", "  ·  Version ");
+    messages.set("Назад в каталог", "Back to catalog");
+    messages.set("Назад к установленным", "Back to installed");
+    messages.set("Каталог плагинов", "Plugin catalog");
+    messages.set("Установленные плагины", "Installed plugins");
+    messages.set("Усиливает контраст мелких деталей. После растяжения помогает различить тонкие волокна туманности.", "Boosts fine detail contrast. After stretching, this can reveal faint nebula filaments.");
+    messages.set("Карта относительной высоты локальных максимумов над средним восьми соседних пикселей. Порог отсекает слабые пики.", "Maps each local maximum relative to the mean of its eight neighbors. The threshold filters out weak peaks.");
+    messages.set("Подайте Hα, O III, S II в каналах R, G, B. На выходе каналы идут в порядке S II, Hα, O III.", "Supply Hα, O III and S II in R, G and B. The output order is S II, Hα and O III.");
+    messages.set("Создаёт маску свечения вокруг локальных максимумов выше порога. Яркие ядра остаются чёрными.", "Creates a halo mask around local maxima above the threshold. Bright cores stay black.");
+    messages.set("Пример обработки", "Processing example");
+    messages.set("Обработка примера…", "Processing example…");
+    messages.set("Плагин интерфейса", "UI plugin");
+    messages.set("В библиотеке нод", "In node library");
+    messages.set("Вход и выход", "Input and output");
+    messages.set("Модуль", "Module");
+    messages.set("Сведения в каталоге", "Catalog details");
+    messages.set("Добавить в пак…", "Add to pack…");
+    messages.set("Управление WASM…", "Manage WASM…");
+    messages.set("Закрыть действия расширения", "Close extension actions");
+    messages.set("Действия · ", "Actions · ");
+    messages.set("Поиск плагинов", "Search plugins");
+    messages.set("Поиск по каталогу", "Search catalog");
+    messages.set("Поиск плагинов и нод", "Search plugins and nodes");
+    messages.set("Установить из файла", "Install from file");
+    messages.set("Установленные", "Installed");
+    messages.set("Каталог", "Catalog");
+    messages.set("Нода", "Node");
+    messages.set("Ничего не найдено", "No results");
+    messages.set("Каталог пуст", "Catalog is empty");
+    messages.set("Нет установленных расширений", "No extensions installed");
+    messages.set("Создать пак…", "Create pack…");
+    messages.set("Включённые ноды появятся в библиотеке.", "Enabled nodes appear in the library.");
+    messages.set("│   Настройки", "│   Settings");
+    messages.set("Закрыть настройки", "Close settings");
+    messages.set("Обновить", "Update");
+    messages.set("Заменить", "Replace");
+    messages.set(" плагин", " plugin");
+    messages.set("Графы с другой контрольной суммой модуля потребуют повторного добавления ноды.", "Graphs that reference a different module checksum will need the node added again.");
+    messages.set("Установка плагина", "Install plugin");
+}
+
+fn addSettings4(messages: &mut Map<string, string>) {
+    messages.set("Рабочая область", "Workspace");
+    messages.set("Кадр  ·  Float32", "Frame  ·  Float32");
+    messages.set("Маска  ·  Float32", "Mask  ·  Float32");
+    messages.set("Тип", "Type");
+    messages.set("Нода WASM", "WASM node");
+    messages.set("Совместим с API ", "Compatible with API ");
+    messages.set("интерфейса", "interface");
+    messages.set("нод", "nodes");
+    messages.set("Включить после установки", "Enable after installation");
+    messages.set("Нода · ", "Node · ");
+    messages.set("Установка расширений", "Install extensions");
+    messages.set("✓   Проверка совместимости пройдена", "✓   Compatibility check passed");
+    messages.set("    ·    Нода", "    ·    Node");
+    messages.set("    ·    Плагин", "    ·    Plugin");
+    messages.set("Для экспорта установите и включите ноду или плагин.", "Install and enable a node or plugin to export it.");
+    messages.set("Отдельный файл", "Single file");
+    messages.set("Собрать .apack", "Build .apack");
+    messages.set("Создать пак", "Create pack");
+    messages.set("Выбрано · ", "Selected · ");
+    messages.set("     В ноды уже включены их WASM-модули.", "     Nodes already include their WASM modules.");
+}
+
+fn addSignal(messages: &mut Map<string, string>) {
+    messages.set("Нужен цветной кадр RGB. Для мозаики сначала выполните дебайеризацию.", "An RGB frame is required. Debayer mosaic data first.");
+    messages.set("Для извлечения канала нужен кадр RGB", "Channel extraction requires an RGB frame");
+    messages.set("Для маски насыщенности нужен кадр RGB", "A saturation mask requires an RGB frame");
+    messages.set("Неизвестная операция ", "Unknown operation ");
+    messages.set("Проверьте параметры ноды", "Check node parameters");
+}
+
+fn addSignalTools(messages: &mut Map<string, string>) {
+    messages.set("Экспозиция", "Exposure");
+    messages.set("Тон", "Tone");
+    messages.set("Экспокоррекция", "Exposure compensation");
+    messages.set("Множитель 2 в степени EV. Отрицательные пиксели сохраняются.", "Multiplies by 2 raised to EV. Preserves negative pixel values.");
+    messages.set("Смещение нуля", "Black level offset");
+    messages.set("Смещение", "Offset");
+    messages.set("Добавляет одинаковое смещение ко всем каналам без отсечения.", "Adds the same offset to every channel without clipping.");
+    messages.set("Растяжение Asinh", "Asinh stretch");
+    messages.set("Сила растяжения", "Stretch strength");
+    messages.set("Поднимает слабый сигнал по кривой asinh. Сохраняет знак, ноль и единицу.", "Boosts faint signals with an asinh curve. Preserves sign, zero and unity.");
+    messages.set("Сжатие светов", "Highlight compression");
+    messages.set("Сила сжатия", "Compression strength");
+    messages.set("Плавно сжимает яркие области, не обрезая значения выше единицы.", "Smoothly compresses highlights without clipping values above one.");
+    messages.set("Негатив", "Negative");
+    messages.set("Доля негатива", "Negative mix");
+    messages.set("Смешивает исходник с инверсией 1 − x без ограничения диапазона.", "Blends the source with its inverse, 1 − x, without clipping.");
+    messages.set("invert инверсия", "invert inversion");
+    messages.set("Насыщенность", "Saturation");
+    messages.set("Меняет насыщенность по яркости или исходной насыщенности RGB.", "Adjusts saturation based on luminance or original RGB saturation.");
+    messages.set("Подавление зелёного", "Green suppression");
+    messages.set("Ослабляет избыток зелёного над средним красного и синего. Для RGB.", "Reduces excess green relative to the red and blue average. For RGB.");
+    messages.set("Цветовой баланс", "Color balance");
+    messages.set("Красный / синий", "Red / blue");
+    messages.set("Меняет баланс красного и синего, зелёного и пурпурного по яркости RGB.", "Adjusts red–blue and green–magenta balance by RGB luminance.");
+    messages.set("warmth цвет баланс rgb", "warmth color balance rgb");
+    messages.set("Цветовой шум", "Chroma noise");
+    messages.set("Сглаживает цветовые разности, оставляя яркость пикселя прежней. Для RGB.", "Smooths color differences while preserving pixel luminance. For RGB.");
+    messages.set("Красный канал R", "Red channel R");
+    messages.set("Каналы", "Channels");
+    messages.set("Извлекает красную плоскость RGB в моно. При 0 EV значения сохраняются точно.", "Extracts the red RGB plane as mono. At 0 EV the values are unchanged.");
+    messages.set("Зелёный канал G", "Green channel G");
+    messages.set("Извлекает зелёную плоскость RGB в моно. При 0 EV значения сохраняются точно.", "Extracts the green RGB plane as mono. At 0 EV the values are unchanged.");
+    messages.set("Синий канал B", "Blue channel B");
+    messages.set("Извлекает синюю плоскость RGB в моно. При 0 EV значения сохраняются точно.", "Extracts the blue RGB plane as mono. At 0 EV the values are unchanged.");
+    messages.set("Яркость L", "Luminance L");
+    messages.set("Вычисляет монохромную яркость с весами Rec. 709 для линейного RGB. Не ограничивает диапазон.", "Computes mono luminance using Rec. 709 weights for linear RGB, without clipping.");
+    messages.set("Избыток красного", "Red excess");
+    messages.set("Вычесть фон G/B", "Subtract G/B background");
+    messages.set("Из красного канала вычитает долю среднего G и B. Отрицательная часть разности сохраняется.", "Subtracts a fraction of the G and B average from red. Preserves negative differences.");
+    messages.set("red excess continuum rgb разность", "red excess continuum rgb difference");
+    messages.set("Медиана 3×3", "3×3 median");
+    messages.set("Структура", "Structure");
+    messages.set("Сила фильтра", "Filter strength");
+    messages.set("Подавляет одиночные выбросы медианой соседей в каждом канале.", "Suppresses isolated outliers using the median of nearby pixels in each channel.");
+    messages.set("median горячие пиксели", "median hot pixels");
+}
+
+fn addSignalTools2(messages: &mut Map<string, string>) {
+    messages.set("Высокие частоты", "High pass");
+    messages.set("Вычесть размытие", "Subtract blur");
+    messages.set("Вычитает размытую копию кадра. Сохраняет отрицательную часть разности.", "Subtracts a blurred copy of the frame. Preserves negative differences.");
+    messages.set("high pass детали", "high pass detail");
+    messages.set("Светлые выбросы", "Bright outliers");
+    messages.set("Ослабляет локальные максимумы до уровня ближайшего по яркости соседа в окне 3 × 3. Звёзды можно защитить маской.", "Reduces local maxima to the next brightest neighbor in a 3 × 3 window. Use a mask to protect stars.");
+    messages.set("hot pixels cosmetic горячие пиксели", "hot pixels cosmetic");
+    messages.set("Маска светов", "Highlight mask");
+    messages.set("Нижний порог", "Lower threshold");
+    messages.set("Плавно выделяет яркие области выше порога. Выход от 0 до 1.", "Gradually selects bright regions above the threshold. Output ranges from 0 to 1.");
+    messages.set("luminance lights яркость", "luminance lights");
+    messages.set("Маска теней", "Shadow mask");
+    messages.set("Верхний порог", "Upper threshold");
+    messages.set("Защищает яркие области, выделяя слабый сигнал ниже порога.", "Protects highlights and selects faint signals below the threshold.");
+    messages.set("luminance darks тени", "luminance darks shadows");
+    messages.set("Маска полутонов", "Midtone mask");
+    messages.set("Ширина", "Width");
+    messages.set("Выделяет средние тона вокруг 0,5. Плавный спад сохраняет тени и света защищёнными.", "Selects midtones around 0.5 with a smooth falloff that protects shadows and highlights.");
+    messages.set("midtones яркость", "midtones luminance");
+    messages.set("Маска насыщенности", "Saturation mask");
+    messages.set("Выделяет насыщенные цвета по отношению размаха RGB к максимуму. Нейтральные участки защищены.", "Selects saturated colors by dividing RGB range by the maximum. Protects neutral regions.");
+    messages.set("Расширение маски", "Dilate mask");
+    messages.set("Сила расширения", "Dilation strength");
+    messages.set("Расширяет светлые области по максимуму в окне 3 × 3.", "Expands bright regions using the maximum in a 3 × 3 window.");
+    messages.set("dilate dilation морфология", "dilate dilation morphology");
+    messages.set("Сужение маски", "Erode mask");
+    messages.set("Сила сужения", "Erosion strength");
+    messages.set("Сокращает светлые области по минимуму в окне 3 × 3.", "Shrinks bright regions using the minimum in a 3 × 3 window.");
+    messages.set("erode erosion морфология", "erode erosion morphology");
+    messages.set("Инверсия маски", "Invert mask");
+    messages.set("Доля инверсии", "Inversion mix");
+    messages.set("Меняет местами защищённые и открытые области маски.", "Swaps protected and exposed regions of the mask.");
+}
+
+fn addSnrPanel(messages: &mut Map<string, string>) {
+    messages.set("Общие области на опорном кадре", "Shared regions on the reference frame");
+    messages.set("По контрасту", "By contrast");
+    messages.set("По порогу", "By threshold");
+    messages.set("Вручную", "Manual");
+    messages.set(" · по звёздам", " · star alignment");
+    messages.set(" · без сдвига", " · no shift");
+    messages.set("Фон ", "Background ");
+    messages.set("   Сигнал ", "   Signal ");
+    messages.set(" · опора ", " · reference ");
+    messages.set("Усреднение SNR²  ·  ", "SNR² average  ·  ");
+    messages.set("Подключите минимум два кадра", "Connect at least two frames");
+    messages.set("Выберите опорный кадр", "Select a reference frame");
+    messages.set("Опора  ", "Reference  ");
+    messages.set("Выровнять по звёздам", "Align by stars");
+    messages.set("Медиана сигнала вместо среднего", "Use median signal instead of mean");
+    messages.set("Авто", "Auto");
+    messages.set("Фон", "Background");
+    messages.set("Сигнал", "Signal");
+    messages.set("Среднее + медиана ≥ ", "Mean + median ≥ ");
+    messages.set("Порог сигнала", "Signal threshold");
+    messages.set("Если темно, выбирать по контрасту", "Use contrast for faint signals");
+    messages.set("Обведите участок чистого фона", "Outline a clean background region");
+    messages.set("Обведите участок сигнала", "Outline a signal region");
+    messages.set("Ожидание опорного кадра…", "Waiting for reference frame…");
+    messages.set("Нужны две непересекающиеся области", "Select two non-overlapping regions");
+    messages.set("Последний расчёт · полный размер", "Last calculation · full size");
+}
+
+fn addSnr(messages: &mut Map<string, string>) {
+    messages.set("Увеличьте области фона и сигнала", "Enlarge the background and signal regions");
+    messages.set("Кадр слишком мал для оценки SNR", "Frame too small to measure SNR");
+    messages.set("Не найден общий фон с ненулевым шумом. Выберите другую область", "No common background with nonzero noise. Select another region");
+    messages.set("Общая область сигнала не найдена. Снизьте порог или укажите фон и сигнал вручную", "No common signal region. Lower the threshold or select the background and signal manually");
+    messages.set("Для усреднения SNR² подключите минимум два кадра", "Connect at least two frames for SNR² averaging");
+    messages.set("Проверьте опорный кадр и области SNR", "Check the reference frame and SNR regions");
+    messages.set("Размер, число каналов и порядок строк должны совпадать у всех кадров SNR", "All SNR frames must have matching dimensions, channel counts and row order");
+    messages.set("Не удалось совместить кадр ", "Could not align frame ");
+    messages.set("Вход SNR изменился во время расчёта", "SNR input changed during processing");
+    messages.set("В выделенных областях нет общих данных. Сместите их от края кадра", "No common data in the selected regions. Move them away from the edge");
+    messages.set("Шум фона равен нулю. Выберите другую область", "Background noise is zero. Select another region");
+    messages.set("Сигнал ниже порога. Выберите области вручную или уменьшите порог", "Signal below threshold. Select regions manually or lower the threshold");
+    messages.set("Некорректное отношение сигнал/шум", "Invalid signal-to-noise ratio");
+}
+
+fn addSources(messages: &mut Map<string, string>) {
+    messages.set("Кадр ", "Frame ");
+    messages.set("Выберите исходные кадры", "Select source frames");
+    messages.set("Для замены выберите один исходный кадр", "Select one replacement frame");
+    messages.set("Для SNR нужны два или больше однотипных кадров одного размера", "SNR needs at least two frames of the same type and size");
+    messages.set("Нужны три или четыре монохромных кадра одинакового размера", "Choose three or four monochrome frames of the same size");
+    messages.set("Слишком много исходников для этого графа", "Too many sources for this graph");
+}
+
+fn addToneMap(messages: &mut Map<string, string>) {
+    messages.set("Неизвестная интерполяция кривой", "Unknown curve interpolation");
+}
+
+fn addTonePanel(messages: &mut Map<string, string>) {
+    messages.set("Яркость", "Luminance");
+    messages.set("Насыщенность по яркости · 0,5 без изменений", "Saturation by luminance · 0.5 is neutral");
+    messages.set("Баланс по яркости · выше красный, ниже синий", "Balance by luminance · up for red, down for blue");
+    messages.set("Баланс по яркости · выше зелёный, ниже пурпурный", "Balance by luminance · up for green, down for magenta");
+    messages.set("Светлота L*", "Lightness L*");
+    messages.set("Ось a* · зелёный — красный", "a* axis · green to red");
+    messages.set("Ось b* · синий — жёлтый", "b* axis · blue to yellow");
+    messages.set("Цветность C*", "Chroma C*");
+    messages.set("Цветовой тон", "Hue");
+    messages.set("Насыщенность по исходной насыщенности", "Saturation by original saturation");
+    messages.set("Клик добавляет точку, правый клик удаляет", "Click to add a point, right-click to remove");
+    messages.set("Тени", "Shadows");
+    messages.set("Полутона", "Midtones");
+    messages.set("Света", "Highlights");
+    messages.set("Автодиапазон исходника", "Auto input range");
+    messages.set("Авто тени", "Auto shadows");
+    messages.set("Авто света", "Auto highlights");
+    messages.set("Нижняя граница", "Lower bound");
+    messages.set("Верхняя граница", "Upper bound");
+    messages.set("Куб", "Cubic");
+    messages.set("Удалить", "Delete");
+    messages.set("Вход X", "Input X");
+    messages.set("Выход Y", "Output Y");
+    messages.set("Выход · гистограмма превью", "Output · preview histogram");
+    messages.set("Вход · тени, полутона и света", "Input · shadows, midtones and highlights");
+    messages.set("Тоновая кривая", "Tone curve");
+    messages.set("Сброс канала", "Reset channel");
+    messages.set("Сброс всех", "Reset all");
+}
+
+fn addToneProcess(messages: &mut Map<string, string>) {
+    messages.set("Цветовые кривые требуют кадр RGB", "Color curves require an RGB frame");
+    messages.set("Результат цветовой коррекции выходит за пределы Float32", "Color correction exceeds the Float32 range");
+    messages.set("Проверьте уровни и контрольные точки", "Check the levels and control points");
+}
+
+fn addToneState(messages: &mut Map<string, string>) {
+    messages.set("Укажите число", "Enter a number");
+    messages.set("GHS требует D′ от 0 до 20, b от −5 до 15 и 0 ≤ LP ≤ SP ≤ HP ≤ 1", "GHS requires D′ from 0 to 20, b from −5 to 15 and 0 ≤ LP ≤ SP ≤ HP ≤ 1");
+    messages.set("Проверьте диапазон и порядок значений", "Check the range and order of values");
+    messages.set("Укажите конечное число", "Enter a finite number");
+    messages.set("До 128 точек в одном канале", "Up to 128 points per channel");
+}
+
+fn addWidgets(messages: &mut Map<string, string>) {
+    messages.set("Не удалось нарисовать инструмент", "Could not draw tool");
+    messages.set("Не удалось нарисовать значок", "Could not draw icon");
+}
+
+fn addWinProcessWindows(messages: &mut Map<string, string>) {
+    messages.set("Превышен лимит вывода процесса", "Process output exceeded its limit");
+    messages.set("Истекло время ожидания процесса", "Process timed out");
+    messages.set("Отсутствует результат процесса", "Missing process result");
+}
+
+fn addWiring(messages: &mut Map<string, string>) {
+    messages.set("Укажите вторую ноду", "Choose a second node");
+    messages.set("Соедините выход со входом", "Connect an output to an input");
+}
+
+fn addWorker(messages: &mut Map<string, string>) {
+    messages.set("Сначала выровняйте кадры", "Align the frames first");
+    messages.set("Сначала выровняйте маску", "Align the mask first");
+    messages.set("Инструмент недоступен для предпросмотра", "Tool unavailable for preview");
+    messages.set("Некорректная группа миниатюр", "Invalid thumbnail group");
+    messages.set("Некорректный запрос графа", "Invalid graph request");
+    messages.set("Неполный отчёт графа", "Incomplete graph report");
+    messages.set("Некорректный буфер предпросмотра", "Invalid preview buffer");
+    messages.set("Неполный ответ при подготовке миниатюр", "Incomplete thumbnail response");
+}
+
+fn addWorkspace(messages: &mut Map<string, string>) {
+    messages.set("Масштаб графа", "Graph zoom");
+    messages.set("Фокус на ноде", "Focus node");
+    messages.set("Автораскладка", "Auto layout");
+    messages.set("Пересчёт графа…", "Recomputing graph…");
+    messages.set("Пересчёт ", "Computing ");
+    messages.set(" · в кэше ", " · cached ");
+    messages.set("Пересчитано", "Computed");
+    messages.set("Подготовка превью…", "Preparing preview…");
+    messages.set("‹    Файл", "‹    File");
+    messages.set("Сохранить проект как…", "Save project as…");
+    messages.set("Графы проекта…", "Project graphs…");
+    messages.set("Список нод…", "Node list…");
+    messages.set("Остановить пересчёт", "Stop processing");
+    messages.set("Пересчитать граф", "Recompute graph");
+    messages.set("Пересчёт остановлен", "Processing stopped");
+    messages.set("Инструменты", "Tools");
+    messages.set("Редактор кадра", "Frame editor");
+    messages.set("Пакетная обработка…", "Batch processing…");
+    messages.set("Плагины…", "Plugins…");
+    messages.set("Добавить исходники FITS/XISF…", "Add FITS/XISF sources…");
+    messages.set("Экспорт проекта…", "Export project…");
+    messages.set("Экспорт графа…", "Export graph…");
+    messages.set("Библиотека графов…", "Graph library…");
+    messages.set("Сохранить граф в библиотеку…", "Save graph to library…");
+    messages.set("Импорт графа…", "Import graph…");
+    messages.set("Перенести граф в проект…", "Copy graph to project…");
+    messages.set("Ещё…", "More…");
+    messages.set("Не удалось отрисовать название проекта", "Could not draw project name");
+    messages.set("Не удалось отрисовать значок проекта", "Could not draw project icon");
+    messages.set("Не удалось отрисовать пункт меню проекта", "Could not draw project menu item");
+    messages.set("Создать проект…", "Create project…");
+    messages.set("Открыть проект…", "Open project…");
+    messages.set("Закрыть список проектов", "Close project list");
+    messages.set("Закрыть меню приложения", "Close application menu");
+    messages.set("Файл", "File");
+    messages.set("Настройки", "Settings");
+    messages.set("Библиотека нод", "Node library");
+    messages.set("Добавить исходный кадр", "Add source frame");
+    messages.set("Изменить ширину превью", "Resize preview");
+    messages.set("Название нового проекта", "New project name");
+    messages.set("Туманность Ориона", "Orion Nebula");
+    messages.set("Создать проект", "Create project");
+    messages.set("Графы проекта", "Project graphs");
+    messages.set("Название графа", "Graph name");
+    messages.set("Проявка M42", "M42 stretch");
+}
+
+fn addWorkspace2(messages: &mut Map<string, string>) {
+    messages.set("Создать граф", "Create graph");
+    messages.set("Добавьте исходник", "Add a source");
+    messages.set("Ноды графа", "Graph nodes");
+    messages.set("Добавить ноду", "Add node");
+    messages.set("добавить исходники каналы кадры fits xisf source", "add source channels frames fits xisf");
+    messages.set(" сложение стек stack интеграция шум", " stack combine integration noise");
+    messages.set(" опорный кадр регистрация звезды staralignment", " reference frame registration stars staralignment");
+    messages.set(" каналы объединение ", " channels combine ");
+    messages.set("Несколько входов", "Multiple inputs");
+    messages.set("Новая", "New");
+    messages.set("Мои ноды", "My nodes");
+    messages.set("Штатные процессы", "Built-in processes");
+    messages.set("Группа операций…", "Operation group…");
+    messages.set("Из файла…", "From file…");
+    messages.set("+  Создать ноду", "+  Create node");
+    messages.set("Группа операций", "Operation group");
+    messages.set("Своя нода", "Custom node");
+    messages.set("Сохраните цепочку до выбранной ноды. Начало можно отметить кнопкой «В A». Параметр последней операции будет доступен снаружи.", "Save the chain up to the selected node. Use “Set A” to mark the start. The last operation’s parameter will be exposed.");
+    messages.set("Код PixelMath", "PixelMath code");
+    messages.set("$T — входной кадр, amount — параметр ноды, Mask — подключённая маска.", "$T is the input frame, amount is the node parameter and Mask is the connected mask.");
+    messages.set("Сохранить и добавить", "Save and add");
+    messages.set("Установка с GitHub", "Install from GitHub");
+    messages.set("Репозиторий GitHub, URL или локальный путь", "GitHub repository, URL or local path");
+    messages.set("https://github.com/организация/нода.git", "https://github.com/owner/node.git");
+    messages.set("SHA коммита", "Commit SHA");
+    messages.set("По умолчанию HEAD", "Defaults to HEAD");
+    messages.set("В корне репозитория · .apack, .anode, .aplugin или aperture-node.json", "At the repository root · .apack, .anode, .aplugin or aperture-node.json");
+    messages.set("Остановить", "Stop");
+    messages.set("Проверить состав", "Review contents");
+    messages.set("Перенести граф", "Copy graph");
+    messages.set("Копия включает связи, параметры и выбранную точку предпросмотра.", "The copy includes connections, parameters and the selected preview point.");
+    messages.set("Новый целевой проект", "New destination project");
+    messages.set("Орион · тестовый стек", "Orion · test stack");
+    messages.set("Создать целевой проект", "Create destination project");
+    messages.set("Целевой проект", "Destination project");
+    messages.set("Снимок", "Image");
+    messages.set("Копировать граф", "Copy graph");
+    messages.set("Нет совместимых выходов. Добавьте исходник или ноду.", "No compatible outputs. Add a source or node.");
+    messages.set("Добавить все кадры", "Add all frames");
+    messages.set("Выбрать кадр FITS или XISF", "Choose a FITS or XISF frame");
+    messages.set("Вверх", "Up");
+    messages.set("Вниз", "Down");
+    messages.set("Усреднить по SNR²", "SNR² average");
+    messages.set("Импорт кадров", "Import frames");
+    messages.set("Для общей сцены можно выровнять звёзды по первому кадру и сложить серию. Порядок можно менять.", "For a single field, align stars to the first frame and stack the series. You can change the order.");
+}
+
+fn addWorkspace3(messages: &mut Map<string, string>) {
+    messages.set("Только исходники", "Sources only");
+    messages.set("Проверьте порядок каналов. Если звёзды смещены, выберите опорный канал.", "Check the channel order. If stars are offset, select a reference channel.");
+    messages.set("Опора для сборки каналов", "Channel alignment reference");
+    messages.set("Собрать RGB", "Combine RGB");
+    messages.set("Собрать LRGB", "Combine LRGB");
+    messages.set("Выравнивает фон и убирает засветку.", "Flattens the background and removes light pollution.");
+    messages.set("Общие области фона и сигнала, выравнивание по звёздам и веса SNR².", "Uses shared background and signal regions, star alignment and SNR² weights.");
+    messages.set("Гиперболическое растяжение с защитой теней и светов.", "Hyperbolic stretch with shadow and highlight protection.");
+    messages.set("Тени, полутона, света и границы диапазона по каналам.", "Adjust shadows, midtones, highlights and range limits per channel.");
+    messages.set("Контраст, насыщенность и цветовой баланс по кривым.", "Adjust contrast, saturation and color balance with curves.");
+    messages.set("Строит маску звёзд.", "Creates a star mask.");
+    messages.set("Возвращает маску звёзд и фон отдельными изображениями.", "Returns the star mask and background as separate images.");
+    messages.set("Подчёркивает мелкие детали.", "Enhances fine detail.");
+    messages.set("Штатные операции, собственные ноды, Git-пакеты и WASM-плагины.", "Built-in operations, custom nodes, Git packs and WASM plugins.");
+    messages.set("Скрыть подсказку", "Hide tooltip");
+    messages.set("Демонстрация недоступна", "Preview unavailable");
+    messages.set("Открыть библиотеку", "Open library");
+    messages.set("Добавить", "Add");
+}
+
+fn addBatchPanel(messages: &mut Map<string, string>) {
+    messages.set("Проверка серии…", "Checking batch…");
+    messages.set("Обработка серии…", "Processing batch…");
+    messages.set("Восстановление запуска…", "Resuming run…");
+    messages.set("Обработка остановлена", "Processing stopped");
+    messages.set("Обработка завершена", "Processing complete");
+    messages.set("Ошибка обработки серии", "Batch processing failed");
+    messages.set("Выполнено ", "Completed ");
+    messages.set("Папка результата", "Output folder");
+    messages.set("Путь к папке", "Folder path");
+    messages.set("Папка результата…", "Output folder…");
+    messages.set("Выбрать кадры…", "Choose frames…");
+    messages.set("Тип кадров", "Frame type");
+    messages.set("Ночь наблюдения", "Observation night");
+    messages.set("Из заголовка", "From header");
+    messages.set("Физический индекс", "Physical index");
+    messages.set("Авто, с 0", "Auto, from 0");
+    messages.set("Объект", "Target");
+    messages.set("Фильтр", "Filter");
+    messages.set("Все изображения в файлах", "All images in files");
+    messages.set("Все изображения", "All images");
+    messages.set("Первое изображение", "First image");
+    messages.set("Индекс ", "Index ");
+    messages.set(" · Ночь ", " · Night ");
+    messages.set(" · Фильтр ", " · Filter ");
+    messages.set("Назад", "Back");
+    messages.set("Далее", "Next");
+    messages.set("Убрать", "Remove");
+    messages.set("Входных записей · ", "Inputs · ");
+    messages.set("Объект не указан", "No target specified");
+    messages.set(" · Готова к обработке", " · Ready to process");
+    messages.set(" · Требует проверки", " · Review required");
+    messages.set("Ночи · ", "Nights · ");
+    messages.set("Экспозиции, с · ", "Exposures, s · ");
+    messages.set("Проверьте серию, чтобы увидеть группы и диагностику", "Check the batch to see groups and diagnostics");
+    messages.set("Групп · ", "Groups · ");
+    messages.set("   Замечаний · ", "   Issues · ");
+    messages.set("Из сохранённого запуска", "From a saved run");
+    messages.set("Готовый стек", "Completed stack");
+    messages.set("Открыть результат", "Open result");
+    messages.set("Готовые результаты серии появятся здесь", "Batch results will appear here");
+    messages.set("Файлы", "Files");
+    messages.set("Группы", "Groups");
+    messages.set("Результаты", "Results");
+    messages.set("Проверить серию", "Check batch");
+    messages.set("Запустить", "Run");
+}
+
+fn addBatchPanel2(messages: &mut Map<string, string>) {
+    messages.set("Открыть план…", "Open plan…");
+    messages.set("Пакетная обработка", "Batch processing");
+}
+
+fn addBatchPanelForm(messages: &mut Map<string, string>) {
+    messages.set("Введите число в поле «", "Enter a number in «");
+    messages.set("Введите целое число в поле «", "Enter an integer in «");
+    messages.set("Допуск экспозиции, с", "Exposure tolerance, s");
+    messages.set("Допуск температуры, °C", "Temperature tolerance, °C");
+    messages.set("Звёзд от", "Min. stars");
+    messages.set("FWHM до, px", "Max. FWHM, px");
+    messages.set("Масштаб Drizzle", "Drizzle scale");
+    messages.set("Для Drizzle укажите масштаб от 1", "Set Drizzle scale to at least 1");
+    messages.set("Капля Drizzle", "Drizzle drop size");
+    messages.set("Шаг сетки, px", "Grid spacing, px");
+    messages.set("Физический индекс начинается с нуля", "Physical index starts at zero");
+    messages.set("Файл серии не выбран", "No batch file selected");
+}
+
+fn addBatchPanelSettings(messages: &mut Map<string, string>) {
+    messages.set("Выкл.", "Off");
+    messages.set("Если есть", "If available");
+    messages.set("Обязательно", "Required");
+    messages.set("Авто CFA", "Auto CFA");
+    messages.set("Без CFA", "No CFA");
+    messages.set("Фон и масштаб", "Background and scale");
+    messages.set("Масштаб", "Scale");
+    messages.set("Калибровка", "Calibration");
+    messages.set("Общие флэты между ночами", "Share flats across nights");
+    messages.set("Косметическая коррекция", "Cosmetic correction");
+    messages.set("Регистрация", "Registration");
+    messages.set("Общая опора для фильтров", "Common reference for filters");
+    messages.set("Цвет и дискретизация", "Color and sampling");
+    messages.set("Матрица сенсора", "Sensor pattern");
+    messages.set("Дебайеризация", "Debayer");
+    messages.set("Интеграция Drizzle", "Drizzle integration");
+    messages.set("Карта покрытия", "Coverage map");
+    messages.set("Нормализация и сложение", "Normalization and stacking");
+    messages.set("Локальная нормализация", "Local normalization");
+    messages.set("Отбраковка пикселей", "Pixel rejection");
+    messages.set("Число отсчётов", "Sample count");
+    messages.set("Доля от модуля медианы", "Fraction of absolute median");
+    messages.set("Пороги в σ", "Thresholds in σ");
+    messages.set("Автоматический отбор", "Automatic selection");
+    messages.set("Взвешивать по качеству", "Weight by quality");
+}
+
+fn addBatchPipeline(messages: &mut Map<string, string>) {
+    messages.set("В плане отсутствует необходимая калибровка", "Required calibration missing from plan");
+    messages.set("Проверены исходные кадры", "Source frames checked");
+    messages.set("Восстановлен откалиброванный кадр", "Calibrated frame restored");
+    messages.set("Откалиброван кадр", "Frame calibrated");
+    messages.set("Ошибка подготовки кадра", "Could not prepare frame");
+    messages.set("Используется сохранённый результат", "Using saved result");
+    messages.set("Готова группа ", "Group ready ");
+    messages.set("Проверьте группу ", "Review group ");
+    messages.set("Серия обработана", "Batch complete");
+    messages.set("Обработка завершена с ошибками групп", "Batch completed with group errors");
+}
+
+fn addBatchWorker(messages: &mut Map<string, string>) {
+    messages.set("Истекло время пакетной обработки", "Batch processing timed out");
+    messages.set("Не удалось обработать серию", "Batch processing failed");
+    messages.set("Выберите папку результата", "Choose an output folder");
+}
+
+fn addBatchWorkspace(messages: &mut Map<string, string>) {
+    messages.set("Остановлено. Сохранённые результаты доступны при повторном запуске.", "Stopped. Saved results are available when you resume.");
+    messages.set("Проверено изображений ", "Images checked ");
+    messages.set("Выберите кадры серии", "Select batch frames");
+    messages.set("Проверяю заголовки и состав серии", "Checking headers and batch contents");
+    messages.set("Открыт сохранённый план", "Saved plan opened");
+    messages.set("Готово к проверке серии", "Ready to check batch");
+    messages.set("Кадры пакетной обработки", "Batch frames");
+    messages.set("Введите путь к папке результата в поле", "Enter the output folder path in the field");
+}
+
+fn addCliProject(messages: &mut Map<string, string>) {
+    messages.set("Цепочка обработки", "Processing sequence");
+}
+
+fn addDesktopWindowLinux(messages: &mut Map<string, string>) {
+    messages.set("Не удалось восстановить окно", "Could not restore window");
+    messages.set("Не удалось изменить окно", "Could not change window");
+}
+
+fn addDesktopWindowMacos(messages: &mut Map<string, string>) {
+    messages.set("Окно «Апертуры» недоступно", "Aperture window unavailable");
+    messages.set("Не удалось подготовить заголовок окна", "Could not prepare window title");
+    messages.set("Рабочая область «Апертуры» недоступна", "Aperture workspace unavailable");
+    messages.set("Видимая область экрана недоступна", "Visible screen area unavailable");
+}
+
+fn addDocumentNavigation(messages: &mut Map<string, string>) {
+    messages.set("Кадр уже закрыт", "Frame already closed");
+}
+
+fn addDocumentsProject(messages: &mut Map<string, string>) {
+    messages.set("Проект открыт", "Project opened");
+}
+
+fn addEditHistory(messages: &mut Map<string, string>) {
+    messages.set("Исходное изображение", "Original image");
+}
+
+fn addExportForm(messages: &mut Map<string, string>) {
+    messages.set("Кадры", "Frames");
+    messages.set("Все кадры", "All frames");
+    messages.set("Текущий кадр", "Current frame");
+    messages.set("Сжатие плиток", "Tile compression");
+    messages.set("Сжатие блоков", "Block compression");
+    messages.set("Контрольные суммы HDU", "HDU checksums");
+    messages.set("Контрольная сумма блока", "Block checksum");
+    messages.set("Размер плитки (ширина x высота)", "Tile size (width x height)");
+    messages.set("Уровень gzip (0–9)", "gzip level (0–9)");
+    messages.set("Уровень сжатия (1–100, пусто для авто)", "Compression level (1–100, blank for auto)");
+    messages.set("Группировать байты Float32", "Shuffle Float32 bytes");
+    messages.set("Да", "Yes");
+    messages.set("Введите целое число для уровня сжатия", "Enter an integer compression level");
+}
+
+fn addFilePanelsLinux(messages: &mut Map<string, string>) {
+    messages.set("Не удалось открыть диалог выбора файлов", "Could not open file picker");
+    messages.set("Открыть", "Open");
+    messages.set("Выберите папку", "Choose folder");
+}
+
+fn addFilePanelsWindows(messages: &mut Map<string, string>) {
+    messages.set("Ошибка выбора файла Windows ", "Windows file selection error ");
+}
+
+fn addFormats(messages: &mut Map<string, string>) {
+    messages.set("Размеры кадра изменились. Откройте файл заново.", "Frame dimensions changed. Reopen the file.");
+}
+
+fn addIntensityPlot(messages: &mut Map<string, string>) {
+    messages.set("Проверьте параметры преобразования", "Check transform parameters");
+    messages.set("Высота столбца показывает число отсчётов", "Bar height shows the sample count");
+    messages.set("Щелчок добавляет точку, Alt-щелчок удаляет", "Click to add a point, Alt-click to remove");
+    messages.set("Гистограмма и редактор тоновой кривой", "Histogram and tone curve editor");
+    messages.set("Гистограмма и передаточная функция", "Histogram and transfer function");
+}
+
+fn addNavigationForm(messages: &mut Map<string, string>) {
+    messages.set("Имя области", "Region name");
+    messages.set("Высота", "Height");
+}
+
+fn addNavigationMeasure(messages: &mut Map<string, string>) {
+    messages.set("  ·  отсчётов ", "  ·  samples ");
+    messages.set("  ·  конечных ", "  ·  finite ");
+    messages.set("Минимум  ", "Minimum  ");
+    messages.set("     Максимум  ", "     Maximum  ");
+    messages.set("Среднее  ", "Mean  ");
+    messages.set("     Медиана  ", "     Median  ");
+    messages.set("Стандартное отклонение  ", "Standard deviation  ");
+    messages.set("     Дисперсия  ", "     Variance  ");
+    messages.set("     Среднее отклонение от медианы  ", "     Mean deviation from median  ");
+    messages.set("     Сумма  ", "     Sum  ");
+}
+
+fn addNormalizationParameters(messages: &mut Map<string, string>) {
+    messages.set("Укажите шаг сетки от 8 пикселей", "Set grid spacing to at least 8 pixels");
+    messages.set("Шаг сетки должен быть целым числом", "Grid spacing must be an integer");
+}
+
+fn addNormalizationView(messages: &mut Map<string, string>) {
+    messages.set("Укажите ID опорного кадра", "Enter the reference frame ID");
+    messages.set("Для локальной нормализации выберите другой опорный кадр", "Choose another reference frame for local normalization");
+    messages.set("Опорный кадр не открыт: ", "Reference frame is not open · ");
+    messages.set("Кадры должны быть выровнены и иметь одинаковую геометрию и порядок строк", "Frames must be aligned and have matching geometry and row order");
+}
+
+fn addAdmission(messages: &mut Map<string, string>) {
+    messages.set("Несколько параметров доступны для process_channel (до 32)", "process_channel supports up to 32 parameters");
+    messages.set("Проверьте число параметров process_channel после входного канала", "Check the number of parameters after the process_channel input");
+    messages.set("Ожидается process_channel(f32, …) → f32 и до 32 параметров f32", "Expected process_channel(f32, …) → f32 with up to 32 f32 parameters");
+}
+
+fn addCatalog(messages: &mut Map<string, string>) {
+    messages.set("Состав примеров изменился. Откройте список заново.", "Examples changed. Reopen the list.");
+    messages.set("Файл примера изменился. Откройте список заново.", "Example file changed. Reopen the list.");
+    messages.set("Плагин уже удалён. Откройте список заново.", "Plugin already removed. Reopen the list.");
+    messages.set("Установленный плагин изменился. Выберите пример заново.", "Installed plugin changed. Reselect the example.");
+}
+
+fn addCatalogLock(messages: &mut Map<string, string>) {
+    messages.set("Не удалось открыть каталог плагинов для изменения", "Could not open the plugin catalog for writing");
+    messages.set("Каталог изменяется в другом процессе. Повторите выбор.", "Another process is updating the catalog. Select again.");
+}
+
+fn addCatalogLockWindows(messages: &mut Map<string, string>) {
+    messages.set("Не удалось заблокировать каталог плагинов", "Could not lock the plugin catalog");
+}
+
+fn addExamples(messages: &mut Map<string, string>) {
+    messages.set("Путь к примерам не является папкой", "Example path is not a folder");
+    messages.set("Повтор идентификатора примера «", "Duplicate example identifier «");
+}
+
+fn addRunner(messages: &mut Map<string, string>) {
+    messages.set("Размер изображения изменился внутри группы", "Image size changed within the group");
+}
+
+fn addWasmEngineMacos(messages: &mut Map<string, string>) {
+    messages.set("Некорректный параметр WASM", "Invalid WASM parameter");
+}
+
+fn addWasmtime(messages: &mut Map<string, string>) {
+    messages.set("Не удалось запустить WASM-ноду", "Could not run the WASM node");
+    messages.set("Ошибка обработки WASM или превышен лимит вычислений", "WASM processing failed or exceeded the compute limit");
+    messages.set("Не удалось запустить интерфейс WASM-плагина", "Could not start the WASM plugin interface");
+}
+
+fn addWorkspaceNavigation(messages: &mut Map<string, string>) {
+    messages.set("Имя области уже занято другим прямоугольником: ", "Region name already used by another rectangle · ");
+}
+
+fn addWorkspaceView(messages: &mut Map<string, string>) {
+    messages.set("Закрыть панель ", "Close panel ");
+}
+
+fn addProcesses(messages: &mut Map<string, string>) {
+    messages.set("Обрезка", "Crop");
+    messages.set("Зеркало по X", "Flip X");
+    messages.set("Зеркало по Y", "Flip Y");
+    messages.set("Поворот 90°", "Rotate 90°");
+    messages.set("Поворот 180°", "Rotate 180°");
+    messages.set("Поворот 270°", "Rotate 270°");
+    messages.set("Изменение размера", "Resize");
+    messages.set("Модель фона", "Background model");
+    messages.set("Нейтрализация фона", "Background neutralization");
+    messages.set("Калибровка цвета", "Color calibration");
+    messages.set("Гистограмма", "Histogram");
+    messages.set("Канал", "Channel");
+    messages.set("Область фона · x,y,w,h / full", "Background region · x,y,w,h / full");
+    messages.set("Нижний порог фона", "Low background threshold");
+    messages.set("Верхний порог фона", "High background threshold");
+    messages.set("Опорный кадр · ID открытого кадра", "Reference frame · open frame ID");
+    messages.set("Модель поля", "Field model");
+    messages.set("Шаг сетки в пикселях", "Grid spacing in pixels");
+    messages.set("Фаза Bayer", "Bayer phase");
+    messages.set("Горячие пиксели, σ (0 — выключены)", "Hot pixels, σ (0 for off)");
+    messages.set("Холодные пиксели, σ (0 — выключены)", "Cold pixels, σ (0 for off)");
+    messages.set("Матрица CFA", "CFA pattern");
+    messages.set("Восстанавливать пропуски", "Repair missing samples");
+    messages.set("Карта дефектов · ID открытого кадра", "Defect map · open frame ID");
+    messages.set("Master dark · ID открытого кадра", "Master dark · open frame ID");
+    messages.set("Искать дефекты на целевом кадре", "Detect defects in target frame");
+    messages.set("Радиус окна в отсчётах той же фазы", "Window radius in same-phase samples");
+    messages.set("Результат", "Result");
+    messages.set("Выражение RGB/K или R", "RGB/K or R expression");
+    messages.set("Выражение G", "G expression");
+    messages.set("Выражение B", "B expression");
+    messages.set("Каналы результата", "Output channels");
+    messages.set("Диапазон результата", "Output range");
+    messages.set("Символы (имя=значение)", "Symbols (name=value)");
+    messages.set("Ширина плавного перехода", "Transition width");
+    messages.set("Сглаживание, σ в пикселях", "Smoothing, σ in pixels");
+    messages.set("Источник", "Source");
+    messages.set("Заполнение", "Fill");
+    messages.set("Полярность", "Polarity");
+    messages.set("Поверхность", "Surface");
+    messages.set("Число узлов по оси", "Samples per axis");
+    messages.set("Радиус образца в пикселях / auto", "Sample radius in pixels / auto");
+    messages.set("Уровень фона", "Background level");
+    messages.set("Центры образцов · x,y;x,y / auto", "Sample centers · x,y;x,y / auto");
+    messages.set("Диапазон", "Range");
+}
+
+fn addProcesses2(messages: &mut Map<string, string>) {
+    messages.set("Целевой уровень фона", "Target background level");
+    messages.set("Белый эталон · x,y,w,h / full", "White reference · x,y,w,h / full");
+    messages.set("Нижний порог белого", "Low white threshold");
+    messages.set("Верхний порог белого", "High white threshold");
+    messages.set("Коэффициенты R,G,B / auto", "R,G,B coefficients / auto");
+    messages.set("Чёрная точка", "Black point");
+    messages.set("Белая точка", "White point");
+    messages.set("Нижняя граница расширения", "Lower expansion limit");
+    messages.set("Верхняя граница расширения", "Upper expansion limit");
+    messages.set("Узлы кривой · x:y,x:y", "Curve points · x:y,x:y");
+    messages.set("Метод", "Method");
+    messages.set("X (столбец FITS с нуля)", "X (zero-based FITS column)");
+    messages.set("Y (строка FITS с нуля)", "Y (zero-based FITS row)");
+}
+
+fn addQualityExpressions(messages: &mut Map<string, string>) {
+    messages.set("Отбор", "Selection");
+    messages.set("Вес", "Weight");
+    messages.set(", кадр ", ", frame ");
+    messages.set("Ожидается конечный вес от 0 до 1000000", "Expected a finite weight from 0 to 1000000");
+    messages.set("Нулевой вес", "Zero weight");
+    messages.set("Результат выражения отбора не является конечным", "Selection expression returned a non-finite value");
+    messages.set("Отклонён выражением отбора", "Rejected by selection expression");
+}
+
+fn addQualityExpressionsCompile(messages: &mut Map<string, string>) {
+    messages.set("Позиция ", "Position ");
+    messages.set("Незакрытый комментарий", "Unclosed comment");
+    messages.set("Нужны цифры в экспоненте", "Exponent needs digits");
+    messages.set("Недопустимое число", "Invalid number");
+    messages.set("Числовой литерал за пределами Float64", "Number outside the Float64 range");
+    messages.set("Ожидается '", "Expected '");
+    messages.set("Превышен предел в 1024 операции", "Exceeded 1024 operations");
+    messages.set("Вложенность выражения превышает 64", "Expression nesting exceeds 64 levels");
+    messages.set("Ожидалось число, имя измерения или скобка", "Expected a number, measurement name or parenthesis");
+    messages.set("Ожидается имя числовой функции или константы", "Expected a numeric function or constant name");
+    messages.set("Неизвестная функция '", "Unknown function '");
+    messages.set("У функции не более 32 аргументов", "Functions accept up to 32 arguments");
+    messages.set("Неверное число аргументов функции ", "Wrong argument count for function ");
+    messages.set("Неизвестное измерение или константа '", "Unknown measurement or constant '");
+    messages.set("Заключите унарное выражение слева от ** в скобки", "Put parentheses around the unary expression to the left of **");
+    messages.set("Выражение длиннее 4096 символов", "Expression exceeds 4096 characters");
+    messages.set("Неожиданный токен '", "Unexpected token '");
+}
+
+fn addQualityJob(messages: &mut Map<string, string>) {
+    messages.set("Серия содержит больше 4096 изображений", "More than 4096 images in series");
+    messages.set("Истекло время обработки серии", "Series processing timed out");
+    messages.set("Не удалось обработать кадры серии", "Could not process the series");
+}
+
+fn addQualityPanel(messages: &mut Map<string, string>) {
+    messages.set("Введите целое число в поле «Звёзд от»", "Enter an integer for “Min. stars”");
+    messages.set("FWHM до", "Max FWHM");
+    messages.set("Эксц. до", "Max ecc.");
+    messages.set("Шум до", "Max noise");
+    messages.set("Фон до", "Max sky");
+    messages.set("Градиент до", "Max gradient");
+    messages.set("SNR от", "Min SNR");
+    messages.set("Формула отбора", "Selection formula");
+    messages.set("Формула веса", "Weight formula");
+    messages.set("Применить всё", "Apply all");
+    messages.set("Применить пороги", "Apply thresholds");
+    messages.set("По качеству", "By quality");
+    messages.set("Равные веса", "Equal weights");
+    messages.set("кадр ", "frame ");
+    messages.set("Принят", "Accepted");
+    messages.set("Исключён", "Rejected");
+    messages.set("Исключён вручную", "Manually rejected");
+    messages.set("Кадров для обзора нет", "No frames to review");
+    messages.set("Звёзды", "Stars");
+    messages.set("Фон и вес", "Sky and weight");
+    messages.set("Приблизить", "Zoom in");
+    messages.set("Вся серия", "All frames");
+    messages.set("● Принятые", "● Accepted");
+    messages.set("× Исключённые", "× Rejected");
+    messages.set("◆ Опорный", "◆ Reference");
+    messages.set("Щелчок по столбцу перебирает кадры", "Click a bar to cycle through frames");
+    messages.set("Щелчок открывает кадр · Shift меняет отбор · Alt фиксирует его", "Click to open · Shift to toggle selection · Alt to lock it");
+    messages.set("Без измерения · ", "Unmeasured · ");
+    messages.set("Кадр №", "Frame #");
+    messages.set("Таблица", "Table");
+    messages.set("По кадрам", "By frame");
+    messages.set("Распределение", "Distribution");
+    messages.set("Выберите кадр для просмотра", "Select a frame to preview");
+    messages.set("Загрузка предпросмотра…", "Loading preview…");
+    messages.set("Предыдущий", "Previous");
+    messages.set("Пауза", "Pause");
+    messages.set("Следующий", "Next");
+    messages.set("Автовыбор опорного", "Auto reference");
+    messages.set("Сделать опорным", "Set reference");
+    messages.set("Снять фиксацию", "Unlock");
+    messages.set("Зафиксировать отбор", "Lock selection");
+    messages.set("Принято ", "Accepted ");
+    messages.set("Для стека нужны два принятых кадра", "Stacking requires two accepted frames");
+    messages.set("Измеряю качество кадров…", "Measuring frame quality…");
+    messages.set("Передать в стек", "Send to stack");
+}
+
+fn addQualityPanel2(messages: &mut Map<string, string>) {
+    messages.set("Сохранить отчёт…", "Save report…");
+    messages.set("Экспорт CSV…", "Export CSV…");
+    messages.set("Экспорт XISF…", "Export XISF…");
+    messages.set("Нет результатов измерения", "No measurements");
+    messages.set("Качество кадров", "Frame quality");
+}
+
+fn addQualityPlot(messages: &mut Map<string, string>) {
+    messages.set("Эксцентриситет", "Eccentricity");
+    messages.set("Кадров", "Frames");
+    messages.set("Порядок кадров", "Frame order");
+    messages.set("Нет измерений", "No measurements");
+    messages.set("Распределение · ", "Distribution · ");
+    messages.set("График по кадрам · ", "By frame · ");
+}
+
+fn addQualityPlotData(messages: &mut Map<string, string>) {
+    messages.set("Статус", "Status");
+    messages.set("Эксц.", "Ecc.");
+    messages.set("Шум", "Noise");
+    messages.set("Градиент", "Gradient");
+    messages.set("ед. сигнала", "signal units");
+    messages.set("отн. вес", "rel. weight");
+}
+
+fn addQualityReview(messages: &mut Map<string, string>) {
+    messages.set("CSV сохранён", "CSV saved");
+    messages.set("Отчёт сохранён", "Report saved");
+    messages.set("Кадры с весами сохранены в XISF", "Weighted frames saved as XISF");
+    messages.set("Экспортирую принятые кадры в XISF…", "Exporting accepted frames to XISF…");
+    messages.set("Для сложения нужны как минимум два принятых кадра", "Stacking requires at least two accepted frames");
+    messages.set("Предпросмотр кадра", "Frame preview");
+    messages.set("Загрузка кадра…", "Loading frame…");
+    messages.set("Выберите кадр", "Select a frame");
+}
+
+fn addQualitySelection(messages: &mut Map<string, string>) {
+    messages.set("Минимальное число звёзд должно быть неотрицательным", "Minimum star count cannot be negative");
+    messages.set("Предел FWHM должен быть положительным числом", "FWHM limit must be positive");
+    messages.set("Предел эксцентриситета должен быть от 0 до 1", "Eccentricity limit must be between 0 and 1");
+    messages.set("Предел шума должен быть неотрицательным числом", "Noise limit cannot be negative");
+    messages.set("Предел фона должен быть конечным числом", "Background limit must be finite");
+    messages.set("Предел градиента должен быть неотрицательным числом", "Gradient limit cannot be negative");
+    messages.set("Минимальное SNR должно быть неотрицательным числом", "Minimum SNR cannot be negative");
+    messages.set(" не измерен", " not measured");
+    messages.set(" выше порога", " above threshold");
+    messages.set("Мало звёзд", "Too few stars");
+    messages.set("SNR не измерено", "SNR not measured");
+    messages.set("SNR ниже порога", "SNR below threshold");
+    messages.set("Кадр не измерен", "Frame not measured");
+    messages.set("Отбор зафиксирован", "Selection locked");
+    messages.set("Кадр для отбора не найден", "Frame not found for selection");
+    messages.set("Кадр с ошибкой измерения нельзя добавить в стек", "A frame with a failed measurement cannot be stacked");
+    messages.set("У кадра нулевой вес. Измените формулу веса перед включением кадра.", "Frame weight is zero. Change the weight formula before enabling this frame.");
+    messages.set("Закрепить отбор можно у измеренного кадра", "Measure a frame before locking its selection");
+    messages.set("Опорный кадр должен быть измерен и принят", "The reference frame must be measured and accepted");
+}
+
+fn addStackForm(messages: &mut Map<string, string>) {
+    messages.set("Масштаб выходной сетки", "Output grid scale");
+    messages.set("Сторона отпечатка (0 < значение ≤ 1)", "Drop size (0 < value ≤ 1)");
+    messages.set("Фаза матрицы Bayer", "Bayer pattern phase");
+    messages.set("Веса кадров через запятую (необязательно)", "Comma-separated frame weights (optional)");
+    messages.set("Имя ключа веса FITS", "FITS weight keyword");
+    messages.set("Шаг сетки нормализации (пиксели)", "Normalization grid spacing (pixels)");
+    messages.set("Отбраковка", "Rejection");
+    messages.set("Нижний порог (пусто для авто)", "Low threshold (blank for auto)");
+    messages.set("Верхний порог (пусто для авто)", "High threshold (blank for auto)");
+    messages.set("Коэффициент master dark", "Master dark factor");
+    messages.set("Требуется конечное число: ", "Expected a finite number for ");
+    messages.set("Введите число: ", "Enter a number for ");
+    messages.set("веса кадров", "frame weights");
+    messages.set("Выберите масштаб Drizzle", "Choose a Drizzle scale");
+    messages.set("сторона отпечатка", "drop size");
+    messages.set("Укажите все три master-кадра: bias, dark и flat", "Select all three master frames, bias, dark and flat");
+    messages.set("коэффициент master dark", "master dark factor");
+    messages.set("Выберите файлы для сложения", "Select files to stack");
+}
+
+fn addStackJob(messages: &mut Map<string, string>) {
+    messages.set("Не удалось собрать стек", "Could not stack frames");
+    messages.set("Недопустимый набор кадров интеграции", "Invalid integration frame set");
+}
+
+fn addStackPanel(messages: &mut Map<string, string>) {
+    messages.set("Только фон", "Background only");
+    messages.set("Только масштаб", "Scale only");
+    messages.set("Стек", "Stack");
+    messages.set("Все выбросы", "All rejections");
+    messages.set("Нижние", "Low");
+    messages.set("Верхние", "High");
+    messages.set("План для сырых кадров Bayer использует CFA Drizzle", "The plan uses CFA Drizzle for raw Bayer frames");
+    messages.set("Файлов ", "Files ");
+    messages.set(" · Опора — первое изображение серии", " · First image is the reference");
+    messages.set("Кадров ", "Frames ");
+    messages.set(" · Выберите опорный", " · Choose a reference");
+    messages.set("   ·   Опорный", "   ·   Reference");
+    messages.set("Предыдущие", "Previous");
+    messages.set("Следующие", "Next");
+    messages.set("Калибровочные кадры", "Calibration frames");
+    messages.set("Убрать калибровку", "Clear calibration");
+    messages.set("Отбраковка 3σ MAD", "3σ MAD rejection");
+    messages.set("Число крайних отсчётов", "Extreme sample count");
+    messages.set("Сложение кадров", "Stack frames");
+    messages.set("Регистрация и интеграция кадров…", "Registering and integrating frames…");
+    messages.set("Отменить расчёт", "Cancel processing");
+    messages.set("Среднее", "Mean");
+    messages.set("Медиана", "Median");
+    messages.set("План регистрации…", "Registration plan…");
+    messages.set("План нормализации…", "Normalization plan…");
+    messages.set("Использовать файлы", "Use files");
+    messages.set("Открыть отчёт…", "Open report…");
+    messages.set("Оценить кадры", "Measure frames");
+    messages.set("Проверить отбор", "Review selection");
+    messages.set("Оценить все изображения в файлах", "Measure all images in files");
+    messages.set("Сложить все изображения в файлах", "Stack all images in files");
+    messages.set("Отобрано ", "Selected ");
+    messages.set("Опорный · ", "Reference · ");
+    messages.set("Снять отчёт", "Clear report");
+    messages.set("Моно / RGB", "Mono / RGB");
+    messages.set("Регистрация по звёздам", "Star registration");
+    messages.set("Веса из XISF", "XISF weights");
+    messages.set("Вес из ключа FITS", "FITS weight keyword");
+    messages.set("Собрать", "Stack");
+}
+
+fn addStatisticsJob(messages: &mut Map<string, string>) {
+    messages.set("Не удалось вычислить статистику кадра", "Could not compute frame statistics");
+}
+
+fn addViewer(messages: &mut Map<string, string>) {
+    messages.set(" · отключены несовместимые маски: ", " · incompatible masks disabled · ");
+    messages.set("Маска ", "Mask ");
+    messages.set(" отключена · размеры или каналы изменились", " disabled · dimensions or channels changed");
+    messages.set("Кадр закрыт", "Frame closed");
+    messages.set("Кадр закрыт · сняты маски: ", "Frame closed · masks removed · ");
+    messages.set(" открыт", " opened");
+    messages.set("Открыто кадров · ", "Frames opened · ");
+    messages.set("Копия кадра создана", "Frame duplicated");
+    messages.set("Нет открытых кадров для экспорта", "No open frames to export");
+    messages.set("Назначена маска ", "Assigned mask ");
+    messages.set("Маска назначена и отключена. Проверьте размеры и каналы.", "Mask assigned and disabled. Check dimensions and channels.");
+    messages.set("Размеры или каналы маски несовместимы", "Mask dimensions or channels do not match");
+    messages.set("Сложение отменено", "Stacking canceled");
+    messages.set("Нижние выбросы", "Low rejections");
+    messages.set("Верхние выбросы", "High rejections");
+    messages.set("Карта выбросов", "Rejection map");
+    messages.set("Стек Drizzle", "Drizzle stack");
+    messages.set("Покрытие Drizzle", "Drizzle coverage");
+    messages.set(" · готово", " · ready");
+    messages.set("Стек и поканальная карта покрытия готовы", "Stack and per-channel coverage map ready");
+    messages.set("Карта покрытия Drizzle", "Drizzle coverage map");
+    messages.set("Открыть кадры", "Open frames");
+    messages.set("Выберите кадры для стека", "Select frames to stack");
+    messages.set(" сохранён", " saved");
+    messages.set("Откройте изображение для просмотра", "Open an image to view it");
+    messages.set("Вычисляется статистика…", "Computing statistics…");
+    messages.set("Выберите именованную область", "Choose a named region");
+    messages.set("Область открыта отдельным кадром", "Region opened as a separate frame");
+    messages.set("По размеру окна", "Fit to window");
+    messages.set("Весь кадр", "Full frame");
+    messages.set("Связать масштаб и центр", "Link zoom and center");
+    messages.set("Статистика области", "Region statistics");
+    messages.set("Создать область", "Create region");
+    messages.set("Переименовать", "Rename");
+    messages.set("Удалить область", "Delete region");
+    messages.set("Извлечь в кадр", "Extract to frame");
+    messages.set("Области и масштаб", "Regions and zoom");
+    messages.set("Готово", "Done");
+    messages.set("Кадры и проект", "Frames and project");
+    messages.set("Открыть кадр…", "Open frame…");
+    messages.set("Сохранить проект…", "Save project…");
+    messages.set("Выберите источник маски", "Select a mask source");
+    messages.set("Открытые кадры · ID для PixelMath", "Open frames · IDs for PixelMath");
+    messages.set("Создать копию", "Duplicate");
+    messages.set("Закрыть кадр", "Close frame");
+}
+
+fn addViewer2(messages: &mut Map<string, string>) {
+    messages.set("Экспорт кадров…", "Export frames…");
+    messages.set("не выбрана", "none");
+    messages.set("Маска кадра ", "Mask for frame ");
+    messages.set(" · включена", " · enabled");
+    messages.set(" · отключена", " · disabled");
+    messages.set(" · инверсия", " · inverted");
+    messages.set("Назад к кадрам", "Back to frames");
+    messages.set("Выбрать маску", "Select mask");
+    messages.set("Отключить маску", "Disable mask");
+    messages.set("Включить маску", "Enable mask");
+    messages.set("Инвертировать", "Invert");
+    messages.set("Снять маску", "Remove mask");
+    messages.set("Скрыть наложение", "Hide overlay");
+    messages.set("Показать наложение", "Show overlay");
+    messages.set("Нет открытых кадров", "No frames open");
+    messages.set(" · Моно · ", " · Mono · ");
+    messages.set("Открыть все кадры", "Open all frames");
+    messages.set("Установлен плагин «", "Installed plugin «");
+    messages.set("Плагин «", "Plugin «");
+    messages.set("» уже установлен", "» is already installed");
+    messages.set("Установлена версия ", "Installed version ");
+    messages.set(" плагина «", " of plugin «");
+    messages.set("Создан кадр ", "Created frame ");
+    messages.set("Плагин применён", "Plugin applied");
+    messages.set(" · результат готов", " · result ready");
+    messages.set("Откройте изображение для обработки", "Open an image to process it");
+    messages.set("Плагин обрабатывает изображение", "Plugin is processing the image");
+    messages.set("Обработка отменена", "Processing canceled");
+    messages.set("Действие плагина отменено", "Plugin action canceled");
+    messages.set("Восстановлено · ", "Restored · ");
+    messages.set("Откройте изображение для просмотра истории", "Open an image to view its history");
+    messages.set("Цепочка сохранена", "Sequence saved");
+    messages.set("Цепочка", "Sequence");
+    messages.set("Применить цепочку…", "Apply sequence…");
+    messages.set("Сохранить цепочку…", "Save sequence…");
+    messages.set("История обработки", "Processing history");
+    messages.set("Ближайший", "Nearest");
+    messages.set("Вычесть", "Subtract");
+    messages.set("Разделить", "Divide");
+    messages.set("Модель", "Model");
+    messages.set("Константа", "Constant");
+    messages.set("Квадратичная", "Quadratic");
+    messages.set("Кубическая", "Cubic");
+    messages.set("Тонкая пластина", "Thin plate");
+    messages.set("Линейная", "Linear");
+}
+
+fn addViewer3(messages: &mut Map<string, string>) {
+    messages.set("Акима", "Akima");
+    messages.set("Без сдвига", "No shift");
+    messages.set("Масштабировать", "Rescale");
+    messages.set("При выходе за диапазон", "If out of range");
+    messages.set("Отсечь", "Clip");
+    messages.set("Задать уровень", "Set level");
+    messages.set("Исправленный кадр", "Corrected frame");
+    messages.set("Карта", "Map");
+    messages.set("Экспортировано кадров · ", "Frames exported · ");
+    messages.set("Экспорт кадров", "Export frames");
+    messages.set("Сохранить…", "Save…");
+    messages.set("Конечных отсчётов ", "Finite samples ");
+    messages.set(" · вне [0, 1] ", " · outside [0, 1] ");
+    messages.set(" · пропусков ", " · missing ");
+    messages.set("Процессы", "Processes");
+    messages.set("Результат для ", "Result for ");
+    messages.set(" откроется отдельным кадром", " will open as a separate frame");
+    messages.set("Применить процесс", "Apply process");
+    messages.set("Создать маску", "Create mask");
+    messages.set("В новый кадр", "New frame");
+    messages.set("Стандартный интерфейс «Апертуры»", "Default Aperture interface");
+    messages.set("Интерфейс плагина подключён", "Plugin interface active");
+    messages.set("Текст поля превышает 8192 символов UTF-16", "Field text exceeds 8192 UTF-16 units");
+    messages.set("Подключение интерфейса", "Loading interface");
+    messages.set("Заменить версию плагина?", "Replace plugin version?");
+    messages.set(". В комплекте версия ", ". Bundled version ");
+    messages.set("Заменить версию", "Replace version");
+    messages.set("Установить пример", "Install example");
+    messages.set(" · установлена", " · installed");
+    messages.set(" · установлена ", " · installed ");
+    messages.set("В этой сборке нет бандлов примеров", "This build contains no example bundles");
+    messages.set("Назад к плагинам", "Back to plugins");
+    messages.set("Установить бандл…", "Install bundle…");
+    messages.set("Примеры из комплекта…", "Bundled examples…");
+    messages.set(" · отключён", " · disabled");
+    messages.set("Пока нет установленных плагинов", "No plugins installed yet");
+    messages.set("Отключить", "Disable");
+    messages.set("Включить", "Enable");
+    messages.set("Плагин отключён", "Plugin disabled");
+    messages.set("Плагин включён", "Plugin enabled");
+    messages.set("Плагин удалён", "Plugin removed");
+    messages.set("Вернуть интерфейс «Апертуры»", "Restore Aperture interface");
+    messages.set("Подключить интерфейс", "Use plugin interface");
+    messages.set("Откройте FITS или XISF для обработки изображения", "Open a FITS or XISF image to process it");
+    messages.set("Линейный", "Linear");
+}
+
+fn addViewer4(messages: &mut Map<string, string>) {
+    messages.set("Растяжка", "Stretch");
+    messages.set("Нет конечных отсчётов", "No finite samples");
+    messages.set("Минимум   ", "Minimum   ");
+    messages.set("Максимум   ", "Maximum   ");
+    messages.set("Среднее   ", "Mean   ");
+    messages.set("Предпросмотр", "Preview");
+    messages.set("Средние тона", "Midtones");
+    messages.set("Статистика", "Statistics");
+    messages.set("Откройте монохромный или RGB-кадр FITS или XISF", "Open a mono or RGB frame in FITS or XISF format");
+    messages.set("Изображение не открыто", "No image open");
+    messages.set(" · обновление", " · updating");
+    messages.set("Открыть FITS/XISF", "Open FITS/XISF");
+    messages.set("Собрать стек", "Stack frames");
+    messages.set("Граф", "Graph");
+    messages.set("Сохранить FITS", "Save FITS");
+    messages.set("Сохранить растяжку", "Save stretch");
+    messages.set("Прервать", "Stop");
+    messages.set("Отменить плагин", "Cancel plugin");
+    messages.set("Отменить обработку", "Cancel processing");
+    messages.set("Повторить", "Redo");
+    messages.set("Сохранить XISF", "Save XISF");
+    messages.set("Готово к открытию FITS и XISF", "Ready to open FITS and XISF");
+}
+
+fn addLanguage(messages: &mut Map<string, string>) {
+    messages.set("Как в системе", "System default");
+    messages.set("Язык", "Language");
+    messages.set("Язык интерфейса", "Interface language");
+}
+
+fn addBundledExtensions(messages: &mut Map<string, string>) {
+    messages.set("Микроконтраст", "Microcontrast");
+    messages.set("Мягкий контраст", "Soft contrast");
+    messages.set("Маска ореолов", "Halo mask");
+    messages.set("Палитра SHO", "SHO palette");
+    messages.set("Профиль звёзд", "Star profile");
+    messages.set("Панель астронома", "Astronomy toolbox");
+    messages.set("Линейное усиление", "Linear gain");
+    messages.set("Студия наблюдений", "Observation studio");
+    messages.set("Компоновка окна", "Window layout");
+    messages.set("Панель растяжки", "Stretch panel");
+    messages.set("Мягкая яркость", "Soft luminance");
+    messages.set("Коэффициент", "Factor");
+}

@@ -1,0 +1,2760 @@
+import {extensionLabel, extensionParameter, tr, isEnglish} from "./localization";
+import {control, ink, label, muted, panel, primary, processInput} from "./classic_widgets";
+import {reportFailure} from "./diagnostics";
+import {checkDraft} from "./aperture/session";
+import {scaleWindow, localizeWindow} from "./aperture/compute";
+import {FileMetadata} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {eprint} from "std/io";
+import {isFinite, max, min} from "std/math";
+import {clone, read, replace, share, write} from "std/memory";
+import {fileName} from "std/path";
+import {Store, createScope, scoped, store} from "std/reactivity";
+import {DocumentDialogError} from "std/system/documents/dialogs";
+import {documentDialogs} from "./file_panels";
+import {Future, ownFuture, sleep} from "std/tasks";
+import {endsWith, toLowerCase, toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {Align, Button, Column, Dialog, EventKind, Justify, Modifier, Node, Overflow, Row, Scroll, ScrollAxis, Slider, Text,
+    WindowControl, WindowSize, prepareUiRenderer, requestRedraw, window} from "std/ui";
+import {WindowRestore, applyWindowPatch, reducedWindowMotion, restoreWindow} from "./desktop_window";
+import {apertureName, projectExtension} from "./aperture/graph";
+import {cancelLink} from "./aperture/canvas";
+import {GraphMenu, GraphWorkspace, autosave, chooseSaveGraph, graphFrameInterval, newGraphWorkspace, openGraphProject, openGraphSource,
+    stopGraphWorkspace} from "./aperture/session";
+import {GraphHost, graphWorkspaceView, trackGraphToolHover} from "./aperture/workspace";
+import {activeGraph, activeGraphTab, reviewDelivery, shownResult} from "./aperture/session";
+import {isExtension, loadDelivery} from "./aperture/packages";
+import {openTemplate, startFile} from "./aperture/files_view";
+import {BatchArtifact} from "./batch_cache";
+import {BatchWorkspace, batchWorkspaceNode, newBatchWorkspace, stopBatchWorkspace} from "./batch_workspace";
+import {AstroFormat, AstroFrame, AstroSource, astroFormatName, astroSource, saveAstroImage} from "./formats";
+import {embeddedViewId} from "./documents_ids";
+import {ExportForm, newExportForm} from "./export_form";
+import {ProcessField, processParameter} from "./process_field";
+import {writeExportFrames} from "./format_export";
+import {Image} from "./image";
+import {Document, DocumentMask, Documents, OpenDocument, availableId, canMask, cancelDocumentJob, clearMaskOverlay, closeDocuments,
+    closeOpenDocument, defaultMidtone, displayImage, fileStem, findDocument, makeRaster, openImage, otherViews, prepareImage,
+    reconcileMasks, refreshMaskOverlay, removeDocument} from "./documents";
+import {LiveImage, ViewMask} from "./image_views";
+import {ImageNavigation, PreviewRect, ViewState, activeNavigation, activePreviewRect, createPreview, extractPreview,
+    reconcileViewState, removePreview, renamePreview, selectPreview} from "./image_view_state";
+import {inheritNavigation, navigateDocuments, previewSources} from "./document_navigation";
+import {NavigationForm, navigationForm, nextPreviewId} from "./navigation_form";
+import {measureRegionLines, pixelReadoutText} from "./navigation_measure";
+import {regionReportAsync} from "./statistics_job";
+import {ViewportAction, ViewportFrame, ViewportMask, ViewportPixel, ViewportPointer, ViewportSurface,
+    newViewportPointer, trackViewportPointer, viewportActualSize, viewportFit, viewportMagnify, viewportNode} from "./viewport";
+import {ViewportRegistry, acquireViewport, displayedViewport, focusViewport, sweepViewports, viewportRegistry} from "./viewport_registry";
+import {openProjectDocuments, snapshotProject} from "./documents_project";
+import {saveProject} from "./project";
+import {IntensityChannel, IntensityHistogram, intensityHistogram, parseIntensityChannel} from "./intensity";
+import {intensityPlot} from "./intensity_plot";
+import {EditHistory, appliedSteps, recordEdit, restoreCheckpoint} from "./edit_history";
+import {PluginStep, ProcessStep, RecipeStep, defaultMask, loadRecipe, referencedViews, resolveProcess, saveRecipe} from "./recipe";
+import {RecipeResult, runRecipeInWindowWithViews} from "./recipe_runner";
+import {DrizzleResult} from "./drizzle";
+import {StackForm, StackMaster, StackMode, StackSensor, newStackForm} from "./stack_form";
+import {StackWork, stackInWorker} from "./stack_job";
+import {stackPlanPattern} from "./stack_work";
+import {StackProduct} from "./processing";
+import {takeStackImage} from "./stack_output";
+import {StackPanelActions, stackPanel} from "./stack_panel";
+import {loadQualityReport} from "./quality_report";
+import {QualityInput, QualityReport} from "./quality_report_types";
+import {QualityReview, newQualityReview, qualityReviewNode} from "./quality_review";
+import {ProcessChoice, ProcessId, builtInProcesses, parametersFor, parseImageProcess} from "./processes";
+import {applyStretch} from "./tone";
+import {supportsImage, supportsWorkspace} from "./plugins/admission";
+import {PluginParameter, parameterValue} from "./plugins/bundle";
+import {ExampleSelection, PluginInfo, PluginReplacement, installPlugin, listPlugins, removePlugin,
+    replaceBundledPlugin, selectBundledPlugin, setPluginEnabled} from "./plugins/catalog";
+import {BundledExample, bundledExamples} from "./plugins/examples";
+import {runPluginWorkspace} from "./plugins/runner";
+import {HostCommand, ImageEffect, LayoutMode, Placement, RegionChange, RegionOperation, Widget, WindowPatch, WorkspaceDocument,
+    WorkspaceEvent, WorkspaceHistory, WorkspaceInput, WorkspacePointer, WorkspaceRegion, WorkspaceReply, WorkspaceSurface,
+    WorkspaceViewport} from "./plugins/workspace";
+import {WorkspaceView, renderWorkspace, renderWorkspacePanel, syncWorkspaceEditors} from "./plugins/workspace_view";
+import {WorkspaceViewPreset, WorkspaceViewSnapshot, applyViewPreset} from "./plugins/workspace_navigation";
+import {WorkspaceInputs, ownsWorkspaceInput, syncWorkspaceInputs, takeWorkspaceTextUndo, workspaceInputs} from "./plugins/workspace_input";
+
+const background: u32 = 0xff131920;
+const workspace: u32 = 0xff0a0e13;
+const framePageSize = 40;
+
+struct Viewer {
+    graph: GraphWorkspace;
+    graphVisible: Store<bool>;
+    documents: Store<Documents>;
+    documentsVisible: Store<bool>;
+    exportForm: Store<ExportForm | null>;
+    navigationForm: Store<NavigationForm | null>;
+    viewports: ViewportRegistry;
+    pointer: ViewportPointer;
+    choosingMask: Store<bool>;
+    pendingFiles: Store<string[]>;
+    historyVisible: Store<bool>;
+    status: Store<string>;
+    stackRejection: Store<bool>;
+    stackForm: Store<StackForm | null>;
+    stackTask: Store<Future<null> | null>;
+    stackGeneration: Store<int>;
+    batch: BatchWorkspace;
+    qualityReview: Store<QualityReview | null>;
+    plugins: Store<PluginPanel>;
+    examplePicker: Store<ExamplePicker | null>;
+    processes: Store<ProcessPanel>;
+    framePicker: Store<FramePicker | null>;
+    workspace: Store<WorkspaceSession | null>;
+    workspaceTask: Store<Future<null> | null>;
+    workspaceQueue: Store<WorkspaceInteraction[]>;
+    inputCache: WorkspaceInputs;
+    workspaceRevision: Store<int>;
+    workspaceDismissed: Store<int[]>;
+    windowViewport: Store<WorkspaceViewport | null>;
+    windowChange: Store<WindowChange | null>;
+}
+
+struct FramePicker {
+    source: AstroSource;
+    stamp: FileMetadata;
+    title: string;
+    frames: AstroFrame[];
+    page: int = 0;
+    error: string = "";
+    setError: string = "";
+}
+
+struct WorkspaceSession {
+    id: string;
+    name: string;
+    reply: WorkspaceReply | null = null;
+}
+
+struct WorkspaceInteraction {
+    event: WorkspaceEvent;
+    id: string;
+    value: float | bool | string | null;
+    pointer: WorkspacePointer | null = null;
+}
+
+struct WindowChange {
+    restore: bool = false;
+    patch: WindowPatch;
+}
+
+struct WorkspaceLayout {
+    width: float;
+    height: float;
+    surface: WorkspaceSurface;
+}
+
+struct PluginRow {
+    item: PluginInfo;
+    key: u64;
+}
+
+struct PluginPanel {
+    visible: bool = false;
+    rows: PluginRow[] = [];
+    selectedId: string = "";
+    value: float | null = null;
+    nextKey: u64 = 1000;
+}
+
+struct ExamplePicker {
+    items: BundledExample[] = [];
+    confirmation: PluginReplacement | null = null;
+    error: string = "";
+}
+
+struct ProcessPanel {
+    visible: bool = false;
+    selected: ProcessId = ProcessId.Debayer;
+    fields: ProcessField[] = [];
+    histograms: IntensityHistogram[] = [];
+}
+
+struct ImageEdit {
+    steps: RecipeStep[];
+    label: string;
+    plugin: bool = false;
+    newFrame: bool = false;
+    nameHint: string = "result";
+}
+
+fn activeDocument(viewer: &Viewer): OpenDocument | null {
+    const documents = viewer.documents.value;
+    return findDocument(documents, documents.activeId);
+}
+
+fn selectedImage(viewer: &Viewer): Document | null => match activeDocument(viewer) {
+    doc: OpenDocument => displayImage(doc), null => null,
+};
+
+fn activeHistory(viewer: &Viewer): EditHistory => match activeDocument(viewer) {
+    doc: OpenDocument => doc.history.value, null => new EditHistory {},
+};
+
+fn busy(viewer: &Viewer): bool => match activeDocument(viewer) {
+    doc: OpenDocument => doc.task.value != null, null => false,
+};
+
+fn rememberStatus(viewer: &Viewer) {
+    match activeDocument(viewer) { doc: OpenDocument => { doc.caption.value = viewer.status.value; }, null => {} };
+}
+
+fn clearNavigation(viewer: &Viewer) {
+    match viewer.navigationForm.value {
+        form: NavigationForm => {
+            match form.measurement.value {
+                job: Future<null> => { form.measurement.value = null; job.cancel(); }, null => {},
+            };
+            viewer.navigationForm.value = null;
+        }, null => {},
+    };
+}
+
+fn notifySelection(viewer: &Viewer, message: &string) {
+    clearNavigation(viewer);
+    viewer.historyVisible.value = false;
+    viewer.processes.value.visible = false;
+    viewer.status.value = message;
+    sendWorkspaceEvent(viewer, WorkspaceEvent.Document, "", null);
+}
+
+fn selectDocument(viewer: &Viewer, id: &string) {
+    if viewer.documents.value.activeId == id { return; }
+    match findDocument(viewer.documents.value, id) {
+        doc: OpenDocument => {
+            rememberStatus(viewer);
+            viewer.documents.value.activeId = id;
+            viewer.choosingMask.value = false;
+            notifySelection(viewer, doc.caption.value);
+        },
+        null => {},
+    };
+}
+
+fn cycleDocument(viewer: &Viewer, direction: int) {
+    const book = viewer.documents.value;
+    const count = book.items.length;
+    if count < 2 { return; }
+    for (let i = 0; i < count; i += 1) {
+        if book.items[i].id == book.activeId {
+            selectDocument(viewer, book.items[(i + count + direction) % count].id);
+            return;
+        }
+    }
+}
+
+fn registerDocument(viewer: &Viewer, doc: OpenDocument, activate: bool) {
+    inheritNavigation(viewer.documents.value, doc);
+    if activate { rememberStatus(viewer); }
+    const id = doc.id;
+    const message = doc.caption.value;
+    reportFailure(viewer.documents.update(book => {
+        book.items.pushMove(clone(doc));
+        if activate { book.activeId = id; }
+    }));
+    if activate { notifySelection(viewer, message); }
+}
+
+fn showNamedImage(viewer: &Viewer, image: Image, title: &string, hint: &string, status: &string): Result<null, string> {
+    const document = prepareImage(share(image), title, false, defaultMidtone)?;
+    const id = availableId(viewer.documents.value, hint);
+    registerDocument(viewer, openImage(id, document, new EditHistory {}, new DocumentMask {}, status), true);
+    return Ok(null);
+}
+
+fn showDocument(viewer: &Viewer, image: Image, title: &string, status: &string): Result<null, string> =>
+    showNamedImage(viewer, image, title, fileStem(title), status);
+
+fn setDocumentStatus(viewer: &Viewer, doc: &OpenDocument, message: &string) {
+    doc.caption.value = message;
+    if !doc.closed.value && viewer.documents.value.activeId == doc.id { viewer.status.value = message; }
+}
+
+fn refreshOverlay(viewer: &Viewer, doc: &OpenDocument, reuseCoverage: bool) {
+    match refreshMaskOverlay(viewer.documents.value, doc, reuseCoverage) {
+        Ok(_) => {},
+        Err(reason) => { clearMaskOverlay(doc); setDocumentStatus(viewer, doc, reason); },
+    };
+}
+
+fn presentDocument(viewer: &Viewer, owner: &OpenDocument, document: Document, caption: &string) {
+    const old = owner.image.value;
+    if old.width != document.width || old.height != document.height {
+        owner.viewState.value = reconcileViewState(owner.viewState.value, document.width, document.height);
+    }
+    match viewer.navigationForm.value {
+        form: NavigationForm => { if form.owner == owner.id { clearNavigation(viewer); } }, null => {},
+    };
+    owner.image.value = document;
+    owner.displayRevision.value += 1;
+    reportFailure(old.raster.close());
+    const book = viewer.documents.value;
+    const focused = findDocument(book, book.activeId);
+    const watchingMask = match &focused {
+        active: OpenDocument => active.id != owner.id && active.mask.value.enabled && (active.mask.value.id ?? "") == owner.id,
+        null => false,
+    };
+    const disabled = reconcileMasks(book);
+    const message = disabled == 0 ? caption : caption + tr(" · отключены несовместимые маски: ") + toString(disabled);
+    setDocumentStatus(viewer, owner, message);
+    if watchingMask {
+        match &focused {
+            active: OpenDocument => {
+                if !active.mask.value.enabled { setDocumentStatus(viewer, active, tr("Маска ") + owner.id + tr(" отключена · размеры или каналы изменились")); }
+            }, null => {},
+        };
+    }
+    for (let i = 0; i < book.items.length; i += 1) {
+        const target = &book.items[i];
+        if target.mask.value.visible && (target.id == owner.id || (target.mask.value.id ?? "") == owner.id) {
+            refreshOverlay(viewer, target, false);
+        }
+    }
+    if viewer.documents.value.activeId == owner.id { sendWorkspaceEvent(viewer, WorkspaceEvent.Document, "", null); }
+}
+
+fn closeFrame(viewer: &Viewer, id: &string) {
+    let book = viewer.documents.value;
+    const owner = match findDocument(book, id) { doc: OpenDocument => doc, null => { return; } };
+    const active = book.activeId == id;
+    if !removeDocument(book, id) { return; }
+    closeOpenDocument(owner);
+    const cleared = reconcileMasks(book);
+    viewer.documents.value = book;
+    const message = cleared == 0 ? tr("Кадр закрыт") : tr("Кадр закрыт · сняты маски: ") + toString(cleared);
+    if active { notifySelection(viewer, message); } else { viewer.status.value = message; }
+}
+
+fn openDocument(viewer: &Viewer, path: &string): Result<null, string> {
+    if endsWith(toLowerCase(path), ".yasip-project") { return openSession(viewer, path); }
+    const title = (fileName(path)?) ?? path;
+    const source = astroSource(path)?;
+    const stamp = source.snapshot()?;
+    let setError = "";
+    let frames: AstroFrame[] = [];
+    match source.imagesForSet() {
+        Ok(items) => { frames = items; },
+        Err(reason) => {
+            frames = source.images()?;
+            if frames.length == 0 { return Err(reason); }
+            setError = reason;
+        },
+    };
+    if frames.length > 1 || setError != "" {
+        viewer.framePicker.value = new FramePicker {source:source, stamp:stamp, title:title, frames:frames, error:setError, setError:setError};
+        return Ok(null);
+    }
+    const image = source.load(null)?;
+    source.verifySnapshot(stamp)?;
+    return showDocument(viewer, image, title, astroFormatName(source.format) + tr(" открыт"));
+}
+
+fn openSelectedFrame(viewer: &Viewer, picker: &FramePicker, index: int): Result<null, string> {
+    const frame = &picker.frames[index];
+    const image = picker.source.loadFrame(frame)?;
+    picker.source.verifySnapshot(picker.stamp)?;
+    const title = picker.title + " · " + frame.name;
+    return showNamedImage(viewer, image, title, fileStem(picker.title) + "_" + frame.name, astroFormatName(picker.source.format) + tr(" открыт"));
+}
+
+fn prepareAllFrames(picker: &FramePicker, current: &Documents, staged: &mut Documents): Result<null,string> {
+    let ids: string[] = [];
+    for (let i = 0; i < current.items.length; i += 1) { ids.push(current.items[i].id); }
+    for (let i = 0; i < picker.frames.length; i += 1) {
+        const frame = &picker.frames[i];
+        const image = picker.source.loadFrame(frame)?;
+        const document = prepareImage(share(image), picker.title + " · " + frame.name, false, defaultMidtone)?;
+        const id = embeddedViewId(frame.name, ids);
+        ids.push(id);
+        if i == 0 { staged.activeId = id; }
+        staged.items.pushMove(openImage(id, document, new EditHistory {}, new DocumentMask {}, astroFormatName(picker.source.format) + tr(" открыт")));
+    }
+    return picker.source.verifySnapshot(picker.stamp);
+}
+
+fn openAllFrames(viewer: &Viewer) {
+    let picker = match viewer.framePicker.value { value: FramePicker => value, null => { return; }, };
+    if picker.setError != "" {
+        picker.error = picker.setError;
+        viewer.framePicker.value = picker;
+        return;
+    }
+    let staged = new Documents {};
+    match prepareAllFrames(picker, viewer.documents.value, staged) {
+        Err(reason) => {
+            closeDocuments(staged);
+            picker.error = reason;
+            viewer.framePicker.value = picker;
+            return;
+        }, Ok(_) => {},
+    };
+    rememberStatus(viewer);
+    reportFailure(viewer.documents.update(book => { book.items.pushAll(staged.items); book.activeId = staged.activeId; }));
+    notifySelection(viewer, tr("Открыто кадров · ") + toString(picker.frames.length));
+    finishFramePicker(viewer);
+}
+
+fn selectFrame(viewer: &Viewer, index: int) {
+    match viewer.framePicker.value {
+        picker: FramePicker => {
+            match openSelectedFrame(viewer, picker, index) {
+                Ok(_) => { finishFramePicker(viewer); },
+                Err(error) => {
+                    let retry = picker;
+                    retry.error = error;
+                    viewer.framePicker.value = retry;
+                },
+            };
+        },
+        null => {},
+    };
+}
+
+fn openNextFiles(viewer: &Viewer) {
+    while viewer.framePicker.value == null {
+        const paths = viewer.pendingFiles.value;
+        if paths.length == 0 { return; }
+        let rest: string[] = [];
+        for (let i = 1; i < paths.length; i += 1) { rest.push(paths[i]); }
+        viewer.pendingFiles.value = rest;
+        match openDocument(viewer, paths[0]) {
+            Ok(_) => {},
+            Err(error) => { viewer.status.value = error; eprint(error); },
+        };
+    }
+}
+
+fn finishFramePicker(viewer: &Viewer) { viewer.framePicker.value = null; openNextFiles(viewer); }
+
+fn openSession(viewer: &Viewer, path: &string): Result<null, string> {
+    const book = openProjectDocuments(path)?;
+    const previous = viewer.documents.value;
+    viewer.documents.value = book;
+    viewer.documentsVisible.value = false;
+    closeDocuments(previous);
+    notifySelection(viewer, tr("Проект открыт"));
+    return Ok(null);
+}
+
+fn chooseSession(viewer: &Viewer) {
+    const target = clone(viewer);
+    dialogStatus(viewer, documentDialogs().withOpenFile(path => openSession(target, path)));
+}
+
+fn saveSession(viewer: &Viewer) {
+    const target = clone(viewer);
+    const result = documentDialogs().withSaveFile("session.yasip-project", path => {
+        const project = snapshotProject(target.documents.value);
+        return saveProject(path, project, AtomicWriteMode.Replace);
+    });
+    match &result { Ok(_) => { viewer.status.value = tr("Проект сохранён"); }, _ => {} };
+    dialogStatus(viewer, result);
+}
+
+fn duplicateFrame(viewer: &Viewer) {
+    const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return; } };
+    let image = owner.image.value;
+    const raster = read(image.reduced, reduced => makeRaster(reduced, image.range, image.linear ? 0.5 : image.midtone));
+    match raster {
+        Ok(copy) => {
+            image.raster = copy;
+            image.title += tr(" · копия");
+            const id = availableId(viewer.documents.value, owner.id + "_copy");
+            registerDocument(viewer, openImage(id, image, new EditHistory {}, new DocumentMask {}, tr("Копия кадра создана")), true);
+        },
+        Err(error) => { viewer.status.value = error; },
+    };
+}
+
+fn showDocuments(viewer: &Viewer) {
+    pluginPanelVisible(viewer, false);
+    viewer.processes.value.visible = false;
+    viewer.historyVisible.value = false;
+    viewer.choosingMask.value = false;
+    viewer.exportForm.value = null;
+    clearNavigation(viewer);
+    viewer.documentsVisible.value = true;
+}
+
+fn showExport(viewer: &Viewer) {
+    if viewer.documents.value.items.length == 0 { viewer.status.value = tr("Нет открытых кадров для экспорта"); return; }
+    showDocuments(viewer);
+    viewer.exportForm.value = newExportForm();
+}
+
+fn assignMask(viewer: &Viewer, id: &string) {
+    const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return; } };
+    const source = match findDocument(viewer.documents.value, id) { doc: OpenDocument => doc, null => { return; } };
+    if owner.id == source.id { return; }
+    const enabled = canMask(owner, source);
+    owner.mask.value = new DocumentMask {id: id, enabled: enabled, visible: owner.mask.value.visible};
+    viewer.choosingMask.value = false;
+    setDocumentStatus(viewer, owner, enabled ? tr("Назначена маска ") + id : tr("Маска назначена и отключена. Проверьте размеры и каналы."));
+    refreshOverlay(viewer, owner, false);
+}
+
+fn toggleMask(viewer: &Viewer, invert: bool) {
+    const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return; } };
+    let mask = owner.mask.value;
+    const id = match mask.id { value: string => value, null => { return; } };
+    const source = match findDocument(viewer.documents.value, id) { doc: OpenDocument => doc, null => { return; } };
+    if invert { mask.inverted = !mask.inverted; }
+    else if !mask.enabled && !canMask(owner, source) { setDocumentStatus(viewer, owner, tr("Размеры или каналы маски несовместимы")); return; }
+    else { mask.enabled = !mask.enabled; }
+    owner.mask.value = mask;
+    refreshOverlay(viewer, owner, false);
+}
+
+fn showMaskOverlay(viewer: &Viewer, owner: &OpenDocument) {
+    const current = owner.mask.value;
+    if !current.enabled || findDocument(viewer.documents.value, current.id ?? "") == null { return; }
+    owner.mask.value.visible = !owner.mask.value.visible;
+    refreshOverlay(viewer, owner, false);
+}
+
+fn framePage(viewer: &Viewer, delta: int) {
+    match viewer.framePicker.value {
+        picker: FramePicker => {
+            let next = picker;
+            next.page += delta;
+            if next.page >= 0 && next.page * framePageSize < next.frames.length {
+                viewer.framePicker.value = next;
+            }
+        },
+        null => {},
+    };
+}
+
+fn dialogStatus(viewer: &Viewer, result: Result<null, DocumentDialogError>) {
+    match result {
+        Ok(_) => {},
+        Err(error) => {
+            match error {
+                DocumentDialogError.Unavailable => { viewer.status.value = tr("Системный диалог недоступен"); },
+                DocumentDialogError.Failed(reason) => { viewer.status.value = reason; },
+                DocumentDialogError.Cancelled => {},
+            };
+        },
+    };
+}
+
+fn stackSelectionStatus(form: &StackForm, result: Result<null, DocumentDialogError>) {
+    match result {
+        Ok(_) => {},
+        Err(error) => {
+            match error {
+                DocumentDialogError.Unavailable => { form.error.value = tr("Системный диалог недоступен"); },
+                DocumentDialogError.Failed(reason) => { form.error.value = reason; },
+                DocumentDialogError.Cancelled => {},
+            };
+        },
+    };
+}
+
+fn chooseStack(viewer: &Viewer) {
+    if viewer.stackForm.value != null { return; }
+    viewer.documentsVisible.value = false;
+    clearNavigation(viewer);
+    viewer.historyVisible.value = false;
+    viewer.processes.value.visible = false;
+    pluginPanelVisible(viewer, false);
+    viewer.stackForm.value = newStackForm(viewer.stackRejection);
+}
+
+fn chooseStackPlan(form: &StackForm, normalized: bool) {
+    const target = clone(form);
+    stackSelectionStatus(form, documentDialogs().withOpenFile(path => {
+        const cfa = stackPlanPattern(path, normalized)? ?? "";
+        target.planBayer.value = cfa;
+        if cfa != "" {
+            target.mode.value = StackMode.Drizzle;
+            target.sensor.value = StackSensor.Cfa;
+        } else if target.sensor.value != StackSensor.Native {
+            target.sensor.value = StackSensor.Native;
+        }
+        target.plan.value = path;
+        target.quality.value = null;
+        target.normalizedPlan.value = normalized;
+        target.error.value = "";
+        return Ok(null);
+    }));
+}
+
+fn closeQualityReview(viewer: &Viewer) {
+    const active = viewer.qualityReview.value;
+    viewer.qualityReview.value = null;
+    match active { review: QualityReview => { review.close(); }, null => {}, };
+}
+
+fn reviewStackFiles(viewer: &Viewer, form: &StackForm) {
+    const review = newQualityReview();
+    viewer.qualityReview.value = clone(review);
+    match form.quality.value {
+        report: QualityReport => { review.show(report); },
+        null => {
+            const paths = form.inputs.value;
+            let inputs: QualityInput[] = [];
+            for (let i = 0; i < paths.length; i += 1) { inputs.pushMove(new QualityInput {path: paths[i]}); }
+            const cfa = form.sensor.value == StackSensor.Native ? "auto" : form.pattern.input.value;
+            review.scan(inputs, cfa, form.allImages.value);
+        },
+    };
+}
+
+fn openQualityForStack(viewer: &Viewer, form: &StackForm) {
+    const target = clone(viewer);
+    stackSelectionStatus(form, documentDialogs().withOpenFile(path => {
+        const report = loadQualityReport(path)?;
+        const review = newQualityReview();
+        target.qualityReview.value = clone(review);
+        review.show(report);
+        return Ok(null);
+    }));
+}
+
+fn qualityDialog(viewer: &Viewer, review: &QualityReview, form: &StackForm, size: &WindowSize): Node {
+    const target = clone(viewer);
+    const settings = clone(form);
+    return qualityReviewNode(review, size, report => {
+        settings.quality.value = report;
+        settings.error.value = "";
+        closeQualityReview(target);
+    }, () => closeQualityReview(target));
+}
+
+fn chooseMaster(form: &StackForm, selected: StackMaster) {
+    const target = clone(form);
+    stackSelectionStatus(form, documentDialogs().withOpenFile(path => {
+        target.setMaster(selected, path);
+        return Ok(null);
+    }));
+}
+
+fn cancelStack(viewer: &Viewer) {
+    match viewer.stackTask.value {
+        task: Future<null> => {
+            viewer.stackGeneration.value += 1;
+            viewer.stackTask.value = null;
+            task.cancel();
+            match viewer.stackForm.value {
+                form: StackForm => { form.error.value = tr("Сложение отменено"); }, null => {},
+            };
+        }, null => {},
+    };
+}
+
+fn presentStack(viewer: &Viewer, output: DrizzleResult, drizzle: bool, product: StackProduct): Result<null, string> {
+    const title = match product {
+        StackProduct.LowRejectedSamples => tr("Нижние выбросы"),
+        StackProduct.HighRejectedSamples => tr("Верхние выбросы"),
+        StackProduct.RejectedSamples => tr("Карта выбросов"),
+        StackProduct.Integrated => drizzle ? tr("Стек Drizzle") : tr("Стек"),
+    };
+    let result = output;
+    const integrated = prepareImage(share(takeStackImage(result.image)), title, false, defaultMidtone)?;
+    const coverage = replace(result.coverage, null);
+    let weight: Document | null = null;
+    match coverage {
+        value: Image => {
+            match prepareImage(share(value), tr("Покрытие Drizzle"), true, defaultMidtone) {
+                Ok(image) => { weight = image; },
+                Err(error) => { reportFailure(integrated.raster.close()); return Err(error); },
+            };
+        }, null => {},
+    };
+    const hint = match product {
+        StackProduct.LowRejectedSamples => "Rejected_Low",
+        StackProduct.HighRejectedSamples => "Rejected_High",
+        StackProduct.RejectedSamples => "Rejected",
+        StackProduct.Integrated => drizzle ? "Drizzle" : "Stack",
+    };
+    const id = availableId(viewer.documents.value, hint);
+    const status = weight == null ? title + tr(" · готово") : tr("Стек и поканальная карта покрытия готовы");
+    // Prepare all native resources before adding either output to the project.
+    viewer.stackForm.value = null;
+    registerDocument(viewer, openImage(id, integrated, new EditHistory {}, new DocumentMask {}, status), false);
+    match weight {
+        map: Document => {
+            const mapId = availableId(viewer.documents.value, id + "_Coverage");
+            registerDocument(viewer, openImage(mapId, map, new EditHistory {}, new DocumentMask {}, tr("Карта покрытия Drizzle")), false);
+        }, null => {},
+    };
+    selectDocument(viewer, id);
+    return Ok(null);
+}
+
+async fn finishStack(viewer: Viewer, form: StackForm, work: StackWork, generation: int): null {
+    await sleep(1);
+    const drizzle = work.job.request.drizzle != null;
+    const product = work.job.request.options.product;
+    const result = await ownFuture(stackInWorker(work));
+    if generation != viewer.stackGeneration.value { return null; }
+    reportFailure(viewer.stackTask.set(null));
+    match result {
+        Ok(output) => {
+            match presentStack(viewer, output, drizzle, product) {
+                Ok(_) => {}, Err(error) => { reportFailure(form.error.set(error)); },
+            };
+        },
+        Err(error) => { reportFailure(form.error.set(error)); },
+    };
+    return null;
+}
+
+fn startStack(viewer: &Viewer, form: &StackForm) {
+    if viewer.stackTask.value != null { return; }
+    const work = match form.config() {
+        Ok(value) => value, Err(error) => { form.error.value = error; return; },
+    };
+    form.error.value = "";
+    const generation = viewer.stackGeneration.value + 1;
+    viewer.stackGeneration.value = generation;
+    const job = finishStack(clone(viewer), clone(form), work, generation);
+    viewer.stackTask.value = job;
+}
+
+fn stackDialog(viewer: &Viewer, form: &StackForm, size: &WindowSize): Node {
+    const target = clone(viewer);
+    const settings = clone(form);
+    return stackPanel(form, size, viewer.stackTask.value != null, new StackPanelActions {
+        inputs: () => chooseStackFiles(settings),
+        plan: () => chooseStackPlan(settings, false),
+        normalizationPlan: () => chooseStackPlan(settings, true),
+        analyze: () => reviewStackFiles(target, settings),
+        openQuality: () => openQualityForStack(target, settings),
+        master: master => chooseMaster(settings, master),
+        run: () => startStack(target, settings),
+        cancel: () => cancelStack(target),
+        close: () => { target.stackForm.value = null; },
+    });
+}
+
+@cfg(os == "macos") {
+    import {AppKitPanelMode, AppKitPanelRequest, NSOpenPanel} from "native/macos/AppKit";
+
+    fn chooseFile(viewer: &Viewer) {
+        const target = clone(viewer);
+        const request = new AppKitPanelRequest {mode: AppKitPanelMode.MultiFile, title: tr("Открыть кадры"),
+            extensions: [], suggestedName: null, startDirectory: null, allowMultiple: true};
+        const result = NSOpenPanel.withSelection(request, paths => {
+            target.pendingFiles.value = clone(paths);
+            openNextFiles(target);
+            return Ok(null);
+        });
+        match result {
+            Ok(_) => {},
+            Err(reason) => { if reason != "cancelled" { viewer.status.value = reason; } },
+        };
+    }
+
+    fn chooseStackFiles(form: &StackForm) {
+        const target = clone(form);
+        const request = new AppKitPanelRequest {
+            mode: AppKitPanelMode.MultiFile, title: tr("Выберите кадры для стека"),
+            extensions: ["fit", "fits", "fts", "fz", "xisf"], suggestedName: null, startDirectory: null, allowMultiple: true,
+        };
+        const result = NSOpenPanel.withSelection(request, paths => {
+            target.setInputs(paths);
+            return Ok(null);
+        });
+        match result {
+            Ok(_) => {},
+            Err(error) => { if error != "cancelled" { form.error.value = error; } },
+        };
+    }
+}
+@cfg(os == "windows") {
+    import {pickFiles} from "./file_panels";
+    fn chooseFile(viewer: &Viewer) {
+        match pickFiles(tr("Открыть кадры")) {
+            Ok(paths) => { viewer.pendingFiles.value = paths; openNextFiles(viewer); },
+            Err(reason) => { if reason != "cancelled" { viewer.status.value = reason; } },
+        }
+    }
+    fn chooseStackFiles(form: &StackForm) {
+        match pickFiles(tr("Выберите кадры для стека")) {
+            Ok(paths) => { form.setInputs(paths); },
+            Err(reason) => { if reason != "cancelled" { form.error.value = reason; } },
+        }
+    }
+}
+@cfg(os != "windows" && os != "macos") {
+    fn chooseFile(viewer: &Viewer) {
+        const target = clone(viewer);
+        dialogStatus(viewer, documentDialogs().withOpenFile(path => openDocument(target, path)));
+    }
+    fn chooseStackFiles(form: &StackForm) {
+        const target = clone(form);
+        stackSelectionStatus(form, documentDialogs().withOpenFile(path => {
+            let paths = target.inputs.value;
+            paths.push(path);
+            target.setInputs(paths);
+            return Ok(null);
+        }));
+    }
+}
+
+fn saveDocumentAs(viewer: &Viewer, stretched: bool, format: AstroFormat) {
+    match selectedImage(viewer) {
+        active: Document => {
+            const range = clone(active.range);
+            const midtone = active.linear ? 0.5 : active.midtone;
+            const source = clone(active.source);
+            const suggested = (stretched ? "stretched" : "image-copy") + (format == AstroFormat.Fits ? ".fits" : ".xisf");
+            const result = documentDialogs().withSaveFile(suggested, path => {
+                const destination = clone(path);
+                return read(source, image => {
+                    if stretched {
+                        const output = applyStretch(image, range, midtone)?;
+                        return saveAstroImage(destination, output, format, AtomicWriteMode.CreateNew);
+                    }
+                    return saveAstroImage(destination, image, format, AtomicWriteMode.CreateNew);
+                });
+            });
+            match &result {
+                Ok(_) => { viewer.status.value = astroFormatName(format) + tr(" сохранён"); },
+                _ => {},
+            };
+            dialogStatus(viewer, result);
+        },
+        null => {},
+    };
+}
+
+fn saveDocument(viewer: &Viewer, stretched: bool) { saveDocumentAs(viewer, stretched, AstroFormat.Fits); }
+
+fn changePreview(viewer: &Viewer, toggleMode: bool, midtone: float) {
+    match activeDocument(viewer) {
+        owner: OpenDocument => {
+            let next = owner.image.value;
+            if toggleMode { next.linear = !next.linear; }
+            else { next.midtone = midtone; next.linear = false; }
+            const level = next.linear ? 0.5 : next.midtone;
+            const range = clone(next.range);
+            match read(next.reduced, image => makeRaster(image, range, level)) {
+                Ok(raster) => {
+                    const previous = clone(next.raster);
+                    next.raster = raster;
+                    owner.image.value = next;
+                    owner.displayRevision.value += 1;
+                    reportFailure(previous.close());
+                    refreshOverlay(viewer, owner, true);
+                },
+                Err(error) => { viewer.status.value = error; },
+            };
+        },
+        null => {},
+    };
+}
+
+fn action(id: u64, value: string, width: float, emphasized: bool, click: fn(): void): Node {
+    return (new Button {
+        key: id, value: value, onClick: click, width: width,
+        size: 13.0, padding: 10.0, radius: 7.0, align: Align.Center,
+        color: emphasized ? workspace : ink, background: emphasized ? primary : control,
+    }).render();
+}
+
+enum ZoomCommand { Fit, Actual, In, Out }
+
+fn changeZoom(viewer: &Viewer, command: ZoomCommand) {
+    const doc = match activeDocument(viewer) { item: OpenDocument => item, null => { return; }, };
+    const current = activeNavigation(doc.viewState.value);
+    let nav = clone(current);
+    if command == ZoomCommand.Fit { nav = viewportFit(); }
+    else if command == ZoomCommand.Actual { nav = viewportActualSize(current); }
+    else {
+        const factor = command == ZoomCommand.In ? 2.0 : 0.5;
+        const measured = match displayedViewport(viewer.viewports, doc.id) {
+            surface: ViewportSurface => viewportMagnify(surface, factor), null => null,
+        };
+        match measured {
+            value: ImageNavigation => { nav = value; },
+            null => { nav.zoom = max(0.015625, min(64.0, (current.zoom == 0.0 ? 1.0 : current.zoom) * factor)); },
+        };
+    }
+    navigateView(viewer, doc, nav);
+}
+
+fn navigateView(viewer: &Viewer, doc: &OpenDocument, nav: &ImageNavigation) {
+    match navigateDocuments(viewer.documents.value, doc.id, nav) {
+        Ok(_) => { notifyViewChange(viewer); }, Err(error) => { setDocumentStatus(viewer, doc, error); },
+    };
+}
+
+fn toggleNavigationSync(viewer: &Viewer) {
+    const doc = match activeDocument(viewer) { item: OpenDocument => item, null => { return; }, };
+    viewer.documents.value.syncNavigation = !viewer.documents.value.syncNavigation;
+    const book = viewer.documents.value;
+    if book.syncNavigation { navigateView(viewer, doc, activeNavigation(doc.viewState.value)); }
+    else { notifyViewChange(viewer); }
+}
+
+fn showNavigation(viewer: &Viewer, proposed: PreviewRect | null, measure: bool) {
+    const doc = match activeDocument(viewer) {
+        item: OpenDocument => item, null => { viewer.status.value = tr("Откройте изображение для просмотра"); return; },
+    };
+    const image = doc.image.value;
+    const state = doc.viewState.value;
+    const rect = proposed ?? activePreviewRect(state, image.width, image.height);
+    const name = proposed != null || state.selected == "" ? nextPreviewId(state) : state.selected;
+    const form = navigationForm(doc.id, name, rect);
+    showDocuments(viewer);
+    viewer.navigationForm.value = clone(form);
+    if measure { measureRegion(doc, form); }
+}
+
+async fn measureLargeRegion(source: Shared<Image>, rect: PreviewRect, form: NavigationForm): null {
+    await sleep(1);
+    const result = await ownFuture(regionReportAsync(source, rect));
+    reportFailure(form.measurement.set(null));
+    match result {
+        Ok(lines) => { reportFailure(form.report.set(lines)); reportFailure(form.error.set("")); },
+        Err(error) => { reportFailure(form.report.set([])); reportFailure(form.error.set(error)); },
+    };
+    return null;
+}
+
+fn measureRegion(doc: &OpenDocument, form: &NavigationForm) {
+    if form.measurement.value != null { return; }
+    const image = doc.image.value;
+    const rect = activePreviewRect(doc.viewState.value, image.width, image.height);
+    if i64(rect.width) * i64(rect.height) * i64(image.channels) >= i64(262144) {
+        form.error.value = "";
+        form.report.value = [tr("Вычисляется статистика…")];
+        const task = measureLargeRegion(clone(image.source), rect, clone(form));
+        form.measurement.value = task;
+        return;
+    }
+    match read(image.source, pixels => measureRegionLines(pixels, rect)) {
+        Ok(lines) => { form.report.value = lines; form.error.value = ""; },
+        Err(error) => { form.error.value = error; },
+    };
+}
+
+fn chooseRegion(viewer: &Viewer, doc: &OpenDocument, form: &NavigationForm, change: Result<ViewState, string>) {
+    if doc.closed.value || viewer.documents.value.activeId != doc.id { return; }
+    match change {
+        Ok(next) => {
+            const nav = activeNavigation(next);
+            doc.viewState.value = next;
+            const book = viewer.documents.value;
+            showNavigation(viewer, null, false);
+            if book.syncNavigation { navigateView(viewer, doc, nav); }
+            else { notifyViewChange(viewer); }
+        },
+        Err(error) => { form.error.value = error; },
+    };
+}
+
+fn addRegion(viewer: &Viewer, doc: &OpenDocument, form: &NavigationForm) {
+    const name = form.name.input.value;
+    const rect = match form.rectangle() { Ok(value) => value, Err(error) => { form.error.value = error; return; }, };
+    const image = doc.image.value;
+    const next = match createPreview(doc.viewState.value, name, rect, image.width, image.height) {
+        Ok(value) => value, Err(error) => { form.error.value = error; return; },
+    };
+    chooseRegion(viewer, doc, form, selectPreview(next, name));
+}
+
+fn extractRegion(viewer: &Viewer) {
+    const doc = match activeDocument(viewer) { item: OpenDocument => item, null => { return; }, };
+    const state = doc.viewState.value;
+    if state.selected == "" { viewer.status.value = tr("Выберите именованную область"); return; }
+    const image = doc.image.value;
+    const rect = activePreviewRect(state, image.width, image.height);
+    const crop = match read(image.source, pixels => extractPreview(pixels, rect)) {
+        Ok(value) => value, Err(error) => { viewer.status.value = error; return; },
+    };
+    match showNamedImage(viewer, crop, image.title + " · " + state.selected, doc.id + "_" + state.selected, tr("Область открыта отдельным кадром")) {
+        Ok(_) => { viewer.documentsVisible.value = false; }, Err(error) => { viewer.status.value = error; },
+    };
+}
+
+fn navigationDialog(viewer: &Viewer, doc: &OpenDocument, form: &NavigationForm, size: &WindowSize): Node {
+    const owner = clone(doc);
+    const target = clone(viewer);
+    const fields = clone(form);
+    const state = doc.viewState.value;
+    const nav = activeNavigation(state);
+    const image = doc.image.value;
+    const rect = activePreviewRect(state, image.width, image.height);
+    const width = min(654.0, size.width - 26.0);
+    const inside = max(80.0, width - 46.0);
+    const scale = nav.zoom == 0.0 ? tr("По размеру окна") : toString(nav.zoom) + "×";
+    const viewName = state.selected == "" ? tr("Весь кадр") : state.selected;
+    let rows: Node[] = [
+        label(doc.id + "  /  " + viewName + "  ·  " + toString(rect.width) + " × " + toString(rect.height) + "  ·  " + scale, 14.0, ink),
+        (new Row {gap: 6.0, height: 38.0, children: [
+            action(4051, tr("Вписать"), 91.0, nav.zoom == 0.0, () => changeZoom(target, ZoomCommand.Fit)),
+            action(4052, "1:1", 60.0, nav.zoom == 1.0, () => changeZoom(target, ZoomCommand.Actual)),
+            action(4053, "−", 42.0, false, () => changeZoom(target, ZoomCommand.Out)),
+            action(4054, "+", 42.0, false, () => changeZoom(target, ZoomCommand.In))]}).render(),
+        action(4055, tr("Связать масштаб и центр"), min(inside, 222.0), viewer.documents.value.syncNavigation, () => toggleNavigationSync(target)),
+        action(4056, tr("Весь кадр"), inside - 8.0, state.selected == "", () => chooseRegion(target, owner, fields, selectPreview(owner.viewState.value, "")))];
+    for (let i = 0; i < state.previews.length; i += 1) {
+        const item = &state.previews[i];
+        const id = item.id;
+        rows.pushMove(action(u64(2000000000 + i), id + "   " + toString(item.rect.width) + " × " + toString(item.rect.height),
+            inside - 8.0, id == state.selected, () => chooseRegion(target, owner, fields, selectPreview(owner.viewState.value, id))));
+    }
+    rows.pushMove(action(4057, tr("Статистика области"), min(inside, 176.0), false, () => measureRegion(owner, fields)));
+    const report = form.report.value;
+    for (let i = 0; i < report.length; i += 1) {
+        rows.pushMove((new Text {value: report[i], size: 13.0, color: ink}).render());
+    }
+    rows.pushMove(processField(form.name, 650, inside - 10.0));
+    const cw = max(38.0, min(112.0, (inside - 22.0) / 4.0));
+    rows.pushMove((new Row {gap: 4.0, children: [processField(form.x, 651, cw), processField(form.y, 652, cw),
+        processField(form.width, 653, cw), processField(form.height, 654, cw)]}).render());
+    rows.pushMove(action(4058, tr("Создать область"), 154.0, true, () => addRegion(target, owner, fields)));
+    if state.selected != "" {
+        rows.pushMove((new Row {gap: 5.0, children: [
+            action(4059, tr("Переименовать"), 139.0, false, () => chooseRegion(target, owner, fields,
+                renamePreview(owner.viewState.value, state.selected, fields.name.input.value))),
+            action(4060, tr("Удалить область"), 136.0, false, () => chooseRegion(target, owner, fields, removePreview(owner.viewState.value, state.selected)))]}).render());
+        rows.pushMove(action(4061, tr("Извлечь в кадр"), 145.0, false, () => extractRegion(target)));
+    }
+    const error = form.error.value;
+    const scrollHeight: float = max(60.0, min(484.0, size.height - 174.0));
+    let nodes: Node[] = [label(tr("Области и масштаб"), 20.0, ink),
+        (new Scroll {key: 4062, height: scrollHeight, gap: 6.0, children: rows}).render()];
+    if error != "" { nodes.pushMove((new Text {value: error, size: 12.0, color: ink, maxLines: 2}).render()); }
+    const dismiss = () => { clearNavigation(target); target.documentsVisible.value = false; };
+    nodes.pushMove(action(4063, tr("Готово"), 94.0, false, clone(dismiss)));
+    return (new Dialog {key: 4050, open: true, width: width, padding: 16.0, gap: 8.0, background: panel,
+        onDismiss: dismiss, children: nodes}).render();
+}
+
+fn documentsDialog(viewer: &Viewer, size: &WindowSize): Node {
+    match viewer.exportForm.value { form: ExportForm => { return exportDialog(viewer, form, size); }, null => {}, };
+    match viewer.navigationForm.value {
+        form: NavigationForm => {
+            match activeDocument(viewer) {
+                doc: OpenDocument => { if form.owner == doc.id { return navigationDialog(viewer, doc, form, size); } }, null => {},
+            };
+        }, null => {},
+    };
+    const target = clone(viewer);
+    const book = viewer.documents.value;
+    const width = min(688.0, size.width - 32.0);
+    const inside = width - 38.0;
+    let children: Node[] = [label(tr("Кадры и проект"), 20.0, ink)];
+    let files: Node[] = [
+        action(4011, tr("Открыть кадр…"), 135.0, true, () => { target.documentsVisible.value = false; chooseFile(target); }),
+        action(4012, tr("Открыть проект…"), 143.0, false, () => chooseSession(target)),
+    ];
+    if book.items.length > 0 { files.pushMove(action(4013, tr("Сохранить проект…"), 156.0, false, () => saveSession(target))); }
+    children.pushMove((new Row {gap: 8.0, height: 38.0, children: files}).render());
+    const choosing = viewer.choosingMask.value;
+    if book.items.length > 0 {
+        children.pushMove(label(choosing ? tr("Выберите источник маски") : tr("Открытые кадры · ID для PixelMath"), 13.0, muted));
+        let rows: Node[] = [];
+        for (let i = 0; i < book.items.length; i += 1) {
+            const item = &book.items[i];
+            const id = item.id;
+            const selected = id == book.activeId;
+            if choosing && selected { continue; }
+            const image = item.image.value;
+            const name = id + " · " + image.title;
+            rows.pushMove(action(u64(1000000000 + i), name, inside - 12.0, selected,
+                () => { if choosing { assignMask(target, id); } else { selectDocument(target, id); } }));
+        }
+        const listHeight: float = min(185.0, min(size.height * 0.26, max(45.0, float(rows.length) * 42.0)));
+        children.pushMove((new Scroll {key: 4014, height: listHeight,
+            gap: 4.0, children: rows}).render());
+    }
+    match activeDocument(viewer) {
+        current: OpenDocument => {
+            const id = current.id;
+            children.pushMove((new Row {height: 38.0, gap: 8.0, children: [
+                action(4015, tr("Создать копию"), 136.0, false, () => duplicateFrame(target)),
+                action(4016, tr("Закрыть кадр"), 125.0, false, () => closeFrame(target, id)),
+                action(4027, tr("Экспорт кадров…"), 146.0, false, () => showExport(target)),
+                action(4028, tr("Области и масштаб"), 156.0, false, () => showNavigation(target, null, false))]}).render());
+            const mask = current.mask.value;
+            const name = mask.id ?? tr("не выбрана");
+            children.pushMove(label(tr("Маска кадра ") + id + " · " + name +
+                (mask.id == null ? "" : (mask.enabled ? tr(" · включена") : tr(" · отключена")) + (mask.inverted ? tr(" · инверсия") : "")), 13.0, ink));
+            let controls: Node[] = [];
+            if book.items.length > 1 {
+                controls.pushMove(action(4017, choosing ? tr("Назад к кадрам") : tr("Выбрать маску"), 134.0, choosing,
+                    () => { target.choosingMask.value = !target.choosingMask.value; }));
+            }
+            if mask.id != null {
+                controls.pushMove(action(4018, mask.enabled ? tr("Отключить маску") : tr("Включить маску"), 145.0, false, () => toggleMask(target, false)));
+                controls.pushMove(action(4019, tr("Инвертировать"), 128.0, mask.inverted, () => toggleMask(target, true)));
+                controls.pushMove(action(4020, tr("Снять маску"), 111.0, false, () => {
+                    current.mask.value = new DocumentMask {}; clearMaskOverlay(current);
+                }));
+            }
+            if controls.length > 0 { children.pushMove((new Row {height: 38.0, gap: 6.0, children: controls}).render()); }
+            if mask.enabled {
+                children.pushMove(action(4026, mask.visible ? tr("Скрыть наложение") : tr("Показать наложение"), 174.0, mask.visible,
+                    () => showMaskOverlay(target, current)));
+            }
+        },
+        null => { children.pushMove(label(tr("Нет открытых кадров"), 13.0, muted)); },
+    };
+    children.pushMove(label(viewer.status.value, 12.0, muted));
+    children.pushMove(action(4021, tr("Готово"), 90.0, false, () => { target.documentsVisible.value = false; }));
+    return (new Dialog {key: 4010, open: true, width: width, padding: 16.0, gap: 9.0, background: panel,
+        onDismiss: () => { target.documentsVisible.value = false; }, children: children}).render();
+}
+
+fn documentTabs(viewer: &Viewer, book: &Documents, width: float): Node {
+    const target = clone(viewer);
+    let tabs: Node[] = [];
+    let contentWidth = 0.0;
+    for (let i = 0; i < book.items.length; i += 1) {
+        const id = book.items[i].id;
+        const buttonWidth = min(470.0, max(68.0, float(id.length) * 8.6 + 24.0));
+        tabs.pushMove(action(u64(1100000000 + i), id, buttonWidth, id == book.activeId, () => selectDocument(target, id)));
+        contentWidth += buttonWidth + 6.0;
+    }
+    const rowWidth: float = max(width, contentWidth);
+    return (new Scroll {key: 4022, height: 36.0, axis: ScrollAxis.Horizontal, children: [
+        (new Row {height: 36.0, width: rowWidth, gap: 6.0, children: tabs}).render()]}).render();
+}
+
+fn frameDialog(viewer: &Viewer, picker: &FramePicker, size: &WindowSize): Node {
+    const target = clone(viewer);
+    const width = min(640.0, size.width - 32.0);
+    const first = picker.page * framePageSize;
+    let buttons: Node[] = [];
+    for (let i = first; i < picker.frames.length && i < first + framePageSize; i += 1) {
+        const choice = i;
+        const frame = &picker.frames[i];
+        const details = toString(frame.index) + " · " + frame.name + " · " +
+            toString(frame.width) + " × " + toString(frame.height) +
+            (frame.channels == 1 ? tr(" · Моно · ") : " · RGB · ") + frame.sampleFormat;
+        buttons.pushMove(action(u64(100000) + u64(frame.index), details, width - 46.0, false,
+            () => selectFrame(target, choice)));
+    }
+    const height = max(52.0, min(392.0, size.height - 220.0));
+    let children: Node[] = [
+        (new Text {value: tr("Выберите кадр"), size: 18.0, bold: true, color: ink}).render(),
+        label(picker.title, 13.0, muted),
+        (new Scroll {key: 49, height: height, gap: 6.0, children: buttons}).render(),
+    ];
+    if picker.error != "" { children.pushMove((new Text {value:picker.error, size:13.0, color:ink, maxLines:3}).render()); }
+    let controls: Node[] = [action(50, tr("Открыть все кадры"), 160.0, true, () => openAllFrames(target)),
+        action(46, tr("Отмена"), 96.0, false, () => finishFramePicker(target))];
+    if picker.page > 0 { controls.pushMove(action(47, tr("Назад"), 82.0, false, () => framePage(target, -1))); }
+    if first + framePageSize < picker.frames.length {
+        controls.pushMove(action(48, tr("Далее"), 82.0, false, () => framePage(target, 1)));
+    }
+    children.pushMove((new Row {height: 36.0, gap: 8.0, children: controls}).render());
+    return (new Dialog {key: 45, open: true, width: width, padding: 16.0, gap: 8.0, background: panel, children: children,
+        onDismiss: () => finishFramePicker(target)}).render();
+}
+
+fn rowIndex(rows: &PluginRow[], id: &string): int {
+    let index = 0;
+    while index < rows.length {
+        if rows[index].item.manifest.id == id { return index; }
+        index += 1;
+    }
+    return -1;
+}
+
+fn initialValue(item: &PluginInfo): float | null {
+    return match &item.manifest.parameter { info: PluginParameter => info.initial, null => null };
+}
+
+fn refreshPlugins(viewer: &Viewer, preferred: &string): Result<null, string> {
+    const entries = listPlugins()?;
+    const panel = viewer.plugins.value;
+    let rows: PluginRow[] = [];
+    let nextKey = panel.nextKey;
+    let index = 0;
+    while index < entries.length {
+        const before = rowIndex(panel.rows, entries[index].manifest.id);
+        let key = nextKey;
+        if before >= 0 { key = panel.rows[before].key; }
+        else { nextKey += u64(1); }
+        rows.pushMove(new PluginRow {item: clone(entries[index]), key: key});
+        index += 1;
+    }
+    let chosen = rowIndex(rows, preferred);
+    if chosen < 0 { chosen = rowIndex(rows, panel.selectedId); }
+    if chosen < 0 && rows.length > 0 { chosen = 0; }
+    let id = "";
+    let value: float | null = null;
+    if chosen >= 0 {
+        id = rows[chosen].item.manifest.id;
+        value = initialValue(rows[chosen].item);
+        if id == panel.selectedId && panel.value != null {
+            match parameterValue(rows[chosen].item.manifest, panel.value) {
+                Ok(_) => { value = panel.value; },
+                Err(_) => {},
+            };
+        }
+    }
+    match viewer.workspace.value {
+        session: WorkspaceSession => {
+            const current = rowIndex(rows, session.id);
+            if current < 0 || !rows[current].item.enabled || !supportsWorkspace(rows[current].item.manifest.profile) {
+                detachWorkspace(viewer);
+            }
+        },
+        null => {},
+    };
+    viewer.plugins.value = new PluginPanel {visible: panel.visible, rows: rows, selectedId: id, value: value, nextKey: nextKey};
+    return Ok(null);
+}
+
+fn pluginPanelVisible(viewer: &Viewer, visible: bool) {
+    viewer.examplePicker.value = null;
+    viewer.plugins.value.visible = visible;
+    if visible {
+        viewer.documentsVisible.value = false;
+        viewer.historyVisible.value = false;
+        viewer.processes.value.visible = false;
+        match refreshPlugins(viewer, "") {
+            Ok(_) => {}, Err(error) => { viewer.status.value = error; },
+        };
+    }
+}
+
+fn choosePluginBundle(viewer: &Viewer) {
+    const target = clone(viewer);
+    dialogStatus(viewer, documentDialogs().withOpenFile(path => {
+        const plugin = installPlugin(path)?;
+        refreshPlugins(target, plugin.id)?;
+        target.status.value = tr("Установлен плагин «") + plugin.name + "»";
+        return Ok(null);
+    }));
+}
+
+fn showExamples(viewer: &Viewer) {
+    match bundledExamples() {
+        Ok(items) => { viewer.examplePicker.value = new ExamplePicker {items: items}; },
+        Err(error) => { viewer.examplePicker.value = new ExamplePicker {error: error}; },
+    }
+}
+
+fn exampleConfirmation(viewer: &Viewer, confirmation: PluginReplacement | null, error: &string) {
+    match viewer.examplePicker.value {
+        current: ExamplePicker => {
+            viewer.examplePicker.value = new ExamplePicker {items: clone(current.items), confirmation: confirmation, error: error};
+        },
+        null => {},
+    }
+}
+
+fn finishExample(viewer: &Viewer, id: &string, message: &string) {
+    viewer.examplePicker.value = null;
+    match refreshPlugins(viewer, id) {
+        Ok(_) => { viewer.status.value = message; },
+        Err(error) => { viewer.status.value = error; },
+    }
+}
+
+fn installExample(viewer: &Viewer, example: &BundledExample) {
+    match selectBundledPlugin(example) {
+        Ok(result) => {
+            match result {
+                ExampleSelection.Installed(item) => { finishExample(viewer, item.id, tr("Установлен плагин «") + extensionLabel(item.id, item.name) + "»"); },
+                ExampleSelection.Present(item) => { finishExample(viewer, item.id, tr("Плагин «") + extensionLabel(item.id, item.name) + tr("» уже установлен")); },
+                ExampleSelection.Confirm(change) => { exampleConfirmation(viewer, change, ""); },
+            }
+        },
+        Err(error) => { exampleConfirmation(viewer, null, error); },
+    }
+}
+
+fn replaceExample(viewer: &Viewer, confirmation: &PluginReplacement) {
+    match replaceBundledPlugin(confirmation) {
+        Ok(item) => {
+            match viewer.workspace.value {
+                session: WorkspaceSession => { if session.id == item.id { detachWorkspace(viewer); } },
+                null => {},
+            }
+            finishExample(viewer, item.id, tr("Установлена версия ") + item.version + tr(" плагина «") + extensionLabel(item.id, item.name) + "»");
+        },
+        Err(error) => { exampleConfirmation(viewer, null, error); },
+    }
+}
+
+fn choosePlugin(viewer: &Viewer, id: string) {
+    reportFailure(viewer.plugins.update(panel => {
+        const index = rowIndex(panel.rows, id);
+        if index >= 0 && id != panel.selectedId {
+            panel.selectedId = id;
+            panel.value = initialValue(panel.rows[index].item);
+        }
+    }));
+}
+
+fn finishCatalogChange(viewer: &Viewer, selection: &string, status: &string, changed: Result<null, string>) {
+    match changed {
+        Ok(_) => {
+            match refreshPlugins(viewer, selection) {
+                Ok(_) => { viewer.status.value = status; },
+                Err(error) => { viewer.status.value = error; },
+            };
+        },
+        Err(error) => { viewer.status.value = error; },
+    };
+}
+
+fn commitEdit(viewer: &Viewer, owner: &OpenDocument, original: &Shared<Image>, output: &RecipeResult, edit: &ImageEdit, caption: &string): Result<null, string> {
+    const previous = owner.image.value;
+    const title = edit.newFrame ? previous.title + " · " + edit.label : previous.title;
+    const document = prepareImage(clone(output.image), title, previous.linear, previous.midtone)?;
+    let history = edit.newFrame ? new EditHistory {} : owner.history.value;
+    match recordEdit(history, original, document.source, edit.label, output.steps, edit.plugin) {
+        Ok(_) => {},
+        Err(error) => { reportFailure(document.raster.close()); return Err(error); },
+    };
+    if edit.newFrame {
+        const book = viewer.documents.value;
+        const id = availableId(book, owner.id + "_" + edit.nameHint);
+        const activate = book.activeId == owner.id;
+        setDocumentStatus(viewer, owner, tr("Создан кадр ") + id);
+        registerDocument(viewer, openImage(id, document, history, new DocumentMask {}, caption), activate);
+    } else {
+        owner.history.value = history;
+        presentDocument(viewer, owner, document, caption);
+    }
+    return Ok(null);
+}
+
+async fn applyInViewer(viewer: Viewer, owner: OpenDocument, edit: ImageEdit, source: Shared<Image>, views: LiveImage[], revision: int): null {
+    await sleep(1);
+    const caption = edit.plugin ? tr("Плагин применён") : edit.label + tr(" · результат готов");
+    const result = await ownFuture(runRecipeInWindowWithViews(clone(edit.steps), clone(source), views, owner.id));
+    if owner.closed.value || owner.generation.value != revision { return null; }
+    reportFailure(owner.task.set(null));
+    match result {
+        Ok(output) => {
+            match commitEdit(viewer, owner, source, output, edit, caption) {
+                Ok(_) => {}, Err(error) => { setDocumentStatus(viewer, owner, error); },
+            };
+        },
+        Err(error) => { setDocumentStatus(viewer, owner, error); },
+    };
+    return null;
+}
+
+fn startEdit(viewer: &Viewer, edit: ImageEdit) {
+    const owner = match activeDocument(viewer) {
+        doc: OpenDocument => doc, null => { viewer.status.value = tr("Откройте изображение для обработки"); return; },
+    };
+    if owner.task.value != null { return; }
+    let operation = edit;
+    const state = owner.viewState.value;
+    const mask = owner.mask.value;
+    match mask.id {
+        id: string => {
+            if mask.enabled && !operation.newFrame {
+                operation.steps = defaultMask(operation.steps, new ViewMask {id: id, inverted: mask.inverted});
+            }
+        }, null => {},
+    };
+    const image = owner.image.value;
+    let source = clone(image.source);
+    let views = otherViews(viewer.documents.value, owner.id);
+    if state.selected != "" {
+        const rect = activePreviewRect(state, image.width, image.height);
+        const references = match referencedViews(operation.steps, owner.id) {
+            Ok(names) => names, Err(error) => { setDocumentStatus(viewer, owner, error); return; },
+        };
+        match previewSources(source, views, references, rect) {
+            Ok(region) => { source = clone(region.image); views = clone(region.views); },
+            Err(error) => { setDocumentStatus(viewer, owner, error); return; },
+        };
+        operation.newFrame = true;
+        operation.nameHint = state.selected + "_" + operation.nameHint;
+    }
+    const revision = owner.generation.value + 1;
+    owner.generation.value = revision;
+    setDocumentStatus(viewer, owner, operation.plugin ? tr("Плагин обрабатывает изображение") : operation.label + "…");
+    const task = applyInViewer(clone(viewer), clone(owner), operation, source, views, revision);
+    owner.task.value = task;
+    pluginPanelVisible(viewer, false);
+    viewer.processes.value.visible = false;
+    viewer.historyVisible.value = false;
+}
+
+fn startPlugin(viewer: &Viewer, id: string, value: float | null) {
+    startEdit(viewer, new ImageEdit {steps: [RecipeStep.Plugin(new PluginStep {id: id, value: value})], label: id, plugin: true});
+}
+
+fn cancelPlugin(viewer: &Viewer) {
+    match activeDocument(viewer) {
+        doc: OpenDocument => {
+            if doc.task.value != null { cancelDocumentJob(doc); setDocumentStatus(viewer, doc, tr("Обработка отменена")); }
+        }, null => {},
+    };
+}
+
+fn goToRevision(viewer: &Viewer, index: int) {
+    const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return; } };
+    let history = owner.history.value;
+    if index < 0 || index >= history.entries.length || index == history.cursor { return; }
+    const active = owner.image.value;
+    const backwards = index < history.cursor;
+    const caption = backwards ? (history.entries[history.cursor].plugin ? tr("Действие плагина отменено") : tr("Обработка отменена"))
+        : tr("Восстановлено · ") + history.entries[index].label;
+    match restoreCheckpoint(history, index) {
+        Ok(image) => {
+            match prepareImage(share(image), active.title, active.linear, active.midtone) {
+                Ok(document) => {
+                    cancelDocumentJob(owner);
+                    history.cursor = index;
+                    owner.history.value = history;
+                    presentDocument(viewer, owner, document, caption);
+                },
+                Err(reason) => { viewer.status.value = reason; },
+            };
+        }, Err(reason) => { viewer.status.value = reason; },
+    };
+}
+
+fn undoPlugin(viewer: &Viewer) { goToRevision(viewer, activeHistory(viewer).cursor - 1); }
+fn redoEdit(viewer: &Viewer) { goToRevision(viewer, activeHistory(viewer).cursor + 1); }
+
+fn showHistory(viewer: &Viewer) {
+    if selectedImage(viewer) == null { viewer.status.value = tr("Откройте изображение для просмотра истории"); return; }
+    pluginPanelVisible(viewer, false);
+    viewer.documentsVisible.value = false;
+    viewer.processes.value.visible = false;
+    viewer.historyVisible.value = true;
+}
+
+fn exportHistory(viewer: &Viewer) {
+    const steps = appliedSteps(activeHistory(viewer));
+    const result = documentDialogs().withSaveFile("processing.yasip.json", path => saveRecipe(path, steps));
+    match &result { Ok(_) => { viewer.status.value = tr("Цепочка сохранена"); }, _ => {} };
+    dialogStatus(viewer, result);
+}
+
+fn importHistory(viewer: &Viewer) {
+    const target = clone(viewer);
+    dialogStatus(viewer, documentDialogs().withOpenFile(path => {
+        const steps = loadRecipe(path)?;
+        const name = (fileName(path)?) ?? tr("Цепочка");
+        startEdit(target, new ImageEdit {steps: steps, label: name});
+        return Ok(null);
+    }));
+}
+
+fn historyDialog(viewer: &Viewer, size: &WindowSize): Node {
+    const target = clone(viewer);
+    const history = activeHistory(viewer);
+    const width = min(size.width - 32.0, 650.0);
+    let rows: Node[] = [];
+    if history.entries.length == 0 { rows.pushMove(label(tr("Исходное изображение"), 14.0, ink)); }
+    for (let i = 0; i < history.entries.length; i += 1) {
+        const index = i;
+        const entry = &history.entries[i];
+        rows.pushMove(action(u64(20000 + i), toString(i) + " · " + entry.label,
+            width - 44.0, i == history.cursor, () => goToRevision(target, index)));
+    }
+    let actions: Node[] = [];
+    if !busy(viewer) { actions.pushMove(action(148, tr("Применить цепочку…"), 177.0, false, () => importHistory(target))); }
+    if history.cursor > 0 { actions.pushMove(action(149, tr("Сохранить цепочку…"), 177.0, false, () => exportHistory(target))); }
+    const height = min(320.0, size.height * 0.42);
+    return (new Dialog {key: 146, open: true, width: width, padding: 16.0, gap: 10.0, radius: 12.0,
+        background: panel, onDismiss: () => { target.historyVisible.value = false; }, children: [
+        label(tr("История обработки"), 22.0, ink),
+        (new Scroll {key: 147, height: height, width: width - 32.0, gap: 4.0, children: rows}).render(),
+        (new Row {gap: 6.0, children: actions}).render(), label(viewer.status.value, 13.0, muted)]}).render();
+}
+
+fn selectProcess(viewer: &Viewer, id: ProcessId) {
+    let width = 1;
+    let height = 1;
+    let histograms: IntensityHistogram[] = [];
+    match activeDocument(viewer) {
+        owner: OpenDocument => {
+            const image = owner.image.value;
+            const current = owner.viewState.value;
+            const rect = activePreviewRect(current, image.width, image.height);
+            width = rect.width; height = rect.height;
+            if id == ProcessId.Histogram || id == ProcessId.Curves {
+                let source = clone(image.source);
+                if current.selected != "" {
+                    match read(source, pixels => extractPreview(pixels, rect)) {
+                        Ok(cropped) => { source = share(cropped); }, Err(error) => { viewer.status.value = error; return; },
+                    };
+                }
+                let channels = [IntensityChannel.RGBK];
+                if image.channels == 3 { channels.pushAll([IntensityChannel.Red, IntensityChannel.Green, IntensityChannel.Blue]); }
+                for (let i = 0; i < channels.length; i += 1) {
+                    const channel = channels[i];
+                    match read(source, pixels => intensityHistogram(pixels, channel, 256)) {
+                        Ok(histogram) => { histograms.pushMove(histogram); },
+                        Err(reason) => { viewer.status.value = reason; return; },
+                    };
+                }
+            }
+        },
+        null => {},
+    };
+    const parameters = parametersFor(id, width, height);
+    let fields: ProcessField[] = [];
+    for (let index = 0; index < parameters.length; index += 1) {
+        const parameter = &parameters[index];
+        const monoChannel = histograms.length == 1 && index == 0;
+        fields.pushMove(processParameter(parameter.name, parameter.initial,
+            monoChannel ? ["rgb"] : clone(parameter.choices)));
+    }
+    viewer.processes.value = new ProcessPanel {visible: true, selected: id, fields: fields, histograms: histograms};
+}
+
+fn showProcesses(viewer: &Viewer) {
+    viewer.documentsVisible.value = false;
+    viewer.historyVisible.value = false;
+    pluginPanelVisible(viewer, false);
+    selectProcess(viewer, viewer.processes.value.selected);
+}
+
+fn applyProcess(viewer: &Viewer, choice: ProcessChoice, newFrame: bool) {
+    const form = viewer.processes.value;
+    if form.selected != choice.id { return; }
+    const arguments = processArguments(form);
+    match parseImageProcess(choice.id, arguments, 0) {
+        Ok(_) => startEdit(viewer, new ImageEdit {steps: [RecipeStep.Process(new ProcessStep {command: choice.command, parameters: arguments})],
+            label: tr(choice.name), newFrame: newFrame, nameHint: choice.command}),
+        Err(error) => { viewer.status.value = error; },
+    };
+}
+
+fn processArguments(state: &ProcessPanel): string[] {
+    let arguments: string[] = [];
+    for (let i = 0; i < state.fields.length; i += 1) { arguments.push(state.fields[i].input.value); }
+    return arguments;
+}
+
+fn parameterLabel(value: &string): string {
+    return match value {
+        "auto" => tr("Авто"),
+        "bilinear" => tr("Билинейная"),
+        "vng" => "VNG",
+        "nearest" => tr("Ближайший"),
+        "red" => "R", "green" => "G", "blue" => "B", "rgb" => "RGB/K",
+        "subtract" => tr("Вычесть"), "divide" => tr("Разделить"), "model" => tr("Модель"),
+        "constant" => tr("Константа"), "plane" => tr("Плоскость"), "quadratic" => tr("Квадратичная"), "cubic" => tr("Кубическая"),
+        "thin-plate" => tr("Тонкая пластина"), "linear" => tr("Линейная"), "akima" => tr("Акима"), "pchip" => "PCHIP",
+        "preserve" => tr("Сохранить"), "raw" => tr("Без сдвига"), "rescale" => tr("Масштабировать"),
+        "rescale-as-needed" => tr("При выходе за диапазон"), "truncate" => tr("Отсечь"), "target" => tr("Задать уровень"),
+        "true" => tr("Да"), "false" => tr("Нет"), "off" => tr("Выкл."),
+        "corrected" => tr("Исправленный кадр"), "map" => tr("Карта"),
+        "affine" => tr("Фон и масштаб"), "offset" => tr("Только фон"), "scale" => tr("Только масштаб"),
+        _ => value,
+    };
+}
+
+fn processField(field: &ProcessField, index: int, width: float): Node {
+    if field.choices.length == 0 {
+        return processInput(u64(300 + index), field, width, 13.0);
+    }
+    const input = clone(field.input);
+    let children: Node[] = [label(field.name, 13.0, muted)];
+    const selected = input.value;
+    let options: Node[] = [];
+    let used = 0.0;
+    for (let option = 0; option < field.choices.length; option += 1) {
+        const value = field.choices[option];
+        const title = tr(parameterLabel(value));
+        const buttonWidth = min(width, max(43.0, 23.0 + float(title.length) * 8.0));
+        if used > 0.0 && used + 4.0 + buttonWidth > width {
+            children.pushMove((new Row {gap: 4.0, children: replace(options, [])}).render());
+            used = 0.0;
+        }
+        options.pushMove(action(u64(320 + index * 8 + option), title, buttonWidth, value == selected,
+            () => { input.value = value; }));
+        used += buttonWidth + (used == 0.0 ? 0.0 : 4.0);
+    }
+    children.pushMove((new Row {gap: 4.0, children: options}).render());
+    return (new Column {gap: 4.0, children: children}).render();
+}
+
+fn exportDocuments(viewer: &Viewer, form: &ExportForm) {
+    const settings = match form.settings() { Ok(value) => value, Err(reason) => { form.error.value = reason; return; }, };
+    const book = viewer.documents.value;
+    let frames: LiveImage[] = [];
+    const all = form.scope.input.value == "Все кадры";
+    if all { frames = otherViews(book, ""); }
+    else {
+        match findDocument(book, book.activeId) {
+            owner: OpenDocument => { frames.pushMove(new LiveImage {id:owner.id, image:owner.image.value.source}); }, null => {},
+        };
+    }
+    if frames.length == 0 { form.error.value = tr("Нет открытых кадров"); return; }
+    form.error.value = "";
+    const count = frames.length;
+    const filename = (all ? "images" : book.activeId) + form.extension();
+    const result = documentDialogs().withSaveFile(filename, path => writeExportFrames(path, frames, AtomicWriteMode.CreateNew, settings));
+    match result {
+        Ok(_) => {
+            viewer.exportForm.value = null;
+            viewer.documentsVisible.value = false;
+            viewer.status.value = tr("Экспортировано кадров · ") + toString(count);
+        },
+        Err(reason) => { match reason {
+            DocumentDialogError.Cancelled => {},
+            DocumentDialogError.Unavailable => { form.error.value = tr("Системный диалог недоступен"); },
+            DocumentDialogError.Failed(message) => { form.error.value = message; },
+        }; },
+    };
+}
+
+fn exportDialog(viewer: &Viewer, form: &ExportForm, size: &WindowSize): Node {
+    const target = clone(viewer);
+    const fields = clone(form);
+    const width = min(672.0, size.width - 32.0);
+    const inside = width - 48.0;
+    let controls: Node[] = [processField(form.scope, 180, inside), processField(form.format, 181, inside)];
+    const ext = form.extension();
+    if ext == ".xisf" {
+        controls.pushMove(processField(form.xisfCodec, 182, inside));
+        controls.pushMove(processField(form.xisfChecksum, 183, inside));
+        if form.xisfCodec.input.value != "none" {
+            controls.pushMove(processField(form.shuffle, 184, inside));
+            controls.pushMove(processField(form.xisfLevel, 185, inside));
+        }
+    } else {
+        controls.pushMove(processField(form.fitsChecksum, 186, inside));
+        if ext == ".fits.fz" {
+            controls.pushMove(processField(form.gzipCodec, 187, inside));
+            controls.pushMove(processField(form.tile, 188, inside));
+            controls.pushMove(processField(form.gzipLevel, 189, inside));
+        }
+    }
+    const error = form.error.value;
+    const needed = float(controls.length) * 63.0 + 28.0;
+    const height = max(80.0, min(needed, size.height - (error == "" ? 168.0 : 204.0)));
+    let nodes: Node[] = [label(tr("Экспорт кадров"), 20.0, ink),
+        (new Scroll {key:4031, height:height, gap:8.0, children:controls}).render()];
+    if error != "" { nodes.pushMove((new Text {value:error, size:13.0, color:ink, maxLines:2}).render()); }
+    nodes.pushMove((new Row {gap:8.0, height:38.0, children:[
+        action(4032, tr("Сохранить…"), 126.0, true, () => exportDocuments(target, fields)),
+        action(4033, tr("Назад"), 90.0, false, () => { target.exportForm.value = null; })]}).render());
+    return (new Dialog {key:4030, open:true, width:width, padding:16.0, gap:9.0, background:panel,
+        onDismiss:() => { target.exportForm.value = null; }, children:nodes}).render();
+}
+
+fn processDialog(viewer: &Viewer, state: &ProcessPanel, size: &WindowSize): Node {
+    const target = clone(viewer);
+    const width = min(size.width - 40.0, 790.0);
+    const listWidth = min(width * 0.34, 200.0);
+    const formWidth = width - listWidth - 52.0;
+    const entries = builtInProcesses();
+    let options: Node[] = [];
+    let selected = clone(entries[0]);
+    for (let index = 0; index < entries.length; index += 1) {
+        const item = &entries[index];
+        const id = item.id;
+        const active = id == state.selected;
+        if active { selected = clone(item); }
+        options.pushMove(action(u64(100 + index), tr(item.name), listWidth, active, () => selectProcess(target, id)));
+    }
+    let form: Node[] = [];
+    if state.histograms.length > 0 {
+        const arguments = processArguments(state);
+        const channel = match parseIntensityChannel(arguments[0]) { Ok(value) => value, Err(_) => IntensityChannel.RGBK };
+        const index = match channel {
+            IntensityChannel.Red => 1, IntensityChannel.Green => 2, IntensityChannel.Blue => 3, _ => 0,
+        };
+        if index < state.histograms.length {
+            const histogram = &state.histograms[index];
+            let change: fn(string): void = _value => {};
+            if state.selected == ProcessId.Curves {
+                const input = clone(state.fields[2].input);
+                change = value => { input.value = value; };
+            }
+            form.pushMove(intensityPlot(histogram, state.selected, arguments, formWidth - 4.0, change));
+            form.pushMove(label(tr("Конечных отсчётов ") + toString(histogram.finite) + tr(" · вне [0, 1] ") +
+                toString(histogram.below + histogram.above) + tr(" · пропусков ") + toString(histogram.missing), 12.0, muted));
+        }
+    }
+    for (let index = 0; index < state.fields.length; index += 1) {
+        form.pushMove(processField(state.fields[index], index, formWidth));
+    }
+    const height = min(438.0, size.height * 0.56);
+    const content = (new Row {gap: 16.0, children: [
+        (new Scroll {key: 141, height: height, width: listWidth + 4.0, gap: 5.0, children: options}).render(),
+        (new Scroll {key: 142, height: height, width: formWidth, gap: 8.0, children: form}).render(),
+    ]}).render();
+    let body: Node[] = [label(tr("Процессы"), 22.0, ink), content];
+    match activeDocument(viewer) {
+        doc: OpenDocument => {
+            const region = doc.viewState.value.selected;
+            if region != "" { body.pushMove(label(tr("Результат для ") + region + tr(" откроется отдельным кадром"), 13.0, muted)); }
+        }, null => {},
+    };
+    if selectedImage(viewer) != null && !busy(viewer) {
+        const operation = clone(selected);
+        let outputs: Node[] = [];
+        if operation.command != "range-mask" {
+            outputs.pushMove(action(140, tr("Применить процесс"), min(formWidth, 180.0), true, () => applyProcess(target, clone(operation), false)));
+        }
+        outputs.pushMove(action(4023, operation.command == "range-mask" ? tr("Создать маску") : tr("В новый кадр"),
+            min(formWidth, 148.0), operation.command == "range-mask", () => applyProcess(target, clone(operation), true)));
+        body.pushMove((new Row {gap: 8.0, height: 38.0, children: outputs}).render());
+    }
+    body.pushMove(label(viewer.status.value, 13.0, muted));
+    return (new Dialog {key: 143, open: true, width: width, padding: 16.0, gap: 10.0, radius: 12.0,
+        background: panel, onDismiss: () => { target.processes.value.visible = false; },
+        children: body}).render();
+}
+
+fn cancelWorkspaceTask(viewer: &Viewer) {
+    viewer.workspaceRevision.value += 1;
+    match viewer.workspaceTask.value {
+        task: Future<null> => {
+            viewer.workspaceTask.value = null;
+            task.cancel();
+        },
+        null => {},
+    };
+}
+
+fn detachWorkspace(viewer: &Viewer) {
+    if viewer.workspace.value == null { return; }
+    cancelWorkspaceTask(viewer);
+    viewer.workspaceQueue.value = [];
+    syncWorkspaceInputs(viewer.inputCache, []);
+    viewer.workspaceDismissed.value = [];
+    viewer.workspace.value = null;
+    viewer.windowChange.value = new WindowChange {restore: true, patch: new WindowPatch {}};
+    viewer.status.value = tr("Стандартный интерфейс «Апертуры»");
+}
+
+fn queueWindowPatch(viewer: &Viewer, patch: &WindowPatch) {
+    if patch.isEmpty() { return; }
+    const change = match viewer.windowChange.value {
+        pending: WindowChange => new WindowChange {restore: pending.restore, patch: pending.patch.then(patch)},
+        null => new WindowChange {patch: clone(patch)},
+    };
+    viewer.windowChange.value = change;
+}
+
+fn followsView(session: &WorkspaceSession): bool => match &session.reply {
+    reply: WorkspaceReply => reply.surface.observeView, null => false,
+};
+
+fn followsWindow(session: &WorkspaceSession): bool => match &session.reply {
+    reply: WorkspaceReply => reply.surface.observeWindow, null => false,
+};
+
+fn followsInteraction(session: &WorkspaceSession, event: WorkspaceEvent): bool {
+    if event == WorkspaceEvent.View { return followsView(session); }
+    if event == WorkspaceEvent.Resize { return followsWindow(session); }
+    return true;
+}
+
+fn observeWindowSize(viewer: &Viewer, width: float, height: float, scale: float) {
+    if !isFinite(width) || !isFinite(height) || !isFinite(scale) || width <= 0.0 || height <= 0.0 || scale <= 0.0 { return; }
+    const previous = viewer.windowViewport.value;
+    if previous != null && previous.width == width && previous.height == height && previous.scale == scale { return; }
+    viewer.windowViewport.value = new WorkspaceViewport {width: width, height: height, scale: scale};
+    sendWorkspaceEvent(viewer, WorkspaceEvent.Resize, "", null);
+}
+
+fn panelDismissed(dismissed: &int[], key: int): bool {
+    for (let i = 0; i < dismissed.length; i += 1) {
+        if dismissed[i] == key { return true; }
+    }
+    return false;
+}
+
+fn retainDismissedPanels(viewer: &Viewer, reply: &WorkspaceReply) {
+    const dismissed = viewer.workspaceDismissed.value;
+    if dismissed.length == 0 { return; }
+    let retained: int[] = [];
+    for (let i = 0; i < reply.panels.length; i += 1) {
+        const key = reply.panels[i].key;
+        if panelDismissed(dismissed, key) { retained.push(key); }
+    }
+    if retained.length != dismissed.length { viewer.workspaceDismissed.value = retained; }
+}
+
+fn currentWorkspaceReply(viewer: &Viewer): WorkspaceReply | null => match viewer.workspace.value {
+    session: WorkspaceSession => clone(session.reply), null => null,
+};
+
+fn dismissWorkspacePanel(viewer: &Viewer, key: int) {
+    if panelDismissed(viewer.workspaceDismissed.value, key) { return; }
+    const reply = currentWorkspaceReply(viewer);
+    if reply == null { return; }
+    for (let i = 0; i < reply.panels.length; i += 1) {
+        const panel = &reply.panels[i];
+        if panel.key != key { continue; }
+        reportFailure(viewer.workspaceDismissed.update(dismissed => { dismissed.push(key); }));
+        sendWorkspaceEvent(viewer, WorkspaceEvent.Dismiss, panel.dismiss, float(key));
+        return;
+    }
+}
+
+fn dismissWorkspaceModal(viewer: &Viewer): bool {
+    const reply = currentWorkspaceReply(viewer);
+    if reply == null || reply.panels.length == 0 { return false; }
+    const panel = &reply.panels[reply.panels.length - 1];
+    if !panel.modal || panelDismissed(viewer.workspaceDismissed.value, panel.key) { return false; }
+    dismissWorkspacePanel(viewer, panel.key);
+    return true;
+}
+
+fn notifyViewChange(viewer: &Viewer) {
+    match viewer.workspace.value {
+        session: WorkspaceSession => { if followsView(session) { sendWorkspaceEvent(viewer, WorkspaceEvent.View, "", null); } },
+        null => {},
+    };
+}
+
+fn workspaceSnapshot(viewer: &Viewer): WorkspaceViewSnapshot | null {
+    const doc = match activeDocument(viewer) { owner: OpenDocument => owner, null => { return null; }, };
+    const image = doc.image.value;
+    const state = doc.viewState.value;
+    return new WorkspaceViewSnapshot {document: doc.id, preview: state.selected, rect: activePreviewRect(state, image.width, image.height),
+        navigation: activeNavigation(state), synchronized: viewer.documents.value.syncNavigation};
+}
+
+fn applyWorkspacePreset(viewer: &Viewer, preset: &WorkspaceViewPreset) {
+    const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { viewer.status.value = tr("Откройте изображение для просмотра"); return; }, };
+    const image = owner.image.value;
+    match applyViewPreset(owner.viewState.value, image.width, image.height, preset) {
+        Ok(next) => {
+            owner.viewState.value = next;
+            const book = viewer.documents.value;
+            if book.syncNavigation { navigateView(viewer, owner, preset.navigation); }
+            else { notifyViewChange(viewer); }
+        }, Err(error) => { setDocumentStatus(viewer, owner, error); },
+    };
+}
+
+async fn updateWorkspace(viewer: Viewer, session: WorkspaceSession, input: WorkspaceInput,
+    revision: int): null {
+    await sleep(1);
+    const event = input.event;
+    const result = await ownFuture(runPluginWorkspace(session.id, input));
+    if revision != viewer.workspaceRevision.value { return null; }
+    reportFailure(viewer.workspaceTask.set(null));
+    match result {
+        Ok(reply) => {
+            queueWindowPatch(viewer, reply.window);
+            syncWorkspaceEditors(viewer.inputCache, reply);
+            retainDismissedPanels(viewer, reply);
+            const apply = clone(reply.apply);
+            const subscribed = reply.surface.observeView && !followsView(session);
+            const windowSubscribed = reply.surface.observeWindow && !followsWindow(session);
+            reportFailure(viewer.workspace.set(new WorkspaceSession {id: session.id, name: session.name, reply: reply}));
+            if event == WorkspaceEvent.Mount { reportFailure(viewer.status.set(tr("Интерфейс плагина подключён"))); }
+            match apply {
+                effect: ImageEffect => { startPlugin(viewer, session.id, effect.value); },
+                null => {},
+            };
+            if subscribed { notifyViewChange(viewer); }
+            if windowSubscribed && viewer.windowViewport.value != null { sendWorkspaceEvent(viewer, WorkspaceEvent.Resize, "", null); }
+        },
+        Err(error) => {
+            if session.reply == null { detachWorkspace(viewer); }
+            reportFailure(viewer.status.set(session.name + " · " + error));
+        },
+    };
+    dispatchNextInteraction(viewer);
+    return null;
+}
+
+fn dispatchNextInteraction(viewer: &Viewer) {
+    const session = match viewer.workspace.value { value: WorkspaceSession => value, null => { return; }, };
+    if viewer.workspaceTask.value != null { return; }
+    const queue = viewer.workspaceQueue.value;
+    if queue.length == 0 { return; }
+    let first = 0;
+    while first < queue.length && !followsInteraction(session, queue[first].event) { first += 1; }
+    let rest: WorkspaceInteraction[] = [];
+    for (let i = first + 1; i < queue.length; i += 1) { rest.pushMove(clone(queue[i])); }
+    viewer.workspaceQueue.value = rest;
+    if first < queue.length { sendInteraction(viewer, clone(queue[first])); }
+}
+
+fn sendInteraction(viewer: &Viewer, interaction: WorkspaceInteraction) {
+    const event = interaction.event;
+    match viewer.workspace.value {
+        session: WorkspaceSession => {
+            if !followsInteraction(session, event) { return; }
+            if event == WorkspaceEvent.Document { viewer.workspaceQueue.value = []; }
+            else if viewer.workspaceTask.value != null {
+                reportFailure(viewer.workspaceQueue.update(queue => {
+                    if event == WorkspaceEvent.View || event == WorkspaceEvent.Resize {
+                        for (let i = 0; i < queue.length; i += 1) {
+                            if queue[i].event == event { return; }
+                        }
+                    }
+                    queue.pushMove(clone(interaction));
+                }));
+                return;
+            }
+            cancelWorkspaceTask(viewer);
+            const state = match &session.reply {
+                active: WorkspaceReply => active.state,
+                null => "",
+            };
+            const document: WorkspaceDocument | null = match selectedImage(viewer) {
+                image: Document => new WorkspaceDocument {title: image.title,
+                    width: image.width, height: image.height, channels: image.channels},
+                null => null,
+            };
+            // If a file opens while the first request is pending, initialize
+            // the workspace with the new document context.
+            const currentEvent: WorkspaceEvent = event == WorkspaceEvent.Document && session.reply == null ? WorkspaceEvent.Mount : event;
+            const history = activeHistory(viewer);
+            const revision: WorkspaceHistory | null = document == null ? null : new WorkspaceHistory {
+                revision: history.cursor, revisions: max(1, history.entries.length)};
+            const input = new WorkspaceInput {event: currentEvent, action: interaction.id, value: interaction.value,
+                state: state, document: document, history: revision, pointer: clone(interaction.pointer),
+                view: followsView(session) ? workspaceSnapshot(viewer) : null, viewport: viewer.windowViewport.value};
+            const task = updateWorkspace(clone(viewer), session, input, viewer.workspaceRevision.value);
+            viewer.workspaceTask.value = task;
+        },
+        null => {},
+    };
+}
+
+fn sendWorkspaceEvent(viewer: &Viewer, event: WorkspaceEvent, id: string, value: float | bool | string | null) {
+    match &value {
+        text: string => { if text.length > 8192 { viewer.status.value = tr("Текст поля превышает 8192 символов UTF-16"); return; } },
+        _ => {},
+    };
+    sendInteraction(viewer, new WorkspaceInteraction {event: event, id: id, value: value});
+}
+
+fn attachWorkspace(viewer: &Viewer, id: &string, name: &string) {
+    detachWorkspace(viewer);
+    viewer.workspace.value = new WorkspaceSession {id: id, name: name};
+    pluginPanelVisible(viewer, false);
+    viewer.status.value = tr("Подключение интерфейса");
+    sendWorkspaceEvent(viewer, WorkspaceEvent.Mount, "", null);
+}
+
+fn dispatchWorkspaceCommand(viewer: &Viewer, command: HostCommand) {
+    match command {
+        HostCommand.Open => { chooseFile(viewer); },
+        HostCommand.Save => { saveDocument(viewer, false); },
+        HostCommand.SaveStretched => { saveDocument(viewer, true); },
+        HostCommand.SaveXisf => { saveDocumentAs(viewer, false, AstroFormat.Xisf); },
+        HostCommand.Stack => { chooseStack(viewer); },
+        HostCommand.Rejection => { viewer.stackRejection.value = !viewer.stackRejection.value; },
+        HostCommand.Plugins => { pluginPanelVisible(viewer, true); },
+        HostCommand.Processes => { showProcesses(viewer); },
+        HostCommand.Detach => { detachWorkspace(viewer); },
+        HostCommand.Undo => { undoPlugin(viewer); },
+        HostCommand.Redo => { redoEdit(viewer); },
+        HostCommand.History => { showHistory(viewer); },
+        HostCommand.Cancel => { cancelPlugin(viewer); },
+        HostCommand.Documents => { showDocuments(viewer); },
+        HostCommand.ExportFrames => { showExport(viewer); },
+        HostCommand.Navigation => { showNavigation(viewer, null, false); },
+        HostCommand.Statistics => { showNavigation(viewer, null, true); },
+        HostCommand.ZoomFit => { changeZoom(viewer, ZoomCommand.Fit); },
+        HostCommand.ZoomActual => { changeZoom(viewer, ZoomCommand.Actual); },
+        HostCommand.ZoomIn => { changeZoom(viewer, ZoomCommand.In); },
+        HostCommand.ZoomOut => { changeZoom(viewer, ZoomCommand.Out); },
+        HostCommand.SyncNavigation => { toggleNavigationSync(viewer); },
+        HostCommand.ExtractPreview => { extractRegion(viewer); },
+        HostCommand.NextView => { cycleDocument(viewer, 1); },
+        HostCommand.PreviousView => { cycleDocument(viewer, -1); },
+        HostCommand.DuplicateView => { duplicateFrame(viewer); },
+        HostCommand.Batch => { openBatchPanel(viewer); },
+        HostCommand.ToggleMaskOverlay => {
+            match activeDocument(viewer) { doc: OpenDocument => { showMaskOverlay(viewer, doc); }, null => {} };
+        },
+    };
+}
+
+fn examplesDialog(viewer: &Viewer, state: &PluginPanel, picker: &ExamplePicker, size: &WindowSize, width: float): Node {
+    const target = clone(viewer);
+    let children: Node[] = [];
+    match &picker.confirmation {
+        change: PluginReplacement => {
+            const pending = clone(change);
+            children.pushMove(label(tr("Заменить версию плагина?"), 20.0, ink));
+            children.pushMove(label(extensionLabel(change.example.id, change.example.name), 16.0, ink));
+            children.pushMove(label(tr("Установлена версия ") + change.installedVersion +
+                tr(". В комплекте версия ") + change.example.version + ".", 14.0, muted));
+            children.pushMove((new Row {gap: 8.0, children: [
+                action(152, tr("Назад"), 88.0, false, () => exampleConfirmation(target, null, "")),
+                action(153, tr("Заменить версию"), 150.0, true, () => replaceExample(target, pending)),
+            ]}).render());
+            return (new Dialog {key: 20, open: true, width: width, padding: 18.0, gap: 10.0, radius: 12.0, background: panel,
+                children: children, onDismiss: () => exampleConfirmation(target, null, "")}).render();
+        },
+        null => {},
+    }
+    children.pushMove(label(tr("Установить пример"), 20.0, ink));
+    let rows: Node[] = [];
+    for (let i = 0; i < picker.items.length; i += 1) {
+        const entry = clone(picker.items[i]);
+        const selected = rowIndex(state.rows, entry.id);
+        let caption = entry.name + " · " + entry.version;
+        if selected >= 0 {
+            const installed = state.rows[selected].item.manifest.version;
+            caption += installed == entry.version ? tr(" · установлена") : tr(" · установлена ") + installed;
+        }
+        rows.pushMove(action(u64(2000000000) + u64(i), caption, width - 54.0, false, () => installExample(target, entry)));
+    }
+    if rows.length > 0 {
+        const rowsHeight = min(float(rows.length) * 42.0, max(48.0, min(320.0, size.height - 200.0)));
+        children.pushMove((new Scroll {key: 151, height: rowsHeight, gap: 6.0, children: rows}).render());
+    } else if picker.error == "" { children.pushMove(label(tr("В этой сборке нет бандлов примеров"), 14.0, muted)); }
+    if picker.error != "" { children.pushMove(label(picker.error, 14.0, muted)); }
+    children.pushMove(action(152, tr("Назад к плагинам"), 157.0, false, () => { target.examplePicker.value = null; }));
+    return (new Dialog {key: 20, open: true, width: width, padding: 18.0, gap: 10.0, radius: 12.0, background: panel,
+        children: children, onDismiss: () => { target.examplePicker.value = null; }}).render();
+}
+
+fn pluginDialog(viewer: &Viewer, state: &PluginPanel, hasImage: bool, busy: bool, size: &WindowSize): Node {
+    const target = clone(viewer);
+    const available = size.width - 48.0;
+    const width = available < 590.0 ? available : 590.0;
+    match viewer.examplePicker.value {
+        picker: ExamplePicker => { return examplesDialog(viewer, state, picker, size, width); },
+        null => {},
+    }
+    let installActions = [
+        action(21, tr("Установить бандл…"), 180.0, false, () => choosePluginBundle(target)),
+        action(150, tr("Примеры из комплекта…"), 193.0, false, () => showExamples(target)),
+    ];
+    let children: Node[] = [label(tr("Плагины"), 22.0, ink)];
+    if width >= 418.0 { children.pushMove((new Row {gap: 8.0, children: installActions}).render()); }
+    else { children.pushMove((new Column {gap: 6.0, children: installActions}).render()); }
+    let rows: Node[] = [];
+    let index = 0;
+    while index < state.rows.length {
+        const item = &state.rows[index];
+        const id = item.item.manifest.id;
+        const caption = extensionLabel(item.item.manifest.id, item.item.manifest.name) + (item.item.enabled ? "" : tr(" · отключён"));
+        rows.pushMove(action(item.key, caption, width - 54.0, id == state.selectedId, () => choosePlugin(target, id)));
+        index += 1;
+    }
+    if rows.length == 0 { rows.pushMove(label(tr("Пока нет установленных плагинов"), 14.0, muted)); }
+    const listHeight = size.height > 550.0 ? 200.0 : 106.0;
+    children.pushMove((new Scroll {key: 22, height: listHeight, children: rows, gap: 6.0}).render());
+    const selected = rowIndex(state.rows, state.selectedId);
+    if selected >= 0 {
+        const selectedItem = &state.rows[selected].item;
+        const id = selectedItem.manifest.id;
+        children.pushMove(label(id + "  " + selectedItem.manifest.version, 12.0, muted));
+        match &selectedItem.manifest.parameter {
+            parameter: PluginParameter => {
+                const value = state.value ?? parameter.initial;
+                children.pushMove(label(extensionParameter(id, parameter.label) + "   " + toString(value), 13.0, ink));
+                children.pushMove((new Slider {key: 23, label: extensionParameter(id, parameter.label), min: parameter.minimum,
+                    max: parameter.maximum, value: value, accent: primary, track: control, knob: ink,
+                    onChange: value => { target.plugins.value.value = value; }}).render());
+            },
+            null => {},
+        };
+        let commands: Node[] = [];
+        const enabled = selectedItem.enabled;
+        commands.pushMove(action(24, enabled ? tr("Отключить") : tr("Включить"), 118.0, false,
+            () => finishCatalogChange(target, id, enabled ? tr("Плагин отключён") : tr("Плагин включён"),
+                setPluginEnabled(id, !enabled))));
+        commands.pushMove(action(26, tr("Удалить"), 88.0, false,
+            () => finishCatalogChange(target, "", tr("Плагин удалён"), removePlugin(id))));
+        if enabled && hasImage && !busy && supportsImage(selectedItem.manifest.profile) {
+            const requested = state.value;
+            commands.pushMove(action(25, tr("Применить"), 116.0, true, () => startPlugin(target, id, requested)));
+        }
+        children.pushMove((new Row {gap: 8.0, children: commands}).render());
+        if enabled && supportsWorkspace(selectedItem.manifest.profile) {
+            const name = extensionLabel(selectedItem.manifest.id, selectedItem.manifest.name);
+            const attached = match viewer.workspace.value {
+                current: WorkspaceSession => current.id == id,
+                null => false,
+            };
+            const title = attached ? tr("Вернуть интерфейс «Апертуры»") : tr("Подключить интерфейс");
+            children.pushMove(action(27, title, 206.0, true, () => {
+                if attached { detachWorkspace(target); }
+                else { attachWorkspace(target, id, name); }
+            }));
+        }
+        if enabled && !hasImage && supportsImage(selectedItem.manifest.profile) {
+            children.pushMove(label(tr("Откройте FITS или XISF для обработки изображения"), 13.0, muted));
+        }
+    }
+    children.pushMove(label(viewer.status.value, 13.0, muted));
+    return (new Dialog {key: 20, open: true, width: width, padding: 18.0, gap: 10.0, radius: 12.0, background: panel,
+        children: children, onDismiss: () => pluginPanelVisible(target, false)}).render();
+}
+
+fn inspector(viewer: &Viewer, document: &Document, key: u64): Node {
+    const target = clone(viewer);
+    const format = document.channels == 1 ? tr("Моно") : "RGB";
+    const mode = document.linear ? tr("Линейный") : tr("Растяжка");
+    const stats = document.stats.valid == 0 ? [label(tr("Нет конечных отсчётов"), 13.0, muted)] : [
+        label(tr("Минимум   ") + toString(document.stats.minimum), 13.0, muted),
+        label(tr("Максимум   ") + toString(document.stats.maximum), 13.0, muted),
+        label(tr("Среднее   ") + toString(document.stats.mean), 13.0, muted)];
+    return <Column width={246.0} padding={18.0} gap={12.0} background={panel} radius={10.0}>
+        <Text value={tr("Изображение")} size={17.0} bold={true} color={ink} maxLines={1}/>
+        {label(toString(document.width) + " × " + toString(document.height), 14.0, ink)}
+        {label(format + " · Float32", 13.0, muted)}
+        <Column gap={12.0} children={clone(stats)}/>
+        <Text value={tr("Предпросмотр")} size={16.0} bold={true} color={ink} maxLines={1}/>
+        {action(key, mode, 178.0, false, () => changePreview(target, true, defaultMidtone))}
+        {label(tr("Средние тона"), 13.0, muted)}
+        <Slider key={key + u64(1)} width={188.0} min={0.02} max={0.50} step={0.01}
+            label={tr("Средние тона")} value={document.linear ? 0.5 : document.midtone}
+            accent={primary} track={control} knob={ink}
+            onCommit={value => changePreview(target, false, value)}/>
+        {action(key + u64(2), tr("Области и масштаб"), 182.0, false, () => showNavigation(target, null, false))}
+        {action(key + u64(3), tr("Статистика"), 138.0, false, () => showNavigation(target, null, true))}
+    </Column>;
+}
+
+fn preview(viewer: &Viewer, width: float, height: float, key: u64): Node {
+    const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return emptyPreview(); }, };
+    const image = owner.image.value;
+    const state = owner.viewState.value;
+    const rect = activePreviewRect(state, image.width, image.height);
+    const binding = owner.mask.value;
+    let overlay: ViewportMask | null = null;
+    if binding.enabled && binding.visible && owner.overlay.value != null {
+        match findDocument(viewer.documents.value, binding.id ?? "") {
+            doc: OpenDocument => { overlay = new ViewportMask {source: clone(doc.image.value.source), inverted: binding.inverted}; }, null => {},
+        };
+    }
+    const frame = new ViewportFrame {source: clone(image.source), range: clone(image.range), midtone: image.linear ? 0.5 : image.midtone,
+        mask: overlay, revision: owner.displayRevision.value, pointer: clone(viewer.pointer)};
+    const surface = acquireViewport(viewer.viewports, owner.id, key);
+    const target = clone(viewer);
+    const title = state.selected == "" ? image.title : image.title + " · " + state.selected;
+    const node = viewportNode(surface, key, title, max(1.0, width), max(1.0, height), frame, rect, activeNavigation(state),
+        result => {
+            if owner.closed.value || target.documents.value.activeId != owner.id { return; }
+            focusViewport(target.viewports, key);
+            match result {
+                ViewportAction.Navigate(nav) => { navigateView(target, owner, nav); },
+                ViewportAction.Select(area) => { showNavigation(target, area, false); },
+                ViewportAction.Pick(pixel) => {
+                    const source = clone(owner.image.value.source);
+                    match read(source, pixels => pixelReadoutText(pixels, pixel.x, pixel.y)) {
+                        Ok(value) => { setDocumentStatus(target, owner, value); }, Err(error) => { setDocumentStatus(target, owner, error); },
+                    };
+                },
+            };
+        });
+    return <Row flex={1.0} background={workspace} radius={10.0} align={Align.Center} justify={Justify.Center}>{node}</Row>;
+}
+
+fn emptyPreview(): Node {
+    return <Row flex={1.0} background={workspace} radius={10.0} align={Align.Center} justify={Justify.Center}>
+        <Text value={tr("Откройте монохромный или RGB-кадр FITS или XISF")} size={15.0} color={muted} align={Align.Center} maxLines={1}/>
+    </Row>;
+}
+
+fn workspaceHost(viewer: &Viewer): WorkspaceView {
+    const target = clone(viewer);
+    return new WorkspaceView {
+        inputs: clone(viewer.inputCache),
+        event: (event, id, value) => sendWorkspaceEvent(target, event, id, value),
+        pointer: (id, x, y, flags) => sendInteraction(target, new WorkspaceInteraction {event: WorkspaceEvent.Action, id: id, value: null,
+            pointer: new WorkspacePointer {x: x, y: y, modifiers: flags}}),
+        command: command => dispatchWorkspaceCommand(target, command),
+        viewPreset: preset => applyWorkspacePreset(target, preset),
+        process: step => {
+            match resolveProcess(step) {
+                Ok(choice) => { startEdit(target, new ImageEdit {steps: [RecipeStep.Process(clone(step))], label: tr(choice.name),
+                    newFrame: choice.command == "range-mask", nameHint: choice.command}); },
+                Err(reason) => { target.status.value = reason; },
+            };
+        },
+        preview: (key, w, h) => preview(target, w, h, key),
+        inspector: key => match selectedImage(target) {
+            current: Document => inspector(target, current, key),
+            null => label(tr("Изображение не открыто"), 13.0, muted),
+        },
+        status: viewer.status.value,
+    };
+}
+
+fn regionChange(reply: &WorkspaceReply | null, region: WorkspaceRegion): RegionChange | null {
+    match &reply {
+        active: WorkspaceReply => {
+            for (let i = 0; i < active.regions.length; i += 1) {
+                if active.regions[i].region == region { return clone(active.regions[i]); }
+            }
+        },
+        null => {},
+    };
+    return null;
+}
+
+fn regionNodes(change: &RegionChange | null, original: Node[], host: &WorkspaceView, width: float, height: float): Node[] {
+    match &change {
+        update: RegionChange => {
+            const node = renderWorkspace(update.layout, host, width, height);
+            let children = original;
+            match update.operation {
+                RegionOperation.Replace => { return [node]; },
+                RegionOperation.Prepend => { children.insert(0, node); },
+                RegionOperation.Append => { children.pushMove(node); },
+            };
+            return children;
+        },
+        null => { return original; },
+    };
+}
+
+fn workspaceBar(viewer: &Viewer, session: &WorkspaceSession, replaced: bool): Node {
+    const target = clone(viewer);
+    let buttons: Node[] = [action(28, tr("Вернуть интерфейс «Апертуры»"), 240.0, false, () => detachWorkspace(target))];
+    if replaced {
+        buttons.pushMove(action(29, tr("Плагины"), 87.0, false, () => pluginPanelVisible(target, true)));
+        buttons.pushMove(action(4025, tr("Кадры и проект"), 132.0, false, () => showDocuments(target)));
+    }
+    const pending = viewer.workspaceTask.value != null;
+    buttons.pushMove(label(session.name + (pending ? tr(" · обновление") : ""), 13.0, ink));
+    if replaced { buttons.pushMove(label(viewer.status.value, 12.0, muted)); }
+    return (new Row {height: 38.0, gap: 10.0, align: Align.Center, children: buttons}).render();
+}
+
+fn addonBand(widget: &Widget, host: &WorkspaceView, width: float, height: float): Node {
+    return (new Column {height: height, overflow: Overflow.Hidden,
+        children: [renderWorkspace(widget, host, width, height)]}).render();
+}
+
+fn toolbarWidth(toolbar: &Node[], change: &RegionChange | null, viewport: float): float | null {
+    match &change {
+        update: RegionChange => {
+            if update.operation == RegionOperation.Replace {
+                return max(viewport, update.layout.style.width ?? viewport);
+            }
+            let content = update.layout.style.width ?? 192.0;
+            for (let i = 0; i < toolbar.length; i += 1) {
+                const width = match &toolbar[i] {
+                    Node.Text(item) => item.width ?? 0.0,
+                    Node.Button(item) => item.width ?? 0.0,
+                    _ => 0.0,
+                };
+                content += width + 8.0;
+            }
+            return max(viewport, content);
+        },
+        null => { return null; },
+    };
+}
+
+fn standardWorkspace(viewer: &Viewer, size: &WorkspaceLayout, session: &WorkspaceSession | null,
+    extension: &WorkspaceReply | null): Node[] {
+    const target = clone(viewer);
+    const host = workspaceHost(viewer);
+    const document = selectedImage(viewer);
+    const message = viewer.status.value;
+    let toolbar: Node[] = [
+        (new Text {value: tr(apertureName), size: 19.0, bold: true, color: ink, width: 105.0, maxLines: 1}).render(),
+        action(1, tr("Открыть FITS/XISF"), 154.0, true, () => chooseFile(target)),
+        action(11, tr("Плагины"), 87.0, viewer.plugins.value.visible, () => pluginPanelVisible(target, true)),
+        action(14, tr("Процессы"), 100.0, viewer.processes.value.visible, () => showProcesses(target)),
+    ];
+    toolbar.pushMove(action(4, tr("Собрать стек"), 114.0, false, () => chooseStack(target)));
+    toolbar.pushMove(action(120000, tr("Пакетная обработка"), 175.0, viewer.batch.visible.value, () => openBatchPanel(target)));
+    toolbar.pushMove(action(610050, tr("Граф"), 64.0, false, () => { target.graphVisible.value = true; }));
+    let title = "";
+    match &document {
+        current: Document => {
+            title = current.title;
+            toolbar.pushMove(action(2, tr("Сохранить FITS"), 128.0, false, () => saveDocument(target, false)));
+            toolbar.pushMove(action(3, tr("Сохранить растяжку"), 164.0, false, () => saveDocument(target, true)));
+        },
+        null => {},
+    };
+    const toolbarChange = regionChange(extension, WorkspaceRegion.Toolbar);
+    const rowWidth = toolbarWidth(toolbar, toolbarChange, size.width);
+    const toolbarMinimum = document == null ? 750.0 : 1060.0;
+    const scrollToolbar = toolbarChange != null || size.width < toolbarMinimum;
+    const toolbarRow = (new Row {gap: 8.0, align: Align.Center, height: 42.0, width: rowWidth,
+        children: regionNodes(toolbarChange, toolbar, host, size.width, 42.0)}).render();
+    let children: Node[] = [!scrollToolbar ? toolbarRow :
+        (new Scroll {key: 30, height: 42.0, axis: ScrollAxis.Horizontal, children: [toolbarRow]}).render()];
+    const gap = size.surface.gap ?? 12.0;
+    let height = size.height - 75.0 - 2.0 * gap;
+    const book = viewer.documents.value;
+    if book.items.length > 1 { children.pushMove(documentTabs(viewer, book, size.width)); height -= 36.0 + gap; }
+    if size.surface.recoveryBar {
+        match &session {
+            attached: WorkspaceSession => { children.pushMove(workspaceBar(viewer, attached, false)); height -= 38.0 + gap; },
+            null => {},
+        };
+    }
+    const placement = match &extension { reply: WorkspaceReply => reply.placement, null => Placement.Toolbar };
+    const layout: Widget | null = match &extension {
+        reply: WorkspaceReply => clone(reply.layout),
+        null => null,
+    };
+    let panelWidth = 0.0;
+    let bandHeight = 0.0;
+    match &layout {
+        widget: Widget => {
+            if placement == Placement.Sidebar {
+                panelWidth = min(widget.style.width ?? 260.0, size.width * 0.45);
+            } else {
+                bandHeight = min(widget.style.height ?? 52.0, size.height * 0.28);
+                height -= bandHeight + gap;
+                if placement == Placement.Toolbar {
+                    children.pushMove(addonBand(widget, host, size.width, bandHeight));
+                }
+            }
+        },
+        null => {},
+    };
+    const width = size.width - (panelWidth > 0.0 ? panelWidth + 12.0 : 0.0);
+    const inspectorChange = regionChange(extension, WorkspaceRegion.Inspector);
+    const showInspector = inspectorChange != null || (document != null && width >= 732.0);
+    const inspectorWidth = min(246.0, width * 0.45);
+    const previewWidth = showInspector ? width - inspectorWidth - 12.0 : width;
+    const previewChange = regionChange(extension, WorkspaceRegion.Preview);
+    let center: Node[] = [];
+    match &previewChange {
+        change: RegionChange => {
+            let original: Node[] = [];
+            if change.operation != RegionOperation.Replace { original.pushMove(preview(viewer, previewWidth - 14.0, height, 10)); }
+            center.pushMove((new Column {flex: 1.0, gap: gap, overflow: Overflow.Hidden,
+                children: regionNodes(previewChange, original, host, previewWidth, height)}).render());
+        },
+        null => { center.pushMove(preview(viewer, previewWidth - 14.0, height, 10)); },
+    };
+    if showInspector {
+        const original: Node[] = match &document {
+            current: Document => [inspector(target, current, 6)],
+            null => [],
+        };
+        center.pushMove((new Column {width: inspectorWidth, overflow: Overflow.Hidden, gap: gap,
+            children: regionNodes(inspectorChange, original, host, inspectorWidth, height)}).render());
+    }
+    if panelWidth > 0.0 {
+        match &layout {
+            widget: Widget => {
+                center.pushMove((new Column {width: panelWidth, overflow: Overflow.Hidden,
+                    children: [renderWorkspace(widget, host, panelWidth, height)]}).render());
+            },
+            null => {},
+        };
+    }
+    children.pushMove((new Row {gap: 12.0, flex: 1.0, children: center}).render());
+    if placement == Placement.Footer {
+        match &layout {
+            widget: Widget => { children.pushMove(addonBand(widget, host, size.width, bandHeight)); },
+            null => {},
+        };
+    }
+    let status: Node[] = [action(4024, tr("Кадры и проект"), 132.0, false, () => showDocuments(target))];
+    const history = activeHistory(viewer);
+    if busy(viewer) { status.pushMove(action(12, tr("Прервать"), 94.0, false, () => cancelPlugin(target))); }
+    else {
+        if history.cursor > 0 {
+            const caption = history.entries[history.cursor].plugin ? tr("Отменить плагин") : tr("Отменить обработку");
+            status.pushMove(action(13, caption, 154.0, false, () => undoPlugin(target)));
+        }
+        if history.cursor + 1 < history.entries.length { status.pushMove(action(18, tr("Повторить"), 96.0, false, () => redoEdit(target))); }
+    }
+    if document != null {
+        status.pushMove(action(17, tr("История"), 78.0, false, () => showHistory(target)));
+        status.pushMove(action(16, tr("Сохранить XISF"), 130.0, false, () => saveDocumentAs(target, false, AstroFormat.Xisf)));
+    }
+    if document != null { status.pushMove(label(title + " · ID " + book.activeId, 12.0, ink)); }
+    status.pushMove(label(message, 12.0, muted));
+    const statusChange = regionChange(extension, WorkspaceRegion.Status);
+    children.pushMove((new Row {gap: 12.0, align: Align.Center, height: 33.0,
+        children: regionNodes(statusChange, status, host, size.width, 33.0)}).render());
+    return children;
+}
+
+fn workspaceNodes(viewer: &Viewer, size: &WorkspaceLayout, session: &WorkspaceSession | null): Node[] {
+    match &session {
+        mounted: WorkspaceSession => {
+            match &mounted.reply {
+                reply: WorkspaceReply => {
+                    const layout = clone(reply.layout);
+                    if reply.mode == LayoutMode.Replace && layout != null {
+                        let children: Node[] = [];
+                        let height = size.height;
+                        if size.surface.recoveryBar {
+                            children.pushMove(workspaceBar(viewer, mounted, true));
+                            height -= 38.0 + (size.surface.gap ?? 12.0);
+                        }
+                        children.pushMove((new Column {flex: 1.0, overflow: Overflow.Hidden,
+                            children: [renderWorkspace(layout, workspaceHost(viewer), size.width, height)]}).render());
+                        return children;
+                    }
+                    return standardWorkspace(viewer, size, session, mounted.reply);
+                },
+                null => {},
+            };
+        },
+        null => {},
+    };
+    return standardWorkspace(viewer, size, session, null);
+}
+
+fn openBatchPanel(viewer: &Viewer) {
+    clearNavigation(viewer);
+    viewer.batch.visible.value = true;
+}
+
+fn graphEditor(viewer: &Viewer, path: &string) {
+    viewer.graphVisible.value = false;
+    if path == "" { return; }
+    match openDocument(viewer, path) {
+        Ok(_) => {}, Err(error) => { viewer.status.value = error; },
+    };
+}
+
+fn graphPlugins(viewer: &Viewer) {
+    const graph = activeGraph(viewer.graph);
+    const record = shownResult(viewer.graph, graph.selected);
+    if record != null && selectedImage(viewer) == null {
+        match &record.artifact {
+            item: BatchArtifact => {
+                match openDocument(viewer, item.path) {
+                    Ok(_) => {},
+                    Err(reason) => { viewer.graph.notice.value = reason; },
+                };
+            }, null => {},
+        };
+    }
+    pluginPanelVisible(viewer, true);
+}
+
+fn graphDecoration(viewer: &Viewer, reply: &WorkspaceReply | null, name: &string, nodes: Node[], width: float, height: float): Node[] {
+    if reply == null { return nodes; }
+    const region: WorkspaceRegion = match name {
+        "toolbar" => WorkspaceRegion.Toolbar, "preview" => WorkspaceRegion.Preview,
+        "inspector" => WorkspaceRegion.Inspector, _ => WorkspaceRegion.Status,
+    };
+    const host = workspaceHost(viewer);
+    let result = regionNodes(regionChange(reply, region), nodes, host, width, height);
+    const add = (reply.placement == Placement.Toolbar && name == "toolbar") ||
+        (reply.placement == Placement.Sidebar && name == "inspector") || (reply.placement == Placement.Footer && name == "status");
+    if add {
+        match &reply.layout {
+            widget: Widget => {
+                if name == "inspector" {
+                    let column = [renderWorkspace(widget, host, width, height)];
+                    column.pushAll(result);
+                    result = column;
+                }
+                else { result.pushMove(renderWorkspace(widget, host, min(245.0, width), height)); }
+            },
+            null => {},
+        };
+    }
+    return result;
+}
+
+fn appendWorkspacePanels(viewer: &Viewer, reply: &WorkspaceReply, size: &WindowSize, children: &mut Node[]) {
+    if reply.panels.length == 0 { return; }
+    const dismissed = viewer.workspaceDismissed.value;
+    const host = workspaceHost(viewer);
+    const target = clone(viewer);
+    for (let i = 0; i < reply.panels.length; i += 1) {
+        const panel = &reply.panels[i];
+        const key = panel.key;
+        if !panelDismissed(dismissed, key) {
+            children.pushMove(renderWorkspacePanel(panel, host, size, () => dismissWorkspacePanel(target, key)));
+        }
+    }
+}
+
+fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>): Node {
+    const target = clone(viewer);
+    const plugins = viewer.plugins.value;
+    const processes = viewer.processes.value;
+    const framePicker = viewer.framePicker.value;
+    const stacking = viewer.stackForm.value;
+    const review = viewer.qualityReview.value;
+    const batchVisible = viewer.batch.visible.value;
+    const documentsVisible = viewer.documentsVisible.value;
+    const historyVisible = viewer.historyVisible.value;
+    const session = viewer.workspace.value;
+    const surface = match &session {
+        active: WorkspaceSession => match &active.reply {
+            reply: WorkspaceReply => clone(reply.surface),
+            null => new WorkspaceSurface {},
+        },
+        null => new WorkspaceSurface {},
+    };
+    const reply = currentWorkspaceReply(viewer);
+    const graphOn = viewer.graphVisible.value && (reply == null || reply.mode == LayoutMode.Append);
+    const padding = surface.padding ?? (graphOn ? 0.0 : 14.0);
+    const layout = new WorkspaceLayout {width: max(1.0, size.width - 2.0 * padding),
+        height: max(1.0, size.height - 2.0 * padding), surface: surface};
+    const free = framePicker == null && !batchVisible && stacking == null && !documentsVisible &&
+        !plugins.visible && !processes.visible && !historyVisible;
+    write(animatedGraph, current => { current = graphOn && free; });
+    let children: Node[] = [];
+    if graphOn {
+        const extension = clone(reply);
+        const host = new GraphHost {pointer: clone(viewer.pointer), plugins: () => graphPlugins(target), editor: path => graphEditor(target, path),
+            batch: () => openBatchPanel(target), extension: reply != null,
+            decorate: (name, nodes, w, h) => graphDecoration(target, extension, name, nodes, w, h)};
+        children.pushMove(graphWorkspaceView(viewer.graph, host, new WindowSize {width: layout.width, height: layout.height,
+            scale: size.scale, appearance: size.appearance}, free));
+    } else { children = workspaceNodes(viewer, layout, session); }
+    if free && session != null {
+        match &session.reply {
+            reply: WorkspaceReply => { appendWorkspacePanels(viewer, reply, size, children); }, null => {},
+        };
+    }
+    sweepViewports(viewer.viewports, false);
+    if framePicker != null {
+        children.pushMove(frameDialog(viewer, framePicker, size));
+    } else if batchVisible {
+        children.pushMove(batchWorkspaceNode(viewer.batch, size, path => {
+            return target.graphVisible.value ? openGraphSource(target.graph, path, false) : openDocument(target, path);
+        }));
+    } else if stacking != null {
+        children.pushMove(review == null ? stackDialog(viewer, stacking, size) : qualityDialog(viewer, review, stacking, size));
+    } else if documentsVisible {
+        children.pushMove(documentsDialog(viewer, size));
+    } else if plugins.visible {
+        children.pushMove(pluginDialog(viewer, plugins, selectedImage(viewer) != null, busy(viewer), size));
+    } else if processes.visible {
+        children.pushMove(processDialog(viewer, processes, size));
+    } else if historyVisible {
+        children.pushMove(historyDialog(viewer, size));
+    }
+    return (new Column {padding: padding, gap: layout.surface.gap ?? 12.0,
+        background: layout.surface.background ?? background, children: children}).render();
+}
+
+fn applyWindowChange(change: &WindowChange, native: &mut WindowRestore): Result<null, string> {
+    if change.restore { restoreWindow(native)?; }
+    return applyWindowPatch(change.patch, native);
+}
+
+fn flushWindowChange(viewer: &Viewer, state: &Shared<WindowRestore>) {
+    match viewer.windowChange.value {
+        change: WindowChange => {
+            viewer.windowChange.value = null;
+            let next = read(state, current => clone(current));
+            const result = applyWindowChange(change, next);
+            write(state, current => { current = clone(next); });
+            match result {
+                Ok(_) => {},
+                Err(error) => { viewer.status.value = error; },
+            };
+        },
+        null => {},
+    };
+}
+
+@cfg(os == "macos") { fn shortcutKey(): int => Modifier.Meta; }
+else { fn shortcutKey(): int => Modifier.Control; }
+
+import {toggleStf} from "./aperture/session";
+import {stfShortcut} from "./aperture/preview-nav";
+fn mountViewer(viewer: &Viewer): Result<null, string> {
+    const target = clone(viewer);
+    const width = viewer.graphVisible.value ? 1440 : 1180;
+    const height = viewer.graphVisible.value ? 900 : 760;
+    const animatedGraph = share(false);
+    const presented = clone(animatedGraph);
+    // Share the display clock with scrolling and native transitions.
+    // 0 means idle, 1 requests the next frame, larger values pace idle effects.
+    const graphFrames = share(u64(0));
+    const stfHeld = share(false);
+    const renderer = prepareUiRenderer(new WindowSize {width: float(width), height: float(height)},
+        (size: &WindowSize) => view(target, size, presented), () => requestRedraw())?;
+    const native = share(new WindowRestore {});
+    const failure = store<string | null>(null);
+    const appliedScale = store(100);
+    const appliedLanguage = store(-1);
+    const result = window(tr(apertureName), width, height, event => {
+        if event.kind == EventKind.Idle {
+            const currentLanguage = isEnglish() ? 1 : 0;
+            if currentLanguage != appliedLanguage.value {
+                appliedLanguage.value = currentLanguage;
+                localizeWindow(currentLanguage == 1);
+                requestRedraw();
+            }
+            const percent = viewer.graph.studio.prefs.value.uiScale;
+            if percent != appliedScale.value && scaleWindow(percent) {
+                appliedScale.value = percent;
+                requestRedraw();
+            }
+        }
+        trackViewportPointer(viewer.pointer, event);
+        if viewer.graphVisible.value { trackViewportPointer(viewer.graph.pointer, event); }
+        if (event.kind == EventKind.KeyUp && event.code == 65) || (event.kind == EventKind.Focus && event.code == 0) {
+            write(stfHeld, held => { held = false; });
+        }
+        if viewer.graphVisible.value { trackGraphToolHover(viewer.graph, renderer, event); }
+        if event.kind == EventKind.Started || (event.kind == EventKind.Focus && event.key == 0 && event.code != 0) {
+            match reducedWindowMotion() {
+                Ok(reduced) => { if viewer.graph.reducedMotion.value != reduced { viewer.graph.reducedMotion.value = reduced; } },
+                Err(_) => {},
+            };
+        }
+        if event.kind == EventKind.Idle { flushWindowChange(viewer, native); if viewer.graphVisible.value { autosave(viewer.graph); } }
+        if event.kind == EventKind.Draw { observeWindowSize(viewer, event.width, event.height, event.scale); }
+        if event.kind == EventKind.KeyDown && (event.flags & Modifier.Composing) == 0 &&
+            event.code == 68 && (event.flags & 31) == (shortcutKey() | Modifier.Shift) && viewer.framePicker.value == null &&
+            viewer.stackForm.value == null && !viewer.batch.visible.value {
+            viewer.graph.menu.value = GraphMenu.Closed;
+            if viewer.documentsVisible.value { clearNavigation(viewer); viewer.documentsVisible.value = false; } else { showDocuments(viewer); }
+            return 1;
+        }
+        if event.kind == EventKind.KeyDown && (event.flags & Modifier.Composing) == 0 && !viewer.documentsVisible.value &&
+            viewer.framePicker.value == null && viewer.stackForm.value == null && !viewer.batch.visible.value &&
+            !viewer.plugins.value.visible && !viewer.processes.value.visible && !viewer.historyVisible.value {
+            if viewer.graphVisible.value && viewer.graph.modal.value == "" && viewer.graph.studio.page.value == "" &&
+                event.code == 27 && viewer.graph.link.value.start.id != 0 {
+                cancelLink(viewer.graph);
+                return 1;
+            }
+            if viewer.graphVisible.value && viewer.graph.modal.value == "" && viewer.graph.studio.page.value == "" &&
+                (stfShortcut(event, shortcutKey()) || stfShortcut(event, Modifier.Control)) {
+                // Let focused fields consume Select All before using the global shortcut.
+                if event.key != 0 {
+                    match renderer.dispatch(event) {
+                        Ok(code) => { if code != WindowControl.None { return code; } },
+                        Err(error) => { failure.value = error; return -1; },
+                    };
+                }
+                if !read(stfHeld, held => held) {
+                    write(stfHeld, held => { held = true; });
+                    toggleStf(viewer.graph);
+                }
+                return WindowControl.Redraw;
+            }
+            if viewer.graphVisible.value && viewer.graph.modal.value == "" && viewer.graph.studio.page.value == "" &&
+                event.code == 83 && (event.flags & 31) == shortcutKey() {
+                viewer.graph.menu.value = GraphMenu.Closed;
+                if activeGraphTab(viewer.graph).path == "" { startFile(viewer.graph, "save-project"); }
+                else { chooseSaveGraph(viewer.graph, false); }
+                return 1;
+            }
+            if event.code == 90 && (!viewer.graphVisible.value || viewer.workspace.value != null) &&
+                ((event.flags & 31) == shortcutKey() || (event.flags & 31) == (shortcutKey() | Modifier.Shift)) {
+                takeWorkspaceTextUndo(viewer.inputCache);
+                match renderer.dispatch(event) {
+                    Ok(_) => {},
+                    Err(error) => { failure.value = error; return -1; },
+                };
+                if takeWorkspaceTextUndo(viewer.inputCache) || ownsWorkspaceInput(viewer.inputCache, event.key) { return 1; }
+                if (event.flags & Modifier.Shift) != 0 { redoEdit(viewer); } else { undoPlugin(viewer); }
+                return 1;
+            }
+            if event.code == 27 && viewer.workspace.value != null &&
+                (!read(animatedGraph, visible => visible) || viewer.graph.menu.value == GraphMenu.Closed) {
+                if !dismissWorkspaceModal(viewer) { detachWorkspace(viewer); }
+                return 1;
+            }
+        }
+        return match renderer.dispatch(event) {
+            Ok(code) => {
+                if event.kind == EventKind.Draw && viewer.graphVisible.value { checkDraft(viewer.graph); }
+                if event.kind == EventKind.Draw {
+                    const now = monotonicNanos();
+                    const delay = read(animatedGraph, visible => visible) ? graphFrameInterval(viewer.graph, now) : 0.0;
+                    write(graphFrames, due => { due = delay <= 0.0 ? u64(0) : delay <= 16.0 ? u64(1) : now + u64(delay * 1000000.0); });
+                }
+                const due = read(graphFrames, deadline => deadline);
+                if due != 0 && code >= 0 && (code & WindowControl.Close) == 0 {
+                    if event.kind == EventKind.Frame && monotonicNanos() >= due {
+                        write(graphFrames, deadline => { deadline = 0; });
+                        return code | WindowControl.Redraw;
+                    }
+                    if code == WindowControl.CancelFrame || code == WindowControl.None { return WindowControl.RequestFrame; }
+                    if code == WindowControl.RedrawAndCancelFrame || code == WindowControl.Redraw { return WindowControl.RedrawAndRequestFrame; }
+                }
+                code
+            },
+            Err(error) => { failure.value = error; return -1; },
+        };
+    });
+    renderer.close()?;
+    const detail = failure.value;
+    if detail != null { return Err(detail); }
+    return result;
+}
+
+fn newViewer(): Viewer {
+    return new Viewer {graph: newGraphWorkspace(), graphVisible: store(true),
+        documents: store(new Documents {}), documentsVisible: store(false), choosingMask: store(false),
+        exportForm: store<ExportForm | null>(null),
+        navigationForm: store<NavigationForm | null>(null), viewports: viewportRegistry(), pointer: newViewportPointer(),
+        pendingFiles: store<string[]>([]), historyVisible: store(false),
+        status: store(tr("Готово к открытию FITS и XISF")), stackRejection: store(false), stackForm: store<StackForm | null>(null),
+        stackTask: store<Future<null> | null>(null), stackGeneration: store(0),
+        batch: newBatchWorkspace(),
+        qualityReview: store<QualityReview | null>(null),
+        plugins: store(new PluginPanel {}), examplePicker: store<ExamplePicker | null>(null),
+        processes: store(new ProcessPanel {}), framePicker: store<FramePicker | null>(null),
+        workspace: store<WorkspaceSession | null>(null), workspaceTask: store<Future<null> | null>(null), workspaceQueue: store<WorkspaceInteraction[]>([]),
+        inputCache: workspaceInputs(),
+        workspaceDismissed: store<int[]>([]), windowViewport: store<WorkspaceViewport | null>(null),
+        workspaceRevision: store(0), windowChange: store<WindowChange | null>(null)};
+}
+
+export fn runViewerPaths(paths: &string[], classic: bool): int {
+    const scope = createScope();
+    const initial = clone(paths);
+    defer { reportFailure(scope.dispose()); }
+    return scoped<int>(scope, () => runWindow(initial, classic));
+}
+
+fn runWindow(paths: &string[], classic: bool): int {
+    const viewer = newViewer();
+    if classic || paths.length > 1 || (paths.length == 1 && endsWith(paths[0], ".yasip-project")) {
+        viewer.graphVisible.value = false;
+        if paths.length == 1 && endsWith(paths[0], ".yasip-project") {
+            match openSession(viewer, paths[0]) { Ok(_) => {}, Err(error) => { viewer.status.value = error; }, };
+        } else {
+            viewer.pendingFiles.value = clone(paths);
+            openNextFiles(viewer);
+        }
+    } else if paths.length == 1 {
+        const path = paths[0];
+        if isExtension(path) || endsWith(path, ".apack") || endsWith(path, ".aperture-node") {
+            match loadDelivery(path) {
+                Ok(plan) => { reviewDelivery(viewer.graph, plan); },
+                Err(error) => { viewer.graph.notice.value = error; },
+            };
+        } else {
+            const result = endsWith(path, ".agraph") ? openTemplate(viewer.graph, path) :
+                (endsWith(path, projectExtension) || endsWith(path, ".aproj") || endsWith(path, ".zip")) ?
+                openGraphProject(viewer.graph, path) : openGraphSource(viewer.graph, path, false);
+            match result { Ok(_) => {}, Err(error) => { viewer.graph.notice.value = error; }, };
+        }
+    }
+    if !classic && paths.length == 0 {
+        const prefs = viewer.graph.studio.prefs.value;
+        if prefs.reopen && prefs.last != "" {
+            match openGraphProject(viewer.graph, prefs.last) { Ok(_) => {}, Err(error) => { viewer.graph.notice.value = error; } };
+        }
+    }
+    const result = mountViewer(viewer);
+    stopGraphWorkspace(viewer.graph);
+    stopBatchWorkspace(viewer.batch);
+    closeQualityReview(viewer);
+    cancelStack(viewer);
+    clearNavigation(viewer);
+    cancelWorkspaceTask(viewer);
+    viewer.workspaceQueue.value = [];
+    syncWorkspaceInputs(viewer.inputCache, []);
+    sweepViewports(viewer.viewports, true);
+    closeDocuments(viewer.documents.value);
+    return match result {
+        Ok(_) => 0,
+        Err(error) => { eprint(error); return 1; },
+    };
+}
+
+export fn runViewer(initialPath: string | null): int => match initialPath {
+    path: string => runViewerPaths([path], false), null => runViewerPaths([], false),
+};

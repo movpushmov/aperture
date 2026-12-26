@@ -1,0 +1,62 @@
+import {readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {print} from "std/io";
+import {replaceAll, toString} from "std/text";
+import {BatchPlanRequest, batchJson, layoutBatchManifest, loadBatchManifest, parseBatchJson, saveBatchManifest, scanBatchManifest}
+    from "./batch_manifest";
+import {BatchOutputFile, BatchRunReport, loadBatchRunReport, runBatch} from "./batch_pipeline";
+
+export const batchUsage =
+    "  yasip-cli batch plan OUT.json INPUTS.json\n"
+    + "  yasip-cli batch inspect PLAN.json\n"
+    + "  yasip-cli batch run PLAN.json OUTPUT_DIRECTORY\n"
+    + "  yasip-cli batch log REPORT.json\n"
+    + "  yasip-cli batch csv OUT.csv REPORT.json";
+
+fn csv(value: &string): string => "\"" + replaceAll(value, "\"", "\"\"") + "\"";
+
+fn reportCsv(report: &BatchRunReport): string {
+    let text = "group,target,filter,status,accepted,reference,path,sha256,reused,issues\r\n";
+    for (let i = 0; i < report.groups.length; i += 1) {
+        const item = &report.groups[i];
+        const path = match &item.image { image: BatchOutputFile => image.path, null => "", };
+        const digest = match &item.image { image: BatchOutputFile => image.sha256, null => "", };
+        let issues = "";
+        for (let j = 0; j < item.issues.length; j += 1) { if j > 0 { issues += "\n"; } issues += item.issues[j]; }
+        text += csv(item.id) + "," + csv(item.target) + "," + csv(item.filter) + "," + csv(item.status) + "," +
+            toString(item.inputs.length) + "," + toString(item.reference) + "," + csv(path) + "," + csv(digest) + "," +
+            (item.reused ? "true" : "false") + "," + csv(issues) + "\r\n";
+    }
+    return text;
+}
+
+export fn batchCommand(args: &string[]): Result<null, string> {
+    if args.length == 4 && args[1] == "plan" {
+        const request = parseBatchJson<BatchPlanRequest>(readFileTextBounded(args[3], 16 * 1024 * 1024)?)?;
+        const manifest = scanBatchManifest(request)?;
+        const layout = layoutBatchManifest(manifest)?;
+        saveBatchManifest(args[2], manifest, AtomicWriteMode.CreateNew)?;
+        print(batchJson(layout)?);
+        return Ok(null);
+    }
+    if args.length == 3 && args[1] == "inspect" {
+        print(batchJson(layoutBatchManifest(loadBatchManifest(args[2])?)?)?);
+        return Ok(null);
+    }
+    if args.length == 4 && args[1] == "run" {
+        const report = runBatch(loadBatchManifest(args[2])?, args[3], _progress => Ok(null))?;
+        print(batchJson(report)?);
+        if report.phase != "complete" { return Err("Some batch groups failed. See the run report in " + report.directory); }
+        return Ok(null);
+    }
+    if args.length == 3 && args[1] == "log" {
+        print(batchJson(loadBatchRunReport(args[2])?)?);
+        return Ok(null);
+    }
+    if args.length == 4 && args[1] == "csv" {
+        writeTextAtomic(args[2], reportCsv(loadBatchRunReport(args[3])?), AtomicWriteMode.CreateNew)?;
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    return Err(batchUsage);
+}

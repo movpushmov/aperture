@@ -1,0 +1,88 @@
+import {absFloat} from "std/math";
+import {expect} from "std/testing";
+import {Event, EventKind, Modifier, UiRect} from "std/ui";
+import {ImageNavigation, PreviewRect} from "../src/image_view_state";
+import {ViewportAction, ViewportGesture, ViewportPixel, ViewportPoint, panViewport, projectViewportRect, viewportActualSize,
+    viewportFit, viewportGeometry, viewportGesture, viewportPixel, zoomViewport} from "../src/viewport_geometry";
+
+fn nativeEvent(kind: int, x: float, y: float, flags: int = 0): Event =>
+    new Event {kind: kind, code: 0, key: u64(1), x: x, y: y, width: 0.0, height: 0.0,
+        scale: 1.0, seconds: 0.0, text: "", flags: flags, selectionAnchor: 0, selectionFocus: 0};
+
+fn hit(value: ViewportPixel | null): Result<ViewportPixel, string> => match value {
+    point: ViewportPixel => Ok(point), null => Err("Expected an image pixel under the pointer"),
+};
+
+test "Fit excludes letterbox and zoom keeps the original full-image pixel under the pointer" {
+    const region = new PreviewRect {x: 40, y: 70, width: 800, height: 400};
+    const window = new UiRect {x: 15.0, y: 23.0, width: 400.0, height: 400.0};
+    const fitted = viewportGeometry(region, viewportFit(), window)?;
+    expect(fitted.scale).toBe(0.5);
+    expect(fitted.imageX).toBe(15.0);
+    expect(fitted.imageY).toBe(123.0);
+    expect(viewportPixel(fitted, 200.0, 122.0) == null).toBe(true);
+    expect(viewportPixel(fitted, 414.999, 323.0) == null).toBe(true);
+    const first = hit(viewportPixel(fitted, 15.0, 123.0))?;
+    expect(first.x).toBe(40);
+    expect(first.y).toBe(70);
+    const x = 114.25;
+    const y = 199.25;
+    const before = hit(viewportPixel(fitted, x, y))?;
+    const changed = zoomViewport(fitted, x, y, 3.0);
+    const after = viewportGeometry(region, changed, window)?;
+    expect(after.scale).toBe(1.5);
+    const anchor = hit(viewportPixel(after, x, y))?;
+    expect(anchor.x).toBe(before.x);
+    expect(anchor.y).toBe(before.y);
+    expect(absFloat((x - after.imageX) / after.scale - (x - fitted.imageX) / fitted.scale) < 1.0e-10).toBe(true);
+    expect(absFloat((y - after.imageY) / after.scale - (y - fitted.imageY) / fitted.scale) < 1.0e-10).toBe(true);
+    expect(zoomViewport(fitted, 40.0, 100.0, 2.0).zoom).toBe(0.0);
+    expect(viewportActualSize(changed).zoom).toBe(1.0);
+}
+
+test "Panning stops at image edges and centers the short axis" {
+    const region = new PreviewRect {x: 8, y: 2, width: 64, height: 8};
+    const window = new UiRect {x: 2.0, y: 4.0, width: 20.0, height: 22.0};
+    const view = viewportGeometry(region, new ImageNavigation {zoom: 1.0}, window)?;
+    const first = viewportGeometry(region, panViewport(view, 1000.0, -1000.0), window)?;
+    expect(first.imageX).toBe(window.x);
+    expect(first.imageY).toBe(11.0);
+    const last = viewportGeometry(region, panViewport(view, -1000.0, 1000.0), window)?;
+    expect(last.imageX + 64.0).toBe(window.x + window.width);
+    expect(last.imageY).toBe(first.imageY);
+}
+
+test "Shift-drag selects full image pixels with clipped half-open bounds and click picks a point" {
+    const region = new PreviewRect {x: 14, y: 27, width: 80, height: 40};
+    const window = new UiRect {x: 10.0, y: 20.0, width: 80.0, height: 80.0};
+    const view = viewportGeometry(region, viewportFit(), window)?;
+    const center = new ViewportPoint {x: 50.0, y: 60.0};
+    let gesture = new ViewportGesture {};
+    expect(viewportGesture(gesture, view, nativeEvent(EventKind.PointerDown, 20.0, 25.0, Modifier.Shift), center).handled).toBe(false);
+    expect(viewportGesture(gesture, view, nativeEvent(EventKind.PointerDown, 14.2, 43.5, Modifier.Shift), center).handled).toBe(true);
+    viewportGesture(gesture, view, nativeEvent(EventKind.PointerMove, 97.0, 99.0), center);
+    expect(gesture.selection != null).toBe(true);
+    const selected = viewportGesture(gesture, view, nativeEvent(EventKind.PointerUp, 97.0, 99.0), center);
+    match &selected.action {
+        ViewportAction.Select(rect) => {
+            expect(rect.x).toBe(18); expect(rect.y).toBe(30);
+            expect(rect.width).toBe(76); expect(rect.height).toBe(37);
+            const projected = projectViewportRect(view, rect);
+            expect(projected.x + projected.width).toBe(90.0);
+            expect(projected.y + projected.height).toBe(80.0);
+        },
+        _ => { return Err("Expected a completed rectangle"); },
+    };
+    expect(gesture.selection == null).toBe(true);
+    viewportGesture(gesture, view, nativeEvent(EventKind.PointerDown, 22.0, 48.0), center);
+    const picked = viewportGesture(gesture, view, nativeEvent(EventKind.PointerUp, 22.0, 48.0), center);
+    match &picked.action {
+        ViewportAction.Pick(point) => { expect(point.x).toBe(26); expect(point.y).toBe(35); },
+        _ => { return Err("Expected an image pixel selection"); },
+    };
+    viewportGesture(gesture, view, nativeEvent(EventKind.PointerDown, 22.0, 48.0, Modifier.Shift), center);
+    viewportGesture(gesture, view, nativeEvent(EventKind.PointerMove, 45.0, 60.0), center);
+    const cancelled = viewportGesture(gesture, view, nativeEvent(EventKind.PointerCancel, 45.0, 60.0), center);
+    expect(cancelled.handled).toBe(true);
+    expect(gesture.selection == null).toBe(true);
+}

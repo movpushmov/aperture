@@ -1,0 +1,303 @@
+import {sort} from "std/collections";
+import {absFloat, isFinite, max, min} from "std/math";
+import {sortedMedian} from "./processing";
+
+export enum NormalizationMode { Affine, Offset, Scale }
+
+export const minimumNormalizationSamples = 8;
+export const maximumNormalizationSamplesPerNode = 384;
+
+export struct MatchedNormalizationSample {x: float; y: float; target: float; reference: float;}
+export struct LocalNormalizationFit {gain: float; offset: float; support: int;}
+
+struct FitRow {basis: float[6]; response: float;}
+struct FitData {
+    rows: FitRow[];
+    targetPivot: float;
+    targetScale: float;
+    responsePivot: float;
+    precision: float;
+}
+
+struct FitSolution { coefficients: float[6]; }
+
+fn estimateAxes(samples: &MatchedNormalizationSample[]): int {
+    let sumX = 0.0; let sumY = 0.0;
+    let xx = 0.0; let xy = 0.0; let yy = 0.0;
+    for (let i = 0; i < samples.length; i += 1) {
+        const item = &samples[i];
+        sumX += item.x; sumY += item.y;
+        xx += item.x * item.x; yy += item.y * item.y; xy += item.x * item.y;
+    }
+    const count = float(samples.length);
+    const spreadX = xx - sumX * sumX / count;
+    const spreadY = yy - sumY * sumY / count;
+    const cross = xy - sumX * sumY / count;
+    if spreadX > 1.0e-10 && spreadY > 1.0e-10 && cross * cross < 0.999999 * spreadX * spreadY { return 6; }
+    if max(spreadX, spreadY) <= 1.0e-10 { return 0; }
+    return spreadX >= spreadY ? 2 : 4;
+}
+
+fn upperQuartile(values: &mut float[]): float {
+    sort(values);
+    return values[(values.length - 1) * 3 / 4];
+}
+
+fn fitData(samples: &MatchedNormalizationSample[], mode: NormalizationMode): FitData {
+    let targets: float[] = [];
+    let responses: float[] = [];
+    let amplitudes: float[] = [];
+    for (let i = 0; i < samples.length; i += 1) {
+        const sample = &samples[i];
+        targets.push(sample.target);
+        responses.push(mode == NormalizationMode.Offset ? sample.reference - sample.target : sample.reference);
+        amplitudes.push(max(absFloat(sample.reference), absFloat(sample.target)));
+    }
+    const precision = max(1.0e-50, upperQuartile(amplitudes) * 1.0e-7);
+    let targetPivot = 0.0;
+    let responsePivot = 0.0;
+    if mode != NormalizationMode.Scale {
+        sort(responses);
+        responsePivot = sortedMedian(responses);
+        if mode == NormalizationMode.Affine {
+            sort(targets);
+            targetPivot = sortedMedian(targets);
+        }
+    }
+    let targetScale = 1.0;
+    if mode != NormalizationMode.Offset {
+        for (let i = 0; i < targets.length; i += 1) { targets[i] = absFloat(targets[i] - targetPivot); }
+        targetScale = upperQuartile(targets);
+        if targetScale <= 0.0 { targetScale = max(1.0e-45, targets[targets.length - 1]); }
+    }
+    let rows: FitRow[] = [];
+    for (let i = 0; i < samples.length; i += 1) {
+        const item = &samples[i];
+        const t = mode == NormalizationMode.Offset ? 0.0 : (item.target - targetPivot) / targetScale;
+        const response = mode == NormalizationMode.Offset ? item.reference - item.target : item.reference;
+        rows.pushMove(new FitRow {basis: [1.0, item.x, item.y, t, t * item.x, t * item.y],
+            response: response - responsePivot});
+    }
+    return new FitData {rows: rows, targetPivot: targetPivot, targetScale: targetScale, responsePivot: responsePivot,
+        precision: precision};
+}
+
+fn basisColumns(mask: int): int[] {
+    let columns: int[] = [];
+    for (let column = 0; column < 6; column += 1) {
+        if (mask & (1 << column)) != 0 { columns.push(column); }
+    }
+    return columns;
+}
+
+fn solve(rows: &FitRow[], columns: &int[], selected: &int[]): FitSolution | null {
+    // Every normal-equation cell is accumulated in binary64. The response
+    // column stays in column 6 regardless of the selected basis.
+    let matrix: float[42] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,0.0,0.0,0.0,
+        0.0,0.0,0.0,0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,0.0,0.0,0.0,
+        0.0,0.0,0.0,0.0,0.0,0.0,0.0];
+    const count = selected.length == 0 ? rows.length : selected.length;
+    const length = columns.length;
+    if count < length { return null; }
+    for (let i = 0; i < count; i += 1) {
+        const index = selected.length == 0 ? i : selected[i];
+        const sample = &rows[index];
+        for (let row = 0; row < length; row += 1) {
+            const a = sample.basis[columns[row]];
+            const start = row * 7;
+            for (let col = 0; col < length; col += 1) {
+                const at = start + col;
+                matrix[at] += a * sample.basis[columns[col]];
+            }
+            const responseAt = start + 6;
+            matrix[responseAt] += a * sample.response;
+        }
+    }
+    // Normalize every column of the design matrix to unit length. This
+    // prevents small HDR signal ranges or thin overlapping patches from
+    // depending on the units used to express brightness and positions.
+    let norm: float[6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for (let row = 0; row < length; row += 1) {
+        const largest = matrix[row * 7 + row];
+        if !isFinite(largest) || largest <= 0.0 { return null; }
+        norm[row] = magnitudeRoot(largest);
+    }
+    for (let row = 0; row < length; row += 1) {
+        const start = row * 7;
+        for (let col = 0; col < length; col += 1) {
+            const at = start + col;
+            matrix[at] /= norm[row] * norm[col];
+        }
+        const responseAt = start + 6;
+        matrix[responseAt] /= norm[row];
+    }
+    for (let col = 0; col < length; col += 1) {
+        let pivot = col;
+        for (let row = col + 1; row < length; row += 1) {
+            if absFloat(matrix[row * 7 + col]) > absFloat(matrix[pivot * 7 + col]) { pivot = row; }
+        }
+        if absFloat(matrix[pivot * 7 + col]) < 1.0e-9 { return null; }
+        if pivot != col {
+            for (let i = col; i < 7; i += 1) {
+                const a = col * 7 + i;
+                const b = pivot * 7 + i;
+                const prior = matrix[a];
+                matrix[a] = matrix[b];
+                matrix[b] = prior;
+            }
+        }
+        const a = col * 7;
+        const divisor = matrix[a + col];
+        for (let row = col + 1; row < length; row += 1) {
+            const b = row * 7;
+            const factor = matrix[b + col] / divisor;
+            for (let i = col; i < 7; i += 1) {
+                const at = b + i;
+                matrix[at] -= factor * matrix[a + i];
+            }
+        }
+    }
+    let values: float[6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for (let row = length - 1; row >= 0; row -= 1) {
+        const start = row * 7;
+        let response = matrix[start + 6];
+        for (let j = row + 1; j < length; j += 1) { response -= matrix[start + j] * values[j]; }
+        values[row] = response / matrix[start + row];
+        if !isFinite(values[row]) { return null; }
+    }
+    let coefficients: float[6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for (let i = 0; i < length; i += 1) { coefficients[columns[i]] = values[i] / norm[i]; }
+    return new FitSolution {coefficients: coefficients};
+}
+
+fn magnitudeRoot(value: float): float {
+    // Newton on a power-of-two-scaled mantissa, so small subnormal signals
+    // take the same well-conditioned iterations as ordinary input.
+    let mantissa = value;
+    let scale = 1.0;
+    while mantissa >= 4.0 { mantissa *= 0.25; scale *= 2.0; }
+    while mantissa < 1.0 { mantissa *= 4.0; scale *= 0.5; }
+    let root = (1.0 + mantissa) * 0.5;
+    for (let i = 0; i < 6; i += 1) { root = (root + mantissa / root) * 0.5; }
+    return root * scale;
+}
+
+fn residual(row: &FitRow, fit: &FitSolution): float {
+    let expected = 0.0;
+    for (let i = 0; i < 6; i += 1) { expected += row.basis[i] * fit.coefficients[i]; }
+    return row.response - expected;
+}
+
+fn score(data: &FitData, fit: &FitSolution): float {
+    let deviations: float[] = [];
+    const count = min(data.rows.length, 96);
+    for (let i = 0; i < count; i += 1) {
+        deviations.push(absFloat(residual(data.rows[i * data.rows.length / count], fit)));
+    }
+    sort(deviations);
+    return sortedMedian(deviations);
+}
+
+fn seedSubset(count: int, length: int, random: &mut u32): int[] {
+    let selected: int[] = [];
+    while selected.length < length {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        const index = int(random % u32(count));
+        let seen = false;
+        for (let i = 0; i < selected.length; i += 1) { if selected[i] == index { seen = true; break; } }
+        if !seen { selected.push(index); }
+    }
+    return selected;
+}
+
+fn validSolution(fit: &FitSolution, mode: NormalizationMode): bool {
+    if mode != NormalizationMode.Offset && fit.coefficients[3] <= 0.0 { return false; }
+    for (let i = 0; i < 6; i += 1) { if !isFinite(fit.coefficients[i]) { return false; } }
+    return true;
+}
+
+fn inliers(data: &FitData, fit: &FitSolution): int[] {
+    let centered: float[] = [];
+    for (let i = 0; i < data.rows.length; i += 1) { centered.push(residual(data.rows[i], fit)); }
+    sort(centered);
+    const median = sortedMedian(centered);
+    for (let i = 0; i < centered.length; i += 1) { centered[i] = absFloat(centered[i] - median); }
+    sort(centered);
+    const limit = max(data.precision * 4.0, 4.5 * 1.4826 * sortedMedian(centered));
+    let selected: int[] = [];
+    for (let i = 0; i < data.rows.length; i += 1) {
+        if absFloat(residual(data.rows[i], fit) - median) <= limit { selected.push(i); }
+    }
+    return selected;
+}
+
+fn robustFit(data: &FitData, mode: NormalizationMode, columns: &int[]): LocalNormalizationFit | null {
+    let best: FitSolution | null = null;
+    let error = 1.0e300;
+    match solve(data.rows, columns, []) {
+        candidate: FitSolution => {
+            if validSolution(candidate, mode) { error = score(data, candidate); best = candidate; }
+        },
+        null => {},
+    };
+    // The deterministic least-median start keeps saturated detector sites
+    // and high-leverage mismatches out of the final least-squares solve.
+    let random = u32(0xeb2a3d29);
+    for (let trial = 0; trial < 24 && error > data.precision * 2.0; trial += 1) {
+        const selected = seedSubset(data.rows.length, columns.length, random);
+        match solve(data.rows, columns, selected) {
+            candidate: FitSolution => {
+                if validSolution(candidate, mode) {
+                    const measured = score(data, candidate);
+                    if measured < error { error = measured; best = candidate; }
+                }
+            },
+            null => {},
+        };
+    }
+    let fit = match best {value: FitSolution => value, null => { return null; }};
+    let support = 0;
+    for (let pass = 0; pass < 4; pass += 1) {
+        const selected = inliers(data, fit);
+        support = selected.length;
+        if support < minimumNormalizationSamples { return null; }
+        match solve(data.rows, columns, selected) {
+            refined: FitSolution => { if !validSolution(refined, mode) { return null; } fit = refined; },
+            null => { return null; },
+        };
+    }
+    const gain = mode == NormalizationMode.Offset ? 1.0 : fit.coefficients[3] / data.targetScale;
+    const offset = mode == NormalizationMode.Scale ? 0.0 : data.responsePivot + fit.coefficients[0] - gain * data.targetPivot;
+    if !isFinite(gain) || gain <= 0.0 || !isFinite(offset) { return null; }
+    return new LocalNormalizationFit {gain: gain, offset: offset, support: support};
+}
+
+fn offsetFit(samples: &MatchedNormalizationSample[], axes: int): LocalNormalizationFit | null {
+    const data = fitData(samples, NormalizationMode.Offset);
+    match robustFit(data, NormalizationMode.Offset, basisColumns(1 | axes)) {
+        value: LocalNormalizationFit => { return value; }, null => {},
+    };
+    return robustFit(data, NormalizationMode.Offset, basisColumns(1));
+}
+
+export fn fitNormalizationPatch(samples: &MatchedNormalizationSample[], mode: NormalizationMode): LocalNormalizationFit | null {
+    if samples.length < minimumNormalizationSamples { return null; }
+    const axes = estimateAxes(samples);
+    if mode == NormalizationMode.Offset { return offsetFit(samples, axes); }
+    const data = fitData(samples, mode);
+    const base = mode == NormalizationMode.Affine ? 9 | axes : 8;
+    match robustFit(data, mode, basisColumns(base | (axes << 3))) {
+        result: LocalNormalizationFit => { return result; }, null => {},
+    };
+    if axes != 0 {
+        match robustFit(data, mode, basisColumns(base)) {
+            result: LocalNormalizationFit => { return result; }, null => {},
+        };
+    }
+    // The data can constrain the local additive sky field even when no
+    // positive independent gain can be measured against it.
+    if mode == NormalizationMode.Affine { return offsetFit(samples, axes); }
+    return new LocalNormalizationFit {gain: 1.0, offset: 0.0, support: samples.length};
+}

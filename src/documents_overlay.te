@@ -1,0 +1,66 @@
+import {isFinite} from "std/math";
+import {replace} from "std/memory";
+import {ImageView} from "std/ui/image";
+import {Image, rowsTopDown, validateImage} from "./image";
+import {DisplayRange, PreviewImage, renderPreview} from "./tone";
+
+// Average the actual protected fraction before downsampling. For a colour mask the display
+// represents mean protection across R, G and B. The scientific blend remains per component.
+export fn maskCoverage(mask: &Image, targetTopDown: bool, edge: int, inverted: bool): Result<f32[], string> {
+    validateImage(mask)?;
+    if edge <= 0 { return Err("Invalid mask preview edge"); }
+    const longest = mask.width > mask.height ? mask.width : mask.height;
+    const step = (longest + edge - 1) / edge;
+    const width = (mask.width + step - 1) / step;
+    const height = (mask.height + step - 1) / step;
+    const plane = mask.width * mask.height;
+    const reversed = targetTopDown != rowsTopDown(mask);
+    let result: f32[] = [];
+    result.reserve(width * height);
+    for (let y = 0; y < height; y += 1) {
+        const startY = (targetTopDown ? y : height - y - 1) * step;
+        const endY = startY + step < mask.height ? startY + step : mask.height;
+        for (let x = 0; x < width; x += 1) {
+            const startX = x * step;
+            const endX = startX + step < mask.width ? startX + step : mask.width;
+            let sum = 0.0;
+            for (let c = 0; c < mask.channels; c += 1) {
+                for (let row = startY; row < endY; row += 1) {
+                    const off = c * plane + (reversed ? mask.height - 1 - row : row) * mask.width;
+                    for (let col = startX; col < endX; col += 1) {
+                        const sample = float(mask.samples[off + col]);
+                        if !isFinite(sample) { sum += 1.0; }
+                        else {
+                            const weight = sample <= 0.0 ? 0.0 : sample >= 1.0 ? 1.0 : sample;
+                            sum += inverted ? weight : 1.0 - weight;
+                        }
+                    }
+                }
+            }
+            result.push(f32(sum / float((endY - startY) * (endX - startX) * mask.channels)));
+        }
+    }
+    return Ok(result);
+}
+
+export fn tintMask(preview: &mut PreviewImage, coverage: &f32[]): Result<null, string> {
+    if preview.width * preview.height != coverage.length || preview.rgba.length != coverage.length * 4 {
+        return Err("Mask preview dimensions differ");
+    }
+    for (let i = 0; i < coverage.length; i += 1) {
+        const alpha = float(coverage[i]) * 0.625;
+        if alpha == 0.0 { continue; }
+        const base = i * 4;
+        preview.rgba[base] = u8(int((1.0 - alpha) * float(preview.rgba[base]) + alpha * 255.0 + 0.5));
+        preview.rgba[base + 1] = u8(int((1.0 - alpha) * float(preview.rgba[base + 1]) + 0.5));
+        preview.rgba[base + 2] = u8(int((1.0 - alpha) * float(preview.rgba[base + 2]) + 0.5));
+    }
+    return Ok(null);
+}
+
+export fn overlayRaster(image: &Image, range: &DisplayRange, midtone: float, coverage: &f32[]): Result<ImageView, string> {
+    let preview = renderPreview(image, range, midtone)?;
+    tintMask(preview, coverage)?;
+    const pixels: u8[] = replace(preview.rgba, []);
+    return ImageView.fromRgba(preview.width, preview.height, pixels);
+}

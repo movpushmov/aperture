@@ -1,0 +1,213 @@
+import {decodeBase64, encodeBase64} from "std/encoding";
+import {Json, JsonEntry, integer, parse, stringify} from "std/json";
+import {clone} from "std/memory";
+import {addressOf, loadU64} from "std/raw";
+import {Similarity} from "./geometry";
+import {float64FromBits} from "./image";
+import {NormalizationMode, NormalizationModel, maximumNormalizationNodes, maximumNormalizationSamplesPerNode, minimumNormalizationSamples,
+    validateNormalizationModel} from "./local_normalization";
+import {normalizationModeName, parseNormalizationMode} from "./normalization_parameters";
+import {jsonValue, stringField} from "./plugins/bundle";
+import {RegistrationPlan, RegistrationPlanFrame, decodeRegistrationPlan, encodeRegistrationPlan,
+    validateRegistrationPlan} from "./registration_plan";
+import {normalizeRegistrationCfa} from "./registration_plan_json";
+
+const planKind = "YASIP Local Normalization";
+const nodeEncoding = "base64-f64le-gain-f64le-offset-u32le-support";
+const nodeBytes = 20;
+const maximumPlanNodes = 1000000;
+export const maximumNormalizationPlanBytes = 32 * 1024 * 1024;
+
+export struct NormalizationPlan {
+    registration: RegistrationPlan;
+    mode: NormalizationMode = NormalizationMode.Affine;
+    spacing: int = 128;
+    cfa: string | null = null;
+    models: NormalizationModel[];
+}
+
+export fn validateNormalizationSpacing(spacing: int): Result<null, string> =>
+    spacing >= 8 && spacing <= 100000000 ? Ok(null) : Err("Normalization spacing must be between 8 and 100000000 pixels");
+
+fn gridSize(extent: int, spacing: int): int => (extent - 1 + spacing - 1) / spacing + 1;
+
+fn gridNodes(columns: int, rows: int, planes: int): Result<int, string> {
+    if columns < 1 || columns > maximumNormalizationNodes || rows < 1 || rows > maximumNormalizationNodes
+        || (planes != 1 && planes != 3 && planes != 4) {
+        return Err("Invalid normalization grid dimensions");
+    }
+    const count = i64(columns) * i64(rows) * i64(planes);
+    if count > i64(maximumNormalizationNodes) { return Err("Normalization grid exceeds its per-frame node budget"); }
+    return Ok(int(count));
+}
+
+fn sameMapping(a: &Similarity, b: &Similarity): bool => a.real == b.real && a.imaginary == b.imaginary
+    && a.offsetX == b.offsetX && a.offsetY == b.offsetY;
+
+fn validateModel(model: &NormalizationModel, reference: &RegistrationPlanFrame, source: &RegistrationPlanFrame,
+    mode: NormalizationMode, spacing: int, cfa: bool): Result<int, string> {
+    if model.width != source.width || model.height != source.height || model.channels != source.channels
+        || model.topDown != source.topDown || !sameMapping(model.mapping, source.mapping) || model.referenceWidth != reference.width
+        || model.referenceHeight != reference.height || model.planes != (cfa ? 4 : source.channels) {
+        return Err("Normalization model geometry or mapping differs from its registered frame");
+    }
+    if model.columns != gridSize(reference.width, spacing) || model.rows != gridSize(reference.height, spacing) {
+        return Err("Normalization grid differs from the recorded spacing");
+    }
+    const count = gridNodes(model.columns, model.rows, model.planes)?;
+    validateNormalizationModel(model)?;
+    for (let i = 0; i < count; i += 1) {
+        const support = model.support[i];
+        if (support != 0 && support < minimumNormalizationSamples) || support > maximumNormalizationSamplesPerNode {
+            return Err("Invalid normalization fit support");
+        }
+        if (mode == NormalizationMode.Offset && model.gains[i] != 1.0)
+            || (mode == NormalizationMode.Scale && model.offsets[i] != 0.0) {
+            return Err("Normalization coefficients do not match the recorded mode");
+        }
+    }
+    return Ok(count);
+}
+
+export fn validateNormalizationConfiguration(registration: &RegistrationPlan, spacing: int, cfa: string | null): Result<null, string> {
+    validateRegistrationPlan(registration)?;
+    validateNormalizationSpacing(spacing)?;
+    if registration.frames.length < 2 { return Err("A normalization plan requires at least one moving frame"); }
+    const reference = &registration.frames[0];
+    match &cfa {
+        value: string => {
+            if normalizeRegistrationCfa(value)? != value || reference.channels != 1 {
+                return Err("CFA normalization requires a canonical Bayer mode and mono source images");
+            }
+        }, null => {},
+    };
+    const nodes = gridNodes(gridSize(reference.width, spacing), gridSize(reference.height, spacing), cfa == null ? reference.channels : 4)?;
+    if i64(nodes) * i64(registration.frames.length - 1) > i64(maximumPlanNodes) {
+        return Err("Normalization plan exceeds its total node budget");
+    }
+    return Ok(null);
+}
+
+export fn validateNormalizationPlan(plan: &NormalizationPlan): Result<null, string> {
+    validateNormalizationConfiguration(plan.registration, plan.spacing, plan.cfa)?;
+    if plan.models.length != plan.registration.frames.length - 1 {
+        return Err("A normalization plan requires one model for each moving frame");
+    }
+    const reference = &plan.registration.frames[0];
+    for (let i = 0; i < plan.models.length; i += 1) {
+        validateModel(plan.models[i], reference, plan.registration.frames[i + 1], plan.mode, plan.spacing, plan.cfa != null)?;
+    }
+    return Ok(null);
+}
+
+fn floatBits(value: float): u64 {
+    let stored = value;
+    return unsafe loadU64(unsafe addressOf(stored));
+}
+
+fn writeUint(bytes: &mut u8[], value: u64, width: int) {
+    for (let i = 0; i < width; i += 1) { bytes.push(u8((value >> (8 * i)) & u64(255))); }
+}
+
+fn readUint(bytes: &u8[], offset: int, width: int): u64 {
+    let value = u64(0);
+    for (let i = 0; i < width; i += 1) { value |= u64(bytes[offset + i]) << (8 * i); }
+    return value;
+}
+
+fn entry(key: &string, value: Json): JsonEntry => new JsonEntry {key: key, value: value};
+
+fn encodeModel(model: &NormalizationModel, index: int): Json {
+    let coefficients: u8[] = [];
+    coefficients.reserve(model.gains.length * nodeBytes);
+    // The coefficient stream is plane-major, followed by rows and columns.
+    for (let i = 0; i < model.gains.length; i += 1) {
+        writeUint(coefficients, floatBits(model.gains[i]), 8);
+        writeUint(coefficients, floatBits(model.offsets[i]), 8);
+        writeUint(coefficients, u64(model.support[i]), 4);
+    }
+    return Json.Object([entry("frame", integer(index)), entry("columns", integer(model.columns)), entry("rows", integer(model.rows)),
+        entry("planes", integer(model.planes)), entry("nodes", Json.String(encodeBase64(coefficients)))]);
+}
+
+export fn encodeNormalizationPlan(plan: &NormalizationPlan): Result<string, string> {
+    validateNormalizationPlan(plan)?;
+    const registration = parse(encodeRegistrationPlan(plan.registration)?)?;
+    let models: Json[] = [];
+    for (let i = 0; i < plan.models.length; i += 1) { models.pushMove(encodeModel(plan.models[i], i + 1)); }
+    const cfa: Json = match plan.cfa { value: string => Json.String(value), null => Json.Null, };
+    return stringify(Json.Object([entry("kind", Json.String(planKind)), entry("version", integer(1)),
+        entry("nodeEncoding", Json.String(nodeEncoding)), entry("referenceRegistration", registration),
+        entry("mode", Json.String(normalizationModeName(plan.mode))), entry("spacing", integer(plan.spacing)),
+        entry("cfa", cfa), entry("models", Json.Array(models))]));
+}
+
+fn fields(value: &Json, allowed: &string[]): Result<null, string> =>
+    match value.checkRecordKeys(allowed) { Ok(_) => Ok(null), Err(error) => Err(error.message), };
+fn field(value: &Json, key: &string): Result<Json, string> => jsonValue(value.get(key));
+fn intField(value: &Json, key: &string): Result<int, string> => jsonValue(field(value, key)?.asInt());
+
+fn decodeModel(value: &Json, reference: &RegistrationPlanFrame, source: &RegistrationPlanFrame,
+    index: int, spacing: int, cfa: bool, remaining: int): Result<NormalizationModel, string> {
+    fields(value, ["frame", "columns", "rows", "planes", "nodes"])?;
+    if intField(value, "frame")? != index { return Err("Normalization model frame index differs from the registration order"); }
+    const columns = intField(value, "columns")?;
+    const rows = intField(value, "rows")?;
+    const planes = intField(value, "planes")?;
+    if columns != gridSize(reference.width, spacing) || rows != gridSize(reference.height, spacing)
+        || planes != (cfa ? 4 : source.channels) {
+        return Err("Invalid normalization model layout for the registered frame");
+    }
+    const count = gridNodes(columns, rows, planes)?;
+    if count > remaining { return Err("Normalization plan exceeds its total node budget"); }
+    const packed = stringField(value, "nodes")?;
+    const length = count * nodeBytes;
+    if packed.length != (length + 2) / 3 * 4 { return Err("Normalization node payload length does not match the grid"); }
+    const bytes = decodeBase64(packed)?;
+    if bytes.length != length { return Err("Normalization node payload length does not match the grid"); }
+    let gains: float[] = [];
+    let offsets: float[] = [];
+    let support: int[] = [];
+    gains.reserve(count);
+    offsets.reserve(count);
+    support.reserve(count);
+    for (let i = 0; i < count; i += 1) {
+        const offset = i * nodeBytes;
+        gains.push(float64FromBits(readUint(bytes, offset, 8)));
+        offsets.push(float64FromBits(readUint(bytes, offset + 8, 8)));
+        const matches = readUint(bytes, offset + 16, 4);
+        if matches > u64(maximumNormalizationSamplesPerNode) { return Err("Invalid normalization fit support"); }
+        support.push(int(matches));
+    }
+    return Ok(new NormalizationModel {referenceWidth: reference.width, referenceHeight: reference.height,
+        width: source.width, height: source.height, channels: source.channels, topDown: source.topDown,
+        mapping: clone(source.mapping), columns: columns, rows: rows, planes: planes, gains: gains, offsets: offsets, support: support});
+}
+
+export fn decodeNormalizationPlan(text: &string): Result<NormalizationPlan, string> {
+    if text.length > maximumNormalizationPlanBytes { return Err("Normalization plan exceeds 32 MiB"); }
+    const root = parse(text)?;
+    fields(root, ["kind", "version", "nodeEncoding", "referenceRegistration", "mode", "spacing", "cfa", "models"])?;
+    if stringField(root, "kind")? != planKind || intField(root, "version")? != 1
+        || stringField(root, "nodeEncoding")? != nodeEncoding {
+        return Err("Unsupported normalization plan kind, version, or node encoding");
+    }
+    const registration = decodeRegistrationPlan(stringify(field(root, "referenceRegistration")?)?)?;
+    const mode = parseNormalizationMode(stringField(root, "mode")?)?;
+    const spacing = intField(root, "spacing")?;
+    const cfaField = field(root, "cfa")?;
+    const cfa: string | null = match &cfaField { Json.Null => null, _ => jsonValue(cfaField.asString())?, };
+    const values = jsonValue(field(root, "models")?.asArray())?;
+    validateNormalizationConfiguration(registration, spacing, cfa)?;
+    if values.length != registration.frames.length - 1 { return Err("A normalization plan requires one model for each moving frame"); }
+    let models: NormalizationModel[] = [];
+    let remaining = maximumPlanNodes;
+    for (let i = 0; i < values.length; i += 1) {
+        const model = decodeModel(values[i], registration.frames[0], registration.frames[i + 1], i + 1, spacing, cfa != null, remaining)?;
+        remaining -= model.gains.length;
+        models.pushMove(model);
+    }
+    const plan = new NormalizationPlan {registration: registration, mode: mode, spacing: spacing, cfa: cfa, models: models};
+    validateNormalizationPlan(plan)?;
+    return Ok(plan);
+}

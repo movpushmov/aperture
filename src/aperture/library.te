@@ -1,0 +1,161 @@
+import {tr} from "../localization";
+import {sort} from "std/collections";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {FileKind, canonicalize, metadata, readDirectory, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {clone} from "std/memory";
+import {isFullyQualified, join} from "std/path";
+import {environment} from "std/platform";
+import {endsWith, utf8} from "std/text";
+import {batchSubdirectory, ensureBatchDirectory} from "../batch_cache";
+import {batchJson, parseBatchJson} from "../batch_manifest";
+import {supportsImage} from "../plugins/admission";
+import {inspectBundle, validPluginId} from "../plugins/bundle";
+import {installedBundle} from "../plugins/catalog";
+import {GraphNode, NodeDefinition, NodeSettings} from "./graph";
+import {validateNodeCode} from "./operations";
+
+const librarySuffix = ".aperture-node";
+const maximumManifest = 128 * 1024;
+const maximumEntry = 256 * 1024;
+
+export struct LibraryNode {
+    definition: NodeDefinition;
+    origin: string = "";
+    revision: string = "";
+    pluginId: string = "";
+    pluginDigest: string = "";
+}
+
+fn libraryPath(): Result<string, string> {
+    const override = environment("APERTURE_NODE_DIR")?;
+    if override != null {
+        if !isFullyQualified(override)? { return Err(tr("Укажите абсолютный путь APERTURE_NODE_DIR")); }
+        return Ok(override);
+    }
+    return defaultNodes();
+}
+@cfg(os == "windows") {
+    fn defaultNodes(): Result<string, string> {
+        const home = environment("LOCALAPPDATA")? ?? "";
+        if !isFullyQualified(home)? { return Err(tr("Нет папки LOCALAPPDATA")); }
+        return join(home, "Aperture/Nodes");
+    }
+    fn writableLibrary(): Result<string, string> {
+        if environment("APERTURE_NODE_DIR")? != null { return ensureBatchDirectory(libraryPath()?); }
+        const root = canonicalize(environment("LOCALAPPDATA")? ?? "")?;
+        return batchSubdirectory(batchSubdirectory(root, "Aperture")?, "Nodes");
+    }
+} else {
+    @cfg(os == "linux") {
+        fn defaultNodes(): Result<string, string> {
+            const home = environment("HOME")? ?? "";
+            if !isFullyQualified(home)? { return Err(tr("Не удалось найти папку библиотеки нод")); }
+            return join(home, ".local/share/aperture/Nodes");
+        }
+
+        fn writableLibrary(): Result<string, string> {
+            if environment("APERTURE_NODE_DIR")? != null { return ensureBatchDirectory(libraryPath()?); }
+            const home = canonicalize(environment("HOME")? ?? "")?;
+            const library = batchSubdirectory(home, ".local")?;
+            const support = batchSubdirectory(library, "share")?;
+            return batchSubdirectory(batchSubdirectory(support, "aperture")?, "Nodes");
+        }
+    } else {
+        fn defaultNodes(): Result<string, string> {
+            const home = environment("HOME")? ?? "";
+            if !isFullyQualified(home)? { return Err(tr("Не удалось найти папку библиотеки нод")); }
+            return join(home, "Library/Application Support/Aperture/Nodes");
+        }
+
+        fn writableLibrary(): Result<string, string> {
+            if environment("APERTURE_NODE_DIR")? != null { return ensureBatchDirectory(libraryPath()?); }
+            const home = canonicalize(environment("HOME")? ?? "")?;
+            const library = batchSubdirectory(home, "Library")?;
+            const support = batchSubdirectory(library, "Application Support")?;
+            return batchSubdirectory(batchSubdirectory(support, "Aperture")?, "Nodes");
+        }
+    }
+}
+
+fn loadEntry(path: &string): Result<LibraryNode, string> {
+    const stamp = metadata(path)?;
+    if stamp == null || stamp.kind != FileKind.File || canonicalize(path)? != path {
+        return Err(tr("Нода библиотеки должна быть обычным файлом"));
+    }
+    const entry = parseBatchJson<LibraryNode>(readFileTextBounded(path, maximumEntry)?)?;
+    validateNodeCode(entry.definition)?;
+    if entry.definition.kind == "wasm" && (!validPluginId(entry.pluginId) || entry.pluginDigest.length != 64) {
+        return Err(tr("В запиcи WASM-ноды отсутствует проверенный модуль"));
+    }
+    return Ok(entry);
+}
+
+export fn listLibrary(): Result<LibraryNode[], string> {
+    const path = libraryPath()?;
+    if metadata(path)? == null { return Ok([]); }
+    const directory = canonicalize(path)?;
+    let names = readDirectory(directory)?;
+    sort(names);
+    let entries: LibraryNode[] = [];
+    for (let i = 0; i < names.length; i += 1) {
+        const name = names[i];
+        if !endsWith(name, librarySuffix) { continue; }
+        const entry = loadEntry(join(directory, name)?)?;
+        if name != entry.definition.id + librarySuffix { return Err(tr("Имя ноды не совпадает с её идентификатором")); }
+        entries.pushMove(entry);
+    }
+    return Ok(entries);
+}
+
+fn libraryWriteMode(path: &string, entry: &LibraryNode, replaceLocal: bool): Result<AtomicWriteMode | null, string> {
+    if metadata(path)? == null { return Ok(AtomicWriteMode.CreateNew); }
+    const previous = loadEntry(path)?;
+    if batchJson(previous)? == batchJson(entry)? { return Ok(null); }
+    if replaceLocal && previous.origin == "" && entry.origin == "" && previous.definition.kind == "expression" {
+        return Ok(AtomicWriteMode.Replace);
+    }
+    return Err(tr("Нода ") + entry.definition.id + tr(" уже установлена. Выберите другой идентификатор"));
+}
+
+export fn installLibraryNode(entry: &LibraryNode, replaceLocal: bool = false): Result<null, string> {
+    validateNodeCode(entry.definition)?;
+    const encoded = batchJson(entry)? + "\n";
+    if utf8(encoded)?.length > maximumEntry { return Err(tr("Описание ноды слишком большое")); }
+    const path = join(writableLibrary()?, entry.definition.id + librarySuffix)?;
+    const mode = libraryWriteMode(path, entry, replaceLocal)?;
+    if mode != null { writeTextAtomic(path, encoded, mode)?; }
+    return Ok(null);
+}
+
+export fn loadNodeManifest(path: &string): Result<NodeDefinition, string> {
+    const value = parseBatchJson<NodeDefinition>(readFileTextBounded(path, maximumManifest)?)?;
+    validateNodeCode(value)?;
+    return Ok(value);
+}
+
+export fn useLibraryNode(entry: &LibraryNode, id: int): GraphNode {
+    const kind = entry.definition.kind == "wasm" ? "plugin" : "custom";
+    return new GraphNode {id: id, kind: kind, title: entry.definition.name, settings: new NodeSettings {value: entry.definition.initial},
+        definition: clone(entry.definition), origin: entry.origin, revision: entry.revision,
+        command: entry.pluginId, pluginDigest: entry.pluginDigest};
+}
+
+export fn useWasmNode(pluginId: &string, id: int): Result<GraphNode, string> {
+    const installed = installedBundle(pluginId)?;
+    if !supportsImage(installed.manifest.profile) { return Err(tr("Этот WASM-плагин расширяет только интерфейс")); }
+    const parameter = clone(installed.manifest.parameter);
+    const value = parameter == null ? 0.0 : parameter.initial;
+    const label = parameter == null ? tr("Значение") : parameter.label;
+    const bytes = inspectBundle(installed.bytes)?.wasm;
+    const definition = new NodeDefinition {kind: "wasm", id: installed.manifest.id, name: installed.manifest.name,
+        bundle: installed.manifest.id, parameter: label, initial: value, mask: installed.manifest.mask, halo: installed.manifest.halo};
+    return Ok(useLibraryNode(new LibraryNode {definition: definition, pluginId: pluginId,
+        pluginDigest: encodeHex(sha256(bytes))}, id));
+}
+
+export fn libraryDestination(id: &string): Result<string, string> {
+    if !validPluginId(id) { return Err(tr("Некорректный идентификатор ноды")); }
+    return join(writableLibrary()?, id + librarySuffix);
+}

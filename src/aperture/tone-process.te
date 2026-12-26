@@ -1,0 +1,156 @@
+import {tr} from "../localization";
+import {FLOAT32_MAX, absFloat, isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {Image, validateImage} from "../image";
+import {CurveSettings, applyCurve, applyHistogram, curveValue} from "../intensity";
+import {applyStretch, autoRange} from "../tone";
+import {ToneLayer, compileCurve, layerIndex, levelSettings, validTone} from "./tone-map";
+
+@cfg(os == "windows") {
+    import native fn root3(x: float): float from "ucrtbase" as "cbrt";
+    import native fn root(x: float): float from "ucrtbase" as "sqrt";
+    import native fn power2(x: float): float from "ucrtbase" as "exp2";
+    import native fn angle(y: float, x: float): float from "ucrtbase" as "atan2";
+    import native fn sine(x: float): float from "ucrtbase" as "sin";
+    import native fn cosine(x: float): float from "ucrtbase" as "cos";
+} else {
+    import native fn root3(x: float): float from "m" as "cbrt";
+    import native fn root(x: float): float from "m" as "sqrt";
+    import native fn power2(x: float): float from "m" as "exp2";
+    import native fn angle(y: float, x: float): float from "m" as "atan2";
+    import native fn sine(x: float): float from "m" as "sin";
+    import native fn cosine(x: float): float from "m" as "cos";
+}
+
+const turn = 6.283185307179586;
+fn lab(x: float): float => x > 216.0 / 24389.0 ? unsafe root3(x) : (841.0 / 108.0) * x + 4.0 / 29.0;
+fn inverseLab(x: float): float => x > 6.0 / 29.0 ? x * x * x : (x - 4.0 / 29.0) * 108.0 / 841.0;
+
+struct ColorMaps {
+    curves: CurveSettings[];
+    light: int = -1;
+    a: int = -1;
+    b: int = -1;
+    chroma: int = -1;
+    hue: int = -1;
+    saturation: int = -1;
+    tonal: int = -1;
+    temperature: int = -1;
+    tint: int = -1;
+}
+
+fn compileColors(layers: &ToneLayer[]): Result<ColorMaps, string> {
+    let maps = new ColorMaps {curves: []};
+    for (let i = 0; i < layers.length; i += 1) {
+        const layer = &layers[i];
+        const index = maps.curves.length;
+        match layer.channel {
+            "L" => { maps.light = index; }, "a" => { maps.a = index; }, "b*" => { maps.b = index; },
+            "C" => { maps.chroma = index; }, "H" => { maps.hue = index; }, "S" => { maps.saturation = index; },
+            "sat" => { maps.tonal = index; }, "rb" => { maps.temperature = index; }, "gm" => { maps.tint = index; },
+            _ => { continue; },
+        };
+        maps.curves.pushMove(compileCurve(layer)?);
+    }
+    return Ok(maps);
+}
+
+// D65 linear RGB. Change L*, a*, b* before polar chroma/hue. For the
+// tonal controls all three axes sample the same pre-adjustment luminance.
+fn mapColor(image: &mut Image, maps: &ColorMaps): Result<null, string> {
+    if maps.curves.length == 0 { return Ok(null); }
+    if image.channels != 3 { return Err(tr("Цветовые кривые требуют кадр RGB")); }
+    const n = image.width * image.height;
+    const polar = maps.hue >= 0 || maps.chroma >= 0;
+    const perceptual = polar || maps.light >= 0 || maps.a >= 0 || maps.b >= 0;
+    const curves = &maps.curves;
+    for (let i = 0; i < n; i += 1) {
+        let r = float(image.samples[i]);
+        let g = float(image.samples[n + i]);
+        let b = float(image.samples[n * 2 + i]);
+        if !isFinite(r) || !isFinite(g) || !isFinite(b) { continue; }
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if perceptual {
+            const fx = lab((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047);
+            let fy = lab(0.2126729 * r + 0.7151522 * g + 0.0721750 * b);
+            const fz = lab((0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883);
+            let aa = 500.0 * (fx - fy);
+            let bb = 200.0 * (fy - fz);
+            if maps.light >= 0 { fy = (100.0 * curveValue(curves[maps.light], (116.0 * fy - 16.0) / 100.0) + 16.0) / 116.0; }
+            if maps.a >= 0 { aa = 256.0 * curveValue(curves[maps.a], 0.5 + aa / 256.0) - 128.0; }
+            if maps.b >= 0 { bb = 256.0 * curveValue(curves[maps.b], 0.5 + bb / 256.0) - 128.0; }
+            if polar {
+                let chroma = unsafe root(aa * aa + bb * bb);
+                let hue = unsafe angle(bb, aa) / turn;
+                if hue < 0.0 { hue += 1.0; }
+                if maps.chroma >= 0 { chroma = 150.0 * curveValue(curves[maps.chroma], chroma / 150.0); }
+                if maps.hue >= 0 { hue = curveValue(curves[maps.hue], hue); }
+                aa = chroma * unsafe cosine(turn * hue);
+                bb = chroma * unsafe sine(turn * hue);
+            }
+            const x = 0.95047 * inverseLab(fy + aa / 500.0);
+            const y = inverseLab(fy);
+            const z = 1.08883 * inverseLab(fy - bb / 200.0);
+            r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+            g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
+            b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+        }
+        if maps.saturation >= 0 {
+            const peak = max(r, max(g, b));
+            const span = peak - min(r, min(g, b));
+            if peak > 0.0 && span > 0.0 {
+                const factor = curveValue(curves[maps.saturation], span / peak) * peak / span;
+                r = peak + (r - peak) * factor;
+                g = peak + (g - peak) * factor;
+                b = peak + (b - peak) * factor;
+            }
+        }
+        if maps.tonal >= 0 {
+            const light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            const change = 2.0 * curveValue(curves[maps.tonal], lum) - 1.0;
+            r += change * (r - light);
+            g += change * (g - light);
+            b += change * (b - light);
+        }
+        if maps.temperature >= 0 {
+            const factor = unsafe power2(2.0 * curveValue(curves[maps.temperature], lum) - 1.0);
+            r *= factor;
+            b /= factor;
+        }
+        if maps.tint >= 0 {
+            const factor = unsafe power2(curveValue(curves[maps.tint], lum) - 0.5);
+            g *= factor * factor;
+            r /= factor;
+            b /= factor;
+        }
+        if !isFinite(r) || !isFinite(g) || !isFinite(b) || max(absFloat(r), max(absFloat(g), absFloat(b))) > float(FLOAT32_MAX) {
+            return Err(tr("Результат цветовой коррекции выходит за пределы Float32"));
+        }
+        image.samples[i] = f32(r);
+        image.samples[n + i] = f32(g);
+        image.samples[n * 2 + i] = f32(b);
+    }
+    image.cards.push("HISTORY Aperture color curves, linear RGB D65");
+    return Ok(null);
+}
+
+export fn applyTone(source: &Image, kind: &string, layers: &ToneLayer[]): Result<Image, string> {
+    validateImage(source)?;
+    if !validTone(kind, layers) { return Err(tr("Проверьте уровни и контрольные точки")); }
+    // A fixed evaluation order makes a preset independent of tab edit order.
+    const channels = ["r", "g", "b", "rgb"];
+    let result = clone(source);
+    for (let i = 0; i < channels.length; i += 1) {
+        const at = layerIndex(layers, channels[i]);
+        if at < 0 { continue; }
+        const layer = &layers[at];
+        if kind != "stretch" {
+            result = applyCurve(result, compileCurve(layer)?, true)?;
+        } else {
+            if layer.autoLevels { result = applyStretch(result, autoRange(result)?, 0.5, true)?; }
+            result = applyHistogram(result, levelSettings(layer))?;
+        }
+    }
+    if kind != "stretch" { mapColor(result, compileColors(layers)?)?; }
+    return Ok(result);
+}

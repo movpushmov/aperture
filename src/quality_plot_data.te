@@ -1,0 +1,206 @@
+import {tr} from "./localization";
+import {sort} from "std/collections";
+import {absFloat, isFinite, isqrt, max, min, round} from "std/math";
+import {fileName} from "std/path";
+import {toString} from "std/text";
+import {FrameMetrics, QualityFrame, QualityReport} from "./quality_report_types";
+
+export enum QualityColumn { Order, Filename, Approval, Stars, Fwhm, Eccentricity, Snr, Noise, Background, Gradient, Weight }
+export enum QualityMark { Accepted, Rejected, Reference }
+export struct QualitySort {column: QualityColumn = QualityColumn.Order; descending: bool = false;}
+
+export fn qualityColumnLabel(column: QualityColumn): string => match column {
+    QualityColumn.Order => "№", QualityColumn.Filename => tr("Файл"), QualityColumn.Approval => tr("Статус"),
+    QualityColumn.Stars => tr("Звёзды"), QualityColumn.Fwhm => "FWHM", QualityColumn.Eccentricity => tr("Эксц."),
+    QualityColumn.Snr => "SNR", QualityColumn.Noise => tr("Шум"), QualityColumn.Background => tr("Фон"),
+    QualityColumn.Gradient => tr("Градиент"), QualityColumn.Weight => tr("Вес"),
+};
+
+export fn qualityColumnUnit(column: QualityColumn): string => match column {
+    QualityColumn.Fwhm => "px",
+    QualityColumn.Noise => tr("ед. сигнала"), QualityColumn.Background => tr("ед. сигнала"), QualityColumn.Gradient => tr("ед. сигнала"),
+    QualityColumn.Weight => tr("отн. вес"),
+    _ => "",
+};
+
+export fn qualityFilename(frame: &QualityFrame): string => match fileName(frame.source.path) {
+    Ok(value) => value ?? frame.source.path, Err(_) => frame.source.path,
+};
+
+export fn qualityColumnValue(frame: &QualityFrame, column: QualityColumn): float | null {
+    if frame.error != "" { return null; }
+    return match &frame.metrics {
+        metrics: FrameMetrics => {
+            const value: float | null = match column {
+                QualityColumn.Stars => float(metrics.stars), QualityColumn.Fwhm => metrics.fwhm,
+                QualityColumn.Eccentricity => metrics.eccentricity, QualityColumn.Snr => metrics.snr,
+                QualityColumn.Noise => metrics.noise, QualityColumn.Background => metrics.background,
+                QualityColumn.Gradient => metrics.gradient, QualityColumn.Weight => frame.weight,
+                _ => null,
+            };
+            return value != null && isFinite(value) ? value : null;
+        },
+        null => null,
+    };
+}
+
+export fn qualityMetricText(value: float | null): string {
+    if value == null || !isFinite(value) { return "—"; }
+    if value == 0.0 { return "0"; }
+    const magnitude = absFloat(value);
+    if magnitude >= 0.001 && magnitude < 10000.0 { return toString(round(value * 10000.0) / 10000.0); }
+    let mantissa = value;
+    let power = 0;
+    while absFloat(mantissa) >= 10.0 { mantissa /= 10.0; power += 1; }
+    while absFloat(mantissa) < 1.0 { mantissa *= 10.0; power -= 1; }
+    return toString(round(mantissa * 1000.0) / 1000.0) + "e" + toString(power);
+}
+
+struct SortRow {index: int; value: float | null; name: string = "";}
+
+export fn qualityTableOrder(report: &QualityReport, ordering: &QualitySort): int[] {
+    const column = ordering.column;
+    const direction = ordering.descending ? -1 : 1;
+    let indices: int[] = [];
+    indices.reserve(report.frames.length);
+    if column == QualityColumn.Order {
+        for (let i = 0; i < report.frames.length; i += 1) { indices.push(ordering.descending ? report.frames.length - i - 1 : i); }
+        return indices;
+    }
+    let rows: SortRow[] = [];
+    rows.reserve(report.frames.length);
+    for (let i = 0; i < report.frames.length; i += 1) {
+        const frame = &report.frames[i];
+        const value: float | null = match column {
+            QualityColumn.Filename => null,
+            QualityColumn.Approval => frame.metrics == null || frame.error != "" ? null :
+                i == report.reference && frame.accepted ? 0.0 : frame.accepted ? 1.0 : 2.0,
+            _ => qualityColumnValue(frame, column),
+        };
+        rows.pushMove(new SortRow {index: i, value: value,
+            name: column == QualityColumn.Filename ? qualityFilename(frame) : ""});
+    }
+    sort(rows, (a, b) => {
+        if column == QualityColumn.Filename { return a.name == b.name ? 0 : (a.name < b.name ? -1 : 1) * direction; }
+        const left = a.value;
+        const right = b.value;
+        if left == null { return right == null ? 0 : 1; }
+        if right == null { return -1; }
+        return left == right ? 0 : (left < right ? -1 : 1) * direction;
+    });
+    for (let i = 0; i < rows.length; i += 1) { indices.push(rows[i].index); }
+    return indices;
+}
+
+// A zero count displays the entire sequence. Window and point indices always
+// refer to source order, even when the measurement table has been sorted.
+export struct QualityIndexWindow {start: int = 0; count: int = 0;}
+export struct QualityPlotPoint {index: int; value: float; mark: QualityMark; locked: bool = false;}
+export struct QualitySeries {
+    window: QualityIndexWindow;
+    points: QualityPlotPoint[];
+    low: float = 0.0;
+    high: float = 0.0;
+    missing: int = 0;
+}
+export struct QualityBin {accepted: int = 0; rejected: int = 0; reference: int = 0;}
+export struct QualityDistribution {bins: QualityBin[]; peak: int = 0;}
+
+export fn qualityWindow(requested: &QualityIndexWindow, total: int): QualityIndexWindow {
+    if requested.count <= 0 || requested.count >= total { return new QualityIndexWindow {count: max(0, total)}; }
+    return new QualityIndexWindow {start: min(total - requested.count, max(0, requested.start)), count: requested.count};
+}
+
+export fn zoomQualityWindow(current: &QualityIndexWindow, total: int, selected: int): QualityIndexWindow {
+    const window = qualityWindow(current, total);
+    const count = min(window.count, max(8, window.count / 2));
+    const anchor = selected >= window.start && selected < window.start + window.count ? selected : window.start + window.count / 2;
+    return qualityWindow(new QualityIndexWindow {start: anchor - count / 2, count: count}, total);
+}
+
+export fn shiftQualityWindow(current: &QualityIndexWindow, total: int, direction: int): QualityIndexWindow {
+    const window = qualityWindow(current, total);
+    const step = max(1, window.count / 2);
+    return qualityWindow(new QualityIndexWindow {start: window.start + (direction < 0 ? -step : step), count: window.count}, total);
+}
+
+export fn qualitySeries(report: &QualityReport, column: QualityColumn, requested: &QualityIndexWindow): QualitySeries {
+    const window = qualityWindow(requested, report.frames.length);
+    const start = window.start;
+    const count = window.count;
+    let series = new QualitySeries {window: window, points: [], missing: count};
+    series.points.reserve(count);
+    for (let i = start; i < start + count; i += 1) {
+        const frame = &report.frames[i];
+        const value = qualityColumnValue(frame, column);
+        if value == null { continue; }
+        if series.points.length == 0 { series.low = value; series.high = value; }
+        else { series.low = min(series.low, value); series.high = max(series.high, value); }
+        const mark: QualityMark = frame.accepted ? (i == report.reference ? QualityMark.Reference : QualityMark.Accepted) : QualityMark.Rejected;
+        series.points.pushMove(new QualityPlotPoint {index: i, value: value, mark: mark, locked: frame.locked});
+        series.missing -= 1;
+    }
+    return series;
+}
+
+export fn qualityMetricFraction(low: float, high: float, value: float): float {
+    if low == high { return 0.5; }
+    const span = high - low;
+    if !isFinite(span) { return (value * 0.5 - low * 0.5) / (high * 0.5 - low * 0.5); }
+    return (value - low) / span;
+}
+
+export fn qualityMetricAt(low: float, high: float, fraction: float): float {
+    if fraction <= 0.0 { return low; }
+    if fraction >= 1.0 { return high; }
+    const span = high - low;
+    return isFinite(span) ? low + span * fraction : low * (1.0 - fraction) + high * fraction;
+}
+
+export fn qualityBinNumber(fraction: float, bins: int): int =>
+    min(bins - 1, max(0, int(fraction * float(bins))));
+
+export fn qualityBinCount(bin: &QualityBin): int => bin.accepted + bin.rejected + bin.reference;
+
+export fn qualityDistribution(series: &QualitySeries): QualityDistribution {
+    let distribution = new QualityDistribution {bins: []};
+    if series.points.length == 0 { return distribution; }
+    const root = match isqrt(series.points.length) { Ok(value) => value, Err(_) => 1 };
+    const bins = series.low == series.high ? 1 : min(28, max(2, root));
+    for (let i = 0; i < bins; i += 1) { distribution.bins.pushMove(new QualityBin {}); }
+    for (let i = 0; i < series.points.length; i += 1) {
+        const point = &series.points[i];
+        const at = qualityBinNumber(qualityMetricFraction(series.low, series.high, point.value), bins);
+        match point.mark {
+            QualityMark.Accepted => { distribution.bins[at].accepted += 1; },
+            QualityMark.Rejected => { distribution.bins[at].rejected += 1; },
+            QualityMark.Reference => { distribution.bins[at].reference += 1; },
+        };
+        const height = qualityBinCount(distribution.bins[at]);
+        distribution.peak = max(distribution.peak, height);
+    }
+    return distribution;
+}
+
+// On the first click choose the closest measurement to the horizontal pointer.
+// Subsequent clicks in the same bin cycle its source ordinals, including ties.
+export fn qualityDistributionFrame(series: &QualitySeries, bins: int, fraction: float, selected: int): int {
+    if bins <= 0 || !isFinite(fraction) || fraction < 0.0 || fraction > 1.0 { return -1; }
+    const hit = qualityBinNumber(fraction, bins);
+    let first = -1;
+    let after = -1;
+    let nearest = -1;
+    let nearestDistance = 2.0;
+    let selectedInBin = false;
+    for (let i = 0; i < series.points.length; i += 1) {
+        const point = &series.points[i];
+        const position = qualityMetricFraction(series.low, series.high, point.value);
+        if qualityBinNumber(position, bins) != hit { continue; }
+        if first < 0 { first = point.index; }
+        if after < 0 && point.index > selected { after = point.index; }
+        if point.index == selected { selectedInBin = true; }
+        const distance = absFloat(fraction - position);
+        if distance < nearestDistance { nearest = point.index; nearestDistance = distance; }
+    }
+    return selectedInBin ? (after >= 0 ? after : first) : nearest;
+}

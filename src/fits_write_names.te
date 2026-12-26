@@ -1,0 +1,63 @@
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {endsWith, slice, utf8} from "std/text";
+import {fitsCardKey, quotedValue} from "./fits_tiles_cards";
+import {validViewId} from "./image_views";
+
+const fitsNameLimit = 68;
+const hashCharacters = 20;
+
+export fn fitsNameAlias(name: &string): Result<string, string> {
+    if !validViewId(name) { return Err("Invalid FITS image name " + name); }
+    if name.length <= fitsNameLimit { return Ok(slice(name, 0, name.length)); }
+    const digest = encodeHex(sha256(utf8(name)?));
+    return Ok(slice(name, 0, fitsNameLimit - hashCharacters - 1) + "_" + slice(digest, 0, hashCharacters));
+}
+
+export fn restoreFitsName(extension: &string, yasipId: &string): string {
+    if yasipId.length > fitsNameLimit {
+        match fitsNameAlias(yasipId) {
+            Ok(alias) => { if alias == extension { return slice(yasipId, 0, yasipId.length); } },
+            Err(_) => {},
+        };
+    }
+    return slice(extension, 0, extension.length);
+}
+
+export fn fitsNameCards(name: &string): Result<string[], string> {
+    const alias = fitsNameAlias(name)?;
+    const extension = "EXTNAME = '" + alias + "'";
+    if name.length <= fitsNameLimit { return Ok([extension]); }
+    // FITS 4.0 allows CONTINUE for user keywords. EXTNAME remains a
+    // single-card string, with the exact identifier stored as YASIPID.
+    const first = fitsNameLimit - 1;
+    return Ok(["LONGSTRN= 'OGIP 1.0'", extension, "YASIPID = '" + slice(name, 0, first) + "&'",
+        "CONTINUE  '" + slice(name, first, name.length) + "'"]);
+}
+
+fn replacedIdentity(key: &string, name: &string): bool =>
+    name != "" && (key == "EXTNAME" || key == "EXTVER" || key == "EXTLEVEL" || key == "YASIPID"
+        || (name.length > fitsNameLimit && key == "LONGSTRN"));
+
+fn continued(card: &string, key: &string): bool {
+    return match quotedValue(card, key) {
+        Ok(value) => endsWith(value, "&"),
+        Err(_) => false,
+    };
+}
+
+export fn appendFitsMetadata(output: &mut string[], source: &string[], name: &string, omit: &fn(&string): bool): void {
+    let omitContinuation = false;
+    for (let i = 0; i < source.length; i += 1) {
+        const card = &source[i];
+        const key = fitsCardKey(card);
+        if key == "CONTINUE" && omitContinuation {
+            omitContinuation = continued("CONTINUE= " + slice(card, 10, card.length), key);
+        } else if omit(key) || replacedIdentity(key, name) {
+            omitContinuation = continued(card, key);
+        } else {
+            output.push(source[i]);
+            omitContinuation = false;
+        }
+    }
+}

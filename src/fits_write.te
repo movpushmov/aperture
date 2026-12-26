@@ -1,0 +1,177 @@
+import {reportFailure} from "./diagnostics";
+import {sort} from "std/collections";
+import {appendBytes, canonicalize} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {TempOptions, createFile} from "std/fs/temp";
+import {read} from "std/memory";
+import {padEnd, padStart, toLowerCase, toString, utf8} from "std/text";
+import {appendCard, cardKey, maximumFileBytes, replacedCard, saveFits} from "./fits";
+import {encodeFitsChecksum, fitsChecksum, foldFitsChecksum} from "./fits_checksum_core";
+import {appendFitsMetadata, fitsNameAlias, fitsNameCards} from "./fits_write_names";
+import {Image, float32Bits, validateImage} from "./image";
+import {LiveImage} from "./image_views";
+
+export {fitsNameCards} from "./fits_write_names";
+
+const recordSize = 2880;
+const cardSize = 80;
+const maximumHeaderCards = recordSize * 1024 / cardSize;
+const pixelBlockSamples = recordSize * 64 / 4;
+
+fn padded(length: int): int => ((length + recordSize - 1) / recordSize) * recordSize;
+
+fn numericCard(key: &string, value: &string): string => padEnd(key, 8) + "= " + padStart(value, 20);
+
+export fn encodeFitsHeader(cards: &string[], dataSum: u32 | null): Result<u8[], string> {
+    const terminators = dataSum == null ? 1 : 3;
+    if cards.length > maximumHeaderCards - terminators { return Err("FITS output header exceeds its size limit"); }
+    let header: u8[] = [];
+    header.reserve(padded((cards.length + terminators) * cardSize));
+    for (let index = 0; index < cards.length; index += 1) {
+        const card = &cards[index];
+        const key = cardKey(card);
+        if key == "END" || key == "CHECKSUM" || key == "DATASUM" {
+            return Err("FITS output header already includes " + key);
+        }
+        appendCard(header, card)?;
+    }
+    let checksumPosition = 0;
+    if dataSum != null {
+        appendCard(header, "DATASUM = '" + toString(dataSum) + "' / Data unit checksum")?;
+        checksumPosition = header.length + 11;
+        appendCard(header, "CHECKSUM= '0000000000000000' / HDU checksum")?;
+    }
+    appendCard(header, "END")?;
+    while header.length % recordSize != 0 { header.push(u8(32)); }
+    if dataSum != null {
+        const sum = foldFitsChecksum(u64(fitsChecksum(header)?) + u64(dataSum));
+        const encoded = utf8(encodeFitsChecksum(sum))?;
+        for (let i = 0; i < encoded.length; i += 1) { header[checksumPosition + i] = encoded[i]; }
+    }
+    return Ok(header);
+}
+
+export fn emptyFitsPrimary(checksums: bool): Result<u8[], string> {
+    let sum: u32 | null = null;
+    if checksums { sum = u32(0); }
+    return encodeFitsHeader([numericCard("SIMPLE", "T"), numericCard("BITPIX", "8"),
+        numericCard("NAXIS", "0"), numericCard("EXTEND", "T")], sum);
+}
+
+fn frameHeader(image: &Image, name: &string): Result<string[], string> {
+    const extension = name != "";
+    let cards = [
+        extension ? "XTENSION= 'IMAGE   '" : numericCard("SIMPLE", "T"),
+        numericCard("BITPIX", "-32"),
+        numericCard("NAXIS", image.channels == 1 ? "2" : "3"),
+        numericCard("NAXIS1", toString(image.width)),
+        numericCard("NAXIS2", toString(image.height)),
+    ];
+    if image.channels == 3 { cards.push(numericCard("NAXIS3", "3")); }
+    if extension {
+        cards.push(numericCard("PCOUNT", "0"));
+        cards.push(numericCard("GCOUNT", "1"));
+        const names = fitsNameCards(name)?;
+        for (let i = 0; i < names.length; i += 1) { cards.push(names[i]); }
+    }
+    appendFitsMetadata(cards, image.cards, name, replacedCard);
+    return Ok(cards);
+}
+
+fn outputWord(sample: f32): u32 {
+    const bits = float32Bits(sample);
+    return (bits & u32(0x7fffffff)) == u32(0x7f800000) ? u32(0x7fc00000) : bits;
+}
+
+fn sampleChecksum(image: &Image): u32 {
+    let sum = u64(0);
+    for (let index = 0; index < image.samples.length; index += 1) {
+        sum += u64(outputWord(image.samples[index]));
+    }
+    // Float32 words are already aligned. The following FITS record padding
+    // consists only of zero words and has no effect on this sum.
+    return foldFitsChecksum(sum);
+}
+
+fn rasterBlock(image: &Image, first: int, words: int): u8[] {
+    let bytes: u8[] = [];
+    bytes.reserve(padded(words * 4));
+    for (let index = first; index < first + words; index += 1) {
+        const bits = outputWord(image.samples[index]);
+        bytes.push(u8((bits >> 24) & u32(255)));
+        bytes.push(u8((bits >> 16) & u32(255)));
+        bytes.push(u8((bits >> 8) & u32(255)));
+        bytes.push(u8(bits & u32(255)));
+    }
+    while bytes.length % recordSize != 0 { bytes.push(u8(0)); }
+    return bytes;
+}
+
+fn appendFrame(file: &string, image: &Image, name: &string, checksums: bool, space: int): Result<int, string> {
+    const count = validateImage(image)?;
+    const size = padded(count * 4);
+    if size > space - recordSize { return Err("FITS output exceeds the byte limit"); }
+    let sum: u32 | null = null;
+    if checksums { sum = sampleChecksum(image); }
+    const header = encodeFitsHeader(frameHeader(image, name)?, sum)?;
+    if header.length > space - size { return Err("FITS output exceeds the byte limit"); }
+    appendBytes(file, header)?;
+    let index = 0;
+    while index < count {
+        const left = count - index;
+        const block = left < pixelBlockSamples ? left : pixelBlockSamples;
+        appendBytes(file, rasterBlock(image, index, block))?;
+        index += block;
+    }
+    return Ok(header.length + size);
+}
+
+export fn saveFitsWithChecksums(path: &string, image: &Image, mode: AtomicWriteMode, checksums: bool): Result<null, string> {
+    if !checksums { return saveFits(path, image, mode); }
+    const staging = createFile(new TempOptions {prefix: "yasip-fits-", suffix: ".part"})?;
+    defer { reportFailure(staging.cleanup()); }
+    const temporary = canonicalize(staging.path())?;
+    const size = appendFrame(temporary, image, "", true, maximumFileBytes)?;
+    copyFileAtomic(path, temporary, size, mode)?;
+    return Ok(null);
+}
+
+export fn validateFitsNames(frames: &LiveImage[]): Result<null, string> {
+    if frames.length == 0 { return Err("FITS image set is empty"); }
+    // Each nonempty image adds at least one header and one data record.
+    if frames.length > (maximumFileBytes - recordSize) / (2 * recordSize) {
+        return Err("FITS image set exceeds the file size limit");
+    }
+    let names: string[] = [];
+    names.reserve(frames.length);
+    for (let index = 0; index < frames.length; index += 1) {
+        // CFITSIO's named HDU selection is case-insensitive.
+        names.push(toLowerCase(fitsNameAlias(frames[index].id)?));
+    }
+    sort(names);
+    for (let index = 1; index < names.length; index += 1) {
+        if names[index] == names[index - 1] { return Err("Duplicate FITS EXTNAME " + names[index]); }
+    }
+    return Ok(null);
+}
+
+export fn saveFitsSet(path: &string, frames: &LiveImage[], mode: AtomicWriteMode, checksums: bool): Result<null, string> {
+    validateFitsNames(frames)?;
+    const staging = createFile(new TempOptions {prefix: "yasip-mef-", suffix: ".part"})?;
+    defer { reportFailure(staging.cleanup()); }
+    const temporary = canonicalize(staging.path())?;
+    const primary = emptyFitsPrimary(checksums)?;
+    appendBytes(temporary, primary)?;
+    let bytes = primary.length;
+    for (let index = 0; index < frames.length; index += 1) {
+        const frame = &frames[index];
+        const name = frame.id;
+        const remaining = maximumFileBytes - bytes;
+        match read(frame.image, image => appendFrame(temporary, image, name, checksums, remaining)) {
+            Ok(length) => { bytes += length; },
+            Err(error) => { return Err("FITS HDU " + toString(index + 1) + " (" + name + "): " + error); },
+        };
+    }
+    copyFileAtomic(path, temporary, bytes, mode)?;
+    return Ok(null);
+}

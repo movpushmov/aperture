@@ -1,0 +1,83 @@
+import {tr} from "./localization";
+import { Store, store } from "std/reactivity";
+import { parse } from "std/schema";
+import { ProcessField, processParameter } from "./process_field";
+import { ExportParameters, settingsFor } from "./export_parameters";
+import { ExportSettings } from "./format_export";
+
+export struct ExportForm {
+    scope: ProcessField;
+    format: ProcessField;
+    gzipCodec: ProcessField;
+    xisfCodec: ProcessField;
+    fitsChecksum: ProcessField;
+    xisfChecksum: ProcessField;
+    tile: ProcessField;
+    gzipLevel: ProcessField;
+    xisfLevel: ProcessField;
+    shuffle: ProcessField;
+    error: Store<string>;
+}
+
+export fn newExportForm(): ExportForm => new ExportForm {
+    scope: processParameter(tr("Кадры"), "Все кадры", ["Все кадры", "Текущий кадр"]),
+    format: processParameter(tr("Формат"), "FITS", ["FITS", "FITS.fz", "XISF"]),
+    gzipCodec: processParameter(tr("Сжатие плиток"), "gzip2", ["gzip2", "gzip1"]),
+    xisfCodec: processParameter(tr("Сжатие блоков"), "zstd", ["zstd", "zlib", "lz4", "lz4hc", "none"]),
+    fitsChecksum: processParameter(tr("Контрольные суммы HDU"), "fits", ["fits", "none"]),
+    xisfChecksum: processParameter(
+        tr("Контрольная сумма блока"),
+        "sha-256",
+        ["sha-256", "sha-512", "sha3-256", "sha3-512", "sha-1", "none"]
+    ),
+    tile: processParameter(tr("Размер плитки (ширина x высота)"), "256x32"),
+    gzipLevel: processParameter(tr("Уровень gzip (0–9)"), "6"),
+    xisfLevel: processParameter(tr("Уровень сжатия (1–100, пусто для авто)"), ""),
+    shuffle: processParameter(tr("Группировать байты Float32"), "Да", ["Да", "Нет"]),
+    error: store(""),
+};
+
+export fn ExportForm.extension(self: &Self): string {
+    return match self.format.input.value {
+        "XISF" => ".xisf",
+        "FITS.fz" => ".fits.fz",
+        _ => ".fits",
+    };
+}
+
+fn levelOf(control: &ProcessField): Result<int | null, string> {
+    const value = control.input.value;
+    if value == "" {
+        return Ok(null);
+    }
+
+    return match parse<int>(value) {
+        Ok(number) => Ok(number),
+        Err(_) => Err(tr("Введите целое число для уровня сжатия")),
+    };
+}
+
+export fn ExportForm.settings(self: &Self): Result<ExportSettings, string> {
+    let params = new ExportParameters {};
+
+    const ext = self.extension();
+    if ext == ".xisf" {
+        const codec = self.xisfCodec.input.value;
+        if codec != "none" {
+            params.shuffle = self.shuffle.input.value == "Да";
+            params.level = levelOf(self.xisfLevel)?;
+        }
+
+        params.codec = codec;
+        params.checksum = self.xisfChecksum.input.value;
+    } else {
+        params.checksum = self.fitsChecksum.input.value;
+        if ext == ".fits.fz" {
+            params.codec = self.gzipCodec.input.value;
+            params.tile = self.tile.input.value;
+            params.level = levelOf(self.gzipLevel)?;
+        }
+    }
+
+    return settingsFor(ext, params);
+}

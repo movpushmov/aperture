@@ -1,0 +1,215 @@
+import {extensionLabel, tr} from "../localization";
+import {resetEditor} from "std/ui/forms";
+import {reportFailure} from "../diagnostics";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {clone} from "std/memory";
+import {documentDialogs} from "../file_panels";
+import {ownFuture, sleep} from "std/tasks";
+import {endsWith, toString} from "std/text";
+import {ExampleSelection, PluginReplacement, PluginInfo, installedBundle, pluginUpgrade, replaceBundledPlugin, selectBundledPlugin, setPluginEnabled} from "../plugins/catalog";
+import {BundledExample, bundledExamples} from "../plugins/examples";
+import {catalogDemo} from "./demo";
+import {Member} from "./archives";
+import {LibraryNode} from "./library";
+import {exportNode, installDelivery, makePack, packageLabel} from "./packages";
+import {dataRoot} from "./studio_state";
+import {diskCache, pruneCache} from "./storage";
+import {GraphWorkspace, clearGraphCache, cancelTask, toolDemoFor, dialogStatus, hideToolHint, reloadLibrary, showLibrary, status} from "./session";
+
+fn inspectCache(s: &GraphWorkspace, clear: bool): Result<null, string> {
+    const prefs = s.studio.prefs.value;
+    const limit = clear ? i64(0) : i64(prefs.quotaGB) * 1073741824;
+    s.studio.usage.value = pruneCache(diskCache(dataRoot()?)?, limit, prefs.retention)?;
+    return Ok(null);
+}
+
+export fn updateUsage(s: &GraphWorkspace, clear: bool = false) {
+    if clear { clearGraphCache(s); }
+    match inspectCache(s, clear) {
+        Ok(_) => { if clear { s.notice.value = tr("Кэш очищен"); } },
+        Err(error) => { s.notice.value = error; },
+    };
+}
+
+export fn preferences(s: &GraphWorkspace, section: int) {
+    hideToolHint(s);
+    cancelTask(s.importTask);
+    s.studio.dropdown.value = u64(0);
+    s.studio.section.value = section;
+    s.studio.page.value = "settings";
+    resetEditor(s.studio.query);
+    s.studio.catalog.value = false;
+    s.studio.filter.value = 0;
+    s.studio.installedFilter.value = 0;
+    s.studio.detail.value = -1;
+    s.modal.value = "";
+    s.notice.value = "";
+    if section == 2 { updateUsage(s); }
+    reloadLibrary(s);
+    match bundledExamples() { Ok(items) => { s.studio.examples.value = items; }, Err(error) => { s.notice.value = error; } };
+}
+
+export fn acceptDelivery(s: &GraphWorkspace) {
+    const plan = s.studio.pending.value;
+    if plan == null { return; }
+    match installDelivery(plan) {
+        Ok(_) => {
+            s.studio.pending.value = null;
+            s.modal.value = "";
+            if s.studio.page.value == "settings" { preferences(s, 4); }
+            else { showLibrary(s); }
+            s.notice.value = tr("Установлено · ") + packageLabel(plan);
+            if plan.plugins.length == 1 && plan.nodes.length == 0 && !s.studio.enableAfterInstall.value {
+                match setPluginEnabled(plan.plugins[0].manifest.id, false) {
+                    Ok(_) => { reloadLibrary(s); },
+                    Err(reason) => { s.notice.value = tr("Плагин установлен, отключение не удалось · ") + reason; },
+                };
+            }
+        },
+        Err(error) => { s.notice.value = error; },
+    };
+}
+
+export fn enabled(plugins: &PluginInfo[], id: &string): bool {
+    if id == "" { return true; }
+    for (let i = 0; i < plugins.length; i += 1) {
+        if plugins[i].manifest.id == id { return plugins[i].enabled; }
+    }
+    return false;
+}
+
+export fn dependency(nodes: &LibraryNode[], id: &string): bool {
+    for (let i = 0; i < nodes.length; i += 1) { if nodes[i].pluginId == id { return true; } }
+    return false;
+}
+
+export fn togglePlugin(s: &GraphWorkspace, id: &string, on: bool) {
+    status(s, setPluginEnabled(id, on));
+    reloadLibrary(s);
+}
+
+async fn catalogTask(s: GraphWorkspace, example: BundledExample): null {
+    await sleep(16);
+    match selectBundledPlugin(example) {
+        Ok(selection) => {
+            match selection {
+                ExampleSelection.Installed(info) => {
+                    reportFailure(s.studio.freshPlugin.set(info.id));
+                    reportFailure(s.notice.set(tr("Установлен · ") + info.name));
+                },
+                ExampleSelection.Present(info) => { reportFailure(s.notice.set(tr("Уже установлен · ") + info.name)); },
+                ExampleSelection.Confirm(replacement) => {
+                    reportFailure(s.studio.replacement.set(replacement));
+                    reportFailure(s.modal.set("replace-plugin"));
+                    reportFailure(s.notice.set(""));
+                },
+            };
+        },
+        Err(error) => { reportFailure(s.notice.set(error)); },
+    };
+    reloadLibrary(s);
+    reportFailure(s.importTask.set(null));
+    return null;
+}
+
+export fn catalogInstall(s: &GraphWorkspace, example: &BundledExample) {
+    cancelTask(s.importTask);
+    s.notice.value = tr("Установка · ") + extensionLabel(example.id, example.name);
+    s.importTask.value = catalogTask(clone(s), clone(example));
+}
+
+async fn applyUpdate(s: GraphWorkspace, replacement: PluginReplacement): null {
+    // Let the window dismiss the confirmation and show the active operation
+    // before validation and atomic replacement enter the catalog lock.
+    await sleep(16);
+    match replaceBundledPlugin(replacement) {
+        Ok(info) => {
+            reportFailure(s.studio.replacement.set(null));
+            reloadLibrary(s);
+            const verb = pluginUpgrade(replacement.installedVersion, info.version) ? tr("Обновлён") : tr("Заменён");
+            reportFailure(s.notice.set(verb + " · " + info.name + " " + info.version));
+        },
+        Err(error) => { reportFailure(s.notice.set(error)); },
+    };
+    reportFailure(s.importTask.set(null));
+    return null;
+}
+
+export fn confirmUpdate(s: &GraphWorkspace) {
+    const replacement = s.studio.replacement.value;
+    if replacement == null { return; }
+    cancelTask(s.importTask);
+    s.modal.value = "";
+    const operation = pluginUpgrade(replacement.installedVersion, replacement.example.version) ? tr("Обновление") : tr("Замена");
+    s.notice.value = operation + " · " + extensionLabel(replacement.example.id, replacement.example.name);
+    s.importTask.value = applyUpdate(clone(s), replacement);
+}
+
+export fn selected(items: &string[], id: &string): bool {
+    for (let i = 0; i < items.length; i += 1) { if items[i] == id { return true; } }
+    return false;
+}
+
+export fn pick(s: &GraphWorkspace, id: &string) {
+    let items = s.studio.picked.value;
+    for (let i = 0; i < items.length; i += 1) {
+        if items[i] == id { items.splice(i, 1); s.studio.picked.value = items; return; }
+    }
+    if items.length >= 64 { s.notice.value = tr("В паке может быть до 64 файлов"); return; }
+    items.push(id);
+    s.studio.picked.value = items;
+}
+
+fn members(s: &GraphWorkspace): Result<Member[], string> {
+    const choice = s.studio.picked.value;
+    const nodes = s.library.value;
+    const plugins = s.plugins.value;
+    let items: Member[] = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+        const name = nodes[i].definition.id + ".anode";
+        if selected(choice, name) { items.pushMove(new Member {name: name, bytes: exportNode(nodes[i])?}); }
+    }
+    for (let i = 0; i < plugins.length; i += 1) {
+        const id = plugins[i].manifest.id;
+        const name = id + ".aplugin";
+        if selected(choice, name) { items.pushMove(new Member {name: name, bytes: installedBundle(id)?.bytes}); }
+    }
+    if choice.length == 0 || items.length != choice.length { return Err(tr("Выберите ноды или плагины для экспорта")); }
+    return Ok(items);
+}
+
+export fn exportPicked(s: &GraphWorkspace, single: bool): Result<null, string> {
+    const items = members(s)?;
+    const name = single ? items[0].name : "Aperture.apack";
+    const ext = single ? (endsWith(name, ".anode") ? ".anode" : ".aplugin") : ".apack";
+    const bytes = single ? clone(items[0].bytes) : makePack(items)?;
+    const target = clone(s);
+    dialogStatus(s, documentDialogs().withSaveFile(name, path => {
+        writeBytesAtomic(endsWith(path, ext) ? path : path + ext, bytes, AtomicWriteMode.CreateNew)?;
+        target.modal.value = "";
+        target.notice.value = tr("Экспортировано · ") + toString(items.length);
+        target.studio.picked.value = [];
+        return Ok(null);
+    }));
+    return Ok(null);
+}
+
+async fn renderExample(s: GraphWorkspace, example: BundledExample): null {
+    await sleep(1);
+    match (await ownFuture(catalogDemo(example.id, example.path))) {
+        Ok(demo) => { let demos = s.toolDemos.value; demos.pushMove(demo); reportFailure(s.toolDemos.set(demos)); },
+        Err(error) => { reportFailure(s.notice.set(error)); },
+    };
+    reportFailure(s.importTask.set(null));
+    return null;
+}
+
+export fn openExample(s: &GraphWorkspace, index: int) {
+    cancelTask(s.importTask);
+    s.notice.value = "";
+    s.studio.detail.value = index;
+    const examples = s.studio.examples.value;
+    if index < 0 || index >= examples.length { return; }
+    const example = clone(examples[index]);
+    if !example.ui && toolDemoFor(s, example.id) == null { s.importTask.value = renderExample(clone(s), example); }
+}

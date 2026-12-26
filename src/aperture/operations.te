@@ -1,0 +1,136 @@
+import {tr} from "../localization";
+import {applyGhs, GhsSettings} from "./ghs";
+import {ToneLayer} from "./tone-map";
+import {applyTone} from "./tone-process";
+import {applySignalTool} from "./signal";
+import {max, min} from "std/math";
+import {clone} from "std/memory";
+import {toString, trim} from "std/text";
+import {applyBackground, parseBackground} from "../background";
+import {Image} from "../image";
+import {NamedImage} from "../image_views";
+import {CurveInterpolation, CurvePoint, IntensityChannel, applyCurve, makeCurve} from "../intensity";
+import {PixelMathSettings, applyPixelMath, parsePixelMath, pixelMathViewIds} from "../pixelmath";
+import {applyImageProcessWithViews, parseImageProcess, processByCommand} from "../processes";
+import {applyRangeMask, parseRangeMask} from "../range_mask";
+import {applyStretch, autoRange} from "../tone";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {supportsImage} from "../plugins/admission";
+import {inspectBundle, parameterValue} from "../plugins/bundle";
+import {installedBundle} from "../plugins/catalog";
+import {runGroupPlugin} from "../plugins/runner";
+import {groupValue, GraphNode, GraphStep, NodeDefinition, NodeSettings, validateDefinition} from "./graph";
+import {apertureMix, deconvolveImage, smoothImage, starBackground, starMaskImage} from "./filters";
+
+fn compiledExpression(expression: &string, amount: float): Result<PixelMathSettings, string> {
+    const settings = parsePixelMath([trim(expression), "", "", "same", "preserve", "amount=" + toString(amount)], 0)?;
+    const ids = pixelMathViewIds(settings);
+    for (let i = 0; i < ids.length; i += 1) {
+        if ids[i] != "Mask" { return Err(tr("В коде ноды доступны вход $T, связанная Mask и параметр amount")); }
+    }
+    return Ok(settings);
+}
+
+export fn validateNodeCode(definition: &NodeDefinition): Result<null, string> {
+    validateDefinition(definition)?;
+    if definition.kind == "expression" { compiledExpression(definition.expression, definition.initial)?; }
+    return Ok(null);
+}
+
+fn builtIn(source: &Image, command: &string, arguments: &string[], views: &NamedImage[]): Result<Image, string> {
+    const choice = processByCommand(command);
+    if choice == null { return Err(tr("Неизвестный процесс ") + command); }
+    return applyImageProcessWithViews(source, parseImageProcess(choice.id, arguments, 0)?, views, "");
+}
+
+fn applyOperation(kind: &string, command: &string, arguments: &string[], settings: &NodeSettings,
+    source: &Image, views: &NamedImage[]): Result<Image, string> {
+    if kind == "ghs" { return applyGhs(source, clone(settings.ghs) ?? new GhsSettings {}); }
+    match &settings.tones {
+        layers: ToneLayer[] => { return applyTone(source, kind, layers); },
+        null => {},
+    };
+    const strength = max(0.0, min(1.0, settings.value));
+    return match kind {
+        "background" => {
+            const surface = settings.mode == "" ? "plane" : settings.mode;
+            const model = applyBackground(source, parseBackground(["subtract", surface], 0)?)?;
+            apertureMix(source, model, strength)
+        },
+        "stretch" => applyStretch(source, autoRange(source)?, 0.5 - 0.46 * strength, true),
+        "curves" => {
+            const shift = 0.24 * (strength - 0.5) * 2.0;
+            const curve = makeCurve(IntensityChannel.RGBK, CurveInterpolation.Pchip, [
+                new CurvePoint {x: 0.0, y: 0.0}, new CurvePoint {x: 0.25, y: 0.25 - shift},
+                new CurvePoint {x: 0.5, y: 0.5}, new CurvePoint {x: 0.75, y: 0.75 + shift},
+                new CurvePoint {x: 1.0, y: 1.0}])?;
+            applyCurve(source, curve, true)
+        },
+        "star-mask" => starMaskImage(source, settings),
+        "range-mask" => applyRangeMask(source, parseRangeMask([toString(strength), "1", "0.05", toString(settings.radius)], 0)?),
+        "soften-mask" => smoothImage(source, settings.radius),
+        "denoise" => apertureMix(source, smoothImage(source, settings.radius)?, strength),
+        "detail" => apertureMix(source, smoothImage(source, settings.radius)?, -2.0 * strength),
+        "deconvolution" => deconvolveImage(source, settings),
+        "builtin" => builtIn(source, command, arguments, views),
+        _ => applySignalTool(source, kind, settings),
+    };
+}
+
+export fn stepParameter(step: &GraphStep, bytes: &u8[], value: float): Result<float | null, string> {
+    const bundle = inspectBundle(bytes)?;
+    if step.command != bundle.manifest.id || step.pluginDigest != encodeHex(sha256(bundle.wasm)) ||
+        !supportsImage(bundle.manifest.profile) || bundle.manifest.mask || step.halo != bundle.manifest.halo {
+        return Err(tr("Проверьте версию плагина в группе · ") + step.command);
+    }
+    if bundle.manifest.parameter == null { return Ok(null); }
+    return Ok(parameterValue(bundle.manifest, value)?);
+}
+
+export fn checkGroupPlugins(node: &GraphNode): Result<null, string> {
+    const definition = clone(node.definition);
+    if definition == null || definition.kind != "group" { return Ok(null); }
+    const steps = clone(definition.steps) ?? [];
+    for (let i = 0; i < steps.length; i += 1) {
+        const step = &steps[i];
+        if step.kind == "plugin" {
+            const plugin = installedBundle(step.command)?;
+            stepParameter(step, plugin.bytes, groupValue(definition, node.settings, i, step.settings.value))?;
+        }
+    }
+    return Ok(null);
+}
+
+export fn runOperation(node: &GraphNode, source: &Image, views: &NamedImage[]): Result<Image, string> {
+    if node.kind == "remove-stars" {
+        const mask = starMaskImage(source, node.settings)?;
+        if (node.view ?? 0) == 1 { return Ok(starBackground(source, mask)); }
+        return Ok(mask);
+    }
+    if node.kind != "custom" { return applyOperation(node.kind, node.command, node.arguments ?? [], node.settings, source, views); }
+    const definition = clone(node.definition);
+    if definition == null { return Err(tr("Исходный код ноды недоступен")); }
+    if definition.kind == "expression" {
+        return applyPixelMath(source, compiledExpression(definition.expression, node.settings.value)?, views);
+    }
+    const steps = clone(definition.steps);
+    if steps == null { return Err(tr("Группа операций пуста")); }
+    let state = clone(source);
+    for (let i = 0; i < steps.length; i += 1) {
+        const step = &steps[i];
+        let settings = clone(step.settings);
+        settings.value = groupValue(definition, node.settings, i, settings.value);
+        if step.kind == "plugin" {
+            const plugin = installedBundle(step.command)?;
+            const value = stepParameter(step, plugin.bytes, settings.value)?;
+            state = runGroupPlugin(step.command, state, value, step.pluginDigest, clone(settings.extra))?;
+            continue;
+        }
+        const output = applyOperation(step.kind, step.command, step.arguments ?? [], settings, state, views)?;
+        if step.kind == "deconvolution" {
+            state = apertureMix(state, output, max(0.0, min(1.0, settings.value)))?;
+        } else { state = output; }
+    }
+    return Ok(state);
+}

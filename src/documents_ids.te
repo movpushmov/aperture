@@ -1,0 +1,49 @@
+import {codeUnitAt, endsWith, slice, toLowerCase, toString} from "std/text";
+import {validViewId} from "./image_views";
+
+export fn fileStem(name: &string): string {
+    const lower = toLowerCase(name);
+    const extensions = [".fits.fz", ".fit.fz", ".fts.fz", ".xisf", ".fits", ".fit", ".fts"];
+    for (let i = 0; i < extensions.length; i += 1) {
+        if endsWith(lower, extensions[i]) { return slice(name, 0, name.length - extensions[i].length); }
+    }
+    return name;
+}
+
+export fn embeddedViewId(name: &string, occupied: &string[]): string {
+    if validViewId(name) {
+        let available = true;
+        for (let i = 0; i < occupied.length; i += 1) {
+            if occupied[i] == name { available = false; break; }
+        }
+        if available { return name; }
+    }
+    return documentId(name,occupied);
+}
+
+export fn documentId(hint: &string, occupied: &string[]): string {
+    let base = "";
+    let separator = false;
+    for (let i = 0; i < hint.length && base.length < 48; i += 1) {
+        const c = match codeUnitAt(hint, i) { Ok(unit) => unit, Err(_) => -1 };
+        const letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if (c >= 48 && c <= 57) || letter || c == 95 {
+            if base == "" && c >= 48 && c <= 57 { base = "Image_"; }
+            if separator && base != "" && !endsWith(base, "_") && c != 95 { base += "_"; }
+            base += slice(hint, i, i + 1);
+            separator = false;
+        } else { separator = true; }
+    }
+    if base == "" { base = "Image"; }
+    if !validViewId(base) { base = "Image_" + base; }
+    let candidate = base;
+    let suffix = 1;
+    while true {
+        let taken = false;
+        for (let i = 0; i < occupied.length; i += 1) { if occupied[i] == candidate { taken = true; break; } }
+        if !taken && validViewId(candidate) { return candidate; }
+        suffix += 1;
+        candidate = base + "_" + toString(suffix);
+    }
+    return candidate;
+}

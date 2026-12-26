@@ -1,0 +1,115 @@
+import {reportFailure} from "./diagnostics";
+import {canonicalize} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {clone, share} from "std/memory";
+import {join} from "std/path";
+import {ownFuture} from "std/tasks";
+import {toString} from "std/text";
+import {Image} from "./image";
+import {LiveImage, NamedImage, ViewMask, finishMaskedEdit} from "./image_views";
+import {applyProcessStep, findMask} from "./bound_process";
+import {loadFits, saveFits} from "./fits";
+import {runPluginFilePinned, runPluginImagePinned} from "./plugins/runner";
+import {maskWindowResult, runImageProcessStep} from "./process_worker";
+import {PluginStep, RecipeStep, executedPlugin, executedProcess} from "./recipe";
+
+export struct RecipeResult { image: Shared<Image>; steps: RecipeStep[]; }
+
+fn pluginStepFile(step: &PluginStep, source: &Image): Result<Image, string> {
+    const directory = createDirectory(new TempOptions {prefix: "yasip-recipe-"})?;
+    defer { reportFailure(directory.cleanup()); }
+    const root = canonicalize(directory.path())?;
+    const input = join(root, "input.fit")?;
+    const output = join(root, "output.fit")?;
+    saveFits(input, source, AtomicWriteMode.CreateNew)?;
+    runPluginFilePinned(step.id, input, output, step.value, step.moduleSha256)?;
+    return loadFits(output);
+}
+
+fn fileStep(step: &RecipeStep, image: &Image, views: &NamedImage[], activeId: &string): Result<Image, string> {
+    match &step {
+        RecipeStep.Process(process) => { return applyProcessStep(image, process, views, activeId); },
+        RecipeStep.Plugin(plugin) => {
+            match &plugin.mask {
+                mask: ViewMask => {
+                    const i = findMask(image, views, mask, activeId)?;
+                    let result = pluginStepFile(plugin, image)?;
+                    finishMaskedEdit(image, result, views[i].image, mask)?;
+                    return Ok(result);
+                },
+                null => { return pluginStepFile(plugin, image); },
+            }
+        },
+    }
+    return Err("Unknown recipe operation");
+}
+
+export fn runRecipeFile(steps: &RecipeStep[], source: Image): Result<Image, string> {
+    return runRecipeFileWithViews(steps, source, [], "");
+}
+
+export fn runRecipeFileWithViews(steps: &RecipeStep[], source: Image, views: &NamedImage[], activeId: &string): Result<Image, string> {
+    let completed: RecipeStep[] = [];
+    return runRecipeFileRecording(steps, source, views, activeId, completed);
+}
+
+export fn runRecipeFileRecording(steps: &RecipeStep[], source: Image, views: &NamedImage[], activeId: &string, completed: &mut RecipeStep[]): Result<Image, string> {
+    if steps.length == 0 { return Err("The recipe has no steps"); }
+    let image = source;
+    let executed: RecipeStep[] = [];
+    for (let i = 0; i < steps.length; i += 1) {
+        match fileStep(steps[i], image, views, activeId) {
+            Ok(result) => {
+                match &steps[i] {
+                    RecipeStep.Plugin(plugin) => { executed.pushMove(executedPlugin(plugin, result)?); },
+                    RecipeStep.Process(process) => { executed.pushMove(executedProcess(process, activeId)?); },
+                }
+                image = result;
+            },
+            Err(reason) => { return Err("Recipe step " + toString(i + 1) + ": " + reason); },
+        };
+    }
+    completed = executed;
+    return Ok(image);
+}
+
+async fn windowStep(step: RecipeStep, source: Shared<Image>, views: LiveImage[], activeId: string): Result<Image, string> {
+    match step {
+        RecipeStep.Process(process) => { return await ownFuture(runImageProcessStep(process, source, views, activeId)); },
+        RecipeStep.Plugin(plugin) => {
+            const result = (await ownFuture(runPluginImagePinned(plugin.id, clone(source), plugin.value, plugin.moduleSha256)))?;
+            match &plugin.mask {
+                mask: ViewMask => { return await ownFuture(maskWindowResult(source, result, clone(mask), views, activeId)); },
+                null => { return Ok(result); },
+            }
+        },
+    }
+    return Err("Unknown recipe operation");
+}
+
+export async fn runRecipeInWindow(steps: RecipeStep[], source: Shared<Image>): Result<RecipeResult, string> {
+    return await ownFuture(runRecipeInWindowWithViews(steps, source, [], ""));
+}
+
+export async fn runRecipeInWindowWithViews(steps: RecipeStep[], source: Shared<Image>, views: LiveImage[], activeId: string): Result<RecipeResult, string> {
+    if steps.length == 0 { return Err("The recipe has no steps"); }
+    let current = source;
+    let completed: RecipeStep[] = [];
+    for (let i = 0; i < steps.length; i += 1) {
+        const step = clone(steps[i]);
+        const result = await ownFuture(windowStep(clone(step), clone(current), clone(views), activeId));
+        match result {
+            Ok(image) => {
+                match &step {
+                    RecipeStep.Plugin(plugin) => { completed.pushMove(executedPlugin(plugin, image)?); },
+                    RecipeStep.Process(process) => { completed.pushMove(executedProcess(process, activeId)?); },
+                };
+                if i + 1 == steps.length { return Ok(new RecipeResult {image: share(image), steps: completed}); }
+                current = share(image);
+            },
+            Err(reason) => { return Err(steps.length == 1 ? reason : "Recipe step " + toString(i + 1) + ": " + reason); },
+        };
+    }
+    return Err("No image produced by recipe");
+}

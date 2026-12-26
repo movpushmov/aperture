@@ -1,0 +1,68 @@
+import {canonicalize, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {clone, replace} from "std/memory";
+import {toString, utf8} from "std/text";
+import {BayerPattern, parseBayerPattern} from "./debayer";
+import {Image} from "./image";
+import {NormalizationMode, NormalizationModel, NormalizationOptions, estimateNormalization, normalizeImageOwned} from "./local_normalization";
+import {NormalizationPlan, decodeNormalizationPlan, encodeNormalizationPlan, maximumNormalizationPlanBytes,
+    validateNormalizationConfiguration, validateNormalizationPlan} from "./normalization_plan_json";
+import {StackFrame} from "./processing";
+import {RegistrationPlan, loadRegisteredFrameFrom, loadRegisteredFramesFrom} from "./registration_plan";
+import {normalizeRegistrationCfa} from "./registration_plan_json";
+import {takeStackImage} from "./stack_output";
+
+export {NormalizationPlan, decodeNormalizationPlan, encodeNormalizationPlan, validateNormalizationPlan} from "./normalization_plan_json";
+
+export fn createNormalizationPlan(registration: RegistrationPlan, mode: NormalizationMode = NormalizationMode.Affine,
+    spacing: int = 128, cfa: string | null = null): Result<NormalizationPlan, string> {
+    const phase: string | null = cfa == null ? clone(registration.cfa) : normalizeRegistrationCfa(cfa)?;
+    validateNormalizationConfiguration(registration, spacing, phase)?;
+    const pattern: BayerPattern | null = phase == null ? null : phase == "auto" ? null : parseBayerPattern(phase)?;
+    const options = new NormalizationOptions {mode: mode, spacing: spacing, cfa: phase != null, pattern: pattern};
+    const frames = loadRegisteredFramesFrom(registration)?;
+    let models: NormalizationModel[] = [];
+    for (let i = 1; i < frames.length; i += 1) {
+        match estimateNormalization(frames[0].image, frames[i], options) {
+            Ok(model) => { models.pushMove(model); },
+            Err(error) => { return Err("Normalization frame " + toString(i) + " (" + registration.frames[i].path + "): " + error); },
+        };
+    }
+    const plan = new NormalizationPlan {registration: registration, mode: mode, spacing: spacing, cfa: phase, models: models};
+    validateNormalizationPlan(plan)?;
+    return Ok(plan);
+}
+
+export fn loadNormalizationPlan(path: &string): Result<NormalizationPlan, string> =>
+    decodeNormalizationPlan(readFileTextBounded(canonicalize(path)?, maximumNormalizationPlanBytes)?);
+
+export fn saveNormalizationPlan(path: &string, plan: &NormalizationPlan, mode: AtomicWriteMode): Result<null, string> {
+    const bytes = utf8(encodeNormalizationPlan(plan)? + "\n")?;
+    if bytes.length > maximumNormalizationPlanBytes { return Err("Normalization plan exceeds 32 MiB"); }
+    writeBytesAtomic(path, bytes, mode)?;
+    return Ok(null);
+}
+
+export fn loadNormalizedFramesFrom(plan: &NormalizationPlan): Result<StackFrame[], string> {
+    validateNormalizationPlan(plan)?;
+    let frames = loadRegisteredFramesFrom(plan.registration)?;
+    for (let i = 1; i < frames.length; i += 1) {
+        // Move the existing sample allocation into the normalization pass.
+        const original = replace(frames[i].image, new Image {width: 0, height: 0, channels: 0, samples: []});
+        frames[i].image = match normalizeImageOwned(original, plan.models[i - 1]) {
+            Ok(image) => image,
+            Err(error) => { return Err("Normalization frame " + toString(i) + ": " + error); },
+        };
+    }
+    return Ok(frames);
+}
+
+export fn loadNormalizedFrames(path: &string): Result<StackFrame[], string> =>
+    loadNormalizedFramesFrom(loadNormalizationPlan(path)?);
+
+export fn normalizationInputImage(plan: &NormalizationPlan, index: int): Result<Image, string> {
+    validateNormalizationPlan(plan)?;
+    let frame = loadRegisteredFrameFrom(plan.registration, index)?;
+    const image = takeStackImage(frame.image);
+    return index == 0 ? Ok(image) : normalizeImageOwned(image, plan.models[index - 1]);
+}

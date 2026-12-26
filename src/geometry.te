@@ -1,0 +1,20 @@
+// Coordinates are zero-based pixel centers in FITS storage order.
+// This transform maps an output pixel on the reference grid into the input.
+export struct Similarity {
+    real: float = 1.0;
+    imaginary: float = 0.0;
+    offsetX: float = 0.0;
+    offsetY: float = 0.0;
+}
+
+export fn projectX(mapping: &Similarity, x: float, y: float): float =>
+    mapping.real * x - mapping.imaginary * y + mapping.offsetX;
+
+export fn projectY(mapping: &Similarity, x: float, y: float): float =>
+    mapping.imaginary * x + mapping.real * y + mapping.offsetY;
+
+export fn scaleSquared(mapping: &Similarity): float =>
+    mapping.real * mapping.real + mapping.imaginary * mapping.imaginary;
+
+export fn isIdentity(mapping: &Similarity): bool =>
+    mapping.real == 1.0 && mapping.imaginary == 0.0 && mapping.offsetX == 0.0 && mapping.offsetY == 0.0;

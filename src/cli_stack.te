@@ -1,0 +1,215 @@
+import {print} from "std/io";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {split, startsWith} from "std/text";
+import {CosmeticOptions} from "./cosmetic";
+import {DebayerMethod} from "./debayer";
+import {DrizzleOptions} from "./drizzle";
+import {FileStackRequest, StackJob, StackMasterPaths} from "./jobs";
+import {NormalizationMode, NormalizationOptions} from "./local_normalization";
+import {normalizationSpacing, parseNormalizationMode} from "./normalization_parameters";
+import {DebayerSettings, debayerSettings, readDebayerMethod} from "./processes";
+import {Combine, StackProduct} from "./processing";
+import {rejectionSettings} from "./rejection_settings";
+import {RejectionMethod, RejectionSettings, parseRejectionMethod} from "./stack_rejection";
+import {saveStackOutput} from "./stack_output";
+import {StackWork, executeStackWork} from "./stack_work";
+import {normalizeFitsWeightKeyword} from "./xisf_image_weight";
+
+export const stackUsage =
+    "  yasip-cli stack [OPTIONS] OUTPUT INPUT INPUT ...\n"
+    + "  yasip-cli align-stack [OPTIONS] OUTPUT INPUT INPUT ...\n"
+    + "  yasip-cli preprocess [OPTIONS] OUTPUT BIAS DARK FLAT LIGHT LIGHT ...\n"
+    + "  yasip-cli drizzle [OPTIONS] OUTPUT INPUT INPUT ...\n"
+    + "  yasip-cli align-stack|drizzle [OPTIONS] --from-plan PLAN OUTPUT\n"
+    + "  yasip-cli align-stack|drizzle [OPTIONS] --from-normalization PLAN OUTPUT\n"
+    + "  yasip-cli stack|align-stack|drizzle [OPTIONS] --from-quality REPORT OUTPUT\n"
+    + "  yasip-cli preprocess [OPTIONS] --from-quality REPORT OUTPUT BIAS DARK FLAT";
+
+export const stackOptionsUsage =
+    "  --reference INDEX    Select the reference from the input list (zero-based)\n"
+    + "  --weights W1,W2,...  Set positive frame weights in input order\n"
+    + "  --xisf-weights       Read PCL:ImageWeight from each input image\n"
+    + "  --weight-keyword KEY Use a numeric FITS keyword such as SSWEIGHT or WBPPWGHT\n"
+    + "  --all-images         Integrate every image in the input FITS or XISF files\n"
+    + "  --combine METHOD     Mean or median (mean, median)\n"
+    + "  --sigma N            Reject finite outliers using median and MAD (five or more inputs)\n"
+    + "  --reject METHOD      Sigma, winsorized, percentile or minmax clipping\n"
+    + "  --reject-low N       Low threshold for --reject (sigma, relative value, or count)\n"
+    + "  --reject-high N      High threshold for --reject (same units)\n"
+    + "  --rejection-map      Write total rejected-sample counts\n"
+    + "  --rejection-map-low | --rejection-map-high   Write only the selected rejection counts\n"
+    + "  --debayer PATTERN    Convert CFA lights to RGB (auto, RGGB, BGGR, GRBG or GBRG)\n"
+    + "  --debayer-method M   Select bilinear or vng when using --debayer\n"
+    + "  --cosmetic           Repair isolated hot/dead samples before registration\n"
+    + "  --normalize MODE     Fit affine, offset or scale normalization on the reference grid\n"
+    + "  --normalization-spacing N   Set the normalization node spacing in pixels (default 128)\n"
+    + "  --drizzle N          Use a drizzle grid N times finer (1, 2, 3 or 4)\n"
+    + "  --scale N            Drizzle scale on the drizzle command (default 2)\n"
+    + "  --drop N             Drizzle drop fraction (0 < N <= 1, default 0.9)\n"
+    + "  --cfa-drizzle P      Drizzle un-interpolated Bayer samples by color (auto or four Bayer patterns)\n"
+    + "  --coverage           Include the drizzle weights as a second image in the output file\n"
+    + "  --no-align           Use the common grid of already aligned inputs (drizzle command)";
+
+struct StackArguments {
+    work: StackWork;
+    output: string;
+}
+
+fn integer(value: &string, flag: &string): Result<int, string> => match parse<int>(value) {
+    Ok(number) => Ok(number), Err(_) => Err("Expected an integer for " + flag),
+};
+
+fn number(value: &string, flag: &string): Result<float, string> => match parse<float>(value) {
+    Ok(number) => Ok(number), Err(_) => Err("Expected a number for " + flag),
+};
+
+fn frameWeights(value: &string): Result<float[], string> {
+    const values = split(value, ",");
+    let weights: float[] = [];
+    for (let i = 0; i < values.length; i += 1) { weights.push(number(values[i], "--weights")?); }
+    return Ok(weights);
+}
+
+fn stackArguments(args: &string[], command: &string): Result<StackArguments, string> {
+    const drizzleCommand = command == "drizzle";
+    let request = new FileStackRequest {align: command != "stack"};
+    let drizzle = new DrizzleOptions {};
+    let scale: int | null = null;
+    let drop: float | null = null;
+    let method: DebayerMethod | null = null;
+    let rejection: RejectionMethod | null = null;
+    let rejectLow: float | null = null;
+    let rejectHigh: float | null = null;
+    let normMode: NormalizationMode | null = null;
+    let normSpacing: int | null = null;
+    let plan = "";
+    let qualityPath = "";
+    let hasReference = false;
+    let normalizedPlan = false;
+    let product = StackProduct.Integrated;
+    let flags: string[] = [];
+    let i = 1;
+    while i < args.length && startsWith(args[i], "--") {
+        const flag = args[i];
+        i += 1;
+        if flag == "--" { break; }
+        for (let f = 0; f < flags.length; f += 1) { if flags[f] == flag { return Err("Repeated stack option " + flag); } }
+        flags.push(flag);
+        match flag {
+            "--rejection-map" => { if product != StackProduct.Integrated { return Err("Supply one output map"); } product = StackProduct.RejectedSamples; continue; },
+            "--rejection-map-low" => { if product != StackProduct.Integrated { return Err("Supply one output map"); } product = StackProduct.LowRejectedSamples; continue; },
+            "--rejection-map-high" => { if product != StackProduct.Integrated { return Err("Supply one output map"); } product = StackProduct.HighRejectedSamples; continue; },
+            "--coverage" => { drizzle.coverage = true; continue; },
+            "--xisf-weights" => { request.xisfWeights = true; continue; },
+            "--all-images" => { request.allImages = true; continue; },
+            "--cosmetic" => { request.cosmetic = new CosmeticOptions {}; continue; },
+            "--no-align" => { if !drizzleCommand { return Err("--no-align is available on drizzle"); } request.align = false; continue; },
+            _ => {},
+        };
+        if i >= args.length { return Err("Missing value or invalid stack option " + flag); }
+        const value = args[i];
+        i += 1;
+        match flag {
+            "--sigma" => { request.options.sigma = number(value, flag)?; },
+            "--reject" => { rejection = parseRejectionMethod(value)?; },
+            "--reject-low" => { rejectLow = number(value, flag)?; },
+            "--reject-high" => { rejectHigh = number(value, flag)?; },
+            "--weights" => { request.weights = frameWeights(value)?; },
+            "--weight-keyword" => { request.weightKeyword = normalizeFitsWeightKeyword(value)?; },
+            "--reference" => { request.reference = integer(value, flag)?; hasReference = true; },
+            "--combine" => {
+                if value != "mean" && value != "median" { return Err("Select mean or median"); }
+                request.options.method = value == "median" ? Combine.Median : Combine.WeightedMean;
+            },
+            "--debayer" => { request.debayer = debayerSettings(value)?; },
+            "--debayer-method" => { method = readDebayerMethod(value)?; },
+            "--drizzle" => { if scale != null { return Err("Supply one drizzle scale"); } scale = integer(value, flag)?; },
+            "--scale" => {
+                if !drizzleCommand || scale != null { return Err("Use --scale once on the drizzle command"); }
+                scale = integer(value, flag)?;
+            },
+            "--drop" => { drop = number(value, flag)?; },
+            "--normalize" => { normMode = parseNormalizationMode(value)?; },
+            "--normalization-spacing" => { normSpacing = normalizationSpacing(value)?; },
+            "--cfa-drizzle" => {
+                const pattern = debayerSettings(value)?;
+                drizzle.cfa = true;
+                drizzle.pattern = pattern.pattern;
+            },
+            "--from-plan" => {
+                if (!drizzleCommand && command != "align-stack") || value == "" || plan != "" {
+                    return Err("Supply one plan on align-stack or drizzle");
+                }
+                plan = value;
+            },
+            "--from-normalization" => {
+                if (!drizzleCommand && command != "align-stack") || value == "" || plan != "" {
+                    return Err("Supply one plan on align-stack or drizzle");
+                }
+                plan = value;
+                normalizedPlan = true;
+            },
+            "--from-quality" => {
+                if value == "" { return Err("Supply the quality report path"); }
+                qualityPath = value;
+            },
+            _ => { return Err("Unknown stack option " + flag); },
+        };
+    }
+    if i >= args.length { return Err(stackUsage); }
+    const output = args[i];
+    i += 1;
+    request.options.product = product;
+    match rejection {
+        algorithm: RejectionMethod => { request.options.rejection = rejectionSettings(algorithm, rejectLow, rejectHigh); },
+        null => { if rejectLow != null || rejectHigh != null { return Err("Rejection thresholds require --reject"); } },
+    };
+    match normMode {
+        mode: NormalizationMode => { request.normalization = new NormalizationOptions {mode: mode, spacing: normSpacing ?? 128}; },
+        null => { if normSpacing != null { return Err("Set --normalize before changing the normalization grid"); } },
+    };
+    if scale != null || drizzleCommand || drizzle.cfa {
+        drizzle.scale = scale ?? 2;
+        drizzle.drop = drop ?? drizzle.drop;
+        request.drizzle = clone(drizzle);
+    } else if drop != null || drizzle.coverage {
+        return Err("--drop and --coverage require drizzle integration");
+    }
+    match method {
+        value: DebayerMethod => {
+            const existing = clone(request.debayer);
+            match existing {
+                settings: DebayerSettings => { request.debayer = new DebayerSettings {pattern: settings.pattern, method: value}; },
+                null => { return Err("--debayer-method requires --debayer"); },
+            };
+        }, null => {},
+    };
+    let masters: StackMasterPaths | null = null;
+    if command == "preprocess" {
+        if args.length - i < 3 { return Err(stackUsage); }
+        masters = new StackMasterPaths {bias: args[i], dark: args[i+1], flat: args[i+2]};
+        i += 3;
+    }
+    if plan != "" {
+        if i != args.length || request.weights.length != 0 || request.reference != 0 || !request.align ||
+            request.cosmetic != null || request.debayer != null {
+            return Err("A saved plan defines the inputs, weights, reference and transforms. Apply preparation options before creating the plan.");
+        }
+    }
+    if qualityPath != "" && (i != args.length || plan != "" || request.weights.length != 0 || hasReference) {
+        return Err("A quality report supplies the input frames, weights and reference");
+    }
+    let paths: string[] = [];
+    while i < args.length { paths.push(args[i]); i += 1; }
+    const work = new StackWork {job: new StackJob {paths: paths, request: request, masters: masters}, plan: plan,
+        normalizedPlan: normalizedPlan, qualityPath: qualityPath};
+    return Ok(new StackArguments {work: work, output: output});
+}
+
+export fn runStack(command: &string, args: &string[]): Result<null, string> {
+    const config = stackArguments(args, command)?;
+    saveStackOutput(config.output, executeStackWork(config.work)?)?;
+    print("Saved " + config.output);
+    return Ok(null);
+}

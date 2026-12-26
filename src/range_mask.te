@@ -1,0 +1,160 @@
+import {ceil, isFinite, max, min} from "std/math";
+import {parse} from "std/schema";
+import {toString, trim} from "std/text";
+import {cardKey} from "./fits";
+import {Image, missingSample, validateImage} from "./image";
+
+@cfg(os == "windows") {
+    import native fn gaussianExp(value: float): float from "ucrtbase" as "exp";
+    import native fn cubeRoot(value: float): float from "ucrtbase" as "cbrt";
+} else {
+    import native fn gaussianExp(value: float): float from "m" as "exp";
+    import native fn cubeRoot(value: float): float from "m" as "cbrt";
+}
+
+export enum RangeSource { Luminance, Lightness, Channels, Red, Green, Blue }
+export struct RangeMaskSettings {
+    lower: float = 0.0;
+    upper: float = 1.0;
+    feather: float = 0.0;
+    sigma: float = 0.0;
+    source: RangeSource = RangeSource.Luminance;
+    screening: bool = false;
+    inverted: bool = false;
+}
+
+fn number(text: &string): Result<float, string> {
+    const value = match parse<float>(trim(text)) { Ok(v) => v, Err(_) => { return Err("Invalid range mask number: " + text); } };
+    return isFinite(value) ? Ok(value) : Err("A range mask parameter must be finite");
+}
+
+fn check(settings: &RangeMaskSettings): Result<null, string> {
+    if !isFinite(settings.lower) || !isFinite(settings.upper) || settings.lower > settings.upper {
+        return Err("Range mask bounds must be finite and ordered");
+    }
+    if !isFinite(settings.feather) || settings.feather < 0.0 || !isFinite(settings.sigma) || settings.sigma < 0.0 || settings.sigma > 100.0 {
+        return Err("Feather must be nonnegative and Gaussian sigma must be in [0,100] pixels");
+    }
+    return Ok(null);
+}
+
+export fn parseRangeMask(args: &string[], start: int): Result<RangeMaskSettings, string> {
+    if start < 0 || start > args.length || args.length - start > 7 { return Err("Use range-mask OUTPUT INPUT [LOW HIGH FEATHER SIGMA SOURCE MODE POLARITY]"); }
+    const count = args.length - start;
+    let s = new RangeMaskSettings {};
+    if count > 0 { s.lower = number(args[start])?; }
+    if count > 1 { s.upper = number(args[start + 1])?; }
+    if count > 2 { s.feather = number(args[start + 2])?; }
+    if count > 3 { s.sigma = number(args[start + 3])?; }
+    if count > 4 {
+        s.source = match args[start + 4] {
+            "luminance" => RangeSource.Luminance, "lightness" => RangeSource.Lightness, "channels" => RangeSource.Channels,
+            "red" => RangeSource.Red, "green" => RangeSource.Green, "blue" => RangeSource.Blue,
+            _ => { return Err("Unknown range mask source"); },
+        };
+    }
+    if count > 5 {
+        s.screening = match args[start + 5] { "binary" => false, "screen" => true, _ => { return Err("Select binary or screen"); } };
+    }
+    if count > 6 {
+        s.inverted = match args[start + 6] { "normal" => false, "invert" => true, _ => { return Err("Select normal or invert"); } };
+    }
+    check(s)?;
+    return Ok(s);
+}
+
+fn rangeValue(value: float, settings: &RangeMaskSettings): f32 {
+    if !isFinite(value) { return missingSample(); }
+    let weight = 1.0;
+    if value < settings.lower || value > settings.upper {
+        const distance = value < settings.lower ? settings.lower - value : value - settings.upper;
+        if settings.feather == 0.0 || distance >= settings.feather { weight = 0.0; }
+        else {
+            const t = 1.0 - distance / settings.feather;
+            weight = t * t * (3.0 - 2.0 * t);
+        }
+    }
+    if settings.screening { weight *= max(0.0, min(1.0, value)); }
+    if settings.inverted { weight = 1.0 - weight; }
+    return f32(weight);
+}
+
+fn mirror(position: int, size: int): int {
+    if size == 1 { return 0; }
+    const period = 2 * (size - 1);
+    let index = position % period;
+    if index < 0 { index += period; }
+    return index < size ? index : period - index;
+}
+
+fn gaussianKernel(sigma: float): float[] {
+    const radius = int(ceil(4.0 * sigma));
+    let kernel: float[] = [];
+    for (let offset = -radius; offset <= radius; offset += 1) {
+        const z = float(offset) / sigma;
+        kernel.push(unsafe gaussianExp(-0.5 * z * z));
+    }
+    return kernel;
+}
+
+fn blurAxis(image: &Image, kernel: &float[], horizontal: bool): f32[] {
+    let next: f32[] = [];
+    next.reserve(image.samples.length);
+    const radius = kernel.length / 2;
+    for (let c = 0; c < image.channels; c += 1) {
+        const base = c * image.width * image.height;
+        for (let y = 0; y < image.height; y += 1) {
+            for (let x = 0; x < image.width; x += 1) {
+                if !isFinite(float(image.samples[base + y * image.width + x])) { next.push(missingSample()); continue; }
+                let weighted = 0.0;
+                let total = 0.0;
+                for (let k = 0; k < kernel.length; k += 1) {
+                    const sx = horizontal ? mirror(x + k - radius, image.width) : x;
+                    const sy = horizontal ? y : mirror(y + k - radius, image.height);
+                    const sample = float(image.samples[base + sy * image.width + sx]);
+                    if isFinite(sample) { weighted += kernel[k] * sample; total += kernel[k]; }
+                }
+                next.push(f32(weighted / total));
+            }
+        }
+    }
+    return next;
+}
+
+export fn applyRangeMask(image: &Image, settings: &RangeMaskSettings): Result<Image, string> {
+    validateImage(image)?;
+    check(settings)?;
+    if image.channels == 1 && (settings.source == RangeSource.Green || settings.source == RangeSource.Blue) { return Err("The selected channel needs an RGB image"); }
+    const area = image.width * image.height;
+    const channels = settings.source == RangeSource.Channels ? image.channels : 1;
+    let samples: f32[] = [];
+    samples.reserve(area * channels);
+    for (let c = 0; c < channels; c += 1) {
+        const plane = settings.source == RangeSource.Green ? 1 : (settings.source == RangeSource.Blue ? 2 : c);
+        for (let i = 0; i < area; i += 1) {
+            let value = float(image.samples[plane * area + i]);
+            if image.channels == 3 && (settings.source == RangeSource.Luminance || settings.source == RangeSource.Lightness) {
+                value = 0.2126 * value + 0.7152 * float(image.samples[area + i]) + 0.0722 * float(image.samples[2 * area + i]);
+                if settings.source == RangeSource.Lightness {
+                    value = value <= 216.0 / 24389.0 ? (24389.0 / 2700.0) * value : 1.16 * (unsafe cubeRoot(value)) - 0.16;
+                }
+            }
+            samples.push(rangeValue(value, settings));
+        }
+    }
+    let cards: string[] = [];
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const k = cardKey(image.cards[i]);
+        if k == "BAYERPAT" || k == "XBAYROFF" || k == "YBAYROFF" || k == "BAYOFFX" || k == "BAYOFFY" ||
+                k == "COLORTYP" || k == "BUNIT" || k == "DATAMIN" || k == "DATAMAX" { continue; }
+        cards.push(image.cards[i]);
+    }
+    cards.push("HISTORY YASIP range mask " + toString(settings.lower) + " to " + toString(settings.upper));
+    let mask = new Image {width: image.width, height: image.height, channels: channels, samples: samples, cards: cards};
+    if settings.sigma > 0.0 {
+        const kernel = gaussianKernel(settings.sigma);
+        mask.samples = blurAxis(mask, kernel, true);
+        mask.samples = blurAxis(mask, kernel, false);
+    }
+    return Ok(mask);
+}

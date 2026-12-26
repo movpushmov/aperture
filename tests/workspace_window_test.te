@@ -1,0 +1,114 @@
+import {parse} from "std/json";
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {fromUtf8, utf8} from "std/text";
+import {jsonValue, loadBundle} from "../src/plugins/bundle";
+import {transformWorkspace} from "../src/plugins/wasm_engine";
+import {HostCommand, LayoutMode, Widget, WidgetKind, WindowChrome, WindowDimensions, WindowPatch, WorkspaceEvent,
+    WorkspaceInput, WorkspaceReply, WorkspaceViewport, decodeWorkspaceReply, encodeWorkspaceRequestForApi} from "../src/plugins/workspace";
+
+fn reply(v: &string, api: int = 5): Result<WorkspaceReply, string> => decodeWorkspaceReply(utf8(v)?, api);
+
+test "API 5 validates window chrome, floating panels and the batch command as one reply" {
+    const commands = "{\"kind\":\"button\",\"key\":1,\"text\":\"Batch\",\"command\":\"batch\"}";
+    const panel = "{\"key\":2,\"title\":\"Tools\",\"dismiss\":\"close-tools\",\"anchor\":{\"x\":1,\"y\":0.3},"
+        + "\"layout\":{\"kind\":\"input\",\"key\":3,\"text\":\"Target\",\"action\":\"set-target\"}}";
+    const modal = "{\"key\":4,\"title\":\"Options\",\"dismiss\":\"close-options\",\"modal\":true,\"layout\":{\"kind\":\"spacer\"}}";
+    const text = "{\"mode\":\"replace\",\"surface\":{\"observeWindow\":true},\"window\":{\"chrome\":\"unified\","
+        + "\"controlsVisible\":false,\"movableByBackground\":true},\"layout\":" + commands + ",\"panels\":[" + panel + "," + modal + "]}";
+    const window = reply(text)?;
+    expect(window.surface.observeWindow).toBe(true);
+    expect((window.window.chrome ?? WindowChrome.System) == WindowChrome.Unified).toBe(true);
+    expect(window.window.controlsVisible ?? true).toBe(false);
+    expect(window.window.movableByBackground ?? false).toBe(true);
+    expect(window.panels.length).toBe(2);
+    expect(window.panels[0].layout.kind == WidgetKind.Input).toBe(true);
+    expect(window.panels[0].size.width).toBe(360);
+    expect(window.panels[1].modal).toBe(true);
+    match &window.layout { button: Widget => { expect((button.command ?? HostCommand.Open) == HostCommand.Batch).toBe(true); },
+        null => { return Err("Missing batch button"); } };
+    expect(reply(text, 4)).toBeErr();
+    expect(reply("{\"mode\":\"append\",\"window\":{\"chrome\":\"other\"}}")).toBeErr();
+    expect(reply("{\"mode\":\"append\",\"panels\":[" + modal + "," + panel + "]}")).toBeErr();
+    expect(reply("{\"mode\":\"append\",\"panels\":[" + panel + "," + panel + "]}")).toBeErr();
+    expect(reply("{\"mode\":\"append\",\"layout\":{\"kind\":\"preview\",\"key\":3},\"panels\":[" + panel + "]}")).toBeErr();
+    expect(reply("{\"mode\":\"append\",\"regions\":[{\"region\":\"toolbar\",\"operation\":\"append\","
+        + "\"layout\":{\"kind\":\"preview\",\"key\":2}}],\"panels\":[" + panel + "]}")).toBeErr();
+}
+
+test "reset discards previously queued geometry and merges later changes" {
+    const initial = new WindowPatch {title: "Custom", chrome: WindowChrome.Unified,
+        dimensions: new WindowDimensions {width: 900, height: 600}, controlsVisible: false};
+    const reset = initial.then(new WindowPatch {reset: true, title: "Reset"});
+    expect(reset.reset).toBe(true);
+    expect(reset.title ?? "").toBe("Reset");
+    expect(reset.dimensions == null && reset.chrome == null && reset.controlsVisible == null).toBe(true);
+    const merged = reset.then(new WindowPatch {chrome: WindowChrome.System, controlsVisible: true});
+    expect(merged.reset).toBe(true);
+    expect((merged.chrome ?? WindowChrome.Unified) == WindowChrome.System && (merged.controlsVisible ?? false)).toBe(true);
+    expect(merged.title ?? "").toBe("Reset");
+}
+
+test "only API 5 receives live viewport geometry, resize and dismissal events" {
+    const viewport = new WorkspaceViewport {width: 661.5, height: 518.0, scale: 2.0};
+    const atMount = new WorkspaceInput {event: WorkspaceEvent.Mount, viewport: clone(viewport)};
+    for (let api = 2; api <= 4; api += 1) {
+        const request = parse(fromUtf8(encodeWorkspaceRequestForApi(atMount, api)?)?)?;
+        expect(request.has("window")).toBe(false);
+        expect(encodeWorkspaceRequestForApi(new WorkspaceInput {event: WorkspaceEvent.Resize}, api)).toBeErr();
+        expect(encodeWorkspaceRequestForApi(new WorkspaceInput {event: WorkspaceEvent.Dismiss}, api)).toBeErr();
+    }
+    const mount = parse(fromUtf8(encodeWorkspaceRequestForApi(atMount, 5)?)?)?;
+    expect(mount.has("window")).toBe(true);
+    const resize = parse(fromUtf8(encodeWorkspaceRequestForApi(new WorkspaceInput {
+        event: WorkspaceEvent.Resize, viewport: viewport}, 5)?)?)?;
+    expect(resize.textOr("event", "")).toBe("resize");
+    const window = jsonValue(resize.get("window"))?;
+    expect(jsonValue(jsonValue(window.get("width"))?.asFloat())?).toBe(661.5);
+    expect(jsonValue(jsonValue(window.get("scale"))?.asFloat())?).toBe(2.0);
+    const dismiss = parse(fromUtf8(encodeWorkspaceRequestForApi(new WorkspaceInput {
+        event: WorkspaceEvent.Dismiss, action: "close-tools", value: 100.0}, 5)?)?)?;
+    expect(dismiss.textOr("event", "")).toBe("dismiss");
+    expect(dismiss.textOr("action", "")).toBe("close-tools");
+    expect(jsonValue(jsonValue(dismiss.get("value"))?.asFloat())?).toBe(100.0);
+}
+
+@cfg(os == "macos") {
+    import {PluginBundle} from "../src/plugins/bundle";
+
+    fn runLayout(bundle: &PluginBundle, input: &WorkspaceInput): Result<WorkspaceReply, string> {
+        const request = encodeWorkspaceRequestForApi(input, bundle.manifest.api)?;
+        const response = transformWorkspace(bundle.wasm, request, bundle.manifest.profile, false)?;
+        return decodeWorkspaceReply(response, bundle.manifest.api);
+    }
+
+    test "bundled WASM rearranges the editor, responds to live width and closes its own panels" {
+        const bundle = loadBundle("examples/window-layout/window-layout.yasip-plugin")?;
+        expect(bundle.manifest.api).toBe(5);
+        const dock = runLayout(bundle, new WorkspaceInput {event: WorkspaceEvent.Mount})?;
+        expect(dock.mode == LayoutMode.Append && dock.regions.length == 1).toBe(true);
+        const custom = runLayout(bundle, new WorkspaceInput {event: WorkspaceEvent.Action, action: "configure", state: dock.state})?;
+        expect(custom.mode == LayoutMode.Replace && custom.surface.observeWindow).toBe(true);
+        expect((custom.window.chrome ?? WindowChrome.System) == WindowChrome.Unified).toBe(true);
+        const narrow = runLayout(bundle, new WorkspaceInput {event: WorkspaceEvent.Resize, state: custom.state,
+            viewport: new WorkspaceViewport {width: 620.0, height: 600.0, scale: 2.0}})?;
+        match &narrow.layout {
+            column: Widget => { expect(column.children[0].kind == WidgetKind.Column).toBe(true); },
+            null => { return Err("Missing narrow layout"); },
+        };
+        expect(narrow.window.isEmpty()).toBe(true);
+        const tools = runLayout(bundle, new WorkspaceInput {event: WorkspaceEvent.Action, action: "toggle-tools", state: narrow.state})?;
+        expect(tools.panels.length).toBe(1);
+        expect(tools.panels[0].key).toBe(100);
+        const options = runLayout(bundle, new WorkspaceInput {event: WorkspaceEvent.Action, action: "open-frame", state: tools.state})?;
+        expect(options.panels.length).toBe(2);
+        expect(options.panels[1].modal).toBe(true);
+        const dismissed = runLayout(bundle, new WorkspaceInput {event: WorkspaceEvent.Dismiss, action: options.panels[1].dismiss,
+            value: 200.0, state: options.state})?;
+        expect(dismissed.panels.length).toBe(1);
+        expect(dismissed.panels[0].key).toBe(100);
+        const reset = runLayout(bundle, new WorkspaceInput {event: WorkspaceEvent.Action, action: "restore-frame", state: options.state})?;
+        expect(reset.window.reset).toBe(true);
+        expect(reset.panels.length).toBe(1);
+    }
+}

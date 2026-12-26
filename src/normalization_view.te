@@ -1,0 +1,44 @@
+import {tr} from "./localization";
+import {clone} from "std/memory";
+import {hasBayerLayout, parseBayerPattern} from "./debayer";
+import {Similarity} from "./geometry";
+import {Image, sameSampling} from "./image";
+import {NamedImage, imageViewIndex, validViewId} from "./image_views";
+import {NormalizationOptions, estimateNormalization, normalizeImage} from "./local_normalization";
+import {normalizationSpacing, parseNormalizationMode} from "./normalization_parameters";
+
+export struct LocalNormalizationStep {
+    reference: string;
+    options: NormalizationOptions;
+    detectCfa: bool = false;
+}
+
+export fn parseNormalizationStep(arguments: &string[], start: int): Result<LocalNormalizationStep, string> {
+    const count = arguments.length - start;
+    if start < 0 || count < 1 || count > 4 {
+        return Err("Use local-normalization OUTPUT INPUT REFERENCE_ID [affine|offset|scale [SPACING [auto|off|PATTERN]]]");
+    }
+    const reference = arguments[start];
+    if !validViewId(reference) { return Err(tr("Укажите ID опорного кадра")); }
+    let options = new NormalizationOptions {};
+    if count >= 2 { options.mode = parseNormalizationMode(arguments[start + 1])?; }
+    if count >= 3 { options.spacing = normalizationSpacing(arguments[start + 2])?; }
+    const pattern = count >= 4 ? arguments[start + 3] : "auto";
+    if pattern != "auto" && pattern != "off" {
+        options.cfa = true;
+        options.pattern = parseBayerPattern(pattern)?;
+    }
+    return Ok(new LocalNormalizationStep {reference: reference, options: options, detectCfa: pattern == "auto"});
+}
+
+export fn normalizeView(image: &Image, step: &LocalNormalizationStep, views: &NamedImage[], activeId: &string): Result<Image, string> {
+    if step.reference == activeId { return Err(tr("Для локальной нормализации выберите другой опорный кадр")); }
+    const index = imageViewIndex(views, step.reference);
+    if index < 0 { return Err(tr("Опорный кадр не открыт: ") + step.reference); }
+    const reference = &views[index].image;
+    if !sameSampling(reference, image) { return Err(tr("Кадры должны быть выровнены и иметь одинаковую геометрию и порядок строк")); }
+    let settings = clone(step.options);
+    if step.detectCfa { settings.cfa = image.channels == 1 && (hasBayerLayout(reference) || hasBayerLayout(image)); }
+    const model = estimateNormalization(reference, image, new Similarity {}, settings)?;
+    return normalizeImage(image, model);
+}

@@ -1,0 +1,58 @@
+import {Map} from "std/maps";
+import {toString} from "std/text";
+import {BatchFrame, BatchInput, maximumBatchFrames} from "./batch_catalog_types";
+import {batchRole, readBatchMetadata} from "./batch_catalog_metadata";
+import {astroFormatName} from "./formats";
+import {rowsTopDown} from "./image";
+import {QualitySource} from "./quality_report_types";
+import {ImageAsset, loadImageAsset, readAssetImage, resolveAssetIndex, verifyFingerprints} from "./registration_plan_assets";
+
+export {BatchInput, BatchFrame, BatchGroupingOptions, BatchFlatRoute, BatchRoute, BatchGroup, BatchLayout, maximumBatchFrames}
+    from "./batch_catalog_types";
+export {planBatchLayout, validateBatchCatalogue, validateBatchGroupingOptions} from "./batch_catalog_layout";
+export {BatchDetectorRegion, batchDetectorRegion, batchStoredPattern} from "./batch_catalog_metadata";
+
+fn catalogueImage(asset: &ImageAsset, index: int, input: &BatchInput): Result<BatchFrame, string> {
+    const image = readAssetImage(asset, index)?;
+    const source = new QualitySource {path: asset.source.path, index: index, format: astroFormatName(asset.source.format),
+        byteCount: int(asset.stamp.size), sha256: asset.sha256, width: image.width, height: image.height,
+        channels: image.channels, topDown: rowsTopDown(image)};
+    return match readBatchMetadata(source, image, input) {
+        Ok(frame) => Ok(frame),
+        Err(error) => Err(asset.source.path + " [" + toString(index) + "]: " + error),
+    };
+}
+
+fn appendCatalogueImage(frames: &mut BatchFrame[], seen: &mut Map<string, bool>, asset: &ImageAsset, index: int,
+    input: &BatchInput): Result<null, string> {
+    if frames.length >= maximumBatchFrames { return Err("Batch catalogue exceeds 4096 physical images"); }
+    const key = asset.source.path + "\u0000" + toString(index);
+    if seen.has(key) { return Err("Duplicate physical batch frame: " + asset.source.path + " [" + toString(index) + "]"); }
+    frames.pushMove(catalogueImage(asset, index, input)?);
+    seen.set(key, true);
+    return Ok(null);
+}
+
+export fn scanBatch(inputs: &BatchInput[], allImages: bool): Result<BatchFrame[], string> {
+    if inputs.length == 0 || inputs.length > maximumBatchFrames { return Err("Choose between 1 and 4096 batch inputs"); }
+    let assets = Map<string, ImageAsset>.make();
+    let seen = Map<string, bool>.make();
+    let frames: BatchFrame[] = [];
+    for (let i = 0; i < inputs.length; i += 1) {
+        const input = &inputs[i];
+        batchRole(input.role)?;
+        const asset = loadImageAsset(input.path, assets)?;
+        if input.index == null && (input.allImages ?? allImages) {
+            const available = asset.source.imagesForSet()?;
+            if available.length == 0 { return Err("No supported physical images in " + asset.source.path); }
+            for (let j = 0; j < available.length; j += 1) {
+                appendCatalogueImage(frames, seen, asset, available[j].index, input)?;
+            }
+        } else {
+            const index = resolveAssetIndex(asset, input.index)?;
+            appendCatalogueImage(frames, seen, asset, index, input)?;
+        }
+    }
+    verifyFingerprints(assets)?;
+    return Ok(frames);
+}

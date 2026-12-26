@@ -1,0 +1,178 @@
+import {tr} from "../localization";
+import {reportFailure} from "../diagnostics";
+import {clone} from "std/memory";
+import {appContents} from "./resources";
+import {decodeHex} from "std/encoding";
+import {canonicalize} from "std/fs";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {isFullyQualified, join} from "std/path";
+import {ownFuture, sleep} from "std/tasks";
+import {codeUnitAt, fromUtf8, fromUtf8Lossy, indexOf, split, startsWith, endsWith, toLowerCase, trim} from "std/text";
+import {monotonicNanos} from "std/time";
+import {parseBatchJson} from "../batch_manifest";
+import {maxBundleBytes} from "../plugins/bundle";
+import {NodeDefinition} from "./graph";
+import {Delivery, isExtension, packageLimit, manifestLimit, readDelivery, registerNode} from "./packages";
+
+const rootManifest = "aperture-node.json";
+fn repoFile(path: &string): Result<null, string> {
+    if path == "" || path.length > 512 || indexOf(path, "\\", 0) >= 0 || !isExtension(path) {
+        return Err(tr("В репозитории нужен путь к файлу .aplugin"));
+    }
+    const sections = split(path, "/");
+    for (let i = 0; i < sections.length; i += 1) {
+        if sections[i] == "" || sections[i] == ".." || sections[i] == "." {
+            return Err(tr("Укажите относительный путь к бандлу внутри репозитория"));
+        }
+    }
+    return Ok(null);
+}
+
+fn commitHash(value: &string): bool {
+    if (value.length != 40 && value.length != 64) || value != toLowerCase(value) { return false; }
+    return match decodeHex(value) { Ok(_) => true, Err(_) => false };
+}
+
+fn remoteAddress(input: &string): Result<string, string> {
+    let value = trim(input);
+    if !isFullyQualified(value)? && !startsWith(value, "https://") && split(value, "/").length == 2 {
+        value = "https://github.com/" + value;
+    }
+    if value.length > 4096 || indexOf(value, "\u0000", 0) >= 0 { return Err(tr("Недопустимый адрес Git")); }
+    if isFullyQualified(value)? { return canonicalize(value); }
+    if !startsWith(value, "https://") || value.length <= 8 || indexOf(value, "@", 8) >= 0 || indexOf(value, "\\", 0) >= 0 {
+        return Err(tr("Укажите HTTPS-адрес или абсолютный путь к локальному репозиторию"));
+    }
+    for (let i = 8; i < value.length; i += 1) {
+        const code = codeUnitAt(value, i)?;
+        if code <= 32 || code >= 127 { return Err(tr("В HTTPS-адресе есть недопустимый символ")); }
+    }
+    return Ok(value);
+}
+
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+    import {closeInput, poll, startWithOptions, stopGroup} from "std/process";
+
+    @cfg(os == "windows") {
+        import {childEnvironment} from "./win_process";
+        fn gitReader(): Result<string, string> => join(appContents()?, "Resources/NodeSDK/bin/git-reader.exe");
+    } else {
+        @cfg(os == "macos" || os == "linux") {
+            fn gitReader(): Result<string, string> => join(appContents()?, "Resources/NodeSDK/bin/git-reader");
+        } else {
+            fn gitReader(): Result<string, string> => Ok("");
+        }
+
+        fn childEnvironment(workdir: &string): Result<string[], string> {
+            return Ok(["HOME=" + workdir, "TMPDIR=" + workdir, "OPENSSL_CONF=/dev/null",
+                "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
+                "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"]);
+        }
+    }
+
+    async fn git(workdir: string, arguments: string[], local: bool, limit: int, timeout: int, tool: string): Result<u8[], string> {
+        let argv = ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c",
+            local ? "protocol.file.allow=always" : "protocol.file.allow=never", "-c", "core.hooksPath=/dev/null",
+            "-c", "credential.helper=", "-c", "http.followRedirects=false"];
+        if tool == "" { argv.pushAll(arguments); } else { argv = arguments; }
+        const child = startWithOptions(tool == "" ? "/usr/bin/git" : tool, argv, workdir, childEnvironment(workdir)?, true, true)?;
+        defer { reportFailure(stopGroup(child)); }
+        closeInput(child)?;
+        const deadline = monotonicNanos() + u64(timeout) * u64(1000000);
+        let out: u8[] = [];
+        let error: u8[] = [];
+        while true {
+            const chunk = poll(child)?;
+            if chunk.output.length > limit - out.length || chunk.error.length > 32768 - error.length {
+                return Err(tr("Вывод Git превышает допустимый объём"));
+            }
+            out.pushAll(chunk.output);
+            error.pushAll(chunk.error);
+            if chunk.closed {
+                if (chunk.exitStatus ?? 1) != 0 { return Err("Git · " + trim(fromUtf8Lossy(error))); }
+                return Ok(out);
+            }
+            if monotonicNanos() >= deadline { return Err(tr("Истекло время загрузки из Git")); }
+            await sleep(12);
+        }
+        return Err(tr("Git не вернул результат"));
+    }
+
+    struct Repository {directory: string; path: string; tool: string; local: bool; revision: string;}
+
+    async fn checkout(address: string, wanted: string, directory: string): Result<Repository, string> {
+        const local = isFullyQualified(address)?;
+        const tool = gitReader()?;
+        let path = join(directory, "repo")?;
+        let commit = "";
+        if tool != "" {
+            if local { path = address; }
+            else { (await ownFuture(git(directory, ["fetch", address, wanted], false, 8192, 120000, tool)))?; }
+            const reference = local ? (wanted == "" ? "HEAD" : wanted) : "refs/aperture/source";
+            const resolved = (await ownFuture(git(directory, ["commit", path, reference], local, 512, 5000, tool)))?;
+            commit = trim(fromUtf8(resolved)?);
+        } else {
+            (await ownFuture(git(directory, ["clone", "--no-checkout", "--no-local", "--depth", "1",
+                "--single-branch", "--no-tags", "--", address, path], local, 8192, 120000, "")))?;
+            commit = trim(fromUtf8((await ownFuture(git(path, ["rev-parse", "--verify", "HEAD"], local, 512, 5000, "")))?)?);
+            if wanted != "" && commit != wanted {
+                (await ownFuture(git(path, ["fetch", "--depth", "1", "--no-tags", "origin", wanted], local, 8192, 120000, "")))?;
+                commit = trim(fromUtf8((await ownFuture(git(path, ["rev-parse", "--verify", "FETCH_HEAD"], local, 512, 5000, "")))?)?);
+            }
+        }
+        if !commitHash(commit) || (wanted != "" && wanted != commit) { return Err(tr("Репозиторий не вернул запрошенный SHA коммита")); }
+        return Ok(new Repository {directory: directory, path: path, tool: tool, local: local, revision: commit});
+    }
+
+    async fn readObject(repo: Repository, name: string, limit: int): Result<u8[], string> {
+        if repo.tool != "" {
+            const command = name == "" ? ["list", repo.path, repo.revision] : ["blob", repo.path, repo.revision, name];
+            return await ownFuture(git(repo.directory, command, repo.local, limit, 30000, repo.tool));
+        }
+        const command = name == "" ? ["ls-tree", "-z", "--name-only", repo.revision] : ["cat-file", "blob", repo.revision + ":" + name];
+        return await ownFuture(git(repo.path, command, repo.local, limit, 30000, ""));
+    }
+
+    export async fn fetchDelivery(rawAddress: string, requestedCommit: string): Result<Delivery, string> {
+        const address = remoteAddress(rawAddress)?;
+        const wanted = toLowerCase(trim(requestedCommit));
+        if wanted != "" && !commitHash(wanted) { return Err(tr("Укажите полный SHA коммита Git")); }
+        const temp = createDirectory(new TempOptions {prefix: "aperture-git-"})?;
+        defer { reportFailure(temp.cleanup()); }
+        const repo = (await ownFuture(checkout(address, wanted, canonicalize(temp.path())?)))?;
+        const commit = repo.revision;
+        const tree = (await ownFuture(readObject(clone(repo), "", 65536)))?;
+        const names = split(fromUtf8(tree)?, "\u0000");
+        let name = "";
+        let packs = 0;
+        let items = 0;
+        let legacy = false;
+        for (let i = 0; i < names.length; i += 1) {
+            const file = names[i];
+            if file == rootManifest { legacy = true; }
+            if endsWith(file, ".apack") { name = file; packs += 1; }
+            else if isExtension(file) && packs == 0 { name = file; items += 1; }
+        }
+        if packs == 0 && legacy {
+            const manifest = (await ownFuture(readObject(clone(repo), rootManifest, manifestLimit)))?;
+            const definition = parseBatchJson<NodeDefinition>(fromUtf8(manifest)?)?;
+            let plan = new Delivery {origin: address, revision: commit};
+            let data: u8[] = [];
+            if definition.kind == "wasm" {
+                repoFile(definition.bundle)?;
+                data = (await ownFuture(readObject(clone(repo), definition.bundle, maxBundleBytes)))?;
+            }
+            registerNode(plan, definition, data)?;
+            return Ok(plan);
+        }
+        if packs > 1 || (packs == 0 && items != 1) {
+            return Err(tr("В корне репозитория нужен один .apack, .anode, .aplugin или aperture-node.json"));
+        }
+        const file = (await ownFuture(readObject(clone(repo), name, packageLimit)))?;
+        return readDelivery(name, file, address, commit);
+    }
+} else {
+    export async fn fetchDelivery(_address: string, _commit: string): Result<Delivery, string> {
+        return Err(tr("Импорт из Git доступен на macOS и Linux"));
+    }
+}

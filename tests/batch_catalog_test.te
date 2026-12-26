@@ -1,0 +1,154 @@
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {indexOf} from "std/text";
+import {BatchFrame, BatchGroup, BatchGroupingOptions, BatchLayout, BatchRoute, planBatchLayout} from "../src/batch_catalog";
+import {validViewId} from "../src/image_views";
+import {QualitySource} from "../src/quality_report_types";
+
+const planSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const firstNight = "2026-11-10";
+const laterNight = "2026-11-12";
+const thirdNight = "2026-11-14";
+
+fn capture(index: int, role: &string, target: &string, filter: &string, night: &string, exposure: float): BatchFrame {
+    return new BatchFrame {source: new QualitySource {path: "/acquisition/sequence.fits", index: index, format: "FITS",
+        byteCount: 5760, sha256: planSha, width: 200, height: 170, channels: 1, topDown: true}, role: role,
+        target: target, filter: filter, session: night, exposure: exposure, temperature: -10.0, camera: "ASI294", gain: 120.0,
+        offset: 30.0, originX: 32, originY: 12, cfa: role == "light" || role == "flat" ? "RGGB" : "", optics: "refractor:450"};
+}
+
+fn routeFor(layout: &BatchLayout, index: int): Result<BatchRoute, string> {
+    for (let i = 0; i < layout.routes.length; i += 1) {
+        if layout.routes[i].light == index { return Ok(clone(layout.routes[i])); }
+    }
+    return Err("Missing planned light");
+}
+
+fn groupFor(layout: &BatchLayout, index: int): Result<BatchGroup, string> {
+    for (let i = 0; i < layout.groups.length; i += 1) {
+        const group = &layout.groups[i];
+        for (let j = 0; j < group.routes.length; j += 1) {
+            if layout.routes[group.routes[j]].light == index { return Ok(clone(group)); }
+        }
+    }
+    return Err("Missing planned group");
+}
+
+fn diagnosis(layout: &BatchLayout, text: &string): bool {
+    for (let i = 0; i < layout.diagnostics.length; i += 1) {
+        if indexOf(layout.diagnostics[i], text, 0) >= 0 { return true; }
+    }
+    return false;
+}
+
+test "Batch routes use matched camera darks, night and filter flats, and one geometry reference per target" {
+    let frames = [capture(0, "light", "M 42", "Ha", firstNight, 60.0),
+        capture(1, "light", "m 42", "ha", laterNight, 60.0), capture(2, "light", "M 42", "OIII", laterNight, 60.0),
+        capture(3, "light", "M31", "Ha", laterNight, 60.0), capture(4, "bias", "", "", "", 0.0),
+        capture(5, "dark", "", "", "", 60.0), capture(6, "dark", "", "", "", 60.0),
+        capture(7, "dark", "", "", "", 61.0), capture(8, "dark", "", "", "", 60.0),
+        capture(9, "flat", "", "Ha", firstNight, 1.25), capture(10, "flat", "", "Ha", laterNight, 2.0),
+        capture(11, "flat", "", "OIII", laterNight, 3.5), capture(12, "darkflat", "", "", "", 1.25),
+        capture(13, "flat", "", "Ha", laterNight, 2.0), capture(14, "light", "M 42", "Ha", thirdNight, 60.0),
+        capture(15, "dark", "", "", "", 60.0)];
+    frames[6].temperature = -10.8;
+    frames[8].temperature = -4.0;
+    frames[13].optics = "different optical train";
+    frames[15].temperature = null;
+    const required = new BatchGroupingOptions {bias: "required", dark: "required", flat: "required"};
+    const strict = planBatchLayout(frames, required)?;
+    expect(strict.groups.length).toBe(3);
+    expect(strict.routes.length).toBe(5);
+    const first = routeFor(strict, 0)?;
+    expect(first.bias.length).toBe(1);
+    expect(first.bias[0]).toBe(4);
+    expect(first.dark.length).toBe(2);
+    expect(first.dark[0]).toBe(5);
+    expect(first.dark[1]).toBe(6);
+    expect(first.flats.length).toBe(1);
+    expect(first.flats[0].frame).toBe(9);
+    expect(first.flats[0].dark.length).toBe(1);
+    expect(first.flats[0].dark[0]).toBe(12);
+    expect(first.flats[0].bias.length).toBe(0);
+
+    const second = routeFor(strict, 1)?;
+    expect(second.flats.length).toBe(1);
+    expect(second.flats[0].frame).toBe(10);
+    expect(second.flats[0].dark.length).toBe(0);
+    expect(second.flats[0].bias[0]).toBe(4);
+    expect(routeFor(strict, 2)?.flats[0].frame).toBe(11);
+    expect(routeFor(strict, 14)?.flats.length).toBe(0);
+    expect(diagnosis(strict, "ERROR")).toBe(true);
+    expect(diagnosis(strict, "bias fallback")).toBe(true);
+    const g0 = groupFor(strict, 0)?;
+    const g2 = groupFor(strict, 2)?;
+    const g3 = groupFor(strict, 3)?;
+    expect(g0.id).toBe(groupFor(strict, 1)?.id);
+    expect(g0.referenceSet).toBe(g2.referenceSet);
+    expect(g0.referenceSet == g3.referenceSet).toBe(false);
+    expect(validViewId(g0.id)).toBe(true);
+    expect(validViewId(g0.referenceSet)).toBe(true);
+    expect(g0.complete).toBe(false);
+    expect(g2.complete).toBe(true);
+
+    const shared = planBatchLayout(frames, new BatchGroupingOptions {bias: "required", dark: "required", flat: "required", sharedFlats: true})?;
+    expect(groupFor(shared, 14)?.complete).toBe(true);
+    expect(routeFor(shared, 14)?.flats[0].frame).toBe(10);
+    expect(diagnosis(shared, "shared flats")).toBe(true);
+    let reversed: BatchFrame[] = [];
+    for (let i = frames.length - 1; i >= 0; i -= 1) { reversed.pushMove(clone(frames[i])); }
+    const stable = planBatchLayout(reversed, required)?;
+    expect(stable.groups.length).toBe(strict.groups.length);
+    for (let i = 0; i < stable.groups.length; i += 1) {
+        expect(stable.groups[i].id).toBe(strict.groups[i].id);
+        expect(stable.groups[i].referenceSet).toBe(strict.groups[i].referenceSet);
+    }
+}
+
+test "Batch rejects incompatible detector states and isolates unlabeled lights" {
+    let frames = [capture(0, "light", "", "L", firstNight, 20.0), capture(1, "light", "", "L", firstNight, 20.0),
+        capture(2, "dark", "", "", "", 20.0), capture(3, "dark", "", "", "", 20.0),
+        capture(4, "dark", "", "", "", 20.0), capture(5, "dark", "", "", "", 20.0),
+        capture(6, "dark", "", "", "", 20.0), capture(7, "dark", "", "", "", 20.0),
+        capture(8, "dark", "", "", "", 20.0), capture(9, "flat", "", "L", firstNight, 2.0)];
+    frames[2].gainKind = "iso";
+    frames[3].originX = 33;
+    frames[4].binY = 2;
+    frames[5].camera = "other camera";
+    frames[6].readMode = "different readout mode";
+    frames[7].cfa = "BGGR";
+    frames[8].offset = 31.0;
+    frames[9].rotation = 5.0;
+    const layout = planBatchLayout(frames, new BatchGroupingOptions {bias: "off", dark: "required", flat: "required"})?;
+    expect(layout.groups.length).toBe(2);
+    expect(layout.groups[0].referenceSet == layout.groups[1].referenceSet).toBe(false);
+    expect(layout.routes[0].dark.length).toBe(0);
+    expect(layout.routes[0].flats.length).toBe(0);
+    expect(layout.groups[0].complete).toBe(false);
+    expect(diagnosis(layout, "no OBJECT")).toBe(true);
+    expect(diagnosis(layout, "no compatible dark")).toBe(true);
+    expect(diagnosis(layout, "no compatible flat")).toBe(true);
+}
+
+test "Batch groups visual detector geometry and Bayer phase across storage row orders" {
+    let frames = [capture(0, "light", "M42", "L", firstNight, 20.0), capture(1, "light", "M42", "L", firstNight, 20.0),
+        capture(2, "dark", "", "", "", 20.0), capture(3, "flat", "", "L", firstNight, 2.0),
+        capture(4, "flat", "", "L", firstNight, 2.0), capture(5, "dark", "", "", "", 20.0)];
+    frames[1].source.topDown = false;
+    frames[1].cfa = "GBRG";
+    frames[2].source.topDown = false;
+    frames[3].source.topDown = false;
+    frames[3].cfa = "GBRG";
+    frames[4].source.topDown = false;
+    frames[5].source.topDown = false;
+    frames[5].cfa = "RGGB";
+    const layout = planBatchLayout(frames, new BatchGroupingOptions {bias: "off", dark: "required", flat: "required"})?;
+    expect(layout.groups.length).toBe(1);
+    expect(layout.groups[0].complete).toBe(true);
+    for (let i = 0; i < layout.routes.length; i += 1) {
+        expect(layout.routes[i].dark.length).toBe(1);
+        expect(layout.routes[i].dark[0]).toBe(2);
+        expect(layout.routes[i].flats.length).toBe(1);
+        expect(layout.routes[i].flats[0].frame).toBe(3);
+    }
+}

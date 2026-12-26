@@ -1,0 +1,384 @@
+import {sort} from "std/collections";
+import {absFloat, isFinite} from "std/math";
+import {clone} from "std/memory";
+import {slice, toString} from "std/text";
+import {Similarity, isIdentity, projectX, projectY, scaleSquared} from "./geometry";
+import {Image, missingSample, sameSampling, validateImage} from "./image";
+import {RejectionSettings, RejectionWorkspace, rejectSamples, rejectionMethodName, rejectionWorkspace,
+    retainedMedian, retainedWeightedMean, validateRejection} from "./stack_rejection";
+
+export struct StackFrame {
+    image: Image;
+    mapping: Similarity = new Similarity {};
+    weight: float = 1.0;
+}
+
+export enum Combine { WeightedMean, Median }
+export enum StackProduct { Integrated, RejectedSamples, LowRejectedSamples, HighRejectedSamples }
+
+export struct StackOptions {
+    method: Combine = Combine.WeightedMean;
+    sigma: float | null = null;
+    product: StackProduct = StackProduct.Integrated;
+    rejection: RejectionSettings | null = null;
+}
+
+export const maximumStackSamples = 100000000;
+export const minimumRejectionSamples = 5;
+
+export fn sortedMedian(samples: &float[]): float {
+    const middle = samples.length / 2;
+    if samples.length % 2 == 0 { return (samples[middle - 1] + samples[middle]) * 0.5; }
+    return samples[middle];
+}
+
+fn binPosition(index: int, count: int, limit: int): int {
+    const left = int(i64(index) * i64(count) / i64(limit));
+    const right = int(i64(index + 1) * i64(count) / i64(limit));
+    return left + (index * 67 + 13) % (right - left);
+}
+
+/// Sample regularly within bounded, equal-area bins. The bin location varies
+/// to avoid taking only one Bayer phase on regularly sized camera frames.
+export fn finiteSample(samples: &f32[], start: int, count: int): float[] {
+    const limit = count < 16384 ? count : 16384;
+    let values: float[] = [];
+    values.reserve(limit);
+    let index = 0;
+    while index < limit {
+        const position = binPosition(index, count, limit);
+        const value = float(samples[start + position]);
+        if isFinite(value) { values.push(value); }
+        index += 1;
+    }
+    return values;
+}
+
+fn bayerFlatSample(flat: &Image, phase: int): float[] {
+    const x = phase % 2;
+    const y = phase / 2;
+    const width = (flat.width + 1 - x) / 2;
+    const height = (flat.height + 1 - y) / 2;
+    const count = width * height;
+    const limit = count < 16384 ? count : 16384;
+    let values: float[] = [];
+    values.reserve(limit);
+    for (let index = 0; index < limit; index += 1) {
+        const position = binPosition(index, count, limit);
+        const row = position / width * 2 + y;
+        const column = position % width * 2 + x;
+        const sample = float(flat.samples[row * flat.width + column]);
+        if isFinite(sample) { values.push(sample); }
+    }
+    return values;
+}
+
+fn positiveFlatMedian(sampled: &float[]): Result<float, string> {
+    let values: float[] = [];
+    for (let index = 0; index < sampled.length; index += 1) {
+        if sampled[index] > 0.0 { values.push(sampled[index]); }
+    }
+    if values.length == 0 { return Err("Master flat has no usable samples in a channel or CFA phase"); }
+    sort(values);
+    return Ok(sortedMedian(values));
+}
+
+fn calibrateSamples(
+    light: &Image, bias: &Image, dark: &Image, flat: &Image, darkScale: float, bayer: bool
+): Result<Image, string> {
+    const count = validateImage(light)?;
+    validateImage(bias)?;
+    validateImage(dark)?;
+    validateImage(flat)?;
+    if !sameSampling(light, bias) || !sameSampling(light, dark) || !sameSampling(light, flat) {
+        return Err("Light, bias, dark, and flat must have matching image shape and FITS row order");
+    }
+    if !isFinite(darkScale) || darkScale < 0.0 { return Err("Dark scale must be finite and nonnegative"); }
+    if bayer && (light.channels != 1 || light.width < 2 || light.height < 2) {
+        return Err("CFA flat normalization requires a Bayer mosaic of at least 2 by 2");
+    }
+    const plane = light.width * light.height;
+    let centers: float[] = [];
+    const centerCount = bayer ? 4 : light.channels;
+    for (let group = 0; group < centerCount; group += 1) {
+        const sampled = bayer ? bayerFlatSample(flat, group) : finiteSample(flat.samples, group * plane, plane);
+        centers.push(positiveFlatMedian(sampled)?);
+    }
+    let samples: f32[] = [];
+    samples.reserve(count);
+    for (let index = 0; index < count; index += 1) {
+        const flatValue = float(flat.samples[index]);
+        let sample = missingSample();
+        if isFinite(flatValue) && flatValue > 0.0 {
+            const group = bayer ? index / light.width % 2 * 2 + index % light.width % 2 : index / plane;
+            const biasValue = float(bias.samples[index]);
+            const darkValue = darkScale == 0.0 ? 0.0 : darkScale * (float(dark.samples[index]) - biasValue);
+            const value = f32((float(light.samples[index]) - biasValue - darkValue) / (flatValue / centers[group]));
+            if isFinite(value) { sample = value; }
+        }
+        samples.push(sample);
+    }
+    let cards = clone(light.cards);
+    cards.push("HISTORY YASIP: calibrated with bias, scaled dark and normalized flat");
+    if bayer { cards.push("HISTORY YASIP: normalized CFA flat separately for four Bayer phases"); }
+    return Ok(new Image {width: light.width, height: light.height, channels: light.channels, samples: samples, cards: cards});
+}
+
+/// Master dark includes the bias pedestal. Master flat has already had its
+/// additive components removed. Flat normalization is per channel.
+export fn calibrate(
+    light: &Image, bias: &Image, dark: &Image, flat: &Image, darkScale: float
+): Result<Image, string> => calibrateSamples(light, bias, dark, flat, darkScale, false);
+
+export fn calibrateBayer(
+    light: &Image, bias: &Image, dark: &Image, flat: &Image, darkScale: float
+): Result<Image, string> => calibrateSamples(light, bias, dark, flat, darkScale, true);
+
+fn interpolateRow(samples: &f32[], start: int, x: int, fraction: float): float {
+    const left = float(samples[start + x]);
+    if fraction == 0.0 { return left; }
+    const right = float(samples[start + x + 1]);
+    return left + fraction * (right - left);
+}
+
+export fn sampleAt(frame: &StackFrame, channelStart: int, column: int, row: int, identity: bool): float {
+    const width = frame.image.width;
+    if identity { return float(frame.image.samples[channelStart + row * width + column]); }
+    const right = float(width - 1);
+    const top = float(frame.image.height - 1);
+    let x = projectX(frame.mapping, float(column), float(row));
+    let y = projectY(frame.mapping, float(column), float(row));
+    const rounding = 0.0000001;
+    if x < -rounding || y < -rounding || x > right + rounding || y > top + rounding {
+        return float(missingSample());
+    }
+    if x < 0.0 { x = 0.0; }
+    if y < 0.0 { y = 0.0; }
+    if x > right { x = right; }
+    if y > top { y = top; }
+    const x0 = int(x);
+    const y0 = int(y);
+    const dx = x - float(x0);
+    const dy = y - float(y0);
+    const base = channelStart + y0 * width;
+    const first = interpolateRow(frame.image.samples, base, x0, dx);
+    if dy == 0.0 { return first; }
+    const second = interpolateRow(frame.image.samples, base + width, x0, dx);
+    return first + dy * (second - first);
+}
+
+// Select an order statistic in reusable scratch storage. The samples and
+// their associated frame weights stay in arrival order outside this buffer.
+fn select(values: &mut float[], count: int, rank: int): float {
+    let start = 0;
+    let end = count - 1;
+    while start < end {
+        const pivot = values[start + (end - start) / 2];
+        let left = start;
+        let right = end;
+        while left <= right {
+            while left <= end && values[left] < pivot { left += 1; }
+            while right >= start && values[right] > pivot { right -= 1; }
+            if left <= right {
+                const value = values[left];
+                values[left] = values[right];
+                values[right] = value;
+                left += 1;
+                right -= 1;
+            }
+        }
+        if rank <= right { end = right; }
+        else if rank >= left { start = left; }
+        else { break; }
+    }
+    return values[rank];
+}
+
+export fn median(values: &mut float[], count: int): float {
+    const middle = count / 2;
+    const upper = select(values, count, middle);
+    if count % 2 != 0 { return upper; }
+    return (upper + select(values, count, middle - 1)) * 0.5;
+}
+
+fn combinePixel(samples: &float[], weights: &float[], work: &mut float[], count: int,
+    method: Combine, sigma: float, product: StackProduct): f32 {
+    if count == 0 { return missingSample(); }
+    const clip = sigma > 0.0 && count >= minimumRejectionSamples;
+    let minimum = 0.0;
+    let maximum = 0.0;
+    if clip || method == Combine.Median {
+        let index = 0;
+        while index < count { work[index] = samples[index]; index += 1; }
+        const center = median(work, count);
+        if method == Combine.Median { return f32(center); }
+        index = 0;
+        while index < count { work[index] = absFloat(samples[index] - center); index += 1; }
+        const halfWidth = sigma * (1.4826022185 * median(work, count));
+        minimum = center - halfWidth;
+        maximum = center + halfWidth;
+    }
+    let sum = 0.0;
+    let weight = 0.0;
+    let low = 0;
+    let high = 0;
+    let index = 0;
+    while index < count {
+        if clip && samples[index] < minimum { low += 1; }
+        else if clip && samples[index] > maximum { high += 1; }
+        else {
+            sum += samples[index] * weights[index];
+            weight += weights[index];
+        }
+        index += 1;
+    }
+    if product == StackProduct.RejectedSamples { return f32(low + high); }
+    if product == StackProduct.LowRejectedSamples { return f32(low); }
+    if product == StackProduct.HighRejectedSamples { return f32(high); }
+    return weight == 0.0 ? missingSample() : f32(sum / weight);
+}
+
+fn combineWithRejection(samples: &float[], weights: &float[], count: int, settings: &RejectionSettings,
+    workspace: &mut RejectionWorkspace, method: Combine, product: StackProduct): f32 {
+    if count == 0 { return missingSample(); }
+    const kept = rejectSamples(samples, count, settings, workspace);
+    if product == StackProduct.LowRejectedSamples { return f32(kept.first); }
+    if product == StackProduct.HighRejectedSamples { return f32(count - kept.end); }
+    if product == StackProduct.RejectedSamples { return f32(kept.first + (count - kept.end)); }
+    return method == Combine.Median ? f32(retainedMedian(samples, workspace.order, kept)) :
+        f32(retainedWeightedMean(samples, weights, workspace.order, kept));
+}
+
+export fn validateStackOptions(options: &StackOptions, frames: int): Result<null, string> {
+    if frames < 2 { return Err("Integration requires at least two frames"); }
+    match &options.rejection {
+        settings: RejectionSettings => {
+            if options.sigma != null { return Err("Choose either legacy MAD sigma or a rejection method"); }
+            return validateRejection(settings, frames);
+        },
+        null => {}
+    }
+    match options.sigma {
+        sigma: float => {
+            if !isFinite(sigma) || sigma <= 0.0 { return Err("The sigma threshold must be positive and finite"); }
+            if frames < minimumRejectionSamples { return Err("Sigma rejection requires at least five input frames"); }
+            if options.method != Combine.WeightedMean { return Err("Sigma rejection requires weighted mean integration"); }
+        },
+        null => {
+            if options.product != StackProduct.Integrated { return Err("A rejection map requires a sigma threshold or rejection method"); }
+        },
+    };
+    return Ok(null);
+}
+
+fn integrationCards(reference: &Image, options: &StackOptions): string[] {
+    let cards: string[] = [];
+    const product = options.product;
+    let index = 0;
+    while index < reference.cards.length {
+        const card = reference.cards[index];
+        if product == StackProduct.Integrated || slice(card, 0, 8) != "BUNIT   " {
+            cards.push(card);
+        }
+        index += 1;
+    }
+    if product != StackProduct.Integrated {
+        cards.push("BUNIT   = 'count   '");
+        if product == StackProduct.LowRejectedSamples { cards.push("HISTORY YASIP: number of finite low samples rejected at each location"); }
+        else if product == StackProduct.HighRejectedSamples { cards.push("HISTORY YASIP: number of finite high samples rejected at each location"); }
+        else { cards.push("HISTORY YASIP: number of finite samples rejected at each location"); }
+    } else {
+        cards.push("HISTORY YASIP: integrated on the first frame grid");
+    }
+    const sigma = options.sigma ?? 0.0;
+    if sigma > 0.0 { cards.push("HISTORY YASIP: median and MAD rejection at sigma " + toString(sigma)); }
+    match &options.rejection {
+        settings: RejectionSettings => {
+            cards.push("HISTORY YASIP rejection " + rejectionMethodName(settings.method));
+            cards.push("HISTORY low=" + toString(settings.low) + " high=" + toString(settings.high));
+        }, null => {}
+    }
+    return cards;
+}
+
+export fn integrate(frames: &StackFrame[], options: &StackOptions): Result<Image, string> {
+    validateStackOptions(options, frames.length)?;
+    if !isIdentity(frames[0].mapping) {
+        return Err("The first frame defines the output grid and must have identity mapping");
+    }
+    return integrateOnGrid(frames, frames[0].image, options);
+}
+
+export fn integrateOnGrid(frames: &StackFrame[], reference: &Image, options: &StackOptions): Result<Image, string> {
+    if frames.length == 0 { return Err("Integration requires an input frame"); }
+    if frames.length == 1 && (options.rejection != null || options.sigma != null || options.product != StackProduct.Integrated) {
+        return Err("Pixel rejection requires at least two frames");
+    }
+    validateStackOptions(options, frames.length == 1 ? 2 : frames.length)?;
+    const count = validateImage(reference)?;
+    if i64(count) * i64(frames.length) > i64(maximumStackSamples) {
+        return Err("Stack exceeds the in-memory sample budget");
+    }
+    let identity: bool[] = [];
+    let index = 0;
+    while index < frames.length {
+        const frame = &frames[index];
+        validateImage(frame.image)?;
+        if !sameSampling(reference, frame.image) { return Err("All stack frames must have matching shape and FITS row order"); }
+        if !isFinite(frame.weight) || frame.weight <= 0.0 || frame.weight > 1000000.0 {
+            return Err("Frame weights must be finite, positive, and at most 1000000");
+        }
+        const scale = scaleSquared(frame.mapping);
+        if !isFinite(scale) || scale < 0.25 || scale > 4.0 ||
+            !isFinite(frame.mapping.offsetX) || !isFinite(frame.mapping.offsetY) {
+            return Err("A frame mapping must have finite offsets and a scale between 0.5 and 2");
+        }
+        identity.push(isIdentity(frame.mapping));
+        index += 1;
+    }
+
+    let output: f32[] = [];
+    output.reserve(count);
+    let values: float[] = [];
+    let weights: float[] = [];
+    let scratch: float[] = [];
+    let rejectionWork = rejectionWorkspace(options.rejection != null ? frames.length : 0);
+    index = 0;
+    while index < frames.length {
+        values.push(0.0);
+        weights.push(0.0);
+        if options.rejection == null { scratch.push(0.0); }
+        index += 1;
+    }
+    const sigma = options.sigma ?? 0.0;
+    const width = reference.width;
+    const height = reference.height;
+    const plane = width * height;
+    index = 0;
+    while index < count {
+        const channelStart = (index / plane) * plane;
+        const column = index % width;
+        const row = (index % plane) / width;
+        let valid = 0;
+        let frameIndex = 0;
+        while frameIndex < frames.length {
+            const frame = &frames[frameIndex];
+            const sample = sampleAt(frame, channelStart, column, row, identity[frameIndex]);
+            if isFinite(sample) {
+                values[valid] = sample;
+                weights[valid] = frame.weight;
+                valid += 1;
+            }
+            frameIndex += 1;
+        }
+        match &options.rejection {
+            settings: RejectionSettings => {
+                output.push(combineWithRejection(values, weights, valid, settings, rejectionWork, options.method, options.product));
+            },
+            null => { output.push(combinePixel(values, weights, scratch, valid, options.method, sigma, options.product)); }
+        }
+        index += 1;
+    }
+    const cards = integrationCards(reference, options);
+    return Ok(new Image {width: width, height: height, channels: reference.channels, samples: output, cards: cards});
+}

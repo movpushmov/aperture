@@ -1,0 +1,97 @@
+import {sort} from "std/collections";
+import {absFloat, isFinite, max} from "std/math";
+import {endsWith, slice} from "std/text";
+import {FrameMetrics} from "./frame_analysis";
+import {float64FromBits} from "./image";
+import {QualityFrame, QualityReport} from "./quality_report_types";
+
+export fn qualityNaN(): float => float64FromBits(u64(0x7ff8000000000000));
+export fn qualityInfinity(): float => float64FromBits(u64(0x7ff0000000000000));
+
+// Five slots per measured property: value, min, max, median and this row's
+// signed deviation from the median in units of mean absolute deviation.
+export const qualityIndex = 40;
+export const qualityPropertyCount = 8;
+export fn qualityProperty(name: &string): int {
+    if name == "Index" { return qualityIndex; }
+    let base = name;
+    let suffix = 0;
+    if endsWith(name,"Median") { suffix=3; base = slice(name,0,name.length-6); }
+    else if endsWith(name,"Sigma") { suffix=4; base = slice(name,0,name.length-5); }
+    else if endsWith(name,"Min") { suffix=1; base = slice(name,0,name.length-3); }
+    else if endsWith(name,"Max") { suffix=2; base = slice(name,0,name.length-3); }
+    const field: int = match base {
+        "Weight" => 0, "FWHM" => 1, "Eccentricity" => 2, "Noise" => 3,
+        "Background" => 4, "Gradient" => 5, "SNR" => 6, "Stars" => 7, _ => -1,
+    };
+    return field < 0 ? -1 : field*5+suffix;
+}
+
+fn measurement(m: &FrameMetrics, field: int): float =>
+    match field {
+        1 => m.fwhm ?? qualityNaN(), 2 => m.eccentricity ?? qualityNaN(),
+        3 => m.noise ?? qualityNaN(), 4 => m.background ?? qualityNaN(),
+        5 => m.gradient ?? qualityNaN(), 6 => m.snr ?? qualityNaN(),
+        7 => float(m.stars), _ => qualityNaN(),
+    };
+
+fn rowValue(frame: &QualityFrame, field: int): float {
+    if field == 0 { return frame.weight; }
+    return match &frame.metrics {m:FrameMetrics => measurement(m,field), null => qualityNaN()};
+}
+
+export struct QualityDistribution {low:float; high:float; median:float; scale:float; deviation:float;}
+
+fn relativeDelta(value:float, center:float, scale:float):float {
+    const delta = value-center;
+    return isFinite(delta) ? delta/scale : value/scale-center/scale;
+}
+
+export fn qualityDistribution(report:&QualityReport, field:int):QualityDistribution {
+    let values:float[]=[];
+    for(let i=0;i<report.frames.length;i+=1) {
+        const frame=&report.frames[i];
+        if frame.metrics==null || frame.error!="" { continue; }
+        const value=rowValue(frame,field);
+        if isFinite(value) { values.push(value); }
+    }
+    if values.length==0 {
+        const nan=qualityNaN();
+        return new QualityDistribution {low:nan,high:nan,median:nan,scale:1.0,deviation:nan};
+    }
+    sort(values);
+    const k=values.length/2;
+    let median=values[k];
+    if values.length%2==0 {
+        const a=values[k-1];
+        const b=values[k];
+        median=isFinite(b-a) ? a+(b-a)*0.5 : a*0.5+b*0.5;
+    }
+    const low=values[0];
+    const high=values[values.length-1];
+    const magnitude=max(absFloat(low),absFloat(high));
+    const scale=magnitude>0.0 ? magnitude : 1.0;
+    let total=0.0;
+    let compensation=0.0;
+    for(let i=0;i<values.length;i+=1) {
+        const corrected=absFloat(relativeDelta(values[i],median,scale))-compensation;
+        const next=total+corrected;
+        compensation=(next-total)-corrected;
+        total=next;
+    }
+    return new QualityDistribution {low:low,high:high,median:median,scale:scale,deviation:total/float(values.length)};
+}
+
+export fn loadQualityProperty(frame:&QualityFrame, index:int, property:int, stats:&QualityDistribution[]):float {
+    if property==qualityIndex { return float(index+1); }
+    const field=property/5;
+    const suffix=property%5;
+    if suffix==0 { return rowValue(frame,field); }
+    const s=&stats[field];
+    if suffix==1 { return s.low; }
+    if suffix==2 { return s.high; }
+    if suffix==3 { return s.median; }
+    const current=rowValue(frame,field);
+    if !isFinite(current) { return qualityNaN(); }
+    return s.deviation==0.0 ? 0.0 : relativeDelta(current,s.median,s.scale)/s.deviation;
+}

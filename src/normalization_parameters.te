@@ -1,0 +1,22 @@
+import {tr} from "./localization";
+import {parse} from "std/schema";
+import {trim} from "std/text";
+import {NormalizationMode} from "./local_normalization";
+
+export fn parseNormalizationMode(value: &string): Result<NormalizationMode, string> => match value {
+    "affine" => Ok(NormalizationMode.Affine),
+    "offset" => Ok(NormalizationMode.Offset),
+    "scale" => Ok(NormalizationMode.Scale),
+    _ => Err("Select affine, offset or scale normalization"),
+};
+
+export fn normalizationModeName(mode: NormalizationMode): string => match mode {
+    NormalizationMode.Affine => "affine",
+    NormalizationMode.Offset => "offset",
+    NormalizationMode.Scale => "scale",
+};
+
+export fn normalizationSpacing(value: &string): Result<int, string> => match parse<int>(trim(value)) {
+    Ok(number) => number >= 8 ? Ok(number) : Err(tr("Укажите шаг сетки от 8 пикселей")),
+    Err(_) => Err(tr("Шаг сетки должен быть целым числом")),
+};

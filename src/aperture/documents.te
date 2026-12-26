@@ -1,0 +1,169 @@
+import {tr} from "../localization";
+import {sortBy} from "std/collections";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {canonicalize, metadata, readDirectory, readFileBounded, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic, writeTextAtomic} from "std/fs/atomic";
+import {clone} from "std/memory";
+import {join} from "std/path";
+import {endsWith, fromUtf8, toLowerCase, toString, utf8} from "std/text";
+import {batchSubdirectory} from "../batch_cache";
+import {batchJson, parseBatchJson} from "../batch_manifest";
+import {Member, packFiles, unpackFiles} from "./archives";
+import {GraphProject, ProcessingGraph, upgradeGraph, upgradeProject, loadGraphProject, maximumProjectBytes, validateGraph, validateGraphProject} from "./graph";
+import {starterGraphs} from "./graph_presets";
+import {dataRoot} from "./studio_state";
+
+@cfg(os == "windows") { const pathPlaceholder = "C:/input"; }
+else { const pathPlaceholder = "/input"; }
+
+const archiveMaximum = 256 * 1024 * 1024;
+const fileMaximum = 128 * 1024 * 1024;
+
+export fn templateGraph(graph: &ProcessingGraph, keepPreview: bool): Result<ProcessingGraph, string> {
+    let legacy = false;
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if graph.nodes[i].kind == "output" { legacy = true; break; }
+    }
+    let copy = legacy ? upgradeGraph(graph)? : clone(graph);
+    let inputs = 0;
+    let outputs = 0;
+    for (let i = 0; i < copy.nodes.length; i += 1) {
+        const node = &mut copy.nodes[i];
+        node.path = "";
+        node.frame = null;
+        node.channels = null;
+        node.history = null;
+        node.origin = "";
+        if node.kind == "source" { inputs += 1; node.path = pathPlaceholder; }
+        if node.kind == "image" { outputs += 1; if !keepPreview || copy.selected == 0 { copy.selected = node.id; } }
+    }
+    if inputs != 1 { return Err(tr("Для шаблона нужен один исходник")); }
+    if outputs == 0 && copy.nodes.length > 0 { copy.selected = copy.nodes[0].id; }
+    validateGraph(copy)?;
+    for (let i = 0; i < copy.nodes.length; i += 1) { copy.nodes[i].path = ""; }
+    return Ok(copy);
+}
+
+export fn saveTemplate(path: &string, graph: &ProcessingGraph, keep: bool): Result<null, string> {
+    const text = batchJson(templateGraph(graph, keep)?)?;
+    if utf8(text)?.length > maximumProjectBytes { return Err(tr("Граф превышает 8 МиБ")); }
+    writeTextAtomic(path, text, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+export fn readTemplate(path: &string): Result<ProcessingGraph, string> =>
+    templateGraph(parseBatchJson<ProcessingGraph>(readFileTextBounded(path, maximumProjectBytes)?)?, true);
+
+export fn addTemplate(graph: &ProcessingGraph): Result<null, string> {
+    const root = batchSubdirectory(dataRoot()?, "Graphs")?;
+    const copy = templateGraph(graph, true)?;
+    const key = encodeHex(sha256(utf8(batchJson(copy)?)?));
+    const path = join(root, key + ".agraph")?;
+    if metadata(path)? != null { return Err(tr("Этот граф уже есть в библиотеке")); }
+    return saveTemplate(path, copy, true);
+}
+
+struct SavedGraph {stamp: i64; graph: ProcessingGraph;}
+
+export fn readShelf(byName: bool = false): Result<ProcessingGraph[], string> {
+    const root = batchSubdirectory(dataRoot()?, "Graphs")?;
+    const files = readDirectory(root)?;
+    let records: SavedGraph[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+        if !endsWith(files[i], ".agraph") { continue; }
+        const path = join(root, files[i])?;
+        const stamp = metadata(path)?;
+        if stamp == null || canonicalize(path)? != path { continue; }
+        records.pushMove(new SavedGraph {stamp: stamp.modifiedSeconds, graph: readTemplate(path)?});
+    }
+    // User graphs take precedence. Built-ins never write to the user's library.
+    const builtins = starterGraphs();
+    const saved = records.length;
+    for (let i = 0; i < builtins.length; i += 1) {
+        const name = toLowerCase(builtins[i].title);
+        let overridden = false;
+        for (let j = 0; j < saved; j += 1) {
+            if toLowerCase(records[j].graph.title) == name { overridden = true; break; }
+        }
+        if !overridden { records.pushMove(new SavedGraph {stamp: i64(-1 - i), graph: templateGraph(builtins[i], true)?}); }
+    }
+    sortBy(records, (a, b) => {
+        if !byName && a.stamp != b.stamp { return a.stamp > b.stamp ? -1 : 1; }
+        return a.graph.title < b.graph.title ? -1 : a.graph.title == b.graph.title ? 0 : 1;
+    });
+    let graphs: ProcessingGraph[] = [];
+    for (let i = 0; i < records.length; i += 1) { graphs.push(clone(records[i].graph)); }
+    return Ok(graphs);
+}
+
+export fn exportProject(path: &string, project: &GraphProject, keepHistory: bool): Result<null, string> {
+    validateGraphProject(project)?;
+    let copy = clone(project);
+    let sources: string[] = [];
+    let files: Member[] = [];
+    let remaining = archiveMaximum - maximumProjectBytes;
+    for (let i = 0; i < copy.graphs.length; i += 1) {
+        for (let j = 0; j < copy.graphs[i].nodes.length; j += 1) {
+            const node = &mut copy.graphs[i].nodes[j];
+            if !keepHistory { node.history = null; }
+            if node.kind != "source" { node.path = ""; continue; }
+            let index = 0;
+            while index < sources.length && sources[index] != node.path { index += 1; }
+            const name = "frame-" + toString(index) + (endsWith(node.path, ".xisf") ? ".xisf" : ".fits");
+            if index == sources.length {
+                const bytes = readFileBounded(node.path, remaining < fileMaximum ? remaining : fileMaximum)?;
+                remaining -= bytes.length;
+                sources.push(node.path);
+                files.pushMove(new Member {name: name, bytes: bytes});
+            }
+            node.path = files[index].name;
+        }
+    }
+    const json = utf8(batchJson(copy)?)?;
+    if json.length > maximumProjectBytes { return Err(tr("Описание проекта превышает 8 МиБ")); }
+    files.pushMove(new Member {name: "project.json", bytes: json});
+    const archive = packFiles(files, archiveMaximum, fileMaximum, 193)?;
+    writeBytesAtomic(path, archive, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+// Remap logical input names only. Archive paths never become filesystem paths.
+export fn readProject(path: &string): Result<GraphProject, string> {
+    if !endsWith(path, ".aproj") && !endsWith(path, ".zip") { return loadGraphProject(path); }
+    const files = unpackFiles(readFileBounded(path, archiveMaximum)?, archiveMaximum, fileMaximum, 193)?;
+    let text = "";
+    for (let i = 0; i < files.length; i += 1) {
+        if files[i].name == "project.json" && files[i].bytes.length <= maximumProjectBytes { text = fromUtf8(files[i].bytes)?; }
+    }
+    let project = parseBatchJson<GraphProject>(text)?;
+    const root = batchSubdirectory(dataRoot()?, "Frames")?;
+    let destinations: string[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+        const name = files[i].name;
+        if name == "project.json" { destinations.push(""); continue; }
+        if !endsWith(name, ".fits") && !endsWith(name, ".xisf") { return Err(tr("Неизвестный файл проекта")); }
+        const suffix = endsWith(name, ".fits") ? ".fits" : ".xisf";
+        destinations.push(join(root, encodeHex(sha256(files[i].bytes)) + suffix)?);
+    }
+    for (let i = 0; i < project.graphs.length; i += 1) {
+        for (let j = 0; j < project.graphs[i].nodes.length; j += 1) {
+            const node = &mut project.graphs[i].nodes[j];
+            if node.kind != "source" { node.path = ""; continue; }
+            let index = 0;
+            while index < files.length && files[index].name != node.path { index += 1; }
+            if index >= files.length || destinations[index] == "" { return Err(tr("В проекте отсутствует исходник")); }
+            node.path = destinations[index];
+        }
+    }
+    const converted = upgradeProject(project)?;
+    for (let i = 0; i < files.length; i += 1) {
+        const file = destinations[i];
+        if file == "" { continue; }
+        if metadata(file)? == null { writeBytesAtomic(file, files[i].bytes, AtomicWriteMode.CreateNew)?; }
+        else if canonicalize(file)? != file || encodeHex(sha256(readFileBounded(file, fileMaximum)?)) != encodeHex(sha256(files[i].bytes)) {
+            return Err(tr("Сохранённый исходник изменился"));
+        }
+    }
+    return Ok(converted);
+}

@@ -1,0 +1,166 @@
+import {tr} from "../localization";
+import {reportFailure} from "../diagnostics";
+import {roundPhoto} from "./widgets";
+import {max, min, isFinite, round} from "std/math";
+import {ownFuture} from "std/tasks";
+import {Image} from "../image";
+import {readFileBounded} from "std/fs";
+import {maxBundleBytes} from "../plugins/bundle";
+import {probeImage} from "../plugins/runner";
+import {managedWorkerEntry, runByteWorker, transformWorkerBytes} from "std/tasks/workers";
+import {decodeQoi, inspectQoi} from "std/media/qoi";
+import {clone, read, replace} from "std/memory";
+import {monotonicNanos} from "std/time";
+import {Canvas, Column, Custom, Node, Overflow, Row, line, rect, styledText, withClip} from "std/ui";
+import {ImageView} from "std/ui/image";
+import {accent, ink, paper} from "./appearance";
+import {demoReveal, elapsedMillis} from "./motion";
+import backgroundDemo from "./assets/background.qoi" with { type: "bytes" };
+import stretchDemo from "./assets/stretch.qoi" with { type: "bytes" };
+import curvesDemo from "./assets/curves.qoi" with { type: "bytes" };
+import starMaskDemo from "./assets/star-mask.qoi" with { type: "bytes" };
+import catalogSource from "./assets/catalog.qoi" with { type: "bytes" };
+import detailDemo from "./assets/detail.qoi" with { type: "bytes" };
+
+export struct ToolDemo {
+    kind: string;
+    width: int;
+    height: int;
+    before: ImageView;
+    after: ImageView;
+}
+
+export const toolDemoHeight = 112.0;
+
+fn unpackDemo(atlas: &u8[], options: u64): Result<u8[], string> {
+    let frames = decodeQoi(atlas, 500000, 125000, 500000)?;
+    return Ok(replace(frames.rgba, []));
+}
+
+unsafe fn demoWorker(job: u64): u64 => transformWorkerBytes(job, unpackDemo);
+unsafe fn demoEntry(job: u64): u64 => demoWorker(job);
+
+export async fn makeToolDemo(kind: string): Result<ToolDemo, string> {
+    const atlas = match kind {
+        "background" => backgroundDemo, "stretch" => stretchDemo, "curves" => curvesDemo,
+        "star-mask" => starMaskDemo, "remove-stars" => starMaskDemo, "detail" => detailDemo,
+        _ => { return Err(tr("Демонстрация этого инструмента недоступна")); },
+    };
+    const frames = inspectQoi(atlas, 500000, 125000, 500000)?;
+    if frames.height % 2 != 0 { return Err(tr("Некорректный набор кадров демонстрации")); }
+    const height = frames.height / 2;
+    const frameBytes = frames.width * height * 4;
+    const pixels = (await ownFuture(runByteWorker(managedWorkerEntry!(demoEntry), atlas, 0)))?;
+    if read(pixels, data => data.length) != frameBytes * 2 { return Err(tr("Некорректная длина демонстрации")); }
+    const original = read(pixels, data => data.slice(0, frameBytes));
+    const processed = read(pixels, data => data.slice(frameBytes, frameBytes * 2));
+    const before = ImageView.fromRgba(frames.width, height, original)?;
+    return match ImageView.fromRgba(frames.width, height, processed) {
+        Ok(after) => Ok(new ToolDemo {kind: kind, width: frames.width, height: height, before: before, after: after}),
+        Err(reason) => { reportFailure(before.close()); Err(reason) },
+    };
+}
+
+fn fitDemo(canvas: &Canvas, ratio: float): Canvas {
+    const width = min(canvas.width, canvas.height * ratio);
+    const height = width / ratio;
+    return new Canvas {x: canvas.x + (canvas.width - width) * 0.5, y: canvas.y + (canvas.height - height) * 0.5,
+        width: width, height: height, focused: false};
+}
+
+fn drawDemo(demo: &ToolDemo, canvas: &Canvas, started: u64): Result<null, string> {
+    const photo = fitDemo(canvas, float(demo.width) / float(demo.height));
+    const reveal = demoReveal(elapsedMillis(started, monotonicNanos()));
+    if reveal >= 1.0 { return demo.after.draw(photo); }
+    demo.before.draw(photo)?;
+    if reveal > 0.0 {
+        const exposed = photo.width * reveal;
+        const split = photo.x + photo.width - exposed;
+        withClip(split, photo.y, exposed, photo.height, () => demo.after.draw(photo))?;
+        line(split, photo.y, split, photo.y + photo.height, 1.2, ink);
+        rect(split - 2.5, photo.y + photo.height * 0.5 - 9.0, 5.0, 18.0, 2.5, accent);
+    }
+    return Ok(null);
+}
+
+export fn toolDemoView(demo: &ToolDemo, width: float, started: u64, reduced: bool): Node {
+    const ratio = float(demo.width) / float(demo.height);
+    const cell = (width - 8.0) * 0.5;
+    const example = clone(demo);
+    const before = clone(demo.before);
+    const first = (new Custom {key: 610592, width: cell, height: toolDemoHeight, label: tr("До"),
+        drawResult: canvas => before.draw(fitDemo(canvas, ratio))}).render();
+    const second = (new Custom {key: 610593, width: cell, height: toolDemoHeight, label: tr("После"),
+        drawResult: canvas => reduced ? example.after.draw(fitDemo(canvas, ratio)) : drawDemo(example, canvas, started)}).render();
+    return (new Row {width: width, height: toolDemoHeight, gap: 8.0, children: [
+        (new Column {width: cell, height: toolDemoHeight, radius: 10.0, overflow: Overflow.Hidden, background: paper, children: [first]}).render(),
+        (new Column {width: cell, height: toolDemoHeight, radius: 10.0, overflow: Overflow.Hidden, background: paper, children: [second]}).render(),
+    ]}).render();
+}
+
+// Render the full field of view for the larger catalog cards.
+// The guest runs in its own process. Only the displayed thumbnail is clipped.
+export async fn catalogDemo(id: string, path: string): Result<ToolDemo, string> {
+    const source = decodeQoi(catalogSource, 1000000, 250000, 1000000)?;
+    const w = source.width;
+    const h = source.height;
+    const n = w * h;
+    let image = new Image {width: w, height: h, channels: 3, samples: []};
+    let rgba: u8[] = [];
+    for (let channel = 0; channel < 3; channel += 1) {
+        for (let i = 0; i < n; i += 1) { image.samples.push(f32(float(source.rgba[4 * i + channel]) / 255.0)); }
+    }
+    for (let i = 0; i < n * 4; i += 1) { rgba.push(source.rgba[i]); }
+    const module = readFileBounded(path, maxBundleBytes)?;
+    const processed = (await ownFuture(probeImage(module, null, image, null)))?;
+    let after: u8[] = [];
+    for (let i = 0; i < n; i += 1) {
+        for (let channel = 0; channel < 3; channel += 1) {
+            const value = float(processed.samples[channel * n + i]);
+            after.push(isFinite(value) ? u8(int(round(255.0 * min(1.0, max(0.0, value))))) : u8(0));
+        }
+        after.push(u8(255));
+    }
+    const before = ImageView.fromRgba(w, h, rgba)?;
+    return match ImageView.fromRgba(w, h, after) {
+        Ok(final) => Ok(new ToolDemo {kind: id, width: w, height: h, before: before, after: final}),
+        Err(error) => { reportFailure(before.close()); Err(error) },
+    };
+}
+
+fn catalogFrame(canvas: &Canvas, ratio: float): Canvas {
+    const width = max(canvas.width, canvas.height * ratio);
+    const height = width / ratio;
+    return new Canvas {x: canvas.x + (canvas.width - width) * 0.5, y: canvas.y + (canvas.height - height) * 0.5,
+        width: width, height: height, focused: false};
+}
+
+fn photoCaption(c: &Canvas, value: &string, w: float) {
+    rect(c.x + 12.0, c.y + c.height - 40.0, w, 28.0, 7.0, 0xcf121316);
+    styledText(value, c.x + 22.0, c.y + c.height - 34.0, w - 15.0, 13.0, ink, 0, 1);
+}
+
+export fn demoPair(demo: &ToolDemo, width: float): Node {
+    const micro = demo.kind == "aperture.micro";
+    const ratio = float(demo.width) / float(demo.height);
+    const cell = (width - 12.0) * 0.5;
+    const height = cell * 0.96;
+    const before = clone(demo.before);
+    const after = clone(demo.after);
+    return (new Row {width: width, height: height, gap: 12.0, children: [
+        (new Custom {key: 656101, width: cell, height: height, label: tr("До"),
+            drawResult: canvas => {
+                withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => before.draw(catalogFrame(canvas, ratio)))?;
+                photoCaption(canvas, tr("До"), 38.0);
+                roundPhoto(canvas.x, canvas.y, canvas.width, canvas.height, 14.0, paper);
+                return Ok(null);
+            }}).render(),
+        (new Custom {key: 656102, width: cell, height: height, label: tr("После"),
+            drawResult: canvas => {
+                withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => after.draw(catalogFrame(canvas, ratio)))?;
+                photoCaption(canvas, micro ? tr("После · 24%") : tr("После"), micro ? 101.0 : 60.0);
+                roundPhoto(canvas.x, canvas.y, canvas.width, canvas.height, 14.0, paper);
+                return Ok(null);
+            }}).render(),
+    ]}).render();
+}

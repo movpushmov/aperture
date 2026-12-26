@@ -1,0 +1,105 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {canonicalize, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {eprint} from "std/io";
+import {clone} from "std/memory";
+import {fileName, join, parent} from "std/path";
+import {executablePath} from "std/platform";
+import {ownFuture, sleep} from "std/tasks";
+import {trim} from "std/text";
+import {BatchManifest, BatchPlanRequest, batchJson, loadBatchManifest, parseBatchJson,
+    saveBatchManifest, scanBatchManifest} from "./batch_manifest";
+import {BatchRunReport, loadBatchRunReport, runBatch, saveBatchRunReport} from "./batch_pipeline";
+import {captureWindowWorker} from "./worker_capture";
+
+const planFlag = "--yasip-batch-plan";
+const processFlag = "--yasip-batch-run";
+const maximumRequestBytes = 16 * 1024 * 1024;
+
+export fn isBatchWorker(args: &string[]): bool => args.length > 0 && (args[0] == planFlag || args[0] == processFlag);
+
+fn processBatchRequest(args: &string[]): Result<null, string> {
+    if args[0] == planFlag && args.length == 3 {
+        const request = parseBatchJson<BatchPlanRequest>(readFileTextBounded(args[1], maximumRequestBytes)?)?;
+        return saveBatchManifest(args[2], scanBatchManifest(request)?, AtomicWriteMode.CreateNew);
+    }
+    if args[0] == processFlag && args.length == 4 {
+        const progress = args[3];
+        runBatch(loadBatchManifest(args[1])?, args[2], report => saveBatchRunReport(progress, report))?;
+        return Ok(null);
+    }
+    return Err("Invalid batch worker arguments");
+}
+
+export fn runBatchWorker(args: &string[]): int => match processBatchRequest(args) {
+    Ok(_) => 0, Err(error) => { eprint(error); return 1; },
+};
+
+async fn captureBatch(args: string[], directory: string): Result<null, string> {
+    const process = (await ownFuture(captureWindowWorker(executablePath()?, args, directory, 24 * 3600000, 65536)))?;
+    if process.timedOut { return Err(tr("Истекло время пакетной обработки")); }
+    if process.status != 0 {
+        const error = trim(process.stderr);
+        return Err(error == "" ? tr("Не удалось обработать серию") : error);
+    }
+    return Ok(null);
+}
+
+export async fn scanBatchInWorker(request: BatchPlanRequest): Result<BatchManifest, string> {
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-batch-plan-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const folder = canonicalize(temporary.path())?;
+    const input = join(folder, "request.json")?;
+    const result = join(folder, "plan.json")?;
+    writeTextAtomic(input, batchJson(request)?, AtomicWriteMode.CreateNew)?;
+    (await ownFuture(captureBatch([planFlag, input, result], folder)))?;
+    return loadBatchManifest(result);
+}
+
+fn absoluteOutput(path: &string): Result<string, string> {
+    if trim(path) == "" { return Err(tr("Выберите папку результата")); }
+    return match canonicalize(path) {
+        Ok(existing) => Ok(existing),
+        Err(_) => {
+            const name = fileName(path)? ?? "";
+            if name == "" { return Err(tr("Выберите папку результата")); }
+            join(canonicalize(parent(path)? ?? ".")?, name)
+        },
+    };
+}
+
+async fn watchProgress(path: string, callback: fn(&BatchRunReport): void): null {
+    let done = -1;
+    let phase = "";
+    while true {
+        await sleep(250);
+        match loadBatchRunReport(path) {
+            Ok(report) => {
+                if report.done == done && report.phase == phase { continue; }
+                done = report.done;
+                phase = clone(report.phase);
+                callback(report);
+                if phase == "complete" || phase == "partial" { return null; }
+            },
+            Err(_) => {},
+        };
+    }
+    return null;
+}
+
+export async fn processBatchInWorker(manifest: BatchManifest, output: string,
+    callback: fn(&BatchRunReport): void): Result<BatchRunReport, string> {
+    const destination = absoluteOutput(output)?;
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-batch-run-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const folder = canonicalize(temporary.path())?;
+    const input = join(folder, "plan.json")?;
+    const progress = join(folder, "progress.json")?;
+    saveBatchManifest(input, manifest, AtomicWriteMode.CreateNew)?;
+    const monitor = watchProgress(progress, callback);
+    defer { monitor.cancel(); }
+    (await ownFuture(captureBatch([processFlag, input, destination, progress], folder)))?;
+    return loadBatchRunReport(progress);
+}

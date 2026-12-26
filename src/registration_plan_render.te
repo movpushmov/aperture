@@ -1,0 +1,133 @@
+import {floor, isFinite} from "std/math";
+import {codeUnitAt, endsWith, indexOf, slice, startsWith, trim} from "std/text";
+import {cardKey, replacedCard} from "./fits";
+import {Similarity, isIdentity, projectX, projectY} from "./geometry";
+import {Image, missingSample, validateImage} from "./image";
+import {StackFrame, sampleAt} from "./processing";
+import {validateRegistrationMapping} from "./registration_plan_json";
+import {Interpolation} from "./spatial";
+
+fn digit(text: &string, at: int): bool => match codeUnitAt(text, at) {
+    Ok(code) => code >= 48 && code <= 57, Err(_) => false,
+};
+
+fn alternateSuffix(key: &string, at: int): bool {
+    if key.length == at { return true; }
+    if key.length != at + 1 { return false; }
+    return match codeUnitAt(key, at) { Ok(code) => code >= 65 && code <= 90, Err(_) => false };
+}
+
+fn axisKeyword(key: &string, prefix: &string, paired: bool): bool {
+    if !startsWith(key, prefix) { return false; }
+    let at = prefix.length;
+    if !digit(key, at) { return false; }
+    while digit(key, at) { at += 1; }
+    if paired {
+        if slice(key, at, at + 1) != "_" { return false; }
+        at += 1;
+        if !digit(key, at) { return false; }
+        while digit(key, at) { at += 1; }
+    }
+    return alternateSuffix(key, at);
+}
+
+fn distortionLookup(key: &string): bool =>
+    startsWith(key, "CPDIS") || startsWith(key, "CQDIS") || startsWith(key, "D2IMDIS")
+    || startsWith(key, "DP1") || startsWith(key, "DP2") || startsWith(key, "DQ1") || startsWith(key, "DQ2")
+    || startsWith(key, "D2IM1") || startsWith(key, "D2IM2") || key == "AXISCORR";
+
+fn wcsKeyword(key: &string): bool {
+    const singles = ["WCSAXES", "WCSNAME", "RADESYS", "RADECSYS", "EQUINOX", "EPOCH", "LONPOLE", "LATPOLE",
+        "RESTFRQ", "RESTFREQ", "RESTWAV", "SPECSYS", "SSYSOBS", "SSYSSRC", "VELOSYS", "ZSOURCE", "VELANGL",
+        "MJDREF", "MJDREFI", "MJDREFF", "DATEREF"];
+    for (let i = 0; i < singles.length; i += 1) {
+        const name = singles[i];
+        if startsWith(key, name) && alternateSuffix(key, name.length) { return true; }
+    }
+    const axes = ["CRPIX", "CRVAL", "CDELT", "CTYPE", "CUNIT", "CROTA", "CNAME", "CRDER", "CSYER", "CZPHS", "CPERI", "LTV", "WAT"];
+    for (let i = 0; i < axes.length; i += 1) {
+        if axisKeyword(key, axes[i], false) { return true; }
+    }
+    const matrices = ["CD", "PC", "PV", "PS", "LTM", "WAT", "A_", "B_", "AP_", "BP_"];
+    for (let i = 0; i < matrices.length; i += 1) {
+        if axisKeyword(key, matrices[i], true) { return true; }
+    }
+    return key == "A_ORDER" || key == "B_ORDER" || key == "AP_ORDER" || key == "BP_ORDER"
+        || key == "A_DMAX" || key == "B_DMAX" || key == "AP_DMAX" || key == "BP_DMAX"
+        || key == "WCSDIM" || distortionLookup(key);
+}
+
+fn cfaKeyword(key: &string): bool =>
+    key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF" || key == "BAYOFFX" || key == "BAYOFFY"
+    || key == "CFAPAT" || key == "CFAIMAGE";
+
+fn regionKeyword(key: &string): bool =>
+    key == "DATASEC" || key == "TRIMSEC" || key == "BIASSEC" || key == "DETSEC"
+    || key == "CCDSEC" || key == "AMPSEC";
+
+fn requiresLookup(card: &string, key: &string): bool {
+    if distortionLookup(key) { return true; }
+    if !startsWith(key, "CTYPE") { return false; }
+    const raw = trim(slice(card, 10, card.length));
+    const quote = indexOf(raw, "'", 1);
+    return quote > 1 && endsWith(trim(slice(raw, 1, quote)), "-TAB");
+}
+
+export fn registrationWcsCards(referenceCards: &string[]): Result<string[], string> {
+    let cards: string[] = [];
+    for (let i = 0; i < referenceCards.length; i += 1) {
+        const card = referenceCards[i];
+        const key = cardKey(card);
+        if requiresLookup(card, key) { return Err("Registration export requires a self-contained reference WCS: " + key); }
+        if wcsKeyword(key) || key == "ROWORDER" { cards.push(card); }
+    }
+    return Ok(cards);
+}
+
+fn alignedMetadata(frame: &Image, referenceCards: &string[], identity: bool, method: Interpolation): Result<string[], string> {
+    let cards: string[] = [];
+    let clearedCfa = false;
+    for (let i = 0; i < frame.cards.length; i += 1) {
+        const card = frame.cards[i];
+        const key = cardKey(card);
+        if cfaKeyword(key) && !identity { clearedCfa = true; continue; }
+        if wcsKeyword(key) || key == "ROWORDER" || replacedCard(key) || (regionKeyword(key) && !identity) { continue; }
+        cards.push(card);
+    }
+    cards.pushAll(registrationWcsCards(referenceCards)?);
+    cards.push(method == Interpolation.Nearest ? "HISTORY YASIP: registration on reference grid (nearest)"
+        : "HISTORY YASIP: registration on reference grid (bilinear)");
+    if clearedCfa { cards.push("HISTORY YASIP: removed CFA metadata after registration resampling"); }
+    return Ok(cards);
+}
+
+fn nearest(image: &Image, mapping: &Similarity, base: int, x: int, y: int): f32 {
+    const dx = projectX(mapping, float(x), float(y));
+    const dy = projectY(mapping, float(x), float(y));
+    if dx < -0.5 || dy < -0.5 || dx >= float(image.width) - 0.5 || dy >= float(image.height) - 0.5 {
+        return missingSample();
+    }
+    return image.samples[base + int(floor(dy + 0.5)) * image.width + int(floor(dx + 0.5))];
+}
+
+// Plan validation establishes that source geometry and storage orientation
+// match the reference. The reference cards define the output coordinate system.
+export fn alignRegistrationFrame(frame: &StackFrame, referenceCards: &string[], method: Interpolation): Result<Image, string> {
+    const image = &frame.image;
+    const count = validateImage(image)?;
+    validateRegistrationMapping(frame.mapping, image.width, image.height)?;
+    const identity = isIdentity(frame.mapping);
+    const cards = alignedMetadata(image, referenceCards, identity, method)?;
+    const plane = image.width * image.height;
+    let samples: f32[] = [];
+    samples.reserve(count);
+    for (let i = 0; i < count; i += 1) {
+        const base = (i / plane) * plane;
+        const x = i % image.width;
+        const y = (i % plane) / image.width;
+        const sample = identity ? image.samples[i] : method == Interpolation.Nearest ? nearest(image, frame.mapping, base, x, y)
+            : f32(sampleAt(frame, base, x, y, false));
+        samples.push(isFinite(sample) ? sample : missingSample());
+    }
+    return Ok(new Image {width: image.width, height: image.height, channels: image.channels, samples: samples, cards: cards});
+}

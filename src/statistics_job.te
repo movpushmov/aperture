@@ -1,0 +1,49 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {canonicalize} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {eprint, print} from "std/io";
+import {read} from "std/memory";
+import {join} from "std/path";
+import {executablePath} from "std/platform";
+import {parse} from "std/schema";
+import {ownFuture} from "std/tasks";
+import {split, toString, trim} from "std/text";
+import {loadFits, saveFits} from "./fits";
+import {Image} from "./image";
+import {PreviewRect} from "./image_view_state";
+import {measureRegionLines} from "./navigation_measure";
+import {captureWindowWorker} from "./worker_capture";
+
+const command = "--yasip-statistics-worker";
+
+export fn isStatisticsJob(args: &string[]): bool => args.length > 0 && args[0] == command;
+
+fn integer(value: &string): Result<int, string> => match parse<int>(value) {
+    Ok(number) => Ok(number), Err(_) => Err("Invalid statistics coordinate"),
+};
+
+fn report(args: &string[]): Result<null, string> {
+    if args.length != 6 { return Err("Expected a frame and four statistics coordinates"); }
+    const rect = new PreviewRect {x: integer(args[2])?, y: integer(args[3])?, width: integer(args[4])?, height: integer(args[5])?};
+    const lines = measureRegionLines(loadFits(args[1])?, rect)?;
+    for (let i = 0; i < lines.length; i += 1) { print(lines[i]); }
+    return Ok(null);
+}
+
+export fn runStatisticsWorker(args: &string[]): int => match report(args) {
+    Ok(_) => 0, Err(error) => { eprint(error); return 1; },
+};
+
+export async fn regionReportAsync(source: Shared<Image>, rect: PreviewRect): Result<string[], string> {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-statistics-"})?;
+    defer { reportFailure(folder.cleanup()); }
+    const directory = canonicalize(folder.path())?;
+    const input = join(directory, "image.fits")?;
+    read(source, image => saveFits(input, image, AtomicWriteMode.CreateNew))?;
+    const args = [command, input, toString(rect.x), toString(rect.y), toString(rect.width), toString(rect.height)];
+    const result = (await ownFuture(captureWindowWorker(executablePath()?, args, directory, 600000, 65536)))?;
+    if result.status != 0 || result.timedOut { return Err(trim(result.stderr) == "" ? tr("Не удалось вычислить статистику кадра") : trim(result.stderr)); }
+    return Ok(split(trim(result.stdout), "\n"));
+}

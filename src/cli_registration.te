@@ -1,0 +1,95 @@
+import {AtomicWriteMode} from "std/fs/atomic";
+import {print} from "std/io";
+import {parse} from "std/schema";
+import {toString} from "std/text";
+import {outputFormat, saveAstroImage} from "./formats";
+import {RegistrationInput, RegistrationPlan, createRegistrationPlan, exportRegistrationImage,
+    loadRegistrationPlan, saveRegistrationPlan} from "./registration_plan";
+import {Interpolation} from "./spatial";
+
+export const registrationUsage =
+    "  yasip-cli registration create PLAN [--cfa PATTERN] --frame INPUT [--index INDEX] [--weight WEIGHT] [--frame INPUT ...]\n"
+    + "  yasip-cli registration inspect PLAN\n"
+    + "  yasip-cli registration export OUTPUT PLAN FRAME [nearest|bilinear]\n"
+    + "    The first frame is the reference. Source image indices and plan rows start at zero.\n"
+    + "    CFA patterns auto, RGGB, BGGR, GRBG and GBRG use temporary bilinear RGB for star matching.\n"
+    + "    Plans store canonical absolute source paths. Moving the plan is safe while source paths stay valid.";
+
+fn index(text: &string): Result<int, string> {
+    return match parse<int>(text) {
+        Ok(value) => value >= 0 ? Ok(value) : Err("Registration image and frame indices start at zero"),
+        Err(_) => Err("Invalid registration index: " + text),
+    };
+}
+
+fn weight(text: &string): Result<float, string> {
+    return match parse<float>(text) { Ok(value) => Ok(value), Err(_) => Err("Invalid registration weight: " + text) };
+}
+
+fn parseFrames(args: &string[], start: int): Result<RegistrationInput[], string> {
+    let records: RegistrationInput[] = [];
+    let at = start;
+    while at < args.length {
+        if args[at] != "--frame" || at + 1 >= args.length { return Err(registrationUsage); }
+        let input = new RegistrationInput {path: args[at + 1]};
+        let weighted = false;
+        at += 2;
+        while at < args.length && args[at] != "--frame" {
+            const option = args[at];
+            if at + 1 >= args.length { return Err("Missing value for " + option); }
+            if option == "--index" && input.index == null { input.index = index(args[at + 1])?; }
+            else if option == "--weight" && !weighted { input.weight = weight(args[at + 1])?; weighted = true; }
+            else { return Err("Unknown or repeated registration input option: " + option); }
+            at += 2;
+        }
+        records.pushMove(input);
+    }
+    return Ok(records);
+}
+
+fn describe(plan: &RegistrationPlan) {
+    const reference = &plan.frames[0];
+    print("Reference grid: " + toString(reference.width) + " × " + toString(reference.height)
+        + " × " + toString(reference.channels) + " · " + (reference.topDown ? "TOP-DOWN" : "BOTTOM-UP"));
+    print("Mapping: zero-based reference pixel center to input pixel center in storage order");
+    match plan.cfa {
+        value: string => { print("CFA star matching: " + value + " using bilinear RGB"); },
+        null => {},
+    };
+    for (let i = 0; i < plan.frames.length; i += 1) {
+        const frame = &plan.frames[i];
+        const role = i == 0 ? "reference (identity)" : toString(frame.matched) + " stars · mean squared residual "
+            + toString(frame.meanSquareError) + " px²";
+        print(toString(i) + "\t" + frame.path + " [" + frame.format + " " + toString(frame.index) + "]"
+            + "\tweight " + toString(frame.weight) + "\t" + role);
+        print("  a=" + toString(frame.mapping.real) + " b=" + toString(frame.mapping.imaginary)
+            + " tx=" + toString(frame.mapping.offsetX) + " ty=" + toString(frame.mapping.offsetY)
+            + " sha256=" + frame.sha256);
+    }
+}
+
+export fn registrationCommand(args: &string[]): Result<null, string> {
+    if args.length >= 5 && args[1] == "create" {
+        const guided = args[3] == "--cfa";
+        const cfa: string | null = guided ? args[4] : null;
+        const plan = createRegistrationPlan(parseFrames(args, guided ? 5 : 3)?, cfa)?;
+        saveRegistrationPlan(args[2], plan, AtomicWriteMode.CreateNew)?;
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    if args.length == 3 && args[1] == "inspect" {
+        describe(loadRegistrationPlan(args[2])?);
+        return Ok(null);
+    }
+    if (args.length == 5 || args.length == 6) && args[1] == "export" {
+        const method = args.length == 6 ? args[5] : "bilinear";
+        if method != "nearest" && method != "bilinear" { return Err("Choose nearest or bilinear interpolation"); }
+        const plan = loadRegistrationPlan(args[3])?;
+        const interpolation: Interpolation = method == "nearest" ? Interpolation.Nearest : Interpolation.Bilinear;
+        const image = exportRegistrationImage(plan, index(args[4])?, interpolation)?;
+        saveAstroImage(args[2], image, outputFormat(args[2]), AtomicWriteMode.CreateNew)?;
+        print("Saved " + args[2]);
+        return Ok(null);
+    }
+    return Err(registrationUsage);
+}

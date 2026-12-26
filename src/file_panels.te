@@ -1,0 +1,1 @@
+export {documentDialogs} from "std/system/documents/dialogs";

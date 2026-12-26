@@ -1,0 +1,66 @@
+// Run beside the release with a preview request in an isolated folder.
+import {monotonicNanos} from "std/time";
+import {executablePath} from "std/platform";
+import {Child, args, childProcessId, startWithOptions, terminateGroup} from "std/process";
+import {read, clone, share, write} from "std/memory";
+import {ownFuture, sleep} from "std/tasks";
+import {toString} from "std/text";
+import {print, eprint} from "std/io";
+import {JobWatch, newWorkerPool, dispatchJob, stopWorkers, WorkerLane} from "../src/aperture/live-worker";
+import {runGraphWorker, isGraphWorker} from "../src/aperture/worker";
+import {configureRuntime} from "../src/aperture/resources";
+
+fn idle(lane: &WorkerLane): Result<Child, string> {
+    return match read(lane.idle, child => clone(child)) {
+        child: Child => Ok(child),
+        null => Err("Missing idle process"),
+    };
+}
+
+async fn check(dir: string): Result<null, string> {
+    const pool = newWorkerPool();
+    defer { stopWorkers(pool); }
+    let previous = 0;
+    for (let i = 0; i < 4; i += 1) {
+        const out = dir + "/proof2-" + toString(i);
+        const request = dir + (i == 1 ? "/missing.json" : "/request.json");
+        const watch = share(new JobWatch {last: monotonicNanos(), replayable: true});
+        const result = await ownFuture(dispatchJob(clone(pool.draft), ["--aperture-graph-preview", request,
+            out + ".json", out + ".rgba"], dir, clone(watch)));
+        if !read(watch, job => job.replied) { return Err("A valid worker reply was retried"); }
+        match result {
+            Ok(_) => { if i == 1 { return Err("Expected input failure"); } },
+            Err(reason) => { if i != 1 { return Err(reason); } },
+        };
+        const worker = idle(pool.draft)?;
+        const pid = childProcessId(worker)?;
+        print("WORKER " + toString(pid));
+        if i > 0 && i < 3 && previous != pid { return Err("Process was not reused"); }
+        previous = pid;
+        if i == 2 { terminateGroup(worker)?; await sleep(100); }
+    }
+    // This child exits between checkout and the reply. Only a replayable
+    // request can recover, and the replacement must use a fresh process.
+    const dying = startWithOptions(executablePath()?, ["--test-drop-reply"], "", [], false, true)?;
+    write(pool.graph.idle, child => { child = clone(dying); });
+    const watch = share(new JobWatch {last: monotonicNanos(), replayable: true});
+    (await ownFuture(dispatchJob(clone(pool.graph), ["--aperture-graph-preview", dir + "/request.json",
+        dir + "/recovered.json", dir + "/recovered.rgba"], dir, clone(watch))))?;
+    if read(watch, job => job.replied) || read(pool.graph.idle, child => child != null) {
+        return Err("A failed worker was put back in the pool");
+    }
+    print("APERTURE_REPLAY_OK");
+    return Ok(null);
+}
+
+async fn main(): int {
+    match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; } }
+    const paths = match args() { Ok(value) => value, Err(_) => { return 2; } };
+    if paths.length == 1 && paths[0] == "--test-drop-reply" { await sleep(350); return 1; }
+    if isGraphWorker(paths) { return runGraphWorker(paths); }
+    if paths.length != 1 { return 3; }
+    return match await ownFuture(check(paths[0])) {
+        Ok(_) => { print("APERTURE_WORKERS_OK"); 0 },
+        Err(reason) => { eprint(reason); 1 },
+    };
+}

@@ -1,0 +1,39 @@
+import {tr} from "../localization";
+import {appendOperation, nextNodeId, GraphEdge, GraphNode, ProcessingGraph, maskResult, toolDefaults, toolName} from "./graph";
+
+// The image path stays empty until the user chooses a frame. A run of mask
+// operations forms a side branch feeding the next image operation.
+fn preset(title: &string, kinds: &string[], amounts: &float[]): ProcessingGraph {
+    let graph = new ProcessingGraph {title: title, nodes: [], edges: []};
+    graph.nodes.pushMove(new GraphNode {id: 1, kind: "source", title: toolName("source"), settings: toolDefaults("source")});
+    let image = 1;
+    let mask = 0;
+    for (let i = 0; i < kinds.length; i += 1) {
+        const id = nextNodeId(graph);
+        const kind = kinds[i];
+        const branch = maskResult(kind);
+        let settings = toolDefaults(kind);
+        settings.value = amounts[i];
+        const result = appendOperation(graph, new GraphNode {id: id, kind: kind, title: toolName(kind), settings: settings,
+            x: 226.0 * float(i * 2 + 1), y: branch ? 224.0 : 0.0});
+        graph.edges.pushMove(new GraphEdge {from: branch && mask != 0 ? mask : image, to: id});
+        if branch { mask = result; }
+        else {
+            if mask != 0 { graph.edges.pushMove(new GraphEdge {from: mask, to: id, port: "mask"}); }
+            image = result;
+            mask = 0;
+        }
+    }
+    graph.selected = image;
+    return graph;
+}
+
+export fn starterGraphs(): ProcessingGraph[] => [
+    preset(tr("Цвет LRGB"), ["background", "green-cast", "chroma-denoise", "asinh", "saturation"],
+        [0.55, 0.40, 0.55, 0.24, 0.58]),
+    preset(tr("Мягкая проявка"), ["background", "stretch"], [0.52, 0.30]),
+    preset(tr("Детали туманности"), ["background", "asinh", "lights-mask", "detail"], [0.65, 0.38, 0.20, 0.18]),
+    preset(tr("Коррекция фона"), ["median", "background", "asinh"], [0.15, 0.78, 0.16]),
+    preset(tr("Звёзды и фон"), ["background", "stretch", "star-mask", "invert-mask", "denoise"],
+        [0.68, 0.38, 0.42, 1.0, 0.24]),
+];

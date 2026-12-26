@@ -1,0 +1,178 @@
+{
+  "brotli": [
+    "mingw-w64-ucrt-x86_64-brotli-1.2.1-1-any.pkg.tar.zst",
+    "e3257d4303fc0aca4c64f702d4c8cd766a321351c5e61927631c30bfdf2e7536"
+  ],
+  "bzip2": [
+    "mingw-w64-ucrt-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+    "f03a2174034ddd2d96cecd34f617c5f8e2ef86c812b8d2bb3b8875257f2c8bfa"
+  ],
+  "cairo": [
+    "mingw-w64-ucrt-x86_64-cairo-1.18.6-2-any.pkg.tar.zst",
+    "021c0a4d1df463d08d0cac170818a7cbaccaa5b09ac6edc7948e461cb5a46e85"
+  ],
+  "cfitsio": [
+    "mingw-w64-ucrt-x86_64-cfitsio-1~4.7.0-1-any.pkg.tar.zst",
+    "e34271cff692b3c47b2393568c4c21fd4d46574a729e65b56d2dd8a1cf2756f1"
+  ],
+  "curl": [
+    "mingw-w64-ucrt-x86_64-curl-8.24.0-1-any.pkg.tar.zst",
+    "e0d2d2a3b89cc3b61e7fd19199ba22fd0754279058fc35fb20ac5a73c515f653"
+  ],
+  "expat": [
+    "mingw-w64-ucrt-x86_64-expat-2.11.0-1-any.pkg.tar.zst",
+    "7bdbb4069fa5540252e03dd91e4914278d1f3735514da7adf45396fba071e7a7"
+  ],
+  "fontconfig": [
+    "mingw-w64-ucrt-x86_64-fontconfig-2.18.4-1-any.pkg.tar.zst",
+    "27e97626d0c9198f4967a8256c98f3ed4f46ec82956dc671cbc2c1de631e45de"
+  ],
+  "freetype": [
+    "mingw-w64-ucrt-x86_64-freetype-2.15.0-1-any.pkg.tar.zst",
+    "a9a691f71d1a553099c54ca666e611abfb2b4ff08dae24f2a5af72e22a7e5feb"
+  ],
+  "fribidi": [
+    "mingw-w64-ucrt-x86_64-fribidi-1.0.18-1-any.pkg.tar.zst",
+    "4837d3626349c617aaa2db3d116f9b7ea208b11644f507a6a83eab36bb3ac920"
+  ],
+  "gettext-runtime": [
+    "mingw-w64-ucrt-x86_64-gettext-runtime-1.0-1-any.pkg.tar.zst",
+    "ba693dda4ac375af76ce481ff3a6e7481286546cc7dc6d56c7021dae34084157"
+  ],
+  "glib2": [
+    "mingw-w64-ucrt-x86_64-glib2-2.90.2-2-any.pkg.tar.zst",
+    "a14bb884f790219db1210b2d259b96c354327ce2b9ac0794f179e23885237629"
+  ],
+  "graphite2": [
+    "mingw-w64-ucrt-x86_64-graphite2-1.3.15-1-any.pkg.tar.zst",
+    "34ca1f88bff10ef182a6b1c8e5622d5029f13b05748e361af13b552b422ea849"
+  ],
+  "harfbuzz": [
+    "mingw-w64-ucrt-x86_64-harfbuzz-15.2.0-1-any.pkg.tar.zst",
+    "29ca84c7445d2a485fe46b3c1bae0b1d26edbcb989da637ed5584b757bc6ab01"
+  ],
+  "http-parser": [
+    "mingw-w64-ucrt-x86_64-http-parser-2.9.4-3-any.pkg.tar.zst",
+    "375263e3835677b4390872cd2cb280b1f0691b89f9b79c56c6b921eddc8615ce"
+  ],
+  "libdatrie": [
+    "mingw-w64-ucrt-x86_64-libdatrie-0.2.14-1-any.pkg.tar.zst",
+    "ea92777801ad325278193a362967540752ae37035016df2f6bcee2d89928a195"
+  ],
+  "libffi": [
+    "mingw-w64-ucrt-x86_64-libffi-3.8.3-1-any.pkg.tar.zst",
+    "b34142533d04a900377450afd19f634a520cb2bd22d44ab42bdd6de4c35191f5"
+  ],
+  "libgcc": [
+    "mingw-w64-ucrt-x86_64-libgcc-16.2.0-7-any.pkg.tar.zst",
+    "bc0ae31c582e0847964b4c8c4b55bb2404a9b7ddce7ebf0b176b6693b76e0c62"
+  ],
+  "libgit2-winhttp": [
+    "mingw-w64-ucrt-x86_64-libgit2-winhttp-1.9.7-3-any.pkg.tar.zst",
+    "05c9738f189d244c3b7b7bcfa6ef0cbcec6bd09e1191bc2256e07bf078af56ac"
+  ],
+  "libiconv": [
+    "mingw-w64-ucrt-x86_64-libiconv-1.19.1-1-any.pkg.tar.zst",
+    "8a45dc317a285a036bddd79e01505d67b79e44ff49fc3f6e7177a5ea98d098cf"
+  ],
+  "libidn2": [
+    "mingw-w64-ucrt-x86_64-libidn2-2.3.8-5-any.pkg.tar.zst",
+    "64d0be239a20c841919f5f3d085c77cb9c631e4ecbfcfb14ba7ca668b5026ebc"
+  ],
+  "libjpeg-turbo": [
+    "mingw-w64-ucrt-x86_64-libjpeg-turbo-3.2.1-1-any.pkg.tar.zst",
+    "8eed77c1e0d6de7f8822687f7b1dfa32cda09394806ef67b23399e63de1a92a6"
+  ],
+  "libpng": [
+    "mingw-w64-ucrt-x86_64-libpng-1.6.59-2-any.pkg.tar.zst",
+    "6cc296f5029220e1a226c4bc50294212b20ab8fcabeb00b5a002667f4a882edc"
+  ],
+  "libpsl": [
+    "mingw-w64-ucrt-x86_64-libpsl-0.23.3-1-any.pkg.tar.zst",
+    "3e7ff095afb0443626e3b8496d78431429675c6af683c3610268a92600ad5b22"
+  ],
+  "libssh2": [
+    "mingw-w64-ucrt-x86_64-libssh2-1.11.1-4-any.pkg.tar.zst",
+    "ee2cff90a12579e42cc3fd1362097f46b32b1f61b19a9137c70d4afe0251f3a9"
+  ],
+  "libstdc++": [
+    "mingw-w64-ucrt-x86_64-libstdc++-16.2.0-7-any.pkg.tar.zst",
+    "4dd4b216b0e92ffa160127dd50620372609e98cb219ff1c5dcb9b3fbfe153253"
+  ],
+  "libthai": [
+    "mingw-w64-ucrt-x86_64-libthai-0.1.30-1-any.pkg.tar.zst",
+    "c90ebbca3e7b4c34f4b3ffa501ba8d00cdaf6340cff7db3c46d79d5e01ef207c"
+  ],
+  "libunistring": [
+    "mingw-w64-ucrt-x86_64-libunistring-1.5-1-any.pkg.tar.zst",
+    "4e95c884bba699a77973645ea39a106708c68011e40d793088a72e58ebbc25f5"
+  ],
+  "libwasmtime": [
+    "mingw-w64-ucrt-x86_64-libwasmtime-51.0.1-1-any.pkg.tar.zst",
+    "1a5cc432886d86c7f454fdd84834a360afd38d866ba509dbf973510e9d6328a9"
+  ],
+  "libwinpthread": [
+    "mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+    "521ff237e112e56378d0a29457e88dabdccc1d8d1718d26cd813ab22e25ea875"
+  ],
+  "libxml2": [
+    "mingw-w64-ucrt-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst",
+    "e774c85139c004ce9b4085474d6b3450526c718d2e8c555a87e47adc11f376b1"
+  ],
+  "lld": [
+    "mingw-w64-ucrt-x86_64-lld-23.1.7-1-any.pkg.tar.zst",
+    "67213cf2ec92a8a491aecf7fee02552ac0d92e5822e512a6c1ac35ae7ad38f49"
+  ],
+  "llvm-libs": [
+    "mingw-w64-ucrt-x86_64-llvm-libs-23.1.7-1-any.pkg.tar.zst",
+    "0ab6cab05285a0f45def5f555a2e7566d19730a2503515c0eaa999d729c46ada"
+  ],
+  "llvm-tools": [
+    "mingw-w64-ucrt-x86_64-llvm-tools-23.1.7-1-any.pkg.tar.zst",
+    "fc647fcc8edf7dd443747c842be3f4170edf91802ff28734cb0732fc881eb519"
+  ],
+  "lz4": [
+    "mingw-w64-ucrt-x86_64-lz4-1.11.1-3-any.pkg.tar.zst",
+    "0ecc9880b20cf7a1d82bf079a1b4272d9093abfa1a40a299cef4dd9bcf364d4e"
+  ],
+  "nghttp2": [
+    "mingw-w64-ucrt-x86_64-nghttp2-1.71.0-1-any.pkg.tar.zst",
+    "ce394855ca96785b75ec9b8bf03de29cded23770228131c1dc459f96a2ff087e"
+  ],
+  "nghttp3": [
+    "mingw-w64-ucrt-x86_64-nghttp3-1.19.0-1-any.pkg.tar.zst",
+    "d2917a08bea179c0de58023d57fe8572f905b90f5d2f8d8798789bedfbbe5634"
+  ],
+  "ngtcp2": [
+    "mingw-w64-ucrt-x86_64-ngtcp2-1.26.0-3-any.pkg.tar.zst",
+    "76e9803547b986f386d61b4dd2d6efd25ab51801a23e159b1f80d41f4157f9fc"
+  ],
+  "openssl": [
+    "mingw-w64-ucrt-x86_64-openssl-4.1.1-2-any.pkg.tar.zst",
+    "13573870b96706a91d1670f641aaf9828d471105a272f14ef01eba9c9d66dfaf"
+  ],
+  "pango": [
+    "mingw-w64-ucrt-x86_64-pango-1.59.0-1-any.pkg.tar.zst",
+    "28358ded1df195f4c9838f4be0de12a5762299709a97c5850b160399899316ed"
+  ],
+  "pcre2": [
+    "mingw-w64-ucrt-x86_64-pcre2-10.49-2-any.pkg.tar.zst",
+    "44ca7a873b71f1e6ce2b7b671d60bc067249009bd6c732733caa822153ebc4f9"
+  ],
+  "pixman": [
+    "mingw-w64-ucrt-x86_64-pixman-0.46.4-3-any.pkg.tar.zst",
+    "4c01b986563d2b5f7ad6fcec2d0ec9915d2f242ddac5eacddc19971964241cc5"
+  ],
+  "sdl3": [
+    "mingw-w64-ucrt-x86_64-sdl3-3.4.22-1-any.pkg.tar.zst",
+    "88f52d2cee6fd5aaa91a3389ba974e0fe089005d5f8bd36867997ca59f1cfa81"
+  ],
+  "zlib": [
+    "mingw-w64-ucrt-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+    "6fdf77245cf360cb487e5494178092fc6108fdc6271f8c058af84cf679be9356"
+  ],
+  "zstd": [
+    "mingw-w64-ucrt-x86_64-zstd-1.6.0-1-any.pkg.tar.zst",
+    "d3595d9ea9f2f8dc40c497c7386a4a666479833d9b46cc3a4ea8b70cf524e0e5"
+  ]
+}

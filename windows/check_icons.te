@@ -1,0 +1,85 @@
+// Run beside Aperture.exe with a hardware SDL renderer. A successful path()
+// alone did not guarantee that the icon reached the presented SDL frame.
+import {configureRuntime} from "../src/aperture/resources";
+import {iconPath} from "../src/aperture/widgets";
+import {grid} from "../src/aperture/canvas";
+import {window, Canvas, withClip, clear, path, EventKind, WindowControl} from "std/ui";
+import {Pointer, nullPointer, fromAddress} from "std/ffi";
+import {loadU64} from "std/raw";
+import {print, eprint} from "std/io";
+
+import native fn windows(count: &mut int): Pointer from "SDL3.dll" as "SDL_GetWindows";
+import native fn release(p: Pointer): void from "SDL3.dll" as "SDL_free";
+import native fn renderer(w: Pointer): Pointer from "SDL3.dll" as "SDL_GetRenderer";
+import native fn pixels(r: Pointer, region: Pointer): Pointer from "SDL3.dll" as "SDL_RenderReadPixels";
+import native fn destroy(surface: Pointer): void from "SDL3.dll" as "SDL_DestroySurface";
+import native fn pixel(surface: Pointer, x: int, y: int, red: &mut u8, green: &mut u8, blue: &mut u8, alpha: &mut u8): bool from "SDL3.dll" as "SDL_ReadSurfacePixel";
+
+const tools = ["background", "stretch", "curves", "remove-stars", "detail", "library"];
+
+unsafe fn verify(scale: float): bool {
+    let count = 0;
+    const list = windows(count).address();
+    if list == 0 { return false; }
+    defer release(fromAddress(list));
+    if count != 1 { return false; }
+    const gpu = renderer(fromAddress(loadU64(fromAddress(list))));
+    if gpu.isNull() { eprint("SDL GPU renderer required"); return false; }
+    const frame = pixels(gpu, nullPointer()).address();
+    if frame == 0 { return false; }
+    defer destroy(fromAddress(frame));
+    for (let i = 0; i < tools.length; i += 1) {
+        let lit = 0;
+        for (let y = int(8.0 * scale); y < int(32.0 * scale); y += 1) {
+            for (let x = int(f64(i * 40 + 8) * scale); x < int(f64(i * 40 + 32) * scale); x += 1) {
+                let r: u8 = 0;
+                let g: u8 = 0;
+                let b: u8 = 0;
+                let a: u8 = 0;
+                if !pixel(fromAddress(frame), x, y, r, g, b, a) { return false; }
+                if b > 90 { lit += 1; }
+            }
+        }
+        if lit < 10 { eprint("Missing SDL icon " + tools[i]); return false; }
+    }
+    // Check dots on both sides of the 176-point tile boundary. A point
+    // between dots and one outside the clip must retain the background.
+    const samples = [18, 194, 29, 304];
+    for (let i = 0; i < samples.length; i += 1) {
+        const x = samples[i];
+        let r: u8 = 0;
+        let g: u8 = 0;
+        let b: u8 = 0;
+        let a: u8 = 0;
+        if !pixel(fromAddress(frame), int(f64(x) * scale), int(46.0 * scale), r, g, b, a) { return false; }
+        if (b > 38) != (x == 18 || x == 194) { eprint("Unexpected grid coverage"); return false; }
+    }
+    return true;
+}
+
+fn run(): Result<null, string> {
+    configureRuntime()?;
+    return window("Aperture icon check", 320, 100, event => {
+        if event.kind != EventKind.Draw { return WindowControl.None; }
+        if !clear(u32(0xff191b20)) { return -1; }
+        for (let i = 0; i < tools.length; i += 1) {
+            if !path(iconPath(tools[i]), f64(i * 40) + 9.5, 9.5, 0.875, u32(0), u32(0xffa1b2cd), 1.55) { return -1; }
+        }
+        match withClip(0.0, 42.0, 300.0, 52.0, () => {
+            grid(new Canvas {x: 0.0, y: 42.0, width: 300.0, height: 52.0, focused: false}, 1);
+            return Ok(null);
+        }) {
+            Ok(_) => {},
+            Err(reason) => { eprint(reason); return -1; },
+        }
+        if !unsafe verify(event.scale) { return -1; }
+        return WindowControl.Close;
+    });
+}
+
+fn main(): int {
+    match run() {
+        Ok(_) => { print("APERTURE_ICONS_OK"); return 0; },
+        Err(error) => { eprint(error); return 1; },
+    }
+}

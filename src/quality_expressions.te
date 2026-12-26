@@ -1,0 +1,100 @@
+import {tr} from "./localization";
+import {isFinite, max} from "std/math";
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {QEOp, QEProgram, QEStack, newQEStack, qeBinary, qeFunction, qeUnary, qualityTruth} from "./quality_expressions_ops";
+import {compileQualityExpression, expressionError} from "./quality_expressions_compile";
+import {QualityDistribution, loadQualityProperty, qualityDistribution, qualityPropertyCount} from "./quality_expressions_values";
+import {QualityFrame, QualityReport} from "./quality_report_types";
+import {autoQualityReference, qualityFrameUsable} from "./quality_selection";
+
+fn compileRule(source:&string,label:&string):Result<QEProgram,string> {
+    return match compileQualityExpression(source) {Ok(program)=>Ok(program),Err(error)=>Err(label+". "+error)};
+}
+
+export fn validateQualityExpressions(approval:&string,weighting:&string):Result<null,string> {
+    compileRule(approval,tr("Отбор"))?;
+    compileRule(weighting,tr("Вес"))?;
+    return Ok(null);
+}
+
+fn evaluate(program:&QEProgram, frame:&QualityFrame, index:int, stats:&QualityDistribution[], stack:&mut QEStack):float {
+    let count=0;
+    let pc=0;
+    while pc<program.code.length {
+        const instruction=&program.code[pc];
+        const op=instruction.op;
+        if op==QEOp.Number || op==QEOp.Boolean || op==QEOp.Read {
+            stack.values[count]=op==QEOp.Read ? loadQualityProperty(frame,index,instruction.arg,stats) : instruction.value;
+            stack.boolean[count]=op==QEOp.Boolean;
+            count+=1;
+        } else if op==QEOp.Pos || op==QEOp.Neg || op==QEOp.Not || op==QEOp.BitNot {
+            qeUnary(stack,count-1,op);
+        } else if op==QEOp.Call {
+            count-=instruction.arg;
+            qeFunction(stack,count,instruction.arg,instruction.call);
+            count+=1;
+        } else if op==QEOp.Or || op==QEOp.And {
+            const truth=qualityTruth(stack.values[count-1]);
+            if op==QEOp.Or && truth || op==QEOp.And && !truth { pc=instruction.arg; continue; }
+            count-=1;
+        } else if op==QEOp.JumpFalse {
+            count-=1;
+            if !qualityTruth(stack.values[count]) { pc=instruction.arg; continue; }
+        } else if op==QEOp.Jump { pc=instruction.arg; continue; }
+        else {
+            count-=1;
+            qeBinary(stack,count-1,op);
+        }
+        pc+=1;
+    }
+    return stack.values[0];
+}
+
+fn domainError(label:&string,index:int,program:&QEProgram,reason:&string):string {
+    const pos=program.code[program.code.length-1].pos;
+    return label+tr(", кадр ")+toString(index+1)+". "+expressionError(pos,reason);
+}
+
+export fn applyQualityExpressions(report:&QualityReport,approval:&string,weighting:&string):Result<QualityReport,string> {
+    const approve=compileRule(approval,tr("Отбор"))?;
+    const weight=compileRule(weighting,tr("Вес"))?;
+    let result=clone(report);
+    if approve.code.length==0 && weight.code.length==0 { return Ok(result); }
+    let stats:QualityDistribution[]=[];
+    for(let field=0;field<qualityPropertyCount;field+=1) { stats.push(qualityDistribution(report,field)); }
+    let stack=newQEStack(1+max(approve.code.length,weight.code.length));
+    if weight.code.length>0 {
+        for(let i=0;i<report.frames.length;i+=1) {
+            const frame=&report.frames[i];
+            if !qualityFrameUsable(frame) { continue; }
+            const value=evaluate(weight,frame,i,stats,stack);
+            if !isFinite(value) || value<0.0 || value>1000000.0 {
+                return Err(domainError(tr("Вес"),i,weight,tr("Ожидается конечный вес от 0 до 1000000")));
+            }
+            result.frames[i].weight=value==0.0 ? 0.0 : value;
+        }
+        // All newly computed weights become visible at once, including the
+        // set-wide WeightMin/Max/Median/Sigma seen by the approval expression.
+        stats[0]=qualityDistribution(result,0);
+    }
+    for(let i=0;i<result.frames.length;i+=1) {
+        if !qualityFrameUsable(result.frames[i]) { continue; }
+        if result.frames[i].weight==0.0 {
+            result.frames[i].accepted=false;
+            result.frames[i].reason=tr("Нулевой вес");
+            continue;
+        }
+        if approve.code.length==0 || result.frames[i].locked || !result.frames[i].accepted { continue; }
+        const chosen=evaluate(approve,result.frames[i],i,stats,stack);
+        if !isFinite(chosen) { return Err(domainError(tr("Отбор"),i,approve,tr("Результат выражения отбора не является конечным"))); }
+        if !qualityTruth(chosen) {
+            result.frames[i].accepted=false;
+            result.frames[i].reason=tr("Отклонён выражением отбора");
+        }
+    }
+    if result.reference<0 || result.reference>=result.frames.length || !result.frames[result.reference].accepted {
+        result.reference=autoQualityReference(result);
+    }
+    return Ok(result);
+}

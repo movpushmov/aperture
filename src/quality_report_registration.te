@@ -1,0 +1,48 @@
+import {cardKey} from "./fits";
+import {Image} from "./image";
+import {QualityReport, QualitySource, beginQualityRead, readQualityFrame, verifyQualityRead} from "./quality_report";
+import {RegistrationInput, RegistrationPlan, RegistrationPlanFrame, createRegistrationPlan} from "./registration_plan";
+
+fn rawMosaic(image: &Image): bool {
+    if image.channels != 1 { return false; }
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(image.cards[i]) == "BAYERPAT" { return true; }
+    }
+    return false;
+}
+
+fn agrees(source: &QualitySource, frame: &RegistrationPlanFrame): bool =>
+    source.path == frame.path && source.index == frame.index && source.format == frame.format
+    && source.byteCount == frame.byteCount && source.sha256 == frame.sha256 && source.width == frame.width
+    && source.height == frame.height && source.channels == frame.channels && source.topDown == frame.topDown;
+
+fn moveReferenceFirst(index: int, reference: int): int => index == 0 ? reference : index <= reference ? index - 1 : index;
+
+export fn createQualityRegistration(report: &QualityReport): Result<RegistrationPlan, string> {
+    let session = beginQualityRead(report)?;
+    const count = session.sources.length;
+    let bayer = 0;
+    for (let i = 0; i < count; i += 1) {
+        const image = readQualityFrame(session, i)?;
+        if report.cfa == "auto" && rawMosaic(image) { bayer += 1; }
+    }
+    verifyQualityRead(session)?;
+    if bayer > 0 && bayer < count { return Err("Choose either Bayer mosaics or ordinary frames for the same registration plan"); }
+    const cfa: string | null = report.cfa == "none" || (report.cfa == "auto" && bayer == 0) ? null : report.cfa;
+    const selection = &session.selection;
+    let inputs: RegistrationInput[] = [];
+    for (let i = 0; i < count; i += 1) {
+        const source = moveReferenceFirst(i, selection.reference);
+        inputs.pushMove(new RegistrationInput {path: selection.paths[source], index: selection.indices[source], weight: selection.weights[source]});
+    }
+    const plan = createRegistrationPlan(inputs, cfa)?;
+    // Registration opens its own snapshots. Confirm that they still match the
+    // images on which the accepted measurements and weights were calculated.
+    for (let i = 0; i < count; i += 1) {
+        const source = &session.sources[moveReferenceFirst(i, selection.reference)];
+        if !agrees(source, plan.frames[i]) {
+            return Err("The registered source changed since the quality report: " + source.path);
+        }
+    }
+    return Ok(plan);
+}

@@ -1,0 +1,557 @@
+import {tr} from "./localization";
+import {control, ink, label, muted, panel, primary as accent} from "./classic_widgets";
+import {numericText} from "./process_field";
+import {max, min} from "std/math";
+import {clone} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {parse} from "std/schema";
+import {replaceAll, toString, trim} from "std/text";
+import {Align, Button, Column, Dialog, Node, Overflow, Row, Scroll, Text, TextInput, WindowSize} from "std/ui";
+import {Field, RecordForm, field, form} from "std/forms";
+import {FieldValues} from "std/types";
+import {QualityPlotActions, QualityPlotMode, qualityPlot, qualityPlotMetricLabel} from "./quality_plot";
+import {QualityColumn, QualityIndexWindow, QualitySort, qualityColumnLabel, qualityColumnValue, qualityFilename,
+    qualityMetricText, qualitySeries, qualityTableOrder, qualityWindow, shiftQualityWindow, zoomQualityWindow} from "./quality_plot_data";
+import {QualityFrame, QualityReport} from "./quality_report_types";
+import {QualityThresholds, qualityFrameUsable, qualityRejectionReason, validateQualityThresholds} from "./quality_selection";
+
+const selectedColor: u32 = 0xff344956;
+const workspace: u32 = 0xff131920;
+const fault: u32 = 0xfff1b0a6;
+const gold: u32 = 0xfff4cf77;
+
+export const qualityPageSize = 20;
+
+export struct QualityValues {
+    minStars: string;
+    maxFwhm: string;
+    maxEccentricity: string;
+    maxNoise: string;
+    maxBackground: string;
+    maxGradient: string;
+    minSnr: string;
+}
+
+export struct QualityPanelForm {
+    limits: RecordForm<FieldValues<QualityValues, Field<string>>, QualityValues>;
+    weighted: Store<bool>;
+    approval: Field<string>;
+    weighting: Field<string>;
+    mode: Store<QualityPlotMode>;
+    metric: Store<QualityColumn>;
+    ordering: Store<QualitySort>;
+    skyColumns: Store<bool>;
+    chartWindow: Store<QualityIndexWindow>;
+}
+
+export struct QualityPanelState {
+    report: QualityReport | null = null;
+    selected: int = -1;
+    page: int = 0;
+    loading: bool = false;
+    previewLoading: bool = false;
+    playing: bool = false;
+    message: string = "";
+    error: string = "";
+    applied: QualityThresholds = new QualityThresholds {};
+    approval: string = "";
+    weighting: string = "";
+}
+
+export struct QualityPanelExpressions {thresholds: QualityThresholds; approval: string; weighting: string;}
+
+export enum QualityPanelAction {
+    ApplyThresholds(QualityThresholds), ApplyExpressions(QualityPanelExpressions), InvalidThresholds(string),
+    SelectFrame(int), ToggleFrame(int), ToggleLock(int), SetReference(int), AutoReference,
+    Previous, Next, Playback(bool), Page(int), Attach, SaveReport, ExportCsv, ExportXisf, Close
+}
+
+fn qualityValues(thresholds: &QualityThresholds): QualityValues => new QualityValues {
+    minStars: thresholds.minStars == 0 ? "" : toString(thresholds.minStars),
+    maxFwhm: numericText(thresholds.maxFwhm),
+    maxEccentricity: numericText(thresholds.maxEccentricity),
+    maxNoise: numericText(thresholds.maxNoise),
+    maxBackground: numericText(thresholds.maxBackground),
+    maxGradient: numericText(thresholds.maxGradient),
+    minSnr: numericText(thresholds.minSnr)
+};
+
+export fn newQualityPanelForm(thresholds: &QualityThresholds): QualityPanelForm =>
+    new QualityPanelForm {
+        limits: form(qualityValues(thresholds)),
+        weighted: store(thresholds.weighted),
+        approval: field(""),
+        weighting: field(""),
+        mode: store(QualityPlotMode.Table),
+        metric: store(QualityColumn.Fwhm),
+        ordering: store(new QualitySort {}),
+        skyColumns: store(false),
+        chartWindow: store(new QualityIndexWindow {})
+    };
+
+export fn restoreQualityThresholds(form: &QualityPanelForm, thresholds: &QualityThresholds) {
+    form.limits.values = qualityValues(thresholds);
+    form.weighted.value = thresholds.weighted;
+}
+
+export fn restoreQualityExpressions(form: &QualityPanelForm, approval: &string, weighting: &string) {
+    form.approval.value = approval;
+    form.weighting.value = weighting;
+}
+
+export fn qualityPageForFrame(form: &QualityPanelForm, report: &QualityReport, index: int): int {
+    if index < 0 || index >= report.frames.length { return 0; }
+    const ordering = form.ordering.value;
+    if ordering.column == QualityColumn.Order { return (ordering.descending ? report.frames.length - index - 1 : index) / qualityPageSize; }
+    const order = qualityTableOrder(report, ordering);
+    for (let i = 0; i < order.length; i += 1) { if order[i] == index { return i / qualityPageSize; } }
+    return 0;
+}
+
+fn decimal(editor: &string, label: &string): Result<float | null, string> {
+    const text = trim(editor);
+    if text == "" { return Ok(null); }
+    return match parse<float>(replaceAll(text, ",", ".")) {
+        Ok(value) => Ok(value), Err(_) => Err(tr("Введите число в поле «") + label + "»"),
+    };
+}
+
+fn minimumStars(editor: &string): Result<int, string> {
+    const text = trim(editor);
+    if text == "" { return Ok(0); }
+    return match parse<int>(text) {
+        Ok(value) => Ok(value), Err(_) => Err(tr("Введите целое число в поле «Звёзд от»")),
+    };
+}
+
+export fn readQualityThresholds(form: &QualityPanelForm): Result<QualityThresholds, string> {
+    const values = form.limits.values;
+    const selected = new QualityThresholds {minStars: minimumStars(values.minStars)?, maxFwhm: decimal(values.maxFwhm, tr("FWHM до"))?,
+        maxEccentricity: decimal(values.maxEccentricity, tr("Эксц. до"))?, maxNoise: decimal(values.maxNoise, tr("Шум до"))?,
+        maxBackground: decimal(values.maxBackground, tr("Фон до"))?, maxGradient: decimal(values.maxGradient, tr("Градиент до"))?,
+        minSnr: decimal(values.minSnr, tr("SNR от"))?, weighted: form.weighted.value};
+    validateQualityThresholds(selected)?;
+    return Ok(selected);
+}
+
+fn button(key: u64, text: &string, width: float, selected: bool, press: fn():void): Node =>
+    (new Button {key: key, value: text, width: width, height: 30.0, size: 13.0, padding: 6.0, radius: 5.0,
+        align: Align.Center, background: selected ? accent : control, color: selected ? workspace : ink, onClick: press}).render();
+
+fn row(children: Node[]): Node => (new Row {gap: 6.0, align: Align.Center, children: children}).render();
+
+fn editor(key: u64, title: &string, value: &Field<string>, width: float, placeholder: string = "—"): Node => (
+    <Column gap={3.0} width={width}>
+        {label(title, 12.0, muted)}
+        <TextInput
+            background={control}
+            color={ink}
+            field={value}
+            key={key}
+            label={title}
+            padding={6.0}
+            placeholder={placeholder}
+            radius={5.0}
+            size={13.0}
+            width={width}
+        />
+    </Column>
+);
+
+fn applyQualityDraft(form: &QualityPanelForm, hadExpressions: bool, onAction: &fn(QualityPanelAction):void) {
+    match readQualityThresholds(form) {
+        Ok(thresholds) => {
+            const approval = trim(form.approval.value);
+            const weighting = trim(form.weighting.value);
+            if hadExpressions || approval != "" || weighting != "" {
+                onAction(QualityPanelAction.ApplyExpressions(new QualityPanelExpressions {thresholds: thresholds, approval: approval, weighting: weighting}));
+            } else { onAction(QualityPanelAction.ApplyThresholds(thresholds)); }
+        },
+        Err(error) => { onAction(QualityPanelAction.InvalidThresholds(error)); },
+    };
+}
+
+fn thresholdEditors(form: &QualityPanelForm, state: &QualityPanelState, width: float, onAction: fn(QualityPanelAction):void): Node {
+    const target = clone(form);
+    const wide = width >= 680.0;
+    const count = wide ? 7.0 : 4.0;
+    const fieldWidth = min(154.0, max(38.0, (width - (count - 1.0) * 6.0) / count));
+    const values = form.limits.fields;
+    const stars = editor(8240, tr("Звёзд от"), values.minStars, fieldWidth);
+    const fwhm = editor(8241, tr("FWHM до, px"), values.maxFwhm, fieldWidth);
+    const eccentricity = editor(8242, tr("Эксц. до"), values.maxEccentricity, fieldWidth);
+    const noise = editor(8243, tr("Шум до"), values.maxNoise, fieldWidth);
+    const background = editor(8244, tr("Фон до"), values.maxBackground, fieldWidth);
+    const gradient = editor(8245, tr("Градиент до"), values.maxGradient, fieldWidth);
+    const snr = editor(8246, tr("SNR от"), values.minSnr, fieldWidth);
+    let lines: Node[] = [];
+    if wide { lines.pushMove(row([stars, fwhm, eccentricity, noise, background, gradient, snr])); }
+    else {
+        lines.pushMove(row([stars, fwhm, eccentricity, noise]));
+        lines.pushMove(row([background, gradient, snr]));
+    }
+    const weighted = form.weighted.value;
+    const apply = clone(onAction);
+    const actionWidth = min(164.0, (width - 6.0) / 2.0);
+    const hadExpressions = state.approval != "" || state.weighting != "";
+    const usesExpressions = hadExpressions || trim(form.approval.value) != "" || trim(form.weighting.value) != "";
+    const formulasSideBySide = width >= 425.0;
+    const formulaWidth = formulasSideBySide ? (width - 6.0) * 0.5 : width;
+    const approval = editor(8247, tr("Формула отбора"), form.approval, formulaWidth, "FWHMSigma < 2 && Stars >= 8");
+    const weighting = editor(8248, tr("Формула веса"), form.weighting, formulaWidth, "1 / (Noise * Noise)");
+    if formulasSideBySide { lines.pushMove(row([approval, weighting])); }
+    else { lines.pushMove(approval); lines.pushMove(weighting); }
+    lines.pushMove(row([
+        button(8220, usesExpressions ? tr("Применить всё") : tr("Применить пороги"), actionWidth, false,
+            () => applyQualityDraft(target, hadExpressions, apply)),
+        button(8224, weighted ? tr("По качеству") : tr("Равные веса"), actionWidth, weighted,
+            () => { target.weighted.value = !target.weighted.value; }),
+    ]));
+    return (new Column {gap: 5.0, children: lines}).render();
+}
+
+fn frameTitle(frame: &QualityFrame, index: int): string {
+    const hd = frame.source.format == "FITS" ? "HDU " : tr("кадр ");
+    return toString(index + 1) + " · " + qualityFilename(frame) + " · " + hd + toString(frame.source.index);
+}
+
+const allMetrics: QualityColumn[] = [QualityColumn.Stars, QualityColumn.Fwhm, QualityColumn.Eccentricity, QualityColumn.Snr,
+    QualityColumn.Noise, QualityColumn.Background, QualityColumn.Gradient, QualityColumn.Weight];
+
+fn tableCell(value: &string, width: float, color: u32): Node =>
+    (new Text {value: value, width: width, size: 12.0, maxLines: 1, color: color, align: Align.Center}).render();
+
+fn tableLine(cells: Node[]): Node => (new Row {gap: 4.0, align: Align.Center, children: cells}).render();
+
+struct TableLayout {
+    metrics: QualityColumn[];
+    number: float;
+    file: float;
+    status: float;
+    metric: float;
+    stacked: bool;
+}
+
+fn tableLayout(width: float, sky: bool): TableLayout {
+    const full = width >= 720.0;
+    const stacked = width < 465.0;
+    const count = full ? 8 : 4;
+    const offset = !full && sky ? 4 : 0;
+    let metrics: QualityColumn[] = [];
+    for (let i = 0; i < count; i += 1) { metrics.push(allMetrics[offset + i]); }
+    const number = width < 250.0 ? 26.0 : 38.0;
+    const status = width < 300.0 ? 61.0 : 78.0;
+    const usable = width - 12.0;
+    const file = stacked ? usable - number - status - 8.0 : max(120.0, usable * (full ? 0.22 : 0.34));
+    const extra = stacked ? 0.0 : file + number + status + 12.0;
+    const metric = (usable - extra - float(count - 1) * 4.0) / float(count);
+    return new TableLayout {metrics: metrics, number: number, file: file, status: status, metric: metric, stacked: stacked};
+}
+
+fn metricColumnKey(metric: QualityColumn): u64 {
+    for (let i = 0; i < allMetrics.length; i += 1) { if allMetrics[i] == metric { return u64(i); } }
+    return u64(0);
+}
+
+fn tableHeaderButton(key: u64, column: QualityColumn, width: float, form: &QualityPanelForm,
+    onAction: fn(QualityPanelAction):void): Node {
+    const target = clone(form.ordering);
+    const order = target.value;
+    const active = order.column == column;
+    const sign = active ? (order.descending ? " ↓" : " ↑") : "";
+    const title = column == QualityColumn.Fwhm && width >= 57.0 ? "FWHM px" : qualityColumnLabel(column);
+    return (new Button {key: key, value: title + sign, width: width, height: 26.0, padding: 2.0, radius: 4.0, size: 11.0,
+        background: active ? selectedColor : panel, color: active ? ink : muted, align: Align.Center, onClick: () => {
+            const previous = target.value;
+            target.value = new QualitySort {column: column, descending: previous.column == column && !previous.descending};
+            onAction(QualityPanelAction.Page(0));
+        }}).render();
+}
+
+fn tableHeader(form: &QualityPanelForm, layout: &TableLayout, onAction: fn(QualityPanelAction):void): Node {
+    let cells: Node[] = [
+        tableHeaderButton(8310, QualityColumn.Order, layout.number, form, clone(onAction)),
+        tableHeaderButton(8311, QualityColumn.Filename, layout.file, form, clone(onAction)),
+        tableHeaderButton(8312, QualityColumn.Approval, layout.status, form, clone(onAction)),
+    ];
+    let metrics: Node[] = [];
+    for (let i = 0; i < layout.metrics.length; i += 1) {
+        const column = layout.metrics[i];
+        metrics.pushMove(tableHeaderButton(u64(8320) + metricColumnKey(column), column, layout.metric, form, clone(onAction)));
+    }
+    if layout.stacked { return (new Column {gap: 3.0, padding: 6.0, children: [tableLine(cells), tableLine(metrics)]}).render(); }
+    cells.pushAll(metrics);
+    return (new Column {padding: 6.0, children: [tableLine(cells)]}).render();
+}
+
+fn reviewRow(frame: &QualityFrame, index: int, reference: int, selected: bool, state: &QualityPanelState,
+    width: float, layout: &TableLayout, onAction: fn(QualityPanelAction):void): Node {
+    const key = u64(9000) + u64(index) * u64(4);
+    const usable = qualityFrameUsable(frame);
+    const title = (reference == index ? "◆ " : "") + (frame.locked ? "⌑ " : "") + qualityFilename(frame);
+    const pick = clone(onAction);
+    const toggle = clone(onAction);
+    const status = usable ? button(key + u64(1), frame.accepted ? tr("Принят") : tr("Исключён"), layout.status, frame.accepted,
+        () => toggle(QualityPanelAction.ToggleFrame(index))) : tableCell(tr("Ошибка"), layout.status, fault);
+    const file = (new Button {key: key, value: title, width: layout.file, height: 30.0, size: 12.0,
+        padding: 5.0, radius: 4.0, background: selected ? selectedColor : workspace, color: reference == index ? gold : ink,
+        onClick: () => pick(QualityPanelAction.SelectFrame(index))}).render();
+    let cells: Node[] = [tableCell(toString(index + 1), layout.number, reference == index ? gold : muted), file, status];
+    let metrics: Node[] = [];
+    for (let i = 0; i < layout.metrics.length; i += 1) {
+        const value = qualityColumnValue(frame, layout.metrics[i]);
+        metrics.pushMove(tableCell(qualityMetricText(value), layout.metric, value == null ? muted : ink));
+    }
+    let content: Node[] = [];
+    if layout.stacked { content.pushMove(tableLine(cells)); content.pushMove(tableLine(metrics)); }
+    else { cells.pushAll(metrics); content.pushMove(tableLine(cells)); }
+    if !frame.accepted || !usable {
+        const reason = frame.reason == "" ? qualityRejectionReason(frame, state.applied) : frame.reason;
+        content.pushMove(label(reason == "" ? tr("Исключён вручную") : reason, 12.0, fault, 2));
+    }
+    return (new Column {width: width, padding: 6.0, radius: 7.0, gap: 3.0,
+        background: selected ? selectedColor : workspace, children: content, overflow: Overflow.Hidden}).render();
+}
+
+fn acceptedCount(report: &QualityReport): int {
+    let total = 0;
+    for (let i = 0; i < report.frames.length; i += 1) {
+        if report.frames[i].accepted && qualityFrameUsable(report.frames[i]) { total += 1; }
+    }
+    return total;
+}
+
+fn validReference(report: &QualityReport): bool =>
+    report.reference >= 0 && report.reference < report.frames.length && report.frames[report.reference].accepted
+        && qualityFrameUsable(report.frames[report.reference]);
+
+fn reportRows(form: &QualityPanelForm, report: &QualityReport, state: &QualityPanelState, width: float, height: float,
+    onAction: fn(QualityPanelAction):void): Node {
+    const columns = clone(form.skyColumns);
+    const sky = columns.value;
+    const layout = tableLayout(width, sky);
+    const order = qualityTableOrder(report, form.ordering.value);
+    const lastPage = max(0, (report.frames.length - 1) / qualityPageSize);
+    const page = min(lastPage, max(0, state.page));
+    const start = page * qualityPageSize;
+    let rows: Node[] = [];
+    for (let i = start; i < order.length && i < start + qualityPageSize; i += 1) {
+        const ordinal = order[i];
+        rows.pushMove(reviewRow(report.frames[ordinal], ordinal, report.reference, ordinal == state.selected, state, width, layout, clone(onAction)));
+    }
+    if rows.length == 0 { rows.pushMove(label(tr("Кадров для обзора нет"), 14.0, muted)); }
+    let content: Node[] = [];
+    if width < 720.0 {
+        const option = min(112.0, (width - 6.0) * 0.5);
+        content.pushMove(row([
+            button(8304, tr("Звёзды"), option, !sky, () => { columns.value = false; }),
+            button(8305, tr("Фон и вес"), option, sky, () => { columns.value = true; }),
+        ]));
+    }
+    content.pushMove(tableHeader(form, layout, clone(onAction)));
+    content.pushMove((new Scroll {key: 8204, width: width, height: height, gap: 5.0, children: rows}).render());
+    if lastPage > 0 {
+        let pager: Node[] = [];
+        const change = clone(onAction);
+        if page > 0 { pager.pushMove(button(8230, tr("Назад"), 69.0, false, () => change(QualityPanelAction.Page(page - 1)))); }
+        pager.pushMove(label(toString(page + 1) + " / " + toString(lastPage + 1), 12.0, muted));
+        if page < lastPage { pager.pushMove(button(8231, tr("Далее"), 69.0, false, () => change(QualityPanelAction.Page(page + 1)))); }
+        content.pushMove(row(pager));
+    }
+    return (new Column {width: width, gap: 5.0, children: content}).render();
+}
+
+fn chartMetrics(form: &QualityPanelForm, width: float): Node {
+    const active = form.metric.value;
+    const count = width >= 550.0 ? 8 : 4;
+    const cell = (width - float(count - 1) * 6.0) / float(count);
+    const metric = clone(form.metric);
+    let groups: Node[] = [];
+    for (let i = 0; i < allMetrics.length; i += count) {
+        let choices: Node[] = [];
+        for (let j = 0; j < count; j += 1) {
+            const column = allMetrics[i + j];
+            choices.pushMove(button(u64(8340) + u64(i + j), qualityColumnLabel(column), cell, active == column,
+                () => { metric.value = column; }));
+        }
+        groups.pushMove(row(choices));
+    }
+    return (new Column {gap: 4.0, children: groups}).render();
+}
+
+fn chartNavigation(form: &QualityPanelForm, total: int, selected: int, width: float): Node {
+    const model = clone(form.chartWindow);
+    const window = qualityWindow(model.value, total);
+    const zoomed = window.count < total;
+    const cell = min(110.0, (width - 18.0) / 4.0);
+    let controls: Node[] = [];
+    if window.start > 0 {
+        controls.pushMove(button(8360, "←", cell, false, () => { model.value = shiftQualityWindow(model.value, total, -1); }));
+    }
+    if window.count > 8 {
+        controls.pushMove(button(8361, tr("Приблизить"), cell, false, () => { model.value = zoomQualityWindow(model.value, total, selected); }));
+    }
+    if zoomed {
+        controls.pushMove(button(8362, tr("Вся серия"), cell, false, () => { model.value = new QualityIndexWindow {}; }));
+    }
+    if window.start + window.count < total {
+        controls.pushMove(button(8363, "→", cell, false, () => { model.value = shiftQualityWindow(model.value, total, 1); }));
+    }
+    return row(controls);
+}
+
+fn chartSection(form: &QualityPanelForm, report: &QualityReport, state: &QualityPanelState, mode: QualityPlotMode,
+    width: float, height: float, onAction: fn(QualityPanelAction):void): Node {
+    const metric = form.metric.value;
+    const histogram = mode == QualityPlotMode.Distribution;
+    const requested = histogram ? new QualityIndexWindow {} : form.chartWindow.value;
+    const series = qualitySeries(report, metric, requested);
+    const count = series.points.length;
+    const missing = series.missing;
+    const active = state.selected;
+    const pick = clone(onAction);
+    const toggle = clone(onAction);
+    const lock = clone(onAction);
+    const graph = qualityPlot(series, mode, metric, active, width, max(160.0, height - 28.0), new QualityPlotActions {
+        select: index => pick(QualityPanelAction.SelectFrame(index)), toggle: index => toggle(QualityPanelAction.ToggleFrame(index)),
+        lock: index => lock(QualityPanelAction.ToggleLock(index)),
+    });
+    let content: Node[] = [chartMetrics(form, width), graph];
+    if count > 0 {
+        content.pushMove(row([label(tr("● Принятые"), 12.0, accent), label(tr("× Исключённые"), 12.0, fault), label(tr("◆ Опорный"), 12.0, gold)]));
+        content.pushMove(label(histogram ? tr("Щелчок по столбцу перебирает кадры") : tr("Щелчок открывает кадр · Shift меняет отбор · Alt фиксирует его"),
+            12.0, muted, 2));
+    }
+    if missing > 0 { content.pushMove(label(tr("Без измерения · ") + toString(missing), 12.0, muted)); }
+    if active >= 0 && active < report.frames.length {
+        const value = qualityMetricText(qualityColumnValue(report.frames[active], metric));
+        content.pushMove(label(tr("Кадр №") + toString(active + 1) + " · " + qualityPlotMetricLabel(metric) + " · " + value, 12.0, ink, 2));
+    }
+    if !histogram && report.frames.length > 8 { content.pushMove(chartNavigation(form, report.frames.length, active, width)); }
+    return (new Column {width: width, gap: 5.0, children: content}).render();
+}
+
+fn measurements(form: &QualityPanelForm, report: &QualityReport, state: &QualityPanelState, width: float,
+    height: float, onAction: fn(QualityPanelAction):void): Node {
+    const switcher = clone(form.mode);
+    const mode = switcher.value;
+    const cell = min(138.0, (width - 12.0) / 3.0);
+    const tabs = row([
+        button(8300, tr("Таблица"), cell, mode == QualityPlotMode.Table, () => { switcher.value = QualityPlotMode.Table; }),
+        button(8301, tr("По кадрам"), cell, mode == QualityPlotMode.Sequence, () => { switcher.value = QualityPlotMode.Sequence; }),
+        button(8302, tr("Распределение"), cell, mode == QualityPlotMode.Distribution, () => { switcher.value = QualityPlotMode.Distribution; }),
+    ]);
+    const data = mode == QualityPlotMode.Table ? reportRows(form, report, state, width, height, onAction) :
+        chartSection(form, report, state, mode, width, height, onAction);
+    return (new Column {width: width, gap: 6.0, children: [tabs, data]}).render();
+}
+
+fn imageSection(report: &QualityReport, state: &QualityPanelState, width: float, height: float,
+    preview: fn(int,u64,float,float):Node, onAction: fn(QualityPanelAction):void): Node {
+    const selected = state.selected;
+    let tiles: Node[] = [];
+    if selected < 0 || selected >= report.frames.length {
+        tiles.pushMove(label(tr("Выберите кадр для просмотра"), 14.0, muted));
+    } else {
+        const frame = &report.frames[selected];
+        tiles.pushMove(label(frameTitle(frame, selected), 13.0, ink));
+        let picture = label(tr("Загрузка предпросмотра…"), 13.0, muted);
+        if !state.previewLoading { picture = preview(selected, u64(8250), max(1.0, width - 8.0), height); }
+        tiles.pushMove((new Row {width: width, height: height, radius: 7.0, padding: 0.0, align: Align.Center,
+            background: workspace, overflow: Overflow.Hidden, children: [picture]}).render());
+    }
+    if report.frames.length > 1 {
+        const change = clone(onAction);
+        const playing = state.playing;
+        const buttonWidth = min(100.0, max(46.0, (width - 12.0) / 3.0));
+        tiles.pushMove(row([
+            button(8210, tr("Предыдущий"), buttonWidth, false, () => change(QualityPanelAction.Previous)),
+            button(8212, playing ? tr("Пауза") : "Blink", buttonWidth, playing, () => change(QualityPanelAction.Playback(!playing))),
+            button(8211, tr("Следующий"), buttonWidth, false, () => change(QualityPanelAction.Next)),
+        ]));
+    }
+    let references: Node[] = [];
+    const ref = clone(onAction);
+    const referenceWidth = min(164.0, max(56.0, (width - 6.0) * 0.5));
+    if acceptedCount(report) > 0 {
+        references.pushMove(button(8213, tr("Автовыбор опорного"), referenceWidth, false, () => ref(QualityPanelAction.AutoReference)));
+    }
+    if selected >= 0 && selected < report.frames.length && report.frames[selected].accepted && qualityFrameUsable(report.frames[selected]) {
+        references.pushMove(button(8214, tr("Сделать опорным"), referenceWidth, report.reference == selected,
+            () => ref(QualityPanelAction.SetReference(selected))));
+    }
+    if references.length > 0 { tiles.pushMove(row(references)); }
+    if selected >= 0 && selected < report.frames.length && qualityFrameUsable(report.frames[selected]) {
+        const locked = report.frames[selected].locked;
+        const lock = clone(onAction);
+        tiles.pushMove(button(8215, locked ? tr("Снять фиксацию") : tr("Зафиксировать отбор"), min(176.0, width), locked,
+            () => lock(QualityPanelAction.ToggleLock(selected))));
+    }
+    return (new Column {width: width, gap: 5.0, children: tiles}).render();
+}
+
+fn readyPanel(form: &QualityPanelForm, report: &QualityReport, state: &QualityPanelState, width: float, height: float,
+    preview: fn(int,u64,float,float):Node, onAction: fn(QualityPanelAction):void): Node[] {
+    const accepted = acceptedCount(report);
+    const wide = width >= 870.0;
+    const listWidth = wide ? width * 0.66 : width;
+    const imageWidth = wide ? width - listWidth - 10.0 : width;
+    const listHeight = max(104.0, min(wide ? 326.0 : 206.0, height - 274.0));
+    const previewHeight = max(90.0, min(wide ? 250.0 : 185.0, listHeight - 28.0));
+    const summary = tr("Принято ") + toString(accepted) + tr(" из ") + toString(report.frames.length);
+    let content: Node[] = [label(summary, 14.0, ink), thresholdEditors(form, state, width, clone(onAction))];
+    const listing = measurements(form, report, state, listWidth, listHeight, clone(onAction));
+    const image = imageSection(report, state, imageWidth, previewHeight, preview, clone(onAction));
+    if wide { content.pushMove((new Row {width: width, gap: 10.0, children: [listing, image]}).render()); }
+    else { content.pushMove(image); content.pushMove(listing); }
+    if accepted < 2 { content.pushMove(label(tr("Для стека нужны два принятых кадра"), 12.0, muted)); }
+    return content;
+}
+
+export fn qualityPanel(form: &QualityPanelForm, state: &QualityPanelState, size: &WindowSize,
+    preview: fn(int,u64,float,float):Node, onAction: fn(QualityPanelAction):void): Node {
+    const width = min(1160.0, max(190.0, size.width - 24.0));
+    const inside = width - 32.0;
+    const height = min(720.0, max(180.0, size.height - 52.0));
+    const footerColumns = inside >= 647.0 ? 5 : inside >= 356.0 ? 3 : 2;
+    const footerWidth = min(163.0, (inside - float(footerColumns - 1) * 6.0) / float(footerColumns));
+    const dispatch = clone(onAction);
+    let content: Node[] = [];
+    let commands: Node[] = [];
+    if state.loading {
+        content.pushMove(label(state.message == "" ? tr("Измеряю качество кадров…") : state.message, 14.0, muted, 2));
+    } else {
+        match &state.report {
+            report: QualityReport => {
+                content = readyPanel(form, report, state, inside, height, preview, clone(onAction));
+                if validReference(report) && acceptedCount(report) >= 2 {
+                    commands.pushMove(button(8223, tr("Передать в стек"), footerWidth, true, () => dispatch(QualityPanelAction.Attach)));
+                }
+                commands.pushMove(button(8221, tr("Сохранить отчёт…"), footerWidth, false, () => dispatch(QualityPanelAction.SaveReport)));
+                commands.pushMove(button(8222, tr("Экспорт CSV…"), footerWidth, false, () => dispatch(QualityPanelAction.ExportCsv)));
+                if acceptedCount(report) > 0 {
+                    commands.pushMove(button(8225, tr("Экспорт XISF…"), footerWidth, false, () => dispatch(QualityPanelAction.ExportXisf)));
+                }
+            },
+            null => { content.pushMove(label(tr("Нет результатов измерения"), 14.0, muted)); },
+        };
+        if state.message != "" { content.pushMove(label(state.message, 13.0, muted, 2)); }
+    }
+    commands.pushMove(button(8201, tr("Закрыть"), footerWidth, false, () => dispatch(QualityPanelAction.Close)));
+    let body: Node[] = [label(tr("Качество кадров"), 21.0, ink)];
+    if state.error != "" { body.pushMove(label(state.error, 13.0, fault, 3)); }
+    const footerRows = (commands.length + footerColumns - 1) / footerColumns;
+    if state.report == null || state.loading { body.pushAll(content); }
+    else {
+        const contentHeight = height - 35.0 - 38.0 * float(footerRows) - (state.error == "" ? 0.0 : 47.0);
+        body.pushMove((new Scroll {key: 8203, height: max(55.0, contentHeight), width: inside,
+            gap: 8.0, children: content}).render());
+    }
+    for (let i = 0; i < commands.length; i += footerColumns) {
+        let line: Node[] = [];
+        for (let j = i; j < commands.length && j < i + footerColumns; j += 1) { line.push(clone(commands[j])); }
+        body.pushMove(row(line));
+    }
+    return (new Dialog {key: 8200, open: true, width: width, padding: 16.0, gap: 8.0, radius: 10.0,
+        background: panel, children: body, onDismiss: () => dispatch(QualityPanelAction.Close)}).render();
+}

@@ -1,0 +1,174 @@
+import {ceil, floor, isFinite, max, min} from "std/math";
+import {read, same} from "std/memory";
+import {UiRect} from "std/ui";
+import {Image, rowsTopDown, validateImage} from "./image";
+import {PreviewRect, validatePreviewRect} from "./image_view_state";
+import {maskCompatible} from "./image_views";
+import {DisplayRange, midtonesTransfer} from "./tone";
+import {ViewportGeometry, ViewportPointer, intersectViewport, projectViewportRect, sameViewportRegion, visibleViewport}
+    from "./viewport_geometry";
+
+// The native ImageView service permits at most 1,048,576 pixels per handle.
+const tileEdge = 512;
+const rasterEdge = 8192;
+
+export struct ViewportMask { source: Shared<Image>; inverted: bool = false; }
+
+export struct ViewportFrame {
+    source: Shared<Image>;
+    range: DisplayRange;
+    midtone: float;
+    mask: ViewportMask | null = null;
+    revision: int = 0;
+    pointer: ViewportPointer | null = null;
+}
+
+export struct ViewportTile {
+    region: PreviewRect;
+    width: int;
+    height: int;
+}
+
+export struct ViewportRaster {
+    bounds: UiRect;
+    width: int;
+    height: int;
+    rgba: u8[];
+}
+
+export fn sameViewportTile(a: &ViewportTile, b: &ViewportTile): bool =>
+    a.width == b.width && a.height == b.height && sameViewportRegion(a.region, b.region);
+
+export fn validateViewportFrame(frame: &ViewportFrame, region: &PreviewRect): Result<null, string> =>
+    read(frame.source, image => validatePreviewRect(region, image.width, image.height));
+
+export fn viewportTiles(view: &ViewportGeometry, clip: &UiRect): ViewportTile[] {
+    const visible = intersectViewport(visibleViewport(view), clip);
+    let result: ViewportTile[] = [];
+    if visible.width <= 0.0 || visible.height <= 0.0 { return result; }
+    const region = &view.region;
+    const largestAxis = float(max(region.width, region.height));
+    const sampling = max(1.0, min(largestAxis, floor(1.0 / view.scale)));
+    const visibleAxis = min(largestAxis, max(visible.width, visible.height) / view.scale);
+    const step = int(max(sampling, ceil(visibleAxis / float(rasterEdge))));
+    const span = view.scale * float(step);
+    const columns = (region.width + step - 1) / step;
+    const rows = (region.height + step - 1) / step;
+    const left = max(0, int(floor((visible.x - view.imageX) / span)));
+    const top = max(0, int(floor((visible.y - view.imageY) / span)));
+    const right = min(columns, int(ceil((visible.x + visible.width - view.imageX) / span)));
+    const bottom = min(rows, int(ceil((visible.y + visible.height - view.imageY) / span)));
+    let y = top;
+    while y < bottom {
+        const endY = min(bottom, (y / tileEdge + 1) * tileEdge);
+        let x = left;
+        while x < right {
+            const endX = min(right, (x / tileEdge + 1) * tileEdge);
+            result.pushMove(new ViewportTile {width: endX - x, height: endY - y,
+                region: new PreviewRect {x: region.x + x * step, y: region.y + y * step,
+                    width: min(region.width, endX * step) - x * step,
+                    height: min(region.height, endY * step) - y * step}});
+            x = endX;
+        }
+        y = endY;
+    }
+    return result;
+}
+
+fn displayByte(value: f32, range: &DisplayRange, midtone: float): u8 {
+    const sample = float(value);
+    if !isFinite(sample) || sample <= range.black { return u8(0); }
+    if sample >= range.white { return u8(255); }
+    return u8(int(midtonesTransfer((sample - range.black) / (range.white - range.black), midtone) * 255.0 + 0.5));
+}
+
+fn protection(value: f32, inverted: bool): float {
+    if !isFinite(value) { return 1.0; }
+    const weight = max(0.0, min(1.0, float(value)));
+    return inverted ? weight : 1.0 - weight;
+}
+
+fn renderedSamples(image: &Image, mask: &Image, overlay: bool, inverted: bool, range: &DisplayRange,
+    midtone: float, tile: &ViewportTile): Result<u8[], string> {
+    validateImage(image)?;
+    validatePreviewRect(tile.region, image.width, image.height)?;
+    if overlay {
+        validateImage(mask)?;
+        if !maskCompatible(image, mask) { return Err("Viewport mask dimensions or channels differ from the image"); }
+    }
+    const imageTop = rowsTopDown(image);
+    const maskTop = overlay && rowsTopDown(mask);
+    const plane = image.width * image.height;
+    const region = &tile.region;
+    let columns: int[] = [];
+    columns.reserve(tile.width);
+    for (let x = 0; x < tile.width; x += 1) {
+        columns.push(region.x + int((float(x) + 0.5) * float(region.width) / float(tile.width)));
+    }
+    let rgba: u8[] = [];
+    rgba.reserve(tile.width * tile.height * 4);
+    for (let y = 0; y < tile.height; y += 1) {
+        const row = region.y + int((float(y) + 0.5) * float(region.height) / float(tile.height));
+        const sourceBase = (imageTop ? row : image.height - 1 - row) * image.width;
+        const maskBase = (maskTop ? row : image.height - 1 - row) * image.width;
+        for (let x = 0; x < tile.width; x += 1) {
+            const source = sourceBase + columns[x];
+            let red = displayByte(image.samples[source], range, midtone);
+            let green = red;
+            let blue = red;
+            if image.channels == 3 {
+                green = displayByte(image.samples[source + plane], range, midtone);
+                blue = displayByte(image.samples[source + 2 * plane], range, midtone);
+            }
+            if overlay {
+                const index = maskBase + columns[x];
+                let opacity = protection(mask.samples[index], inverted);
+                if mask.channels == 3 {
+                    opacity = (opacity + protection(mask.samples[index + plane], inverted)
+                        + protection(mask.samples[index + 2 * plane], inverted)) / 3.0;
+                }
+                const alpha = opacity * 0.625;
+                red = u8(int(float(red) * (1.0 - alpha) + alpha * 255.0 + 0.5));
+                green = u8(int(float(green) * (1.0 - alpha) + 0.5));
+                blue = u8(int(float(blue) * (1.0 - alpha) + 0.5));
+            }
+            rgba.push(red);
+            rgba.push(green);
+            rgba.push(blue);
+            rgba.push(u8(255));
+        }
+    }
+    return Ok(rgba);
+}
+
+export fn renderViewportTile(frame: &ViewportFrame, tile: &ViewportTile): Result<u8[], string> {
+    if tile.width < 1 || tile.height < 1 || tile.width > tileEdge || tile.height > tileEdge {
+        return Err("Viewport tile exceeds the raster limit");
+    }
+    if !isFinite(frame.range.black) || !isFinite(frame.range.white) || frame.range.black >= frame.range.white
+        || !isFinite(frame.midtone) || frame.midtone <= 0.0 || frame.midtone >= 1.0 {
+        return Err("Invalid viewport stretch");
+    }
+    return match &frame.mask {
+        weights: ViewportMask => {
+            if same(frame.source, weights.source) {
+                return read(frame.source, input => renderedSamples(input, input, true, weights.inverted, frame.range, frame.midtone, tile));
+            }
+            return read(frame.source, input => read(weights.source,
+                mask => renderedSamples(input, mask, true, weights.inverted, frame.range, frame.midtone, tile)));
+        },
+        null => read(frame.source, input => renderedSamples(input, input, false, false, frame.range, frame.midtone, tile)),
+    };
+}
+
+export fn renderViewport(frame: &ViewportFrame, view: &ViewportGeometry): Result<ViewportRaster[], string> {
+    validateViewportFrame(frame, view.region)?;
+    const plans = viewportTiles(view, view.canvas);
+    let images: ViewportRaster[] = [];
+    for (let i = 0; i < plans.length; i += 1) {
+        const tile = &plans[i];
+        images.pushMove(new ViewportRaster {bounds: projectViewportRect(view, tile.region), width: tile.width, height: tile.height,
+            rgba: renderViewportTile(frame, tile)?});
+    }
+    return Ok(images);
+}

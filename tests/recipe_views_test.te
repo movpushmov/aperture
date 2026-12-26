@@ -1,0 +1,51 @@
+import {expect} from "std/testing";
+import {Image} from "../src/image";
+import {NamedImage, ViewMask} from "../src/image_views";
+import {ProcessStep, RecipeStep, decodeRecipe, defaultMask, encodeRecipe, referencedViews, stepMask} from "../src/recipe";
+import {runRecipeFileRecording, runRecipeFileWithViews} from "../src/recipe_runner";
+import {parseViewOptions} from "../src/view_bindings";
+
+fn target(): Image => new Image {width: 2, height: 1, channels: 1, samples: [0.125,0.25]};
+fn companion(id: &string, a: f32, b: f32): NamedImage => new NamedImage {id: id,
+    image: new Image {width: 2, height: 1, channels: 1, samples: [a,b]}};
+fn mathStep(expression: &string): RecipeStep => RecipeStep.Process(new ProcessStep {command: "pixelmath", parameters: [expression]});
+
+test "named targets follow each intermediate raster and exported target aliases replay on differently named images" {
+    const steps = [mathStep("Light*2"), mathStep("Light+Ha")];
+    const views = [companion("Ha",0.5,1.0), companion("M",1.0,0.5)];
+    const masked = defaultMask(steps, new ViewMask {id: "M"});
+    let executed: RecipeStep[] = [];
+    const out = runRecipeFileRecording(masked, target(), views, "Light", executed)?;
+    expect(out.samples[0]).toBe(f32(0.75)); expect(out.samples[1]).toBe(f32(0.875));
+    const encoded = encodeRecipe(executed)?;
+    const restored = decodeRecipe(encoded)?;
+    const refs = referencedViews(restored,"Other")?;
+    expect(refs.length).toBe(2);
+    const repeat = runRecipeFileWithViews(restored, target(), views, "Other")?;
+    expect(repeat.samples[0]).toBe(out.samples[0]); expect(repeat.samples[1]).toBe(out.samples[1]);
+    expect(runRecipeFileWithViews(restored, target(), [companion("Ha",0.5,1.0)], "Other")).toBeErr();
+    expect(runRecipeFileWithViews(restored, target(), views, "M")).toBeErr();
+}
+
+test "masks on individual recipe steps take precedence, reject geometric edits and survive strict versioned encoding" {
+    const text = "{\"version\":2,\"steps\":[{\"process\":\"pixelmath\",\"parameters\":[\"$T+1\"],\"mask\":{\"view\":\"explicit\",\"inverted\":true}}]}";
+    const original = decodeRecipe(text)?;
+    const masked = defaultMask(original, new ViewMask {id:"fallback"});
+    match stepMask(masked[0]) { mask: ViewMask => { expect(mask.id).toBe("explicit"); expect(mask.inverted).toBe(true); }, null => { panic("mask lost"); } }
+    const repeat = decodeRecipe(encodeRecipe(masked)?)?;
+    const views = [companion("explicit",0.0,1.0)];
+    const result = runRecipeFileWithViews(repeat, target(), views, "Target")?;
+    expect(result.samples[0]).toBe(f32(1.125)); expect(result.samples[1]).toBe(f32(0.25));
+    expect(decodeRecipe("{\"version\":1,\"steps\":[{\"process\":\"histogram\",\"mask\":{\"view\":\"M\"}}]}")).toBeErr();
+    expect(decodeRecipe("{\"version\":2,\"steps\":[{\"process\":\"flip-x\",\"mask\":{\"view\":\"M\"}}]}")).toBeErr();
+    expect(decodeRecipe("{\"version\":2,\"steps\":[{\"process\":\"pixelmath\",\"mask\":{\"view\":\"a/b\"}}]}")).toBeErr();
+}
+
+test "CLI view bindings require unique IDs, permit an indexed HDU, and reject ambiguous or partial input" {
+    const options = parseViewOptions(["--view-frame","Ha","line.fit","2","--view","M","mask.xisf","--invert-mask","M","--target-id","Tgt","--","out.fit"],0)?;
+    expect(options.start).toBe(12); expect(options.bindings.length).toBe(2); expect(options.bindings[0].index ?? -1).toBe(2);
+    expect(parseViewOptions(["--view","A","file","--target-id","A"],0)).toBeErr();
+    expect(parseViewOptions(["--view","A","file","--view","A","second"],0)).toBeErr();
+    expect(parseViewOptions(["--view-frame","A","file","-1"],0)).toBeErr();
+    expect(parseViewOptions(["--mask","A","--invert-mask","B"],0)).toBeErr();
+}

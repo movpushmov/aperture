@@ -1,0 +1,163 @@
+import {absFloat,isFinite,min} from "std/math";
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {Image,missingSample} from "./image";
+import {median} from "./processing";
+import {BatchCfaMode,BatchLayout,BatchReader,batchCards,batchCfaMode,batchLayout,batchReader,batchSourceIndex,batchTile,checkBatchLayout} from "./batch_calibration_layout";
+import {BatchFlatStats,finishRadixPass,flatCenters,newFlatStats,recordFlatValue} from "./batch_calibration_median";
+
+export struct BatchMasters {
+    bias: Shared<Image> | null = null;
+    dark: Shared<Image> | null = null;
+    flat: Shared<Image> | null = null;
+    darkScale: float = 1.0;
+}
+
+const tileSamples=8192;
+enum Additive {None, Bias, RawDark, ScaledDark}
+struct CalibrationPlan {
+    layout:BatchLayout; mode:BatchCfaMode; additive:Additive; scale:float;
+    bias:BatchReader; dark:BatchReader; flat:BatchReader;
+}
+struct MasterTile {bias:f32[]; dark:f32[]; flat:f32[];}
+
+export fn buildBatchMaster(images:&Image[]):Result<Image,string> {
+    if images.length==0 { return Err("A master requires at least one source image"); }
+    const mode=new BatchCfaMode {enabled:true};
+    const reference=&images[0];
+    const layout=batchLayout(reference,mode)?;
+    let known=clone(layout);
+    let flips:bool[]=[];
+    let work:float[]=[];
+    for(let i=0;i<images.length;i+=1) {
+        const next=batchLayout(images[i],mode)?;
+        checkBatchLayout(known,next,"Master input "+toString(i+1))?;
+        flips.push(layout.top!=next.top);
+        if known.pattern==null && next.pattern!=null { known=next; }
+        work.push(0.0);
+    }
+    const count=reference.samples.length;
+    let samples:f32[]=[];
+    samples.reserve(count);
+    for(let start=0;start<count;start+=tileSamples) {
+        const end=min(count,start+tileSamples);
+        for(let at=start;at<end;at+=1) {
+            let valid=0;
+            for(let i=0;i<images.length;i+=1) {
+                const index=batchSourceIndex(at,layout.width,layout.height,flips[i]);
+                const value=float(images[i].samples[index]);
+                if isFinite(value) { work[valid]=value; valid+=1; }
+            }
+            samples.push(valid==0 ? missingSample() : f32(median(work,valid)));
+        }
+    }
+    const cards=batchCards(reference,layout,mode,false,false,images.length,"",false);
+    return Ok(new Image {width:layout.width,height:layout.height,channels:layout.channels,samples:samples,cards:cards});
+}
+
+fn planFor(raw:&Image, masters:&BatchMasters, cfa:&string, makeFlat:bool):Result<CalibrationPlan,string> {
+    const mode=batchCfaMode(cfa)?;
+    const layout=batchLayout(raw,mode)?;
+    if makeFlat && masters.flat!=null { return Err("Raw flat preparation accepts additive masters only"); }
+    if makeFlat && layout.pattern!=null && (layout.width<2 || layout.height<2) { return Err("A Bayer flat must include all four detector phases"); }
+    const scale=masters.darkScale;
+    if !isFinite(scale) || scale<0.0 { return Err("Dark scale must be finite and nonnegative"); }
+    if scale!=1.0 && (masters.dark==null || masters.bias==null) {
+        return Err("Scaling a raw master dark requires both a master dark and a separate master bias");
+    }
+    let additive:Additive=Additive.None;
+    if masters.dark!=null {
+        additive=scale==1.0 ? Additive.RawDark : (scale==0.0 ? Additive.Bias : Additive.ScaledDark);
+    } else if masters.bias!=null { additive=Additive.Bias; }
+    let bias=new BatchReader {};
+    let dark=new BatchReader {};
+    if additive==Additive.Bias || additive==Additive.ScaledDark {
+        bias=batchReader(masters.bias,layout,mode.enabled,"Master bias")?;
+    }
+    if additive==Additive.RawDark || additive==Additive.ScaledDark {
+        dark=batchReader(masters.dark,layout,mode.enabled,"Master dark")?;
+    }
+    const flat=batchReader(masters.flat,layout,mode.enabled,"Master flat")?;
+    return Ok(new CalibrationPlan {layout:layout,mode:mode,additive:additive,scale:scale,bias:bias,dark:dark,flat:flat});
+}
+
+fn readTile(plan:&CalibrationPlan,start:int,length:int):MasterTile =>
+    new MasterTile {bias:batchTile(plan.bias,start,length),dark:batchTile(plan.dark,start,length),flat:batchTile(plan.flat,start,length)};
+
+fn corrected(raw:float, tile:&MasterTile, at:int, plan:&CalibrationPlan):float {
+    if plan.additive==Additive.None { return raw; }
+    if plan.additive==Additive.Bias { return raw-float(tile.bias[at]); }
+    const dark=float(tile.dark[at]);
+    if plan.additive==Additive.RawDark { return raw-dark; }
+    const bias=float(tile.bias[at]);
+    const netDark=dark-bias;
+    // Near unity, raw and dark may almost cancel even for a large pedestal.
+    return absFloat(plan.scale-1.0)<0.5 ? (raw-dark)-(plan.scale-1.0)*netDark : (raw-bias)-plan.scale*netDark;
+}
+
+fn phase(layout:&BatchLayout,index:int):int {
+    if layout.pattern==null { return index/(layout.width*layout.height); }
+    const x=index%layout.width;
+    const y=index/layout.width;
+    return 2*(y&1)+(x&1);
+}
+
+fn normalization(raw:&Image,plan:&CalibrationPlan):Result<float[],string> {
+    const count=raw.samples.length;
+    let stats=newFlatStats(count,plan.layout.pattern==null ? plan.layout.channels : 4);
+    const passes=stats.direct ? 1 : 4;
+    for(let pass=0;pass<passes;pass+=1) {
+        for(let start=0;start<count;start+=tileSamples) {
+            const length=min(tileSamples,count-start);
+            const tile=readTile(plan,start,length);
+            for(let i=0;i<length;i+=1) {
+                const at=start+i;
+                const value=corrected(float(raw.samples[at]),tile,i,plan);
+                if isFinite(value) && value>0.0 { recordFlatValue(stats,phase(plan.layout,at),value,pass); }
+            }
+        }
+        if !stats.direct { finishRadixPass(stats,pass)?; }
+    }
+    return flatCenters(stats);
+}
+
+fn render(raw:&Image,plan:&CalibrationPlan,makeFlat:bool):Result<Image,string> {
+    let centers:float[]=[];
+    if makeFlat { centers=normalization(raw,plan)?; }
+    const count=raw.samples.length;
+    let samples:f32[]=[];
+    samples.reserve(count);
+    for(let start=0;start<count;start+=tileSamples) {
+        const length=min(tileSamples,count-start);
+        const tile=readTile(plan,start,length);
+        for(let i=0;i<length;i+=1) {
+            const at=start+i;
+            let value=corrected(float(raw.samples[at]),tile,i,plan);
+            if makeFlat {
+                if !isFinite(value) || value<=0.0 { samples.push(missingSample()); continue; }
+                value/=centers[phase(plan.layout,at)];
+            } else if tile.flat.length>0 {
+                const response=float(tile.flat[i]);
+                if !isFinite(response) || response<=0.0 { samples.push(missingSample()); continue; }
+                value/=response;
+            }
+            const stored=f32(value);
+            samples.push(isFinite(stored) && (!makeFlat || stored>0.0) ? stored : missingSample());
+        }
+    }
+    const additive:string=match plan.additive {
+        Additive.None=>"no additive subtraction",
+        Additive.Bias=>"subtracted master bias",
+        Additive.RawDark=>"subtracted exposure-matched raw master dark including bias",
+        Additive.ScaledDark=>"subtracted bias and net dark, scale="+toString(plan.scale),
+    };
+    const divided=plan.flat.source!=null;
+    const cards=batchCards(raw,plan.layout,plan.mode,makeFlat,makeFlat||divided||plan.additive!=Additive.None,0,additive,divided);
+    return Ok(new Image {width:raw.width,height:raw.height,channels:raw.channels,samples:samples,cards:cards});
+}
+
+export fn prepareBatchFlat(raw:&Image,masters:&BatchMasters,cfa:&string):Result<Image,string> =>
+    render(raw,planFor(raw,masters,cfa,true)?,true);
+
+export fn calibrateBatchLight(raw:&Image,masters:&BatchMasters,cfa:&string):Result<Image,string> =>
+    render(raw,planFor(raw,masters,cfa,false)?,false);

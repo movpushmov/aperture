@@ -1,0 +1,122 @@
+import {clone, read} from "std/memory";
+import {toLowerCase, toString, trim} from "std/text";
+import {BatchDetectorRegion, batchDetectorRegion, batchStoredPattern} from "./batch_catalog_metadata";
+import {BayerPattern, bayerBottomUp, bayerPatternName, parseBayerPattern, shiftBayerPattern} from "./debayer";
+import {cardKey} from "./fits";
+import {Image, rowsTopDown, validateImage} from "./image";
+
+export struct BatchCfaMode { enabled:bool; pattern:BayerPattern|null=null; }
+export struct BatchLayout {
+    width:int; height:int; channels:int; top:bool; namedBottom:bool; region:BatchDetectorRegion;
+    // Pattern at the top-left displayed pixel, after row orientation and offsets.
+    pattern:BayerPattern|null=null;
+}
+export struct BatchReader {source:Shared<Image>|null=null; flip:bool=false;}
+
+export fn batchCfaMode(name:&string):Result<BatchCfaMode,string> {
+    const mode=toLowerCase(trim(name));
+    if mode=="auto" || mode=="none" { return Ok(new BatchCfaMode {enabled:mode=="auto"}); }
+    return Ok(new BatchCfaMode {enabled:true,pattern:parseBayerPattern(name)?});
+}
+
+export fn batchLayout(image:&Image, mode:&BatchCfaMode):Result<BatchLayout,string> {
+    validateImage(image)?;
+    const namedBottom=bayerBottomUp(image)?;
+    const top=rowsTopDown(image);
+    let pattern:BayerPattern|null=null;
+    if mode.pattern!=null && image.channels!=1 { return Err("Explicit Bayer calibration requires a single-plane image"); }
+    if mode.enabled && image.channels==1 {
+        pattern=mode.pattern;
+        if pattern==null { pattern=batchStoredPattern(image)?; }
+        if !top && image.height%2==0 {
+            match pattern {p:BayerPattern=>{pattern=shiftBayerPattern(p,0,1);},null=>{},};
+        }
+    }
+    return Ok(new BatchLayout {width:image.width,height:image.height,channels:image.channels,
+        top:top,namedBottom:namedBottom,pattern:pattern,region:batchDetectorRegion(image)?});
+}
+
+export fn checkBatchLayout(target:&BatchLayout, master:&BatchLayout, name:&string):Result<null,string> {
+    if target.width!=master.width || target.height!=master.height || target.channels!=master.channels {
+        return Err(name+" must match the target's width, height, and channel count");
+    }
+    const a=&target.region;
+    const b=&master.region;
+    if a.binX!=b.binX || a.binY!=b.binY || a.originX!=b.originX || a.originY!=b.originY ||
+        a.sensorSection!=b.sensorSection || a.dataSection!=b.dataSection {
+        return Err(name+" has a different detector binning, origin, or readout section");
+    }
+    match target.pattern {
+        a:BayerPattern=>{
+            match master.pattern {b:BayerPattern=>{if a!=b {return Err(name+" has a different detector Bayer phase");}},null=>{},};
+        },null=>{},
+    };
+    return Ok(null);
+}
+
+export fn batchReader(source:&Shared<Image>|null, layout:&BatchLayout, cfa:bool, name:&string):Result<BatchReader,string> {
+    return match &source {
+        handle:Shared<Image>=>{
+            const mode=new BatchCfaMode {enabled:cfa};
+            const sourceLayout=read(handle,image=>batchLayout(image,mode))?;
+            checkBatchLayout(layout,sourceLayout,name)?;
+            return Ok(new BatchReader {source:clone(handle),flip:sourceLayout.top!=layout.top});
+        },null=>Ok(new BatchReader {}),
+    };
+}
+
+export fn batchSourceIndex(at:int, width:int, height:int, flip:bool):int {
+    if !flip { return at; }
+    const plane=width*height;
+    const pos=at%plane;
+    return at-pos+(height-1-pos/width)*width+pos%width;
+}
+
+fn copyTile(image:&Image,start:int,length:int,flip:bool):f32[] {
+    let values:f32[]=[];
+    values.reserve(length);
+    const width=image.width;
+    const height=image.height;
+    for(let i=0;i<length;i+=1) { values.push(image.samples[batchSourceIndex(start+i,width,height,flip)]); }
+    return values;
+}
+
+// The reader holds a shared master only for this bounded read. No entire
+// source image is captured by a callback, and aliased masters are valid.
+export fn batchTile(reader:&BatchReader,start:int,length:int):f32[] {
+    const flip=reader.flip;
+    return match &reader.source {
+        handle:Shared<Image>=>read(handle,image=>copyTile(image,start,length,flip)),null=>[],
+    };
+}
+
+export fn batchCards(image:&Image, layout:&BatchLayout, mode:&BatchCfaMode, unitFlat:bool, modified:bool,
+    combined:int, additive:&string, divided:bool):string[] {
+    let result:string[]=[];
+    for(let i=0;i<image.cards.length;i+=1) {
+        const card=&image.cards[i];
+        const key=cardKey(card);
+        if key=="CHECKSUM" || key=="DATASUM" || key=="DATAMIN" || key=="DATAMAX" { continue; }
+        if (unitFlat && key=="BUNIT") || (combined>0 && key=="NCOMBINE") { continue; }
+        if modified && (key=="SATURATE" || key=="SATLEVEL") { continue; }
+        if mode.pattern!=null && (key=="BAYERPAT" || key=="XBAYROFF" || key=="YBAYROFF" || key=="BAYOFFX" || key=="BAYOFFY") { continue; }
+        result.push(clone<string>(card));
+    }
+    match mode.pattern {
+        p:BayerPattern=>{
+            const published=layout.namedBottom && layout.height%2==0 ? shiftBayerPattern(p,0,1) : p;
+            result.push("BAYERPAT= '"+bayerPatternName(published)+"' / Explicit YASIP Bayer layout");
+        },null=>{},
+    };
+    if combined>0 {
+        result.push("NCOMBINE= "+toString(combined));
+        result.push("HISTORY YASIP master median of "+toString(combined)+" frames using finite samples");
+    }
+    if additive!="" { result.push("HISTORY YASIP batch "+additive); }
+    if unitFlat {
+        result.push("BUNIT   = '1' / Dimensionless detector response");
+        result.push(layout.pattern!=null ? "HISTORY YASIP flat normalized by median of each of four Bayer phases" :
+            "HISTORY YASIP flat normalized by the positive median of each channel");
+    } else if divided { result.push("HISTORY YASIP divided by normalized master flat"); }
+    return result;
+}

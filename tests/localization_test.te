@@ -1,0 +1,59 @@
+import {batchJson, parseBatchJson} from "../src/batch_manifest";
+import {Preferences} from "../src/aperture/studio_state";
+import {GraphNode, NodeSettings, nodeLabel, projectLabel} from "../src/aperture/graph";
+import {expect} from "std/testing";
+import {extensionLabel, extensionParameter, resolveLanguage, languageLabel, preference, languageSetting, languageOption, tr, setLanguage} from "../src/localization";
+import {applyLanguage} from "../src/system_language";
+
+test "System language respects preference order and regional variants" {
+    expect(resolveLanguage("auto", ["de-DE", "ru_RU.UTF-8", "en-US"])).toBe("ru");
+    expect(resolveLanguage("auto", ["EN-gb", "ru-RU"])).toBe("en");
+    expect(resolveLanguage("auto", ["ru-Cyrl-BY"])).toBe("ru");
+    expect(resolveLanguage("auto", ["C", "ja-JP"])).toBe("en");
+    expect(resolveLanguage("auto", [])).toBe("en");
+    expect(resolveLanguage("ru", ["en_US"])).toBe("ru");
+    expect(resolveLanguage("en", ["ru"])).toBe("en");
+    expect(preference("unknown")).toBe("auto");
+    for (let i = 0; i < 3; i += 1) { expect(languageOption(languageSetting(i))).toBe(i); }
+}
+
+test "Changing languages refreshes labels without touching arbitrary text" {
+    defer { setLanguage("ru"); }
+    applyLanguage("en");
+    expect(tr("Добавить исходный кадр")).toBe("Add source frame");
+    expect(tr("Кривые")).toBe("Curves");
+    expect(tr("Кадр M42.fits")).toBe("Кадр M42.fits");
+    expect(languageLabel(0)).toBe("System default");
+    expect(languageLabel(2)).toBe("Русский");
+    applyLanguage("ru");
+    expect(tr("Добавить исходный кадр")).toBe("Добавить исходный кадр");
+    expect(languageLabel(0)).toBe("Как в системе");
+    expect(languageLabel(1)).toBe("English");
+}
+
+test "Old preferences select system language and a saved override survives a round trip" {
+    let prefs = parseBatchJson<Preferences>("{\"depth\":8}")?;
+    expect(prefs.language).toBe("auto");
+    prefs.language = "ru";
+    const stored = parseBatchJson<Preferences>(batchJson(prefs)?)?;
+    expect(stored.language).toBe("ru");
+    expect(stored.depth).toBe(8);
+}
+
+test "Language changes preserve saved node data, filenames and user extension labels" {
+    defer { setLanguage("ru"); }
+    let node = new GraphNode {kind: "curves", title: "Кривые", id: 3, settings: new NodeSettings {}};
+    const serialized = batchJson(node)?;
+    setLanguage("en");
+    expect(nodeLabel(node)).toBe("Curves");
+    expect(batchJson(node)?).toBe(serialized);
+    node.kind = "source";
+    expect(nodeLabel(node)).toBe("Кривые");
+    node.kind = "custom";
+    expect(nodeLabel(node)).toBe("Кривые");
+    expect(projectLabel("Кривые")).toBe("Кривые");
+    expect(extensionLabel("aperture.micro", "Микроконтраст")).toBe("Microcontrast");
+    expect(extensionLabel("custom.micro", "Микроконтраст")).toBe("Микроконтраст");
+    expect(extensionParameter("custom.micro", "Сила")).toBe("Сила");
+    expect(extensionParameter("aperture.micro", "Сила")).toBe("Strength");
+}

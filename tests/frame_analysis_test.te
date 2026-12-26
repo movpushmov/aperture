@@ -1,0 +1,200 @@
+import {GraphNode, toolDefaults} from "../src/aperture/graph";
+import {runOperation} from "../src/aperture/operations";
+import {absFloat, min} from "std/math";
+import {expect} from "std/testing";
+import {FrameAnalysis, FrameAnalysisOptions, FrameMetrics, analyzeFrame} from "../src/frame_analysis";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+
+@cfg(os == "windows") {
+    import native fn testGauss(x:float):float from "ucrtbase" as "exp";
+} else {
+    import native fn testGauss(x:float):float from "m" as "exp";
+}
+
+fn single(bottom: bool): Image {
+    let samples: f32[] = [];
+    for (let row=0; row<61; row+=1) {
+        const y = bottom ? 60-row : row;
+        for (let x=0; x<81; x+=1) {
+            const dx = float(x)-41.3;
+            const dy = float(y)-25.7;
+            const u = 0.8*dx+0.6*dy;
+            const v = -0.6*dx+0.8*dy;
+            const signal = 73.0*(unsafe testGauss(-0.5*(u*u/4.84+v*v/1.44)));
+            samples.push(f32(-24.0+0.1*float(x)-0.05*float(y)+signal));
+        }
+    }
+    return new Image {width:81,height:61,channels:1,samples:samples,
+        cards:[bottom ? "ROWORDER= 'BOTTOM-UP'" : "ROWORDER= 'TOP-DOWN'"]};
+}
+
+fn analyzed(image: &Image, options: &FrameAnalysisOptions): FrameAnalysis {
+    return match analyzeFrame(image,options) { Ok(a) => a, Err(e) => { expect(e).toBe(""); return new FrameAnalysis {metrics:new FrameMetrics {},objects:[]}; }, };
+}
+
+test "Subpixel rotated Gaussian gives physical FWHM, eccentricity, angle and flux in both FITS row orders" {
+    for (let i=0; i<2; i+=1) {
+        const result = analyzed(single(i==1),new FrameAnalysisOptions {});
+        expect(result.metrics.stars).toBe(1);
+        const s = &result.objects[0];
+        expect(absFloat(s.x-41.3)<0.003 && absFloat(s.y-25.7)<0.003).toBe(true);
+        expect(absFloat(s.major-5.1806041)<0.005 && absFloat(s.minor-2.8257841)<0.005).toBe(true);
+        expect(absFloat(s.angle-0.6435011)<0.003 && absFloat(s.eccentricity-0.8381404)<0.003).toBe(true);
+        expect(absFloat(s.flux-1210.9167)<1.0).toBe(true);
+        expect(absFloat((result.metrics.gradient ?? -1.0)-11.0)<0.5).toBe(true);
+        expect(absFloat((result.metrics.background ?? 0.0)+21.5)<0.25).toBe(true);
+    }
+}
+
+fn bump(x:int, y:int, cx:float, cy:float, sx:float, sy:float, amplitude:float):float {
+    const dx=(float(x)-cx)/sx;
+    const dy=(float(y)-cy)/sy;
+    return amplitude * (unsafe testGauss(-0.5*(dx*dx+dy*dy)));
+}
+
+fn mixedField(): Image {
+    let samples: f32[]=[];
+    for (let y=0; y<96; y+=1) {
+        for (let x=0; x<128; x+=1) {
+            let v = -86.0+0.025*float(x)+0.04*float(y)
+                + bump(x,y,24.3,22.8,1.7,1.1,42.0) + bump(x,y,70.2,22.4,2.0,2.0,81.0)
+                + bump(x,y,95.6,74.4,1.7,2.5,64.0) + min(23.0,bump(x,y,101.0,23.0,2.5,2.5,165.0))
+                + bump(x,y,38.0,67.0,1.2,1.2,50.0) + bump(x,y,42.5,67.0,1.2,1.2,53.0)
+                + bump(x,y,108.0,45.0,1.9,2.0,50.0);
+            if x>=64 && x<=66 && y>=62 && y<=64 { v += 155.0; }
+            if x==13 && y==73 { v=1.0e9; }
+            samples.push(x==108 && y==45 ? missingSample() : f32(v));
+        }
+    }
+    return new Image {width:128,height:96,channels:1,samples:samples,cards:["ROWORDER= 'TOP-DOWN'"]};
+}
+
+test "Resolved double, hot pixel, detector cluster, clipped core and missing stellar core do not enter the frame medians" {
+    const result = analyzed(mixedField(),new FrameAnalysisOptions {});
+    expect(result.objects.length).toBe(3);
+    expect(absFloat(result.objects[0].x-70.2)<0.01).toBe(true);
+    expect(absFloat(result.objects[1].x-95.6)<0.01).toBe(true);
+    expect(absFloat(result.objects[2].x-24.3)<0.01).toBe(true);
+    expect(absFloat((result.metrics.fwhm ?? 0.0)-4.70964009)<0.01).toBe(true);
+    const limited = analyzed(mixedField(),new FrameAnalysisOptions {maxStars:1});
+    expect(limited.objects.length).toBe(1);
+    expect(absFloat(limited.objects[0].x-70.2)<0.01).toBe(true);
+}
+
+fn mosaic(bottom:bool):Image {
+    let samples:f32[]=[];
+    for(let row=0; row<68; row+=1) {
+        const y=bottom ? 67-row : row;
+        for(let x=0; x<88; x+=1) {
+            // RGGB with XBAYROFF=1 gives green on even displayed parity.
+            const green=((x+y)&1)==0;
+            const sky=-654.0+0.025*float(x)+0.09375*float(y);
+            const shape=bump(x,y,36.27,40.63,2.05,1.31,954.0);
+            let level = sky+shape;
+            if !green { level = (x&1)==0 ? 125000.0+3.0*shape : -4530.0+0.4*shape; }
+            samples.push(f32(level));
+        }
+    }
+    return new Image {width:88,height:68,channels:1,samples:samples,
+        cards:["BAYERPAT= 'RGGB'","XBAYROFF=                    1",bottom ? "ROWORDER= 'BOTTOM-UP'" : "ROWORDER= 'TOP-DOWN'"]};
+}
+
+test "CFA guide estimates the original green PSF and signed sky with Bayer offsets and even-height bottom-up storage" {
+    for(let i=0;i<2;i+=1) {
+        const image=mosaic(i==1);
+        const original=float32Bits(image.samples[0]);
+        const result=analyzed(image,new FrameAnalysisOptions {});
+        expect(result.objects.length).toBe(1);
+        const s=&result.objects[0];
+        expect(absFloat(s.x-36.27)<0.004 && absFloat(s.y-40.63)<0.004).toBe(true);
+        expect(absFloat(s.major-4.827381)<0.01 && absFloat(s.minor-3.084814)<0.01).toBe(true);
+        expect((result.metrics.background ?? 0.0) < -640.0).toBe(true);
+        expect(float32Bits(image.samples[0])).toBe(original);
+        const explicit=analyzed(image,new FrameAnalysisOptions {cfa:i==0 ? "GRBG" : "RGGB"});
+        expect(absFloat(explicit.objects[0].fwhm-s.fwhm)<0.000001).toBe(true);
+    }
+}
+
+test "RGB uses linear Rec.709 luminance without clamping negative background or HDR flux" {
+    const mono=single(false);
+    let samples:f32[]=[];
+    for(let c=0;c<3;c+=1) {
+        const scale=c==0 ? 5.0 : c==1 ? 2.0 : 0.5;
+        for(let j=0;j<mono.samples.length;j+=1) { samples.push(f32(scale*float(mono.samples[j])-90.0)); }
+    }
+    const rgb=new Image {width:mono.width,height:mono.height,channels:3,samples:samples,cards:["ROWORDER= 'TOP-DOWN'"]};
+    const result=analyzed(rgb,new FrameAnalysisOptions {});
+    expect(result.objects.length).toBe(1);
+    expect(absFloat(result.objects[0].flux-1210.8954724*(5.0*0.2126+2.0*0.7152+0.5*0.0722))<0.12).toBe(true);
+    expect(absFloat(result.objects[0].x-41.3)<0.004).toBe(true);
+    expect((result.metrics.background ?? 0.0) < -135.0).toBe(true);
+    match analyzeFrame(rgb,new FrameAnalysisOptions {cfa:"BGGR"}) {Ok(_) => {expect(false).toBe(true);},Err(_) => {},};
+}
+
+test "Four equally bright real green sites around a centered round star are a valid unsaturated Bayer core" {
+    let samples:f32[]=[];
+    for(let y=0;y<65;y+=1) {
+        for(let x=0;x<65;x+=1) {
+            let value=-1.0+bump(x,y,32.0,32.0,1.9,1.9,100.0);
+            if ((x+y)&1)==0 { value=(x&1)==0 ? 1000.0 : -700.0; }
+            samples.push(f32(value));
+        }
+    }
+    const result=analyzed(new Image {width:65,height:65,channels:1,samples:samples,cards:["ROWORDER= 'TOP-DOWN'","BAYERPAT= 'RGGB'"]},new FrameAnalysisOptions {});
+    expect(result.metrics.stars).toBe(1);
+    const star=&result.objects[0];
+    expect(absFloat(star.x-32.0)<0.0001 && absFloat(star.y-32.0)<0.0001).toBe(true);
+    expect(absFloat(star.fwhm-4.4741581)<0.001).toBe(true);
+    expect(star.snr==null && result.metrics.snr==null).toBe(true);
+}
+
+test "Saturation metadata, insufficient sky and invalid options give explicit missing results or validation errors" {
+    let frame=single(false);
+    frame.cards.push("SATURATE=                 15.0");
+    const clipped=analyzed(frame,new FrameAnalysisOptions {});
+    expect(clipped.metrics.stars).toBe(0);
+    const invalid=new Image {width:2,height:2,channels:1,samples:[missingSample(),float32FromBits(u32(0x7f800000)),missingSample(),float32FromBits(u32(0xff800000))]};
+    const empty=analyzed(invalid,new FrameAnalysisOptions {});
+    expect(empty.metrics.stars).toBe(0);
+    expect(empty.metrics.fwhm == null && empty.metrics.noise == null && empty.metrics.background == null && empty.metrics.gradient == null && empty.metrics.snr == null).toBe(true);
+    match analyzeFrame(frame,new FrameAnalysisOptions {maxStars:0}) {Ok(_) => {expect(false).toBe(true);},Err(_) => {},};
+    match analyzeFrame(frame,new FrameAnalysisOptions {cfa:"bad"}) {Ok(_) => {expect(false).toBe(true);},Err(_) => {},};
+}
+
+test "Second differences recover sky noise in native signal units on a negative tilted field" {
+    let state:i64=i64(78501);
+    let samples:f32[]=[];
+    for(let y=0;y<109;y+=1) {
+        for(let x=0;x<127;x+=1) {
+            let variation=-6.0;
+            for(let k=0;k<12;k+=1) {
+                state=(state*i64(48271))%i64(2147483647);
+                variation+=float(state)/2147483647.0;
+            }
+            const sky=-1400.0+0.14*float(x)-0.23*float(y);
+            samples.push(f32(sky+2.4*variation));
+        }
+    }
+    const noise=analyzed(new Image {width:127,height:109,channels:1,samples:samples,cards:["ROWORDER= 'TOP-DOWN'"]},new FrameAnalysisOptions {});
+    expect(noise.metrics.stars).toBe(0);
+    expect(absFloat((noise.metrics.noise ?? 0.0)-2.4)<0.16).toBe(true);
+    expect(absFloat((noise.metrics.gradient ?? 0.0)-(0.14*126.0+0.23*108.0))<1.25).toBe(true);
+    expect(absFloat((noise.metrics.background ?? 0.0)-(-1400.0+0.14*63.0-0.23*54.0))<0.6).toBe(true);
+}
+
+test "RemoveStars produces a PSF mask and restores signed sky in both FITS row orders" {
+    for (let order = 0; order < 2; order += 1) {
+        const original = single(order == 1);
+        let node = new GraphNode {id: 1, kind: "remove-stars", title: "RemoveStars", settings: toolDefaults("remove-stars")};
+        const mask = runOperation(node, original, [])?;
+        node.view = 1;
+        const sky = runOperation(node, original, [])?;
+        const center = (order == 1 ? 34 : 26) * 81 + 41;
+        expect(float(mask.samples[center]) > 0.95).toBe(true);
+        expect(float(original.samples[center]) > 40.0).toBe(true);
+        expect(absFloat(float(sky.samples[center]) + 21.2) < 1.0).toBe(true);
+        expect(sky.samples[0]).toBe(original.samples[0]);
+        expect(mask.samples[0]).toBe(f32(0.0));
+        expect(sky.cards[0]).toBe(original.cards[0]);
+    }
+}

@@ -1,0 +1,83 @@
+import {tr} from "../localization";
+import {Json, JsonEntry} from "std/json";
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {ImageNavigation, PreviewRect, ViewState, createPreview, previewIndex,
+    selectPreview, setActiveNavigation, validateNavigation} from "../image_view_state";
+import {validViewId} from "../image_views";
+import {checkedObject, jsonValue, numberField} from "./bundle";
+
+export struct WorkspaceViewPreset {
+    navigation: ImageNavigation;
+    preview: string | null = null;
+    rect: PreviewRect | null = null;
+}
+
+export struct WorkspaceViewSnapshot {
+    document: string;
+    preview: string;
+    rect: PreviewRect;
+    navigation: ImageNavigation;
+    synchronized: bool;
+}
+
+fn coordinate(object: &Json, key: &string): Result<int, string> =>
+    jsonValue(jsonValue(object.get(key))?.asInt());
+
+fn center(object: &Json, key: &string): Result<float, string> => match object.getOrNull(key) {
+    value: Json => jsonValue(value.asFloat()), null => Ok(0.5),
+};
+
+export fn readViewPreset(value: &Json): Result<WorkspaceViewPreset, string> {
+    checkedObject(value, ["zoom", "centerX", "centerY", "preview", "rect"])?;
+    const nav = new ImageNavigation {zoom: numberField(value, "zoom")?, centerX: center(value, "centerX")?, centerY: center(value, "centerY")?};
+    validateNavigation(nav)?;
+    const preview: string | null = match value.getOrNull("preview") {
+        entry: Json => jsonValue(entry.asString())?, null => null,
+    };
+    const id = preview ?? "";
+    if id != "" && !validViewId(id) { return Err("Invalid workspace preview ID"); }
+    let rect: PreviewRect | null = null;
+    match value.getOrNull("rect") {
+        entry: Json => {
+            if id == "" { return Err("A workspace rectangle requires a named preview"); }
+            checkedObject(entry, ["x", "y", "width", "height"])?;
+            const area = new PreviewRect {x: coordinate(entry, "x")?, y: coordinate(entry, "y")?,
+                width: coordinate(entry, "width")?, height: coordinate(entry, "height")?};
+            if area.x < 0 || area.y < 0 || area.width <= 0 || area.height <= 0 { return Err("Invalid workspace preview rectangle"); }
+            rect = area;
+        }, null => {},
+    };
+    return Ok(new WorkspaceViewPreset {navigation: nav, preview: preview, rect: rect});
+}
+
+export fn applyViewPreset(state: &ViewState, width: int, height: int, preset: &WorkspaceViewPreset): Result<ViewState, string> {
+    let next = clone(state);
+    const id = preset.preview ?? "";
+    match &preset.rect {
+        rect: PreviewRect => {
+            const i = previewIndex(state, id);
+            if i < 0 { next = createPreview(state, id, rect, width, height)?; }
+            else {
+                const old = &state.previews[i].rect;
+                if old.x != rect.x || old.y != rect.y || old.width != rect.width || old.height != rect.height {
+                    return Err(tr("Имя области уже занято другим прямоугольником: ") + id);
+                }
+            }
+        }, null => {},
+    };
+    if preset.preview != null { next = selectPreview(next, id)?; }
+    return setActiveNavigation(next, preset.navigation);
+}
+
+export fn viewSnapshotJson(view: &WorkspaceViewSnapshot): Json => Json.Object([
+    new JsonEntry {key: "document", value: Json.String(view.document)},
+    new JsonEntry {key: "preview", value: Json.String(view.preview)},
+    new JsonEntry {key: "rect", value: Json.Object([
+        new JsonEntry {key:"x", value:Json.Number(toString(view.rect.x))}, new JsonEntry {key:"y", value:Json.Number(toString(view.rect.y))},
+        new JsonEntry {key:"width", value:Json.Number(toString(view.rect.width))}, new JsonEntry {key:"height", value:Json.Number(toString(view.rect.height))}])},
+    new JsonEntry {key: "zoom", value: Json.Number(toString(view.navigation.zoom))},
+    new JsonEntry {key: "centerX", value: Json.Number(toString(view.navigation.centerX))},
+    new JsonEntry {key: "centerY", value: Json.Number(toString(view.navigation.centerY))},
+    new JsonEntry {key: "synchronized", value: Json.Boolean(view.synchronized)},
+]);

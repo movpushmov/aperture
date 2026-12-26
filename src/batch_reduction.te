@@ -1,0 +1,191 @@
+import {Map} from "std/maps";
+import {clone, share} from "std/memory";
+import {toString} from "std/text";
+import {BatchArtifact, BatchCache, batchRecipeKey, loadBatchArtifact, reusedBatchArtifact, storeBatchImage} from "./batch_cache";
+import {BatchMasters, buildBatchMaster, calibrateBatchLight, prepareBatchFlat} from "./batch_calibration";
+import {BatchFlatRoute, BatchFrame, BatchRoute} from "./batch_catalog";
+import {BatchManifest, batchJson} from "./batch_manifest";
+import {BatchOptions} from "./batch_options";
+import {BayerPattern, bayerPatternName, debayerImageWithMethod, parseBayerPattern, shiftBayerPattern}
+    from "./debayer";
+import {CosmeticOptions, applyCosmetic} from "./cosmetic";
+import {cardKey} from "./fits";
+import {Image, rowsTopDown, validateImage} from "./image";
+import {maximumStackSamples} from "./processing";
+import {readDebayerMethod} from "./processes";
+import {ImageAsset, readAssetImage, requireImageAsset, verifyFingerprints} from "./registration_plan_assets";
+import {Orientation, orientImage} from "./spatial";
+
+export struct BatchSourceSet {
+    private assets: Map<string, ImageAsset>;
+}
+
+export fn verifyBatchSources(manifest: &BatchManifest): Result<BatchSourceSet, string> {
+    let assets = Map<string, ImageAsset>.make();
+    for (let i = 0; i < manifest.frames.length; i += 1) {
+        const source = &manifest.frames[i].source;
+        requireImageAsset(source.path, source.byteCount, source.sha256, source.format, assets)?;
+    }
+    return Ok(new BatchSourceSet {assets: assets});
+}
+
+export fn checkBatchSources(sources: &BatchSourceSet): Result<null, string> => verifyFingerprints(sources.assets);
+
+fn readRaw(sources: &BatchSourceSet, frame: &BatchFrame): Result<Image, string> {
+    const declared = &frame.source;
+    const asset = match sources.assets.get(declared.path) {
+        asset: ImageAsset => asset, null => { return Err("Batch asset is not bound: " + declared.path); },
+    };
+    const image = readAssetImage(asset, declared.index)?;
+    if image.width != declared.width || image.height != declared.height || image.channels != declared.channels ||
+        rowsTopDown(image) != declared.topDown {
+        return Err("The selected physical image geometry differs from the batch plan: " + declared.path);
+    }
+    return Ok(image);
+}
+
+fn rawIngredient(frame: &BatchFrame): string => frame.source.sha256 + ":" + toString(frame.source.index);
+
+fn standardLightGrid(input: Image, mosaic: BayerPattern | null): Result<Image, string> {
+    const reverse = !rowsTopDown(input);
+    let image = input;
+    let cards: string[] = [];
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const card = image.cards[i];
+        const key = cardKey(card);
+        if key == "ROWORDER" || key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF" ||
+            key == "BAYOFFX" || key == "BAYOFFY" { continue; }
+        cards.push(card);
+    }
+    image.cards = cards;
+    if reverse {
+        // Flip the storage grid with its WCS. Restore the actual Bayer phase
+        // after the transform, including when the camera supplied no tag.
+        image = orientImage(image, Orientation.FlipY)?;
+    }
+    image.cards.push("ROWORDER= 'TOP-DOWN'");
+    match mosaic {
+        stored: BayerPattern => {
+            const topDown = reverse ? shiftBayerPattern(stored, 0, (image.height - 1) % 2) : stored;
+            image.cards.push("BAYERPAT= '" + bayerPatternName(topDown) + "'");
+        }, null => {},
+    };
+    return Ok(image);
+}
+
+fn masterFor(cache: &BatchCache, sources: &BatchSourceSet, catalogue: &BatchFrame[], indices: &int[],
+    kind: &string): Result<BatchArtifact | null, string> {
+    if indices.length == 0 { return Ok(null); }
+    let recipe: string[] = [];
+    for (let i = 0; i < indices.length; i += 1) { recipe.push(rawIngredient(catalogue[indices[i]])); }
+    const key = batchRecipeKey(kind, recipe)?;
+    const hit = reusedBatchArtifact(cache, key);
+    if hit != null { return Ok(hit); }
+    let participants: Image[] = [];
+    let samples: i64 = 0;
+    for (let i = 0; i < indices.length; i += 1) {
+        const image = readRaw(sources, catalogue[indices[i]])?;
+        samples += i64(image.samples.length);
+        if samples > i64(maximumStackSamples) { return Err("Calibration master exceeds the in-memory sample budget"); }
+        participants.pushMove(image);
+    }
+    return Ok(storeBatchImage(cache, key, buildBatchMaster(participants)?)?);
+}
+
+fn artifactId(artifact: &BatchArtifact | null): string =>
+    match &artifact { item: BatchArtifact => item.sha256, null => "", };
+
+fn optionalMaster(artifact: &BatchArtifact | null): Result<Shared<Image> | null, string> =>
+    match &artifact { item: BatchArtifact => Ok(share(loadBatchArtifact(item)?)), null => Ok(null), };
+
+fn effectivePattern(frame: &BatchFrame, cfa: &string): Result<BayerPattern | null, string> {
+    const value = cfa == "auto" ? frame.cfa : cfa;
+    return value == "" || value == "none" ? Ok(null) : Ok(parseBayerPattern(value)?);
+}
+
+fn flatPattern(flat: &BatchFrame, light: &BatchFrame, lightPattern: BayerPattern | null, selected: &string): string {
+    return match lightPattern {
+        pattern: BayerPattern => {
+            if selected == "auto" && flat.cfa != "" { return "auto"; }
+            const opposite = flat.source.topDown != light.source.topDown;
+            bayerPatternName(opposite ? shiftBayerPattern(pattern, 0, (flat.source.height - 1) % 2) : pattern)
+        },
+        null => "none",
+    };
+}
+
+fn calibratedFlat(cache: &BatchCache, sources: &BatchSourceSet, files: &BatchFrame[], route: &BatchFlatRoute,
+    pattern: &string): Result<BatchArtifact, string> {
+    const raw = &files[route.frame];
+    const dark = masterFor(cache, sources, files, route.dark, "master-darkflat")?;
+    const bias: BatchArtifact | null = dark == null ? masterFor(cache, sources, files, route.bias, "master-bias")? : null;
+    const key = batchRecipeKey("flat-calibrated", [rawIngredient(raw), artifactId(dark), artifactId(bias), pattern])?;
+    const saved = reusedBatchArtifact(cache, key);
+    if saved != null { return Ok(saved); }
+    const masters = new BatchMasters {bias: optionalMaster(bias)?, dark: optionalMaster(dark)?};
+    return storeBatchImage(cache, key, prepareBatchFlat(readRaw(sources, raw)?, masters, pattern)?);
+}
+
+fn flatMaster(cache: &BatchCache, sources: &BatchSourceSet, files: &BatchFrame[], route: &BatchRoute,
+    pattern: BayerPattern | null, selected: &string): Result<BatchArtifact | null, string> {
+    if route.flats.length == 0 { return Ok(null); }
+    let ingredients: string[] = [];
+    let frames: BatchArtifact[] = [];
+    let firstPattern = "none";
+    for (let i = 0; i < route.flats.length; i += 1) {
+        const row = &route.flats[i];
+        const cfa = flatPattern(files[row.frame], files[route.light], pattern, selected);
+        if i == 0 { firstPattern = cfa; }
+        const item = calibratedFlat(cache, sources, files, row, cfa)?;
+        ingredients.push(item.sha256);
+        frames.pushMove(item);
+    }
+    ingredients.push(firstPattern);
+    const key = batchRecipeKey("master-flat", ingredients)?;
+    const saved = reusedBatchArtifact(cache, key);
+    if saved != null { return Ok(saved); }
+    let images: Image[] = [];
+    let samples: i64 = 0;
+    for (let i = 0; i < frames.length; i += 1) {
+        const image = loadBatchArtifact(frames[i])?;
+        samples += i64(image.samples.length);
+        if samples > i64(maximumStackSamples) { return Err("Master flat exceeds the in-memory sample budget"); }
+        images.pushMove(image);
+    }
+    let flat = buildBatchMaster(images)?;
+    if images.length > 1 {
+        flat = prepareBatchFlat(flat, new BatchMasters {}, firstPattern)?;
+    }
+    return Ok(storeBatchImage(cache, key, flat)?);
+}
+
+struct PreparationKey {cfa: string; debayerMethod: string; cfaDrizzle: bool; cosmetic: bool;}
+
+fn prepareLight(raw: &Image, masters: &BatchMasters, pattern: BayerPattern | null, options: &BatchOptions): Result<Image, string> {
+    if options.cfaDrizzle && pattern == null { return Err("CFA Drizzle requires a Bayer light"); }
+    const cfa = match pattern { value: BayerPattern => bayerPatternName(value), null => "none", };
+    let calibrated = calibrateBatchLight(raw, masters, cfa)?;
+    if options.cosmetic { calibrated = applyCosmetic(calibrated, new CosmeticOptions {cfa: cfa}, [], "")?; }
+    if pattern != null && !options.cfaDrizzle {
+        return standardLightGrid(debayerImageWithMethod(calibrated, pattern, readDebayerMethod(options.debayerMethod)?)?, null);
+    }
+    return standardLightGrid(calibrated, pattern);
+}
+
+export fn reduceBatchLight(cache: &BatchCache, sources: &BatchSourceSet, files: &BatchFrame[], route: &BatchRoute,
+    options: &BatchOptions): Result<BatchArtifact, string> {
+    const frame = &files[route.light];
+    const pattern = effectivePattern(frame, options.cfa)?;
+    const dark = masterFor(cache, sources, files, route.dark, "master-dark")?;
+    const bias: BatchArtifact | null = dark == null ? masterFor(cache, sources, files, route.bias, "master-bias")? : null;
+    const flat = flatMaster(cache, sources, files, route, pattern, options.cfa)?;
+    const settings = new PreparationKey {cfa: options.cfa, cfaDrizzle: options.cfaDrizzle,
+        debayerMethod: options.debayerMethod, cosmetic: options.cosmetic};
+    const key = batchRecipeKey("light-calibrated", [rawIngredient(frame), artifactId(bias), artifactId(dark), artifactId(flat), batchJson(settings)?])?;
+    const saved = reusedBatchArtifact(cache, key);
+    if saved != null { return Ok(saved); }
+    const raw = readRaw(sources, frame)?;
+    validateImage(raw)?;
+    const masters = new BatchMasters {bias: optionalMaster(bias)?, dark: optionalMaster(dark)?, flat: optionalMaster(flat)?};
+    return storeBatchImage(cache, key, prepareLight(raw, masters, pattern, options)?);
+}

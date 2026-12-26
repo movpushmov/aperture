@@ -1,0 +1,66 @@
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {TextBuilder, replaceAll, toString, utf8} from "std/text";
+import {FrameMetrics} from "./frame_analysis";
+import {maximumQualityReportBytes, qualityReportHasSelection, validateQualityReport} from "./quality_report_json";
+import {QualityReport} from "./quality_report_types";
+
+const header = "ordinal,reference,accepted,path,format,image_index,bytes,sha256,width,height,channels,row_order,weight,stars,fwhm_px,eccentricity,noise,background,gradient,snr,error";
+
+fn quoted(value: &string): string => "\"" + replaceAll(value, "\"", "\"\"") + "\"";
+fn number(value: float | null): string => value == null ? "" : toString(value);
+fn dimension(value: int): string => value == 0 ? "" : toString(value);
+
+fn appendColumn(row: &mut TextBuilder, value: &string): void {
+    row.append(",");
+    row.append(value);
+}
+
+fn appendMetrics(row: &mut TextBuilder, metrics: &FrameMetrics): void {
+    appendColumn(row, toString(metrics.stars));
+    appendColumn(row, number(metrics.fwhm));
+    appendColumn(row, number(metrics.eccentricity));
+    appendColumn(row, number(metrics.noise));
+    appendColumn(row, number(metrics.background));
+    appendColumn(row, number(metrics.gradient));
+    appendColumn(row, number(metrics.snr));
+}
+
+export fn qualityCsv(report: &QualityReport): Result<string, string> {
+    validateQualityReport(report)?;
+    const withSelection = qualityReportHasSelection(report);
+    let out = TextBuilder.make();
+    out.append(header);
+    out.append(withSelection ? ",locked,reason\r\n" : "\r\n");
+    for (let i = 0; i < report.frames.length; i += 1) {
+        const frame = &report.frames[i];
+        const source = &frame.source;
+        out.append(toString(i));
+        appendColumn(out, i == report.reference ? "true" : "false");
+        appendColumn(out, frame.accepted ? "true" : "false");
+        appendColumn(out, quoted(source.path));
+        appendColumn(out, source.format);
+        appendColumn(out, source.index < 0 ? "" : toString(source.index));
+        appendColumn(out, dimension(source.byteCount));
+        appendColumn(out, source.sha256);
+        appendColumn(out, dimension(source.width));
+        appendColumn(out, dimension(source.height));
+        appendColumn(out, dimension(source.channels));
+        appendColumn(out, source.height == 0 ? "" : source.topDown ? "TOP-DOWN" : "BOTTOM-UP");
+        appendColumn(out, toString(frame.weight));
+        match &frame.metrics { value: FrameMetrics => { appendMetrics(out, value); }, null => { out.append(",,,,,,,"); }, };
+        appendColumn(out, quoted(frame.error));
+        if withSelection {
+            appendColumn(out, frame.locked ? "true" : "false");
+            appendColumn(out, quoted(frame.reason));
+        }
+        out.append("\r\n");
+    }
+    return Ok(out.finish());
+}
+
+export fn saveQualityCsv(path: &string, report: &QualityReport, mode: AtomicWriteMode): Result<null, string> {
+    const bytes = utf8(qualityCsv(report)?)?;
+    if bytes.length > maximumQualityReportBytes { return Err("Quality CSV exceeds 16 MiB"); }
+    writeBytesAtomic(path, bytes, mode)?;
+    return Ok(null);
+}

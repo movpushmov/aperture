@@ -1,0 +1,210 @@
+import {readFileRange} from "std/fs";
+import {fromCodeUnits, toString, trim, utf8} from "std/text";
+
+const recordSize = 2880;
+const cardSize = 80;
+const verifyChunkSize = recordSize * 128;
+const allBits = u32(0xffffffff);
+
+export enum FitsChecksumStatus { Valid, Missing }
+
+export struct FitsHduVerification {
+    data: FitsChecksumStatus = FitsChecksumStatus.Missing;
+    header: FitsChecksumStatus = FitsChecksumStatus.Missing;
+}
+
+struct DeclaredChecksums {
+    data: u32 | null = null;
+    total: bool = false;
+}
+
+// Add the carries that crossed the top of the 32-bit one's-complement word.
+// The second fold covers a carry from the first addition itself.
+export fn foldFitsChecksum(sum: u64): u32 {
+    const mask = u64(0xffffffff);
+    const folded = (sum & mask) + (sum >> 32);
+    return u32((folded & mask) + (folded >> 32));
+}
+
+fn sumAligned(bytes: &u8[], start: int, end: int): u32 {
+    let sum = u64(0);
+    for (let at = start; at < end; at += 4) {
+        const word = u32(bytes[at]) << 24 | u32(bytes[at + 1]) << 16 |
+            u32(bytes[at + 2]) << 8 | u32(bytes[at + 3]);
+        sum += u64(word);
+    }
+    // The largest signed-int byte length contains fewer than 2^29 words.
+    return foldFitsChecksum(sum);
+}
+
+export fn fitsChecksum(bytes: &u8[]): Result<u32, string> {
+    if bytes.length % 4 != 0 { return Err("FITS checksum input requires complete 32-bit words"); }
+    return Ok(sumAligned(bytes, 0, bytes.length));
+}
+
+fn alphanumeric(byte: int): bool =>
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+
+// FITS Appendix J distributes each lane among four printable bytes while
+// keeping their sum unchanged. The right rotation aligns column 12 with the
+// big-endian lanes in the complete HDU.
+// https://fits.gsfc.nasa.gov/standard40/fits_standard40aa-le.pdf
+export fn encodeFitsChecksum(sum: u32): string {
+    const complement = sum ^ allBits;
+    let chars: int[] = [];
+    for (let i = 0; i < 16; i += 1) { chars.push(0); }
+    for (let lane = 0; lane < 4; lane += 1) {
+        const byte = int((complement >> ((3 - lane) * 8)) & u32(255));
+        const quotient = byte / 4 + 48;
+        chars[lane] = quotient + byte % 4;
+        chars[lane + 4] = quotient;
+        chars[lane + 8] = quotient;
+        chars[lane + 12] = quotient;
+        for (let pair = lane; pair < 16; pair += 8) {
+            const second = pair + 4;
+            while !alphanumeric(chars[pair]) || !alphanumeric(chars[second]) {
+                chars[pair] += 1;
+                chars[second] -= 1;
+            }
+        }
+    }
+    let codes: u16[] = [u16(chars[15])];
+    for (let i = 0; i < 15; i += 1) { codes.push(u16(chars[i])); }
+    return fromCodeUnits(codes);
+}
+
+fn equalKeyword(bytes: &u8[], at: int, key: &u8[]): bool {
+    for (let index = 0; index < key.length; index += 1) {
+        if bytes[at + index] != key[index] { return false; }
+    }
+    return true;
+}
+
+fn checksumField(bytes: &u8[], start: int, which: &string): Result<string, string> {
+    const malformed = "Malformed FITS " + which + " keyword";
+    const end = start + cardSize;
+    if bytes[start + 8] != u8(61) || bytes[start + 9] != u8(32) { return Err(malformed); }
+    let at = start + 10;
+    while at < end && bytes[at] == u8(32) { at += 1; }
+    if at == end || bytes[at] != u8(39) { return Err(malformed); }
+    at += 1;
+    let chars: u16[] = [];
+    while at < end {
+        const value = bytes[at];
+        if value < u8(32) || value > u8(126) { return Err(malformed); }
+        if value == u8(39) {
+            at += 1;
+            if at < end && bytes[at] == u8(39) {
+                chars.push(u16(39));
+                at += 1;
+                continue;
+            }
+            while at < end && bytes[at] == u8(32) { at += 1; }
+            if chars.length == 0 || (at < end && bytes[at] != u8(47)) { return Err(malformed); }
+            return Ok(trim(fromCodeUnits(chars)));
+        }
+        chars.push(u16(value));
+        at += 1;
+    }
+    return Err(malformed);
+}
+
+fn parseDataSum(value: &string): Result<u32, string> {
+    const digits = utf8(value)?;
+    let number = u64(0);
+    for (let at = 0; at < digits.length; at += 1) {
+        const digit = int(digits[at]) - 48;
+        if digit < 0 || digit > 9 { return Err("Malformed FITS DATASUM: expected unsigned decimal digits"); }
+        number = number * 10 + u64(digit);
+        if number > u64(0xffffffff) { return Err("Malformed FITS DATASUM: value is outside unsigned 32-bit range"); }
+    }
+    return Ok(u32(number));
+}
+
+fn declaredChecksums(bytes: &u8[], start: int, end: int): Result<DeclaredChecksums, string> {
+    const marker = utf8("END     ")?;
+    const data = utf8("DATASUM ")?;
+    const header = utf8("CHECKSUM")?;
+    let result = new DeclaredChecksums {};
+    let seenData = false;
+    let seenHeader = false;
+    for (let at = start; at < end; at += cardSize) {
+        if equalKeyword(bytes, at, marker) { break; }
+        if equalKeyword(bytes, at, data) {
+            if seenData { return Err("Duplicate FITS DATASUM keyword"); }
+            seenData = true;
+            const value = checksumField(bytes, at, "DATASUM")?;
+            if value != "" { result.data = parseDataSum(value)?; }
+        } else if equalKeyword(bytes, at, header) {
+            if seenHeader { return Err("Duplicate FITS CHECKSUM keyword"); }
+            seenHeader = true;
+            // Appendix J gives the recommended encoding. The standard
+            // also accepts other character strings that make the total -0.
+            result.total = checksumField(bytes, at, "CHECKSUM")? != "";
+        }
+    }
+    return Ok(result);
+}
+
+fn verifyValues(values: &DeclaredChecksums, dataSum: u32, headerSum: u32): Result<FitsHduVerification, string> {
+    let result = new FitsHduVerification {};
+    match values.data {
+        recorded: u32 => {
+            if recorded != dataSum {
+                return Err("FITS DATASUM mismatch: recorded " + toString(recorded) + ", computed " + toString(dataSum));
+            }
+            result.data = FitsChecksumStatus.Valid;
+        },
+        null => {},
+    };
+    if values.total {
+        if foldFitsChecksum(u64(headerSum) + u64(dataSum)) != allBits {
+            return Err("FITS CHECKSUM mismatch for the HDU");
+        }
+        result.header = FitsChecksumStatus.Valid;
+    }
+    return Ok(result);
+}
+
+fn verifyBuffered(bytes: &u8[], headerStart: int, dataOffset: int, nextOffset: int): Result<FitsHduVerification, string> {
+    if nextOffset > bytes.length { return Err("FITS checksum data range is truncated"); }
+    const values = declaredChecksums(bytes, headerStart, dataOffset)?;
+    if values.data == null && !values.total { return Ok(new FitsHduVerification {}); }
+    const headerSum = values.total ? sumAligned(bytes, headerStart, dataOffset) : u32(0);
+    return verifyValues(values, sumAligned(bytes, dataOffset, nextOffset), headerSum);
+}
+
+fn verifyFileRange(path: &string, headerStart: int, dataOffset: int, nextOffset: int): Result<FitsHduVerification, string> {
+    const headerSize = dataOffset - headerStart;
+    const header = readFileRange(path, headerStart, headerSize)?;
+    if header.length != headerSize { return Err("FITS checksum header range is truncated"); }
+    const values = declaredChecksums(header, 0, headerSize)?;
+    if values.data == null && !values.total { return Ok(new FitsHduVerification {}); }
+    const headerSum = values.total ? sumAligned(header, 0, headerSize) : u32(0);
+    let dataSum = u64(0);
+    let offset = dataOffset;
+    while offset < nextOffset {
+        const remaining = nextOffset - offset;
+        const size = remaining < verifyChunkSize ? remaining : verifyChunkSize;
+        const block = readFileRange(path, offset, size)?;
+        if block.length != size { return Err("FITS checksum data range is truncated"); }
+        dataSum += u64(sumAligned(block, 0, size));
+        offset += size;
+    }
+    return verifyValues(values, foldFitsChecksum(dataSum), headerSum);
+}
+
+export fn verifyFitsHduChecksumParts(bytes: &u8[], path: &string, headerStart: int, dataOffset: int,
+    nextOffset: int): Result<FitsHduVerification, string> {
+    if headerStart < 0 || dataOffset <= headerStart || nextOffset < dataOffset ||
+        headerStart % recordSize != 0 || dataOffset % recordSize != 0 || nextOffset % recordSize != 0 {
+        return Err("FITS checksum requires complete aligned header and data records");
+    }
+    if path == "" { return verifyBuffered(bytes, headerStart, dataOffset, nextOffset); }
+    return verifyFileRange(path, headerStart, dataOffset, nextOffset);
+}
+
+export fn verifyFitsHduChecksums(bytes: &u8[], headerStart: int, dataOffset: int, nextOffset: int): Result<null, string> {
+    verifyFitsHduChecksumParts(bytes, "", headerStart, dataOffset, nextOffset)?;
+    return Ok(null);
+}

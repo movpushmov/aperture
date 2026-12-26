@@ -1,0 +1,249 @@
+import {sha256, sameBytes} from "std/crypto/sha256_stream";
+import {canonicalize, exists, readBytes, removeFile, writeBytes} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {clone, read, share} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {fromUtf8, replaceAll, utf8} from "std/text";
+import {EditHistory, appliedSteps, recordEdit, restoreCheckpoint} from "../src/edit_history";
+import {Image, float32Bits, float32FromBits} from "../src/image";
+import {ProjectDocument, WorkspaceProject, closeProject, loadProject, saveProject} from "../src/project";
+import {PluginStep, ProcessStep, RecipeStep, decodeRecipe, encodeRecipe} from "../src/recipe";
+
+fn pixels(first: float): Shared<Image> => share(new Image {width: 2, height: 2, channels: 1,
+    samples: [f32(first), float32FromBits(u32(0x80000000)), float32FromBits(u32(0x7fc12345)), f32(-2.75)],
+    cards: ["CTYPE1  = 'RA---TAN'", "CRPIX1  = 2.50  ", "HISTORY repeated", "HISTORY repeated", "COMMENT last"]});
+
+fn single(): WorkspaceProject => new WorkspaceProject {activeId: "Sky", documents: [
+    new ProjectDocument {id: "Sky", title: "Небо 🌌", image: pixels(0.375), history: new EditHistory {}, linear: true, midtone: 0.25}
+]};
+
+fn workspace(): Result<WorkspaceProject, string> {
+    let project = single();
+    const a = pixels(0.125); const b = pixels(0.375); const c = pixels(1.75);
+    const first = RecipeStep.Process(new ProcessStep {command: "resize", parameters: ["2", "2", "nearest"]});
+    const second = RecipeStep.Plugin(new PluginStep {id: "yasip.linear-gain", value: 1.5,
+        moduleSha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"});
+    let history = new EditHistory {};
+    recordEdit(history, a, b, "Первая правка", [first], false)?;
+    recordEdit(history, b, c, "Следующая правка", [second], true)?;
+    history.cursor = 1;
+    project.documents[0].history = history;
+    project.documents[0].maskId = "Mask";
+    project.documents[0].maskEnabled = true;
+    project.documents[0].maskInverted = true;
+    project.documents[0].maskVisible = true;
+    project.documents.pushMove(new ProjectDocument {id: "Mask", title: "Маска", image: share(new Image {width: 2, height: 2,
+        channels: 1, samples: [f32(0.0), f32(0.25), f32(0.5), f32(1.0)], cards: ["ROWORDER= 'TOP-DOWN'"]}),
+        history: new EditHistory {}, linear: false, midtone: 0.3125});
+    project.activeId = "Mask";
+    return Ok(project);
+}
+
+test "one moved project restores ordered views, current bits, original cards, mask and redo independently" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-project-test-"})?;
+    const elsewhere = createDirectory(new TempOptions {prefix: "yasip-project-move-"})?;
+    defer { const _ = folder.cleanup(); const _ = elsewhere.cleanup(); }
+    const source = join(canonicalize(folder.path())?, "source.yasip-project")?;
+    const moved = join(canonicalize(elsewhere.path())?, "moved.yasip-project")?;
+    let original = workspace()?;
+    defer { closeProject(original); }
+    saveProject(source, original, AtomicWriteMode.CreateNew)?;
+    writeBytes(moved, readBytes(source)?)?;
+    removeFile(source)?;
+    const oldFile = original.documents[0].history.entries[1].file.path();
+    closeProject(original);
+    expect(exists(oldFile)?).toBe(false);
+    let opened = loadProject(moved)?;
+    defer { closeProject(opened); }
+    expect(opened.activeId).toBe("Mask");
+    expect(opened.documents.length).toBe(2);
+    expect(opened.documents[0].id).toBe("Sky");
+    expect(opened.documents[0].title).toBe("Небо 🌌");
+    expect(opened.documents[1].id).toBe("Mask");
+    expect(opened.documents[1].history.entries.length).toBe(0);
+    expect(opened.documents[1].linear).toBe(false);
+    expect(opened.documents[1].midtone).toBe(0.3125);
+    expect(opened.documents[0].maskId ?? "").toBe("Mask");
+    expect(opened.documents[0].maskEnabled && opened.documents[0].maskInverted).toBe(true);
+    expect(opened.documents[0].maskVisible).toBe(true);
+    expect(opened.documents[1].maskVisible).toBe(false);
+    expect(read(opened.documents[0].image, im => float32Bits(im.samples[1]))).toBe(u32(0x80000000));
+    expect(read(opened.documents[0].image, im => float32Bits(im.samples[2]))).toBe(u32(0x7fc12345));
+    expect(read(opened.documents[0].image, im => clone(im.cards))).toBe(
+        ["CTYPE1  = 'RA---TAN'", "CRPIX1  = 2.50  ", "HISTORY repeated", "HISTORY repeated", "COMMENT last"]);
+    expect(opened.documents[0].history.cursor).toBe(1);
+    expect(appliedSteps(opened.documents[0].history).length).toBe(1);
+    const redo = restoreCheckpoint(opened.documents[0].history, 2)?;
+    expect(float(redo.samples[0])).toBe(1.75);
+    expect(opened.documents[0].history.entries[2].label).toBe("Следующая правка");
+    expect(opened.documents[0].history.entries[2].plugin).toBe(true);
+    match &opened.documents[0].history.entries[2].steps[0] {
+        RecipeStep.Plugin(plugin) => { expect(plugin.value ?? 0.0).toBe(1.5);
+            expect(plugin.moduleSha256 ?? "").toBe("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); },
+        _ => { expect(false).toBe(true); },
+    };
+    match &opened.documents[0].history.entries[1].steps[0] {
+        RecipeStep.Process(process) => { expect(process.parameters).toBe(["2", "2", "nearest"]); },
+        _ => { expect(false).toBe(true); },
+    };
+    const oldRedo = opened.documents[0].history.entries[2].file.path();
+    const before = clone(opened.documents[0].image);
+    const after = pixels(3.125);
+    recordEdit(opened.documents[0].history, before, after, "Новая ветка", [], false)?;
+    opened.documents[0].image = clone(after);
+    expect(exists(oldRedo)?).toBe(false);
+    saveProject(moved, opened, AtomicWriteMode.Replace)?;
+    const branched = loadProject(moved)?;
+    defer { closeProject(branched); }
+    expect(branched.documents[0].history.cursor).toBe(2);
+    expect(branched.documents[0].history.entries[2].label).toBe("Новая ветка");
+    expect(float(restoreCheckpoint(branched.documents[0].history, 0)?.samples[0])).toBe(0.125);
+    expect(read(branched.documents[0].image, im => float(im.samples[0]))).toBe(3.125);
+    const liveFile = branched.documents[0].history.entries[0].file.path();
+    closeProject(branched);
+    expect(exists(liveFile)?).toBe(false);
+}
+
+test "replacement failures never overwrite a previously saved project" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-project-atomic-"})?;
+    defer { const _ = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "project")?;
+    let previous = workspace()?;
+    defer { closeProject(previous); }
+    saveProject(path, previous, AtomicWriteMode.CreateNew)?;
+    const saved = readBytes(path)?;
+    expect(saveProject(path, previous, AtomicWriteMode.CreateNew)).toBeErr();
+    let bad = clone(previous);
+    bad.activeId = "Absent";
+    expect(saveProject(path, bad, AtomicWriteMode.Replace)).toBeErr();
+    bad.activeId = "Mask";
+    bad.documents[1].id = "Sky";
+    expect(saveProject(path, bad, AtomicWriteMode.Replace)).toBeErr();
+    bad.documents[1].id = "Mask";
+    let otherWcs = read(previous.documents[0].image, image => clone(image));
+    otherWcs.cards[1] = "CRPIX1  = 7.50  ";
+    bad.documents[0].image = share(otherWcs);
+    expect(saveProject(path, bad, AtomicWriteMode.Replace)).toBeErr();
+    bad.documents[0].image = pixels(999.0);
+    expect(saveProject(path, bad, AtomicWriteMode.Replace)).toBeErr();
+    expect(sameBytes(saved, readBytes(path)?)).toBe(true);
+    writeBytes(previous.documents[0].history.entries[2].file.path(), [u8(1)])?;
+    expect(saveProject(path, previous, AtomicWriteMode.Replace)).toBeErr();
+    expect(sameBytes(saved, readBytes(path)?)).toBe(true);
+    const reopened = loadProject(path)?;
+    defer { closeProject(reopened); }
+    expect(float(restoreCheckpoint(reopened.documents[0].history, 2)?.samples[0])).toBe(1.75);
+}
+
+fn changedManifest(file: &u8[], before: &string, after: &string): Result<u8[], string> {
+    const length = int(file[8]) | int(file[9]) << 8 | int(file[10]) << 16 | int(file[11]) << 24;
+    let previous: u8[] = [];
+    for (let i = 12; i < 12 + length; i += 1) { previous.push(file[i]); }
+    const text = fromUtf8(previous)?;
+    const changed = replaceAll(text, before, after);
+    if text == changed { return Err("Test substitution did not modify the manifest"); }
+    const fresh = utf8(changed)?;
+    let bytes: u8[] = [];
+    for (let i = 0; i < 8; i += 1) { bytes.push(file[i]); }
+    bytes.push(u8(fresh.length & 255)); bytes.push(u8((fresh.length >> 8) & 255));
+    bytes.push(u8((fresh.length >> 16) & 255)); bytes.push(u8((fresh.length >> 24) & 255));
+    bytes.pushAll(fresh);
+    for (let i = 12 + length; i < file.length - 32; i += 1) { bytes.push(file[i]); }
+    const digest = sha256(bytes);
+    bytes.pushAll(digest);
+    return Ok(bytes);
+}
+
+test "project reader detects changed pixels, truncation, extra data and inconsistent metadata with a valid checksum" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-project-invalid-"})?;
+    defer { const _ = folder.cleanup(); }
+    const good = join(canonicalize(folder.path())?, "good")?;
+    const bad = join(canonicalize(folder.path())?, "bad")?;
+    const original = workspace()?;
+    defer { closeProject(original); }
+    saveProject(good, original, AtomicWriteMode.CreateNew)?;
+    const file = readBytes(good)?;
+    // Project v1 files written before mask overlays have no visibility field.
+    const oldMasked = changedManifest(file, ",\"maskVisible\":true", "")?;
+    writeBytes(bad, changedManifest(oldMasked, ",\"maskVisible\":false", "")?)?;
+    const legacy = loadProject(bad)?;
+    expect(legacy.documents[0].maskVisible || legacy.documents[1].maskVisible).toBe(false);
+    closeProject(legacy);
+    let corrupt = clone(file);
+    const altered = corrupt.length - 34;
+    corrupt[altered] ^= u8(1);
+    writeBytes(bad, corrupt)?;
+    expect(loadProject(bad)).toBeErr();
+    corrupt = clone(file); corrupt.pop(); writeBytes(bad, corrupt)?;
+    expect(loadProject(bad)).toBeErr();
+    corrupt = clone(file); corrupt.push(u8(0)); writeBytes(bad, corrupt)?;
+    expect(loadProject(bad)).toBeErr();
+    const previous = ["\"version\":1", "\"version\":1", "\"maskId\":\"Mask\"", "\"maskId\":\"Mask\"", "\"id\":\"Mask\"",
+        "\"activeId\":\"Mask\"", "\"cursor\":1", "\"width\":2", "\"maskId\":\"Mask\""];
+    const replacements = ["\"version\":2", "\"version\":1,\"version\":1", "\"maskId\":\"Absent\"", "\"maskId\":\"Sky\"",
+        "\"id\":\"Sky\"", "\"activeId\":\"Absent\"", "\"cursor\":78", "\"width\":2147483647", "\"maskId\":null"];
+    for (let i = 0; i < previous.length; i += 1) {
+        writeBytes(bad, changedManifest(file, previous[i], replacements[i])?)?;
+        expect(loadProject(bad)).toBeErr();
+    }
+}
+
+test "duplicate views can share a pixel owner and disabled masks retain incompatible assignments" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-project-mask-"})?;
+    defer { const _ = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "alias")?;
+    let project = single();
+    let mask = clone(project.documents[0]); mask.id = "Mask";
+    project.documents.pushMove(mask);
+    project.documents[0].maskId = "Mask";
+    project.documents[0].maskEnabled = true;
+    saveProject(path, project, AtomicWriteMode.CreateNew)?;
+    project.documents[1].image = share(new Image {width: 1, height: 1, channels: 1, samples: [f32(0.5)]});
+    expect(saveProject(path, project, AtomicWriteMode.Replace)).toBeErr();
+    project.documents[0].maskEnabled = false;
+    saveProject(path, project, AtomicWriteMode.Replace)?;
+    const reopened = loadProject(path)?;
+    defer { closeProject(reopened); }
+    expect(reopened.documents[0].maskId ?? "").toBe("Mask");
+    expect(reopened.documents[0].maskEnabled).toBe(false);
+}
+
+test "project checkpoints retain version-two recipe targets, named PixelMath views and per-step masks" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-project-recipe-"})?;
+    defer { const _ = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "session.yasip-project")?;
+    let project = workspace()?;
+    defer { closeProject(project); }
+    const steps = decodeRecipe("{\"version\":2,\"steps\":[{\"process\":\"pixelmath\",\"parameters\":[\"$T + Mask\"],"
+        + "\"targetId\":\"Sky\",\"mask\":{\"view\":\"Mask\",\"inverted\":true}},"
+        + "{\"plugin\":\"yasip.any-valid-id\",\"mask\":{\"view\":\"Mask\",\"inverted\":false}}]}")?;
+    const expected = encodeRecipe(steps)?;
+    project.documents[0].history.entries[1].steps = steps;
+    saveProject(path, project, AtomicWriteMode.CreateNew)?;
+    const reopened = loadProject(path)?;
+    defer { closeProject(reopened); }
+    expect(encodeRecipe(appliedSteps(reopened.documents[0].history))?).toBe(expected);
+}
+
+test "unedited Float32 data crosses the streaming block boundary without a staging history" {
+    const folder = createDirectory(new TempOptions {prefix: "yasip-project-blocks-"})?;
+    defer { const _ = folder.cleanup(); }
+    const path = join(canonicalize(folder.path())?, "large")?;
+    let samples: f32[] = [];
+    for (let i = 0; i < 65538; i += 1) { samples.push(f32(float(i) - 10.5)); }
+    samples[65535] = float32FromBits(u32(0xffcabcde));
+    samples[65536] = float32FromBits(u32(0x80000000));
+    samples[65534] = float32FromBits(u32(0x7f812345));
+    let project = single();
+    project.documents[0].image = share(new Image {width: 65538, height: 1, channels: 1, samples: samples});
+    saveProject(path, project, AtomicWriteMode.CreateNew)?;
+    const roundtrip = loadProject(path)?;
+    defer { closeProject(roundtrip); }
+    expect(roundtrip.documents[0].history.entries.length).toBe(0);
+    expect(read(roundtrip.documents[0].image, im => float32Bits(im.samples[65534]))).toBe(u32(0x7f812345));
+    expect(read(roundtrip.documents[0].image, im => float32Bits(im.samples[65535]))).toBe(u32(0xffcabcde));
+    expect(read(roundtrip.documents[0].image, im => float32Bits(im.samples[65536]))).toBe(u32(0x80000000));
+    expect(read(roundtrip.documents[0].image, im => float(im.samples[65537]))).toBe(65526.5);
+}

@@ -1,0 +1,17 @@
+import {Image} from "../image";
+import {ModuleProfile} from "./admission";
+
+export fn validateModule(_wasm: &u8[], _profile: ModuleProfile): Result<null, string> =>
+    Err("This build does not include a WebAssembly engine for its platform");
+
+export fn transformModule(wasm: &u8[], source: Image, value: float, worker: bool): Result<Image, string> =>
+    transformImageModule(wasm, source, value, worker, false, 0);
+
+export fn transformImageModule(wasm: &u8[], source: Image, value: float, worker: bool, channel: bool, halo: int): Result<Image, string> =>
+    transformNodeModule(wasm, source, value, worker, channel, halo, null);
+
+export fn transformNodeModule(_wasm: &u8[], _source: Image, _value: float, _worker: bool, _channel: bool, _halo: int, _extra: float[] | null = null): Result<Image, string> =>
+    Err("This build does not include a WebAssembly engine for its platform");
+
+export fn transformWorkspace(_wasm: &u8[], _request: &u8[], _profile: ModuleProfile, _worker: bool): Result<u8[], string> =>
+    Err("This build does not include a WebAssembly engine for its platform");

@@ -1,0 +1,180 @@
+import {canonicalize, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+import {codeUnitAt, indexOf, replaceAll, slice, toString, utf8} from "std/text";
+import {astroFormatName} from "./formats";
+import {FrameAnalysisOptions, analyzeFrame} from "./frame_analysis";
+import {Image, rowsTopDown} from "./image";
+import {decodeQualityReport, encodeQualityReport, maximumQualityError, maximumQualityFrames, maximumQualityPath,
+    maximumQualityReportBytes, normalizeQualityCfa, validateQualityMetrics, validateQualityReport, validateQualitySource}
+    from "./quality_report_json";
+import {QualityFrame, QualityInput, QualityReport, QualitySelection, QualitySource} from "./quality_report_types";
+import {QualityThresholds, selectQuality} from "./quality_selection";
+import {ImageAsset, loadImageAsset, readAssetImage, requireImageAsset, resolveAssetIndex, verifyAssetFingerprint,
+    verifyFingerprints} from "./registration_plan_assets";
+
+export {QualityFrame, QualityInput, QualityReport, QualitySelection, QualitySource} from "./quality_report_types";
+export {decodeQualityReport, encodeQualityReport, normalizeQualityCfa, validateQualityReport} from "./quality_report_json";
+export {qualityCsv, saveQualityCsv} from "./quality_report_csv";
+
+export struct QualityReadSession {
+    selection: QualitySelection;
+    sources: QualitySource[];
+    private cache: Map<string, ImageAsset>;
+}
+
+fn boundedText(value: &string, limit: int): string {
+    const clean = replaceAll(value, "\u0000", "�");
+    if clean.length <= limit { return clean; }
+    const unit = match codeUnitAt(clean, limit) { Ok(code) => code, Err(_) => 0, };
+    return slice(clean, 0, unit >= 0xdc00 && unit <= 0xdfff ? limit - 1 : limit);
+}
+
+fn emptySource(input: &QualityInput): QualitySource {
+    const path = input.path == "" ? "(empty input path)" : boundedText(input.path, maximumQualityPath);
+    const index = input.index ?? -1;
+    return new QualitySource {path: path, index: index < 0 ? -1 : index, format: "", byteCount: 0, sha256: "",
+        width: 0, height: 0, channels: 0, topDown: false};
+}
+
+fn failure(source: QualitySource, reason: &string): QualityFrame => new QualityFrame {
+    source: source, metrics: null, error: boundedText(reason == "" ? "Unable to measure the image frame" : reason, maximumQualityError),
+    accepted: false,
+};
+
+fn scanFrame(input: &QualityInput, options: &FrameAnalysisOptions, assets: &mut Map<string, ImageAsset>): QualityFrame {
+    let source = emptySource(input);
+    if input.path.length > maximumQualityPath || input.path == "" || indexOf(input.path, "\u0000", 0) >= 0 {
+        return failure(source, "Invalid image input path");
+    }
+    const asset = match loadImageAsset(input.path, assets) {
+        Ok(value) => value,
+        Err(error) => { return failure(source, error); },
+    };
+    if asset.source.path.length > maximumQualityPath { return failure(source, "Canonical image path exceeds the report limit"); }
+    source.path = asset.source.path;
+    source.format = astroFormatName(asset.source.format);
+    source.byteCount = int(asset.stamp.size);
+    source.sha256 = asset.sha256;
+    const index = match resolveAssetIndex(asset, input.index) {
+        Ok(value) => value,
+        Err(error) => { return failure(source, error); },
+    };
+    source.index = index;
+    const image = match readAssetImage(asset, index) {
+        Ok(value) => value,
+        Err(error) => { return failure(source, error); },
+    };
+    source.width = image.width;
+    source.height = image.height;
+    source.channels = image.channels;
+    source.topDown = rowsTopDown(image);
+    match analyzeFrame(image, options) {
+        Ok(analysis) => {
+            match validateQualityMetrics(analysis.metrics) {
+                Ok(_) => { return new QualityFrame {source: source, metrics: clone(analysis.metrics)}; },
+                Err(error) => { return failure(source, error); },
+            };
+        },
+        Err(error) => { return failure(source, error); },
+    };
+}
+
+fn failChangedAssets(frames: &mut QualityFrame[], cache: &Map<string, ImageAsset>) {
+    let failures = Map<string, string>.make();
+    const assets = cache.values();
+    for (let i = 0; i < assets.length; i += 1) {
+        const asset = &assets[i];
+        match verifyAssetFingerprint(asset) {
+            Ok(_) => {}, Err(error) => { failures.set(asset.source.path, boundedText(error, maximumQualityError)); },
+        };
+    }
+    for (let i = 0; i < frames.length; i += 1) {
+        if frames[i].metrics == null { continue; }
+        match failures.get(frames[i].source.path) {
+            error: string => { frames[i].metrics = null; frames[i].accepted = false; frames[i].error = error; },
+            null => {},
+        };
+    }
+}
+
+export fn scanQuality(inputs: &QualityInput[], cfa: &string): Result<QualityReport, string> {
+    if inputs.length == 0 || inputs.length > maximumQualityFrames { return Err("Choose between 1 and 4096 quality inputs"); }
+    const mode = normalizeQualityCfa(cfa)?;
+    const options = new FrameAnalysisOptions {cfa: mode, maxStars: 128};
+    let frames: QualityFrame[] = [];
+    let assets = Map<string, ImageAsset>.make();
+    for (let i = 0; i < inputs.length; i += 1) { frames.pushMove(scanFrame(inputs[i], options, assets)); }
+    failChangedAssets(frames, assets);
+    const initial = new QualityReport {frames: frames, cfa: mode};
+    const measured = selectQuality(initial, new QualityThresholds {})?;
+    validateQualityReport(measured)?;
+    return Ok(measured);
+}
+
+export fn loadQualityReport(path: &string): Result<QualityReport, string> =>
+    decodeQualityReport(readFileTextBounded(canonicalize(path)?, maximumQualityReportBytes)?);
+
+export fn saveQualityReport(path: &string, report: &QualityReport, mode: AtomicWriteMode): Result<null, string> {
+    const bytes = utf8(encodeQualityReport(report)? + "\n")?;
+    if bytes.length > maximumQualityReportBytes { return Err("Quality report exceeds 16 MiB"); }
+    writeBytesAtomic(path, bytes, mode)?;
+    return Ok(null);
+}
+
+fn checkedQualityImage(source: &QualitySource, cache: &mut Map<string, ImageAsset>): Result<Image, string> {
+    const asset = requireImageAsset(source.path, source.byteCount, source.sha256, source.format, cache)?;
+    const image = readAssetImage(asset, source.index)?;
+    if image.width != source.width || image.height != source.height || image.channels != source.channels
+        || rowsTopDown(image) != source.topDown {
+        return Err("Quality source shape or ROWORDER differs from the report: " + source.path + " [" + toString(source.index) + "]");
+    }
+    return Ok(image);
+}
+
+export fn loadQualityImage(source: &QualitySource): Result<Image, string> {
+    validateQualitySource(source)?;
+    let cache = Map<string, ImageAsset>.make();
+    const image = checkedQualityImage(source, cache)?;
+    verifyFingerprints(cache)?;
+    return Ok(image);
+}
+
+export fn beginQualityRead(report: &QualityReport): Result<QualityReadSession, string> {
+    validateQualityReport(report)?;
+    if report.reference < 0 { return Err("The quality report has no accepted frames"); }
+    let sources: QualitySource[] = [];
+    let paths: string[] = [];
+    let indices: int[] = [];
+    let weights: float[] = [];
+    let reference = -1;
+    for (let i = 0; i < report.frames.length; i += 1) {
+        const frame = &report.frames[i];
+        if !frame.accepted { continue; }
+        if i == report.reference { reference = paths.length; }
+        sources.pushMove(clone(frame.source));
+        paths.push(frame.source.path);
+        indices.push(frame.source.index);
+        weights.push(frame.weight);
+    }
+    return Ok(new QualityReadSession {selection: new QualitySelection {paths: paths, indices: indices, weights: weights,
+        reference: reference}, sources: sources, cache: Map<string, ImageAsset>.make()});
+}
+
+export fn readQualityFrame(session: &mut QualityReadSession, index: int): Result<Image, string> {
+    if index < 0 || index >= session.sources.length { return Err("Selected quality frame index is out of range"); }
+    const source = &session.sources[index];
+    validateQualitySource(source)?;
+    return checkedQualityImage(source, session.cache);
+}
+
+export fn verifyQualityRead(session: &QualityReadSession): Result<null, string> => verifyFingerprints(session.cache);
+
+export fn selectedQualityInputs(report: &QualityReport): Result<QualitySelection, string> {
+    let session = beginQualityRead(report)?;
+    const count = session.sources.length;
+    for (let i = 0; i < count; i += 1) { readQualityFrame(session, i)?; }
+    verifyQualityRead(session)?;
+    return Ok(clone(session.selection));
+}

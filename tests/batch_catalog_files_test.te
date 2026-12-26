@@ -1,0 +1,125 @@
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {canonicalize, readBytes, writeBytes} from "std/fs";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {indexOf, padEnd, utf8} from "std/text";
+import {BatchGroupingOptions, BatchInput, planBatchLayout, scanBatch} from "../src/batch_catalog";
+
+fn card(key: &string, value: &string): string => padEnd(padEnd(key, 8) + "= " + value, 80);
+
+fn header(cards: &string[]): Result<u8[], string> {
+    let text = "";
+    for (let i = 0; i < cards.length; i += 1) { text += cards[i]; }
+    text += padEnd("END", 80);
+    return utf8(padEnd(text, (text.length + 2879) / 2880 * 2880));
+}
+
+fn selectionData(): u8[] {
+    let data: u8[] = [];
+    for (let i = 0; i < 2880; i += 1) { data.push(u8(0)); }
+    return data;
+}
+
+fn fitsImage(cards: &string[]): Result<u8[], string> {
+    let fields = [card("XTENSION", "'IMAGE   '"), card("BITPIX", "-32"), card("NAXIS", "2"), card("NAXIS1", "2"),
+        card("NAXIS2", "2"), card("PCOUNT", "0"), card("GCOUNT", "1"), card("ROWORDER", "'TOP-DOWN'"),
+        card("INSTRUME", "'ASI294'"), card("CCDSUM", "'2 3'"), card("XORGSUBF", "32"), card("YORGSUBF", "12"),
+        card("CAMGAIN", "120"), card("OFFSET", "30"), card("EXPOSURE", "60"), card("TEMPERAT", "'-10.25'"), card("FOCALLEN", "450"),
+        card("DETSEC", "'[33:36,13:18]'"), card("DATASEC", "'[1:2,1:2]'")];
+    fields.pushAll(cards);
+    let bytes = header(fields)?;
+    bytes.pushAll(selectionData());
+    return Ok(bytes);
+}
+
+fn fitsFixture(path: &string): Result<null, string> {
+    let data = header([card("SIMPLE", "T"), card("BITPIX", "8"), card("NAXIS", "0"), card("EXTEND", "T")])?;
+    data.pushAll(header([card("XTENSION", "'BINTABLE'"), card("BITPIX", "8"), card("NAXIS", "2"), card("NAXIS1", "1"),
+        card("NAXIS2", "1"), card("PCOUNT", "0"), card("GCOUNT", "1"), card("TFIELDS", "1"), card("TFORM1", "'B'")])?);
+    data.pushAll(selectionData());
+    data.pushAll(fitsImage([card("IMAGETYP", "'Light Frame'"), card("DATE-OBS", "'2025-10-12T23:50:00Z'"),
+        card("OBJECT", "'M 42'"), card("FILTER", "'Ha'"), card("BAYERPAT", "'RGGB'"), card("XBAYROFF", "1")])?);
+    data.pushAll(fitsImage([card("IMAGETYP", "'Dark Frame'"), card("DATE-OBS", "'12/10/94'"),
+        card("TIME-OBS", "'23:45:00'"), card("BAYERPAT", "'N/A'")])?);
+    if !writeBytes(path, data)? { return Err("Could not write independent FITS test series"); }
+    return Ok(null);
+}
+
+fn xmlKeyword(key: &string, value: &string): string => "<FITSKeyword name=\"" + key + "\" value=\"" + value + "\"/>";
+
+fn xisfFixture(path: &string): Result<null, string> {
+    const xml = "<xisf xmlns=\"http://www.pixinsight.com/xisf\" version=\"1.0\">";
+    const image = "<Image geometry=\"2:2:1\" sampleFormat=\"Float32\" bounds=\"0:1\" location=\"embedded\">"
+        + "<Data encoding=\"hex\">00000000000000000000000000000000</Data>";
+    const detector = xmlKeyword("CAMERA", "'asi294'") + xmlKeyword("XBINNING", "2") + xmlKeyword("YBINNING", "3")
+        + xmlKeyword("ROI_X", "32") + xmlKeyword("ROI_Y", "12") + xmlKeyword("GAIN", "120") + xmlKeyword("OFFSET", "30")
+        + xmlKeyword("FOCAL", "450.0") + xmlKeyword("CCD-TEMP", "-10.25")
+        + xmlKeyword("CCDSEC", "'[33:36, 13:18]'") + xmlKeyword("TRIMSEC", "'[1:2, 1:2]'")
+        + "<ColorFilterArray width=\"2\" height=\"2\" pattern=\"GRBG\"/>";
+    const light = image + detector + xmlKeyword("OBSTYPE", "'science'") + xmlKeyword("EXPTIME", "60")
+        + xmlKeyword("DATEOBS", "'2025-10-13T02:30:00+01:00'") + xmlKeyword("OBJNAME", "'m 42'") + xmlKeyword("FILTNAME", "'ha'");
+    const flat = image + detector + xmlKeyword("FRAMETYP", "'Flat Field'") + xmlKeyword("EXPTIME", "0.25")
+        + xmlKeyword("DATE-OBS", "'2025-10-12'") + xmlKeyword("FILTER", "'OIII'");
+    const text = utf8(xml + light + "</Image>" + flat + "</Image></xisf>")?;
+    let data = utf8("XISF0100")?;
+    for (let i = 0; i < 4; i += 1) { data.push(u8((u32(text.length) >> (8 * i)) & u32(255))); }
+    data.pushAll([u8(0), u8(0), u8(0), u8(0)]);
+    data.pushAll(text);
+    if !writeBytes(path, data)? { return Err("Could not write independent XISF test series"); }
+    return Ok(null);
+}
+
+fn hasError<T>(result: Result<T, string>, needle: &string): bool => match result {
+    Err(error) => indexOf(error, needle, 0) >= 0, Ok(_) => false,
+};
+
+test "Catalogue scans independent FITS and XISF physical images, legacy date and detector aliases" {
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-batch-fits-"})?;
+    defer { const _ = temporary.cleanup(); }
+    const root = canonicalize(temporary.path())?;
+    const fits = join(root, "physical.fits")?;
+    const xisf = join(root, "physical.xisf")?;
+    fitsFixture(fits)?;
+    xisfFixture(xisf)?;
+    const rows = scanBatch([new BatchInput {path: fits, allImages: true}, new BatchInput {path: xisf, allImages: false},
+        new BatchInput {path: xisf, index: 1, allImages: true, filter: "HA", session: "2025-10-12"}], false)?;
+    expect(rows.length).toBe(4);
+    expect(rows[0].source.index).toBe(2);
+    expect(rows[1].source.index).toBe(3);
+    expect(rows[2].source.index).toBe(0);
+    expect(rows[3].source.index).toBe(1);
+    expect(rows[0].source.sha256).toBe(encodeHex(sha256(readBytes(fits)?)));
+    expect(rows[2].source.sha256).toBe(encodeHex(sha256(readBytes(xisf)?)));
+    expect(rows[0].source.byteCount).toBe(readBytes(fits)?.length);
+    expect(rows[0].session).toBe("2025-10-12");
+    expect(rows[1].session).toBe("1994-10-12");
+    expect(rows[2].session).toBe("2025-10-12");
+    expect(rows[3].session).toBe("2025-10-12");
+    expect(rows[0].cfa).toBe("GRBG");
+    expect(rows[1].cfa).toBe("");
+    expect(rows[2].cfa).toBe("GRBG");
+    expect(rows[0].exposure).toBe(60.0);
+    expect(rows[3].exposure).toBe(0.25);
+    expect(rows[0].temperature ?? -100.0).toBe(-10.25);
+    expect(rows[2].binX).toBe(2);
+    expect(rows[2].binY).toBe(3);
+    expect(rows[2].originX).toBe(32);
+    expect(rows[2].originY).toBe(12);
+    expect(rows[2].sensorSection).toBe("[33:36,13:18]");
+    expect(rows[2].dataSection).toBe("[1:2,1:2]");
+    expect(rows[3].role).toBe("flat");
+    expect(rows[3].filter).toBe("HA");
+
+    const layout = planBatchLayout(rows, new BatchGroupingOptions {bias: "off", dark: "required", flat: "required"})?;
+    expect(layout.groups.length).toBe(1);
+    expect(layout.groups[0].complete).toBe(true);
+    expect(layout.routes.length).toBe(2);
+    expect(layout.routes[0].dark[0]).toBe(1);
+    expect(layout.routes[0].flats[0].frame).toBe(3);
+    expect(layout.routes[0].flats[0].dark.length).toBe(0);
+    expect(hasError(scanBatch([new BatchInput {path: fits}, new BatchInput {path: fits, index: 2}], true), "Duplicate")).toBe(true);
+    expect(hasError(scanBatch([new BatchInput {path: fits, index: 1}], true), "HDU")).toBe(true);
+    expect(rows[0].source.path).toBe(fits);
+}

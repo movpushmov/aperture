@@ -1,0 +1,106 @@
+import {addressOf, loadF32, loadF64, loadU32, storeU32, storeU64} from "std/raw";
+import {isFinite} from "std/math";
+import {indexOf, slice, toUpperCase, trim} from "std/text";
+
+export const maximumSamples = 100000000;
+
+export struct Image {
+    width: int;
+    height: int;
+    channels: int;
+    samples: f32[];
+    // Plane-major samples in the file's row order. Cards have the original
+    // ASCII spelling and exclude the structural header managed by the codec.
+    cards: string[] = [];
+}
+
+export fn sampleCount(width: int, height: int, channels: int): Result<int, string> {
+    if width <= 0 || height <= 0 || (channels != 1 && channels != 3) {
+        return Err("Expected a positive mono or three-plane image shape");
+    }
+    // Bound each operand before multiplying to keep even malformed dimensions
+    // inside the size representation used by the file and pixel buffers.
+    if width > maximumSamples || height > maximumSamples {
+        return Err("Image dimensions exceed the sample limit");
+    }
+    const count = i64(width) * i64(height) * i64(channels);
+    if count > i64(maximumSamples) { return Err("Image exceeds the sample limit"); }
+    return Ok(int(count));
+}
+
+export fn validateImage(image: &Image): Result<int, string> {
+    const count = sampleCount(image.width, image.height, image.channels)?;
+    if image.samples.length != count { return Err("Image buffer does not match its dimensions"); }
+    return Ok(count);
+}
+
+export fn sameShape(left: &Image, right: &Image): bool =>
+    left.width == right.width && left.height == right.height && left.channels == right.channels;
+
+export fn rowsTopDown(image: &Image): bool {
+    let index = 0;
+    while index < image.cards.length {
+        const card = image.cards[index];
+        if slice(card, 0, 10) == "ROWORDER= " {
+            const field = trim(slice(card, 10, card.length));
+            const quote = indexOf(field, "'", 1);
+            return slice(field, 0, 1) == "'" && quote > 0 && toUpperCase(trim(slice(field, 1, quote))) == "TOP-DOWN";
+        }
+        index += 1;
+    }
+    return false;
+}
+
+export fn sameSampling(left: &Image, right: &Image): bool =>
+    sameShape(left, right) && rowsTopDown(left) == rowsTopDown(right);
+
+export fn float32FromBits(bits: u32): f32 {
+    let value: f32 = 0.0;
+    unsafe storeU32(unsafe addressOf(value), bits);
+    return unsafe loadF32(unsafe addressOf(value));
+}
+
+export fn float32Bits(value: f32): u32 {
+    let stored = value;
+    return unsafe loadU32(unsafe addressOf(stored));
+}
+
+export fn float64FromBits(bits: u64): float {
+    let value: float = 0.0;
+    unsafe storeU64(unsafe addressOf(value), bits);
+    return unsafe loadF64(unsafe addressOf(value));
+}
+
+export fn missingSample(): f32 => float32FromBits(u32(0x7fc00000));
+
+export struct ImageStats {
+    valid: int;
+    minimum: float;
+    maximum: float;
+    mean: float;
+}
+
+export fn imageStats(image: &Image): Result<ImageStats, string> {
+    const count = validateImage(image)?;
+    let valid = 0;
+    let minimum = 0.0;
+    let maximum = 0.0;
+    let sum = 0.0;
+    let compensation = 0.0;
+    let index = 0;
+    while index < count {
+        const value = float(image.samples[index]);
+        if isFinite(value) {
+            if valid == 0 || value < minimum { minimum = value; }
+            if valid == 0 || value > maximum { maximum = value; }
+            const corrected = value - compensation;
+            const next = sum + corrected;
+            compensation = (next - sum) - corrected;
+            sum = next;
+            valid += 1;
+        }
+        index += 1;
+    }
+    if valid == 0 { return Err("The image has no finite samples"); }
+    return Ok(new ImageStats {valid: valid, minimum: minimum, maximum: maximum, mean: sum / float(valid)});
+}

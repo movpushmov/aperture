@@ -1,0 +1,200 @@
+import {isFinite} from "std/math";
+import {expect} from "std/testing";
+import {startsWith} from "std/text";
+import {CalibrationOutput, ChannelGains, ColorCalibrationSettings, ColorReference, NeutralizationSettings,
+    WhiteBalance, applyColorCalibration, applyNeutralization, parseColorCalibration, parseNeutralization} from "../src/color_calibration";
+import {decodeFits, encodeFits} from "../src/fits";
+import {Image, float32Bits, float32FromBits} from "../src/image";
+
+// Stored row zero contains sky and an outlier, row one contains three white
+// samples plus a saturated, a missing and a lower-boundary sample.
+fn rgbField(): Image {
+    return new Image {width: 6, height: 2, channels: 3, samples: [
+        f32(.03125), f32(.015625), f32(.046875), f32(.03125), f32(.21875), f32(-.5),
+        f32(.65625), f32(.09375), f32(.09375), f32(.40625), f32(.75), f32(0.0),
+        f32(.0625), f32(.03125), f32(.09375), f32(.0625), f32(.21875), f32(2.0),
+        f32(.09375), f32(.25), f32(.21875), f32(.53125), float32FromBits(u32(0x7fc12345)), f32(.4375),
+        f32(.09375), f32(.046875), f32(.140625), f32(.09375), f32(.21875), f32(.5),
+        f32(.21875), f32(.125), f32(.125), f32(1.0), f32(.5), f32(.5)
+    ], cards: ["CTYPE1  = 'RA---TAN'", "CRPIX2  = 11.5", "ROWORDER= 'BOTTOM-UP'", "HISTORY previous calibration"]};
+}
+
+fn hasCard(image: &Image, prefix: &string): bool {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if startsWith(image.cards[i], prefix) { return true; }
+    }
+    return false;
+}
+
+test "neutralization takes the exact channel medians in the selected stored row" {
+    const input = rgbField();
+    const settings = parseNeutralization(["input", "0,0,6,1", "0", "0.25", "preserve", "0.125"], 1)?;
+    const out = applyNeutralization(input, settings)?;
+    for (let channel = 0; channel < 3; channel += 1) { expect(float(out.samples[12 * channel])).toBe(.125); }
+    expect(float(out.samples[5])).toBe(-.40625);
+    expect(float(out.samples[17])).toBe(2.0625);
+    expect(float(out.samples[29])).toBe(.53125);
+    expect(float32Bits(out.samples[22])).toBe(u32(0x7fc12345));
+    expect(float(input.samples[0])).toBe(.03125);
+    expect(hasCard(out, "HISTORY YASIP background reference pixels 5")).toBe(true);
+    const saved = decodeFits(encodeFits(out)?)?;
+    expect(saved.channels).toBe(3);
+    expect(hasCard(saved, "CTYPE1  = 'RA---TAN'")).toBe(true);
+    expect(hasCard(saved, "CRPIX2  = 11.5")).toBe(true);
+    expect(hasCard(saved, "ROWORDER= 'BOTTOM-UP'")).toBe(true);
+    expect(hasCard(saved, "HISTORY previous calibration")).toBe(true);
+    expect(hasCard(saved, "HISTORY YASIP BackgroundNeutralization preserve")).toBe(true);
+}
+
+test "even sky medians average the two middle levels and exclude incomplete RGB pixels" {
+    const input = new Image {width: 5, height: 1, channels: 3, samples: [
+        f32(.015625), f32(.046875), f32(.234375), f32(.21875), f32(.25),
+        f32(.03125), f32(.09375), float32FromBits(u32(0x7fc12345)), f32(.25), f32(.171875),
+        f32(.0625), f32(.125), f32(.21875), f32(.21875), f32(.21875)
+    ]};
+    const out = applyNeutralization(input, parseNeutralization(["full", "0", ".25", "preserve", "0"], 0)?)?;
+    expect(hasCard(out, "HISTORY YASIP background reference pixels 2")).toBe(true);
+    expect(float(out.samples[0])).toBe(-.015625);
+    expect(float(out.samples[6])).toBe(.03125);
+    expect(float(out.samples[10])).toBe(-.03125);
+    expect(float32Bits(out.samples[7])).toBe(u32(0x7fc12345));
+}
+
+test "white region uses integrated flux above each sky and rejects saturated or partial triplets" {
+    const input = rgbField();
+    const settings = parseColorCalibration(["0,0,6,1", "0,1,6,1", "0", ".25", "0", ".9"], 0)?;
+    const out = applyColorCalibration(input, settings)?;
+    // The mean input signals are 1/4, 1/8, 1/16. The normalized gains
+    // must be 1/4, 1/2, 1 despite the different colors of individual pixels.
+    expect(float(out.samples[6])).toBe(.1875);
+    expect(float(out.samples[18])).toBe(.078125);
+    expect(float(out.samples[30])).toBe(.21875);
+    for (let channel = 0; channel < 3; channel += 1) {
+        const plane = 12 * channel;
+        expect(float(out.samples[plane])).toBe(float(input.samples[plane]));
+        const mean = (float(out.samples[plane + 6]) + float(out.samples[plane + 7]) + float(out.samples[plane + 8])) / 3.0;
+        expect(mean - float(out.samples[plane])).toBe(.0625);
+    }
+    expect(float(out.samples[5])).toBe(-.1015625);
+    expect(float(out.samples[17])).toBe(1.03125);
+    expect(float32Bits(out.samples[22])).toBe(u32(0x7fc12345));
+    expect(hasCard(out, "HISTORY YASIP white reference pixels 3")).toBe(true);
+    expect(hasCard(out, "HISTORY YASIP white balance gain R 0.25")).toBe(true);
+    const saved = decodeFits(encodeFits(out)?)?;
+    expect(hasCard(saved, "HISTORY YASIP ColorCalibration preserve")).toBe(true);
+}
+
+test "manual gains preserve the sky and work without an eligible white sample" {
+    const input = rgbField();
+    const settings = parseColorCalibration(["0,0,6,1", "full", "0", ".25", "3", "4", "2,0.5,1", "preserve"], 0)?;
+    const out = applyColorCalibration(input, settings)?;
+    expect(float(out.samples[0])).toBe(.03125);
+    expect(float(out.samples[12])).toBe(.0625);
+    expect(float(out.samples[6])).toBe(1.28125);
+    expect(float(out.samples[18])).toBe(.078125);
+    expect(float(out.samples[30])).toBe(.21875);
+    expect(hasCard(out, "HISTORY YASIP manual white balance")).toBe(true);
+}
+
+test "rescale and truncation operate on a single global range across RGB" {
+    const input = new Image {width: 3, height: 1, channels: 3, samples: [
+        f32(.0625), f32(-.1875), f32(.8125), f32(.03125), f32(.53125), f32(1.78125),
+        f32(.09375), f32(.34375), f32(.34375)
+    ]};
+    const scaled = applyNeutralization(input, parseNeutralization(["0,0,1,1"], 0)?)?;
+    expect(scaled.samples).toBe([f32(.125), f32(0.0), f32(.5), f32(.125), f32(.375), f32(1.0), f32(.125), f32(.25), f32(.25)]);
+    const truncated = applyNeutralization(input, parseNeutralization(["0,0,1,1", "0", ".1", "truncate"], 0)?)?;
+    expect(float(truncated.samples[1])).toBe(0.0);
+    expect(float(truncated.samples[2])).toBe(.75);
+    expect(float(truncated.samples[5])).toBe(1.0);
+    const target = applyNeutralization(input, parseNeutralization(["0,0,1,1", "0", ".1", "target", ".25"], 0)?)?;
+    expect(float(target.samples[0])).toBe(.25);
+    expect(float(target.samples[1])).toBe(0.0);
+    expect(float(target.samples[4])).toBe(.75);
+    expect(float(target.samples[5])).toBe(1.0);
+
+    const inRange = new Image {width: 2, height: 1, channels: 3,
+        samples: [f32(.0625), f32(.5625), f32(.0625), f32(.3125), f32(.0625), f32(.1875)]};
+    const unchangedRange = applyNeutralization(inRange, parseNeutralization(["0,0,1,1"], 0)?)?;
+    const fullScale = applyNeutralization(inRange, parseNeutralization(["0,0,1,1", "0", ".1", "rescale"], 0)?)?;
+    expect(float(unchangedRange.samples[1])).toBe(.5);
+    expect(float(fullScale.samples[1])).toBe(1.0);
+    expect(float(fullScale.samples[3])).toBe(.5);
+    expect(float(fullScale.samples[5])).toBe(.25);
+}
+
+test "constant sky rescaling and empty or zero-flux references have explicit behavior" {
+    const constant = new Image {width: 1, height: 1, channels: 3, samples: [f32(.03125), f32(.0625), f32(.09375)]};
+    const neutralized = applyNeutralization(constant, parseNeutralization(["full", "0", "1", "rescale"], 0)?)?;
+    expect(neutralized.samples).toBe([f32(0.0), f32(0.0), f32(0.0)]);
+    expect(applyColorCalibration(constant, parseColorCalibration([], 0)?)).toBeErr();
+    expect(applyColorCalibration(constant, parseColorCalibration(["full", "full", "0", "1", "2", "3"], 0)?)).toBeErr();
+    expect(applyNeutralization(constant, parseNeutralization(["full", ".125", ".25"], 0)?)).toBeErr();
+    const lowBlue = new Image {width: 2, height: 1, channels: 3,
+        samples: [f32(.03125), f32(.3125), f32(.0625), f32(.25), f32(.09375), f32(.0625)]};
+    const separate = parseColorCalibration(["0,0,1,1", "1,0,1,1"], 0)?;
+    expect(applyColorCalibration(lowBlue, separate)).toBeErr();
+}
+
+test "parsers and typed calls reject invalid geometry, parameters and image shapes" {
+    const input = rgbField();
+    const badRight = parseNeutralization(["2147483647,0,1,1"], 0)?;
+    const badWhite = parseColorCalibration(["full", "3,1,4,1"], 0)?;
+    expect(applyNeutralization(input, badRight)).toBeErr();
+    expect(applyColorCalibration(input, badWhite)).toBeErr();
+    expect(parseNeutralization(["1,0,0,4"], 0)).toBeErr();
+    expect(parseColorCalibration(["0,1,3"], 0)).toBeErr();
+    expect(parseNeutralization(["full", ".5", ".2"], 0)).toBeErr();
+    expect(parseNeutralization(["full", "0", "1", "target", "1.1"], 0)).toBeErr();
+    expect(parseNeutralization([], -1)).toBeErr();
+    expect(parseColorCalibration([], 1)).toBeErr();
+    expect(parseColorCalibration(["full", "full", "0", "1", "0", "1", "1,0,1"], 0)).toBeErr();
+    expect(parseColorCalibration(["full", "full", "0", "1", "0", "1", "1,NaN,1"], 0)).toBeErr();
+    expect(parseColorCalibration(["full", "full", "0", "1", "0", "1", "auto", "target"], 0)).toBeErr();
+    const badLimit = new NeutralizationSettings {background: new ColorReference {low: float(float32FromBits(u32(0x7fc00000)))}};
+    expect(applyNeutralization(input, badLimit)).toBeErr();
+    const badManual = new ColorCalibrationSettings {balance: WhiteBalance.Manual(new ChannelGains {red: -1.0, green: 1.0, blue: 1.0})};
+    expect(applyColorCalibration(input, badManual)).toBeErr();
+    const badMode = new ColorCalibrationSettings {mode: CalibrationOutput.Target};
+    expect(applyColorCalibration(input, badMode)).toBeErr();
+    const mono = new Image {width: 1, height: 1, channels: 1, samples: [f32(.0625)]};
+    const malformed = new Image {width: 1, height: 1, channels: 3, samples: [f32(.0625)]};
+    expect(applyNeutralization(mono, new NeutralizationSettings {})).toBeErr();
+    expect(applyColorCalibration(malformed, new ColorCalibrationSettings {})).toBeErr();
+}
+
+test "non-normalized linear data and Float32 overflow follow the selected output policy" {
+    const input = new Image {width: 2, height: 1, channels: 3,
+        samples: [f32(-10.0), f32(190.0), f32(-20.0), f32(80.0), f32(-30.0), f32(20.0)]};
+    const automatic = parseColorCalibration(["0,0,1,1", "1,0,1,1", "-31", "-9", "0", "201"], 0)?;
+    const calibrated = applyColorCalibration(input, automatic)?;
+    expect(calibrated.samples).toBe([f32(-10.0), f32(40.0), f32(-20.0), f32(30.0), f32(-30.0), f32(20.0)]);
+    const pedestal = parseNeutralization(["0,0,1,1", "-31", "-9", "preserve", "100"], 0)?;
+    const positive = applyNeutralization(input, pedestal)?;
+    expect(positive.samples).toBe([f32(100.0), f32(300.0), f32(100.0), f32(200.0), f32(100.0), f32(150.0)]);
+    expect(parseNeutralization(["full", "-31", "201", "preserve", "1e200"], 0)).toBeErr();
+    const bright = new Image {width: 2, height: 1, channels: 3,
+        samples: [f32(.03125), f32(3.0e38), f32(.03125), f32(.5), f32(.03125), f32(.25)]};
+    let boost = new ColorCalibrationSettings {balance: WhiteBalance.Manual(new ChannelGains {red: 2.0, green: 1.0, blue: 1.0})};
+    expect(applyColorCalibration(bright, boost)).toBeErr();
+    boost.mode = CalibrationOutput.Truncate;
+    const clipped = applyColorCalibration(bright, boost)?;
+    expect(float(clipped.samples[1])).toBe(1.0);
+    boost.mode = CalibrationOutput.RescaleAsNeeded;
+    const rescaled = applyColorCalibration(bright, boost)?;
+    expect(isFinite(float(rescaled.samples[1]))).toBe(true);
+    expect(float(rescaled.samples[1])).toBe(1.0);
+}
+
+test "range normalization covers large finite corrections on both sides of zero" {
+    const image = new Image {width: 3, height: 1, channels: 3, samples: [
+        f32(.03125), f32(1.0), f32(-1.0), f32(.03125), f32(.125), f32(.09375), f32(.03125), f32(.1875), f32(.125)
+    ]};
+    const settings = parseColorCalibration(["0,0,1,1", "full", "0", ".1", "0", "1", "1e308,1,1", "rescale"], 0)?;
+    const out = applyColorCalibration(image, settings)?;
+    expect(float(out.samples[0])).toBe(.515625);
+    expect(float(out.samples[1])).toBe(1.0);
+    expect(float(out.samples[2])).toBe(0.0);
+    const saved = decodeFits(encodeFits(out)?)?;
+    expect(hasCard(saved, "HISTORY YASIP white balance gain R")).toBe(true);
+}

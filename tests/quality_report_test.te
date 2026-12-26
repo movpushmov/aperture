@@ -1,0 +1,90 @@
+import {expect} from "std/testing";
+import {indexOf, replaceAll} from "std/text";
+import {FrameMetrics} from "../src/frame_analysis";
+import {QualityFrame, QualityReport, QualitySource, decodeQualityReport, encodeQualityReport, qualityCsv, validateQualityReport}
+    from "../src/quality_report";
+import {QualityThresholds} from "../src/quality_report_types";
+
+const fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn fixture(): QualityReport {
+    const good = new QualitySource {path: "/images/Ночь, \"M42\".fits", index: 2, format: "FITS", byteCount: 57600,
+        sha256: fingerprint, width: 96, height: 75, channels: 1, topDown: false};
+    const missing = new QualitySource {path: "плохой\nкадр.xisf", index: -1, format: "", byteCount: 0,
+        sha256: "", width: 0, height: 0, channels: 0, topDown: false};
+    const metrics = new FrameMetrics {stars: 32, fwhm: 2.9876543210987654, eccentricity: 0.316,
+        noise: 0.0023445566778899, background: -0.017654321098765432, gradient: 0.01234567899876543, snr: null};
+    return new QualityReport {frames: [new QualityFrame {source: missing, metrics: null, accepted: false,
+        error: "не найден: \"архив\", другой диск"}, new QualityFrame {source: good, metrics: metrics, weight: 1.0123456789987654}],
+        cfa: "auto", reference: 1};
+}
+
+fn hasError<T>(result: Result<T, string>, message: &string): bool => match result {
+    Err(error) => indexOf(error, message, 0) >= 0, Ok(_) => false,
+};
+
+test "Quality report round-trips exact metrics and path while CSV quotes UTF-8 fields" {
+    const report = fixture();
+    const text = encodeQualityReport(report)?;
+    const read = decodeQualityReport(text)?;
+    expect(encodeQualityReport(read)?).toBe(text);
+    expect(read.reference).toBe(1);
+    expect(read.frames[1].source.sha256).toBe(fingerprint);
+    expect(read.frames[1].source.index).toBe(2);
+    expect(read.frames[1].source.topDown).toBe(false);
+    expect(read.frames[1].weight).toBe(1.0123456789987654);
+    match &read.frames[1].metrics {
+        value: FrameMetrics => {
+            expect(value.fwhm ?? 0.0).toBe(2.9876543210987654);
+            expect(value.background ?? 0.0).toBe(-0.017654321098765432);
+            expect(value.snr == null).toBe(true);
+        }, null => { return Err("Missing measurements"); },
+    };
+    const csv = qualityCsv(report)?;
+    expect(indexOf(csv, "ordinal,reference,accepted,path", 0)).toBe(0);
+    expect(indexOf(csv, "\r\n1,true,true,\"/images/Ночь, \"\"M42\"\".fits\",FITS,2,57600,", 0) > 0).toBe(true);
+    expect(indexOf(csv, "\"плохой\nкадр.xisf\"", 0) > 0).toBe(true);
+    expect(indexOf(csv, "\"не найден: \"\"архив\"\", другой диск\"\r\n", 0) > 0).toBe(true);
+}
+
+test "Quality report rejects forged references, malformed records, weight, and metric domains" {
+    let report = fixture();
+    const text = encodeQualityReport(report)?;
+    expect(hasError(decodeQualityReport(replaceAll(text, "\"version\":1", "\"version\":3")), "version")).toBe(true);
+    expect(decodeQualityReport(replaceAll(text, "\"version\":1", "\"version\":2"))).toBeErr();
+    expect(hasError(decodeQualityReport(replaceAll(text, "\"reference\":1", "\"reference\":0")), "reference")).toBe(true);
+    expect(hasError(decodeQualityReport(replaceAll(text, "\"reference\":1", "\"reference\":1,\"reference\":1")), "duplicate")).toBe(true);
+    expect(hasError(decodeQualityReport(replaceAll(text, "\"width\":96", "\"width\":96,\"mystery\":0")), "unknown")).toBe(true);
+    expect(hasError(decodeQualityReport(replaceAll(text, "\"snr\":null", "\"snr\":-1")), "metric")).toBe(true);
+    report.frames[0].accepted = true;
+    expect(hasError(validateQualityReport(report), "failed")).toBe(true);
+    report.frames[0].accepted = false;
+    report.frames[1].weight = 0.0;
+    expect(hasError(validateQualityReport(report), "weights")).toBe(true);
+    report.frames[1].weight = 1.0;
+    report.frames[1].source.path = "relative.fits";
+    expect(hasError(validateQualityReport(report), "absolute")).toBe(true);
+}
+
+test "Quality report persists criteria, pinned decisions and rejected zero weights without weakening the legacy format" {
+    let report = fixture();
+    report.thresholds = new QualityThresholds {maxFwhm: 3.1, weighted: false};
+    report.approval = "FWHM < 3.1 && Weight > 0";
+    report.weighting = "Index == 2 ? 0 : 1";
+    report.reference = -1;
+    report.frames[1].weight = 0.0;
+    report.frames[1].accepted = false;
+    report.frames[1].locked = true;
+    report.frames[1].reason = "Нулевой вес";
+    const json = encodeQualityReport(report)?;
+    expect(indexOf(json, "\"version\":2", 0) > 0).toBe(true);
+    const restored = decodeQualityReport(json)?;
+    expect(encodeQualityReport(restored)?).toBe(json);
+    expect(restored.approval).toBe(report.approval);
+    expect(restored.weighting).toBe(report.weighting);
+    expect(restored.frames[1].locked).toBe(true);
+    expect(restored.frames[1].weight).toBe(0.0);
+    expect(indexOf(qualityCsv(restored)?, ",locked,reason\r\n", 0) > 0).toBe(true);
+    expect(indexOf(qualityCsv(restored)?, ",true,\"Нулевой вес\"\r\n", 0) > 0).toBe(true);
+    expect(decodeQualityReport(replaceAll(json, "\"maxFwhm\":3.1", "\"maxFwhm\":0"))).toBeErr();
+}

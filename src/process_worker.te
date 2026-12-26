@@ -1,0 +1,147 @@
+import {reportFailure} from "./diagnostics";
+import {canonicalize} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {eprint} from "std/io";
+import {clone, read} from "std/memory";
+import {join} from "std/path";
+import {executablePath} from "std/platform";
+import {ownFuture} from "std/tasks";
+import {toString, trim} from "std/text";
+import {loadFits, saveFits} from "./fits";
+import {Image} from "./image";
+import {LiveImage, ViewMask, finishMaskedEdit, validViewId} from "./image_views";
+import {ProcessChoice, applyImageProcess, parseImageProcess, processByCommand, processViewIds} from "./processes";
+import {ProcessStep, RecipeStep, loadRecipe, resolveProcess, saveRecipe} from "./recipe";
+import {applyProcessStep} from "./bound_process";
+import {loadBoundViews, parseViewOptions} from "./view_bindings";
+import {captureWindowWorker} from "./worker_capture";
+
+const workerFlag = "--yasip-image-worker";
+const boundFlag = "--yasip-view-worker";
+const blendFlag = "--yasip-blend-worker";
+const timeoutMillis = 180000;
+const outputLimit = 8192;
+
+export fn isImageWorker(arguments: &string[]): bool => arguments.length > 0 &&
+    (arguments[0] == workerFlag || arguments[0] == boundFlag || arguments[0] == blendFlag);
+
+fn liveIndex(views: &LiveImage[], id: &string): Result<int, string> {
+    for (let i = 0; i < views.length; i += 1) { if views[i].id == id { return Ok(i); } }
+    return Err("Missing image view " + id);
+}
+
+fn stageView(directory: &string, views: &LiveImage[], id: &string): Result<string, string> {
+    const i = liveIndex(views, id)?;
+    const path = join(directory, "view-" + toString(i) + ".fit")?;
+    read(views[i].image, image => saveFits(path, image, AtomicWriteMode.CreateNew))?;
+    return Ok(path);
+}
+
+async fn runStaged(arguments: string[], directory: string, output: string): Result<Image, string> {
+    const executable = executablePath()?;
+    const result = (await ownFuture(captureWindowWorker(executable, arguments, directory, timeoutMillis, outputLimit)))?;
+    if result.timedOut { return Err("Image process timed out"); }
+    if result.status != 0 {
+        const message = trim(result.stderr);
+        return Err(message == "" ? "Image process exited with status " + toString(result.status) : message);
+    }
+    return loadFits(output);
+}
+
+export async fn runImageProcess(command: string, parameters: string[], source: Shared<Image>): Result<Image, string> {
+    const staging = createDirectory(new TempOptions {prefix: "yasip-process-"})?;
+    defer { reportFailure(staging.cleanup()); }
+    const directory = canonicalize(staging.path())?;
+    const input = join(directory, "input.fit")?;
+    const output = join(directory, "output.fit")?;
+    read(source, image => saveFits(input, image, AtomicWriteMode.CreateNew))?;
+    let arguments = [workerFlag, input, output, command];
+    arguments.pushAll(parameters);
+    return await ownFuture(runStaged(arguments, directory, output));
+}
+
+export async fn runImageProcessStep(step: ProcessStep, source: Shared<Image>, views: LiveImage[], activeId: string): Result<Image, string> {
+    const alias = step.targetId ?? activeId;
+    const process = parseImageProcess(resolveProcess(step)?.id, step.parameters, 0)?;
+    let names = processViewIds(process);
+    if names.length == 0 && step.mask == null && step.command != "pixelmath" {
+        return await ownFuture(runImageProcess(step.command, clone(step.parameters), source));
+    }
+    const maskId = match &step.mask { mask: ViewMask => mask.id, null => "" };
+    if maskId != "" {
+        if maskId == activeId { return Err("A view cannot serve as its own mask"); }
+        let present = false;
+        for (let i = 0; i < names.length; i += 1) { if names[i] == maskId { present = true; } }
+        if !present { names.push(maskId); }
+    }
+    const staging = createDirectory(new TempOptions {prefix: "yasip-views-"})?;
+    defer { reportFailure(staging.cleanup()); }
+    const directory = canonicalize(staging.path())?;
+    const input = join(directory, "target.fit")?;
+    const output = join(directory, "output.fit")?;
+    const recipe = join(directory, "step.json")?;
+    saveRecipe(recipe, [RecipeStep.Process(clone(step))])?;
+    let arguments = [boundFlag, input, output, recipe];
+    if activeId != "" { arguments.push("--target-id"); arguments.push(activeId); }
+    for (let i = 0; i < names.length; i += 1) {
+        const id = names[i];
+        if id == alias && id != maskId { continue; }
+        const path = stageView(directory, views, id)?;
+        arguments.push("--view"); arguments.push(id); arguments.push(path);
+    }
+    read(source, image => saveFits(input, image, AtomicWriteMode.CreateNew))?;
+    return await ownFuture(runStaged(arguments, directory, output));
+}
+
+export async fn maskWindowResult(before: Shared<Image>, processed: Image, mask: ViewMask, views: LiveImage[], activeId: string): Result<Image, string> {
+    if mask.id == activeId { return Err("A view cannot serve as its own mask"); }
+    const staging = createDirectory(new TempOptions {prefix: "yasip-mask-"})?;
+    defer { reportFailure(staging.cleanup()); }
+    const directory = canonicalize(staging.path())?;
+    const reference = stageView(directory, views, mask.id)?;
+    const input = join(directory, "before.fit")?;
+    const result = join(directory, "processed.fit")?;
+    const output = join(directory, "output.fit")?;
+    read(before, image => saveFits(input, image, AtomicWriteMode.CreateNew))?;
+    saveFits(result, processed, AtomicWriteMode.CreateNew)?;
+    return await ownFuture(runStaged([blendFlag, input, result, reference, output, mask.id, mask.inverted ? "invert" : "normal"], directory, output));
+}
+
+fn doImageWork(arguments: &string[]): Result<null, string> {
+    if arguments.length < 4 { return Err("Invalid image worker request"); }
+    if arguments[0] == blendFlag {
+        if arguments.length != 7 || !validViewId(arguments[5]) || (arguments[6] != "normal" && arguments[6] != "invert") { return Err("Invalid mask worker request"); }
+        let result = loadFits(arguments[2])?;
+        finishMaskedEdit(loadFits(arguments[1])?, result, loadFits(arguments[3])?, new ViewMask {id: arguments[5], inverted: arguments[6] == "invert"})?;
+        return saveFits(arguments[4], result, AtomicWriteMode.CreateNew);
+    }
+    if arguments[0] == boundFlag {
+        const options = parseViewOptions(arguments, 4)?;
+        if options.start != arguments.length || options.mask != null { return Err("Unexpected view worker arguments"); }
+        const steps = loadRecipe(arguments[3])?;
+        if steps.length != 1 { return Err("Expected a single built-in process"); }
+        match &steps[0] {
+            RecipeStep.Process(step) => {
+                const result = applyProcessStep(loadFits(arguments[1])?, step, loadBoundViews(options.bindings)?, options.targetId)?;
+                return saveFits(arguments[2], result, AtomicWriteMode.CreateNew);
+            },
+            RecipeStep.Plugin(_) => { return Err("Expected a built-in process"); },
+        }
+    }
+    const choice = match processByCommand(arguments[3]) {
+        defined: ProcessChoice => defined,
+        null => { return Err("Unknown image process " + arguments[3]); },
+    };
+    const process = parseImageProcess(choice.id, arguments, 4)?;
+    const image = loadFits(arguments[1])?;
+    const result = applyImageProcess(image, process)?;
+    return saveFits(arguments[2], result, AtomicWriteMode.CreateNew);
+}
+
+export fn runImageWorker(arguments: &string[]): int {
+    return match doImageWork(arguments) {
+        Ok(_) => 0,
+        Err(error) => { eprint(error); return 1; },
+    };
+}

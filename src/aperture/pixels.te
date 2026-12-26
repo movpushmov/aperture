@@ -1,0 +1,24 @@
+// Point operations use the checked native device only in explicit GPU mode.
+// Automatic mode retains the reference arithmetic and cache identity.
+export enum PixelPass {Stretch=1, Curve=2, Linear=3, Green=4, RedBlue=5, Saturation=6, Mask=7, Luminance=8, Mix=9}
+
+@cfg(os == "windows") {
+    import {Pointer, fromAddress} from "std/ffi";
+    import {addressOf, sizeOf} from "std/raw";
+    import native fn run(op: int, values: Pointer, count: int, parameters: Pointer, size: int): int
+        from "aperture_compute.dll" as "ap_points";
+    import native fn device(): int from "aperture_compute.dll" as "ap_point_mode";
+    export fn pointRecipe(): int => unsafe device();
+
+    export fn pixelPass(op: int, values: &mut f32[], params: float[]): bool {
+        if values.length == 0 || params.length == 0 || unsafe sizeOf<f32>() != 8 || unsafe sizeOf<float>() != 8 { return false; }
+        const data = (unsafe addressOf(values[0])).address();
+        const table = (unsafe addressOf(params[0])).address();
+        if (unsafe addressOf(values[values.length - 1])).address() != data + u64(values.length - 1) * 8 ||
+            (unsafe addressOf(params[params.length - 1])).address() != table + u64(params.length - 1) * 8 { return false; }
+        return unsafe run(op, unsafe fromAddress(data), values.length, unsafe fromAddress(table), params.length) != 0;
+    }
+} else {
+    export fn pointRecipe(): int => 0;
+    export fn pixelPass(op: int, values: &mut f32[], params: float[]): bool => false;
+}

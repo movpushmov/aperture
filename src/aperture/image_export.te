@@ -1,0 +1,157 @@
+import {tr} from "../localization";
+import {reportFailure} from "../diagnostics";
+import {canonicalize, readFileBounded} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {isFinite, max, min} from "std/math";
+import {extension, fileName, join} from "std/path";
+import {colorProfile, encodeRgb} from "./image_codec";
+import {endsWith, replaceAll, slice, toLowerCase, trim} from "std/text";
+import {Image, rowsTopDown, validateImage} from "../image";
+import {AstroFormat, saveAstroImage} from "../formats";
+
+fn shortLE(data: &mut u8[], value: int) {
+    data.push(u8(value & 255)); data.push(u8((value >> 8) & 255));
+}
+fn longLE(data: &mut u8[], value: int) {
+    shortLE(data, value); shortLE(data, value >> 16);
+}
+fn tag(data: &mut u8[], key: int, kind: int, count: int, value: int) {
+    shortLE(data, key); shortLE(data, kind); longLE(data, count); longLE(data, value);
+}
+
+@cfg(os == "windows") {
+    import native fn power(x: float, y: float): float from "ucrtbase" as "pow";
+} else {
+    import native fn power(x: float, y: float): float from "m" as "pow";
+}
+
+fn normalized(sample: f32): float {
+    const value = float(sample);
+    return isFinite(value) ? max(0.0, min(1.0, value)) : 0.0;
+}
+
+fn linearLight(x: float): float =>
+    x <= 0.04045 ? x / 12.92 : unsafe power((x + 0.055) / 1.055, 2.4);
+
+fn encodeLight(value: float, p3: bool): float {
+    const x = max(0.0, min(1.0, value));
+    if !p3 { return unsafe power(x, 256.0 / 563.0); }
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * (unsafe power(x, 1.0 / 2.4)) - 0.055;
+}
+
+// Linear transforms computed from the three ColorSync profiles' XYZ
+// colorants, normalized to keep neutral tones neutral. Quantize only once.
+fn convertRGB(rgb: &mut float[], p3: bool) {
+    const red = linearLight(rgb[0]);
+    const green = linearLight(rgb[1]);
+    const blue = linearLight(rgb[2]);
+    if p3 {
+        rgb[0] = encodeLight(0.82239 * red + 0.17761 * green, true);
+        rgb[1] = encodeLight(0.03318 * red + 0.96682 * green, true);
+        rgb[2] = encodeLight(0.017077 * red + 0.072389 * green + 0.910534 * blue, true);
+    } else {
+        rgb[0] = encodeLight(0.7151 * red + 0.2849 * green, false);
+        rgb[1] = encodeLight(green, false);
+        rgb[2] = encodeLight(0.041176 * green + 0.958824 * blue, false);
+    }
+}
+
+// One interleaved, unsigned RGB strip. Conversion is confined to the exported
+// file. Use the original samples, including low bits, even for a 16-bit TIFF.
+export fn renderTiff(image: &Image, depth: int, profile: &u8[], space: string = "sRGB"): Result<u8[], string> {
+    validateImage(image)?;
+    if depth != 8 && depth != 16 { return Err(tr("Выберите 8 или 16 бит")); }
+    const p3 = space == "Display P3";
+    const convert = space != "sRGB";
+    if convert && !p3 && space != "Adobe RGB (1998)" { return Err(tr("Неизвестный цветовой профиль")); }
+    let rgb = [0.0, 0.0, 0.0];
+    const plane = image.width * image.height;
+    const byteCount = plane * 3 * (depth / 8);
+    const size = 8 + 2 + 11 * 12 + 4;
+    const offset = size + 6 + profile.length + profile.length % 2;
+    let data: u8[] = [73, 73, 42, 0, 8, 0, 0, 0];
+    data.reserve(offset + byteCount);
+    shortLE(data, 11);
+    tag(data, 256, 4, 1, image.width);
+    tag(data, 257, 4, 1, image.height);
+    tag(data, 258, 3, 3, size);
+    tag(data, 259, 3, 1, 1);
+    tag(data, 262, 3, 1, 2);
+    tag(data, 273, 4, 1, offset);
+    tag(data, 277, 3, 1, 3);
+    tag(data, 278, 4, 1, image.height);
+    tag(data, 279, 4, 1, byteCount);
+    tag(data, 284, 3, 1, 1);
+    tag(data, 34675, 7, profile.length, size + 6);
+    longLE(data, 0);
+    for (let i = 0; i < 3; i += 1) { shortLE(data, depth); }
+    data.pushAll(profile);
+    if profile.length % 2 != 0 { data.push(u8(0)); }
+    const top = rowsTopDown(image);
+    const maximum = depth == 16 ? 65535.0 : 255.0;
+    for (let y = 0; y < image.height; y += 1) {
+        const start = (top ? y : image.height - 1 - y) * image.width;
+        for (let x = 0; x < image.width; x += 1) {
+            for (let c = 0; c < 3; c += 1) {
+                rgb[c] = normalized(image.samples[start + x + (image.channels == 1 ? 0 : c * plane)]);
+            }
+            if convert { convertRGB(rgb, p3); }
+            for (let c = 0; c < 3; c += 1) {
+                const scalar = int(rgb[c] * maximum + 0.5);
+                if depth == 16 { shortLE(data, scalar); } else { data.push(u8(scalar)); }
+            }
+        }
+    }
+    return Ok(data);
+}
+
+export fn imageSuffix(format: &string): string => match format {
+    "FITS" => ".fits", "XISF" => ".xisf", "TIFF" => ".tif", "PNG" => ".png", "JPEG" => ".jpg", _ => "",
+};
+
+export fn suggestedImageName(source: &string): string {
+    let name = match fileName(source) { Ok(v) => v ?? "", Err(_) => "" };
+    const suffix = match extension(name) { Ok(v) => v ?? "", Err(_) => "" };
+    name = trim(slice(name, 0, name.length - suffix.length));
+    const labels = ["_master", "_lrgb", "_rgb"];
+    for (let i = 0; i < labels.length; i += 1) {
+        if name.length > labels[i].length && endsWith(toLowerCase(name), labels[i]) {
+            name = slice(name, 0, name.length - labels[i].length);
+        }
+    }
+    if name == "" || name.length > 105 { return "aperture-result"; }
+    return replaceAll(replaceAll(replaceAll(name, ":", "-"), "\n", "-"), "\r", "-") + "_final";
+}
+
+export fn withFileSuffix(path: &string, suffix: &string): string {
+    const lower = toLowerCase(path);
+    if endsWith(lower, toLowerCase(suffix)) || (suffix == ".jpg" && endsWith(lower, ".jpeg")) ||
+        (suffix == ".tif" && endsWith(lower, ".tiff")) { return path; }
+    return path + suffix;
+}
+
+export fn exportFrame(path: &string, image: &Image, format: &string, depth: int, space: string = "sRGB"): Result<null, string> {
+    if format == "FITS" || format == "XISF" {
+        return saveAstroImage(path, image, format == "XISF" ? AstroFormat.Xisf : AstroFormat.Fits, AtomicWriteMode.CreateNew);
+    }
+    if imageSuffix(format) == "" { return Err(tr("Неизвестный формат изображения")); }
+    const profilePath = colorProfile(space)?;
+    const profile = readFileBounded(profilePath, 1048576)?;
+    const data = renderTiff(image, format == "JPEG" ? 8 : depth, profile, space)?;
+    if format == "TIFF" {
+        writeBytesAtomic(path, data, AtomicWriteMode.CreateNew)?;
+        return Ok(null);
+    }
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-export-"})?;
+    defer { reportFailure(tmp.cleanup()); }
+    const root = canonicalize(tmp.path())?;
+    const output = join(root, "rgb" + imageSuffix(format))?;
+    encodeRgb(root, output, format, data, image.width, image.height, format == "JPEG" ? 8 : depth, profile.length)?;
+    const encoded = readFileBounded(output, 512 * 1024 * 1024)?;
+    if format == "PNG" && (encoded.length < 33 || int(encoded[24]) != depth) {
+        return Err(tr("Системный кодировщик изменил разрядность PNG"));
+    }
+    writeBytesAtomic(path, encoded, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}

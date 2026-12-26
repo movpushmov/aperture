@@ -1,0 +1,56 @@
+import {fromAddress} from "std/ffi";
+import {isFinite} from "std/math";
+import {loadF32, storeF32} from "std/raw";
+import {Image, missingSample} from "../image";
+
+export struct Tile {
+    x: int;
+    y: int;
+    width: int;
+    height: int;
+}
+
+export fn fillTile(image: &Image, tile: &Tile, address: u64) {
+    let channel = 0;
+    let index: u64 = 0;
+    while channel < image.channels {
+        let row = 0;
+        while row < tile.height {
+            let column = 0;
+            const start = (channel * image.height + tile.y + row) * image.width + tile.x;
+            while column < tile.width {
+                unsafe storeF32(unsafe fromAddress(address + index * u64(4)), image.samples[start + column]);
+                index += u64(1);
+                column += 1;
+            }
+            row += 1;
+        }
+        channel += 1;
+    }
+}
+
+export fn commitTile(image: &mut Image, tile: &Tile, address: u64, x: int, y: int, stride: int): Result<null, string> {
+    let channel = 0;
+    let index: u64 = 0;
+    while channel < image.channels {
+        let row = 0;
+        while row < tile.height {
+            let column = 0;
+            const start = (channel * image.height + tile.y + row) * image.width + tile.x;
+            while column < tile.width {
+                const value = unsafe loadF32(unsafe fromAddress(address + index * u64(4)));
+                if !isFinite(value) && value == value { return Err("The plug-in returned an infinite pixel value"); }
+                if tile.x + column >= x && tile.x + column < x + stride && tile.y + row >= y && tile.y + row < y + stride {
+                    image.samples[start + column] = finiteSample(value);
+                }
+                index += u64(1);
+                column += 1;
+            }
+            row += 1;
+        }
+        channel += 1;
+    }
+    return Ok(null);
+}
+
+fn finiteSample(value: f32): f32 => isFinite(value) ? value : missingSample();

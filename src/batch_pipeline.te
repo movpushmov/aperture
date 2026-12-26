@@ -1,0 +1,275 @@
+import {tr} from "./localization";
+import {metadata, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+import {fileName, join, parent} from "std/path";
+import {startsWith, slice, toString} from "std/text";
+import {BatchArtifact, BatchCache, batchRecipeKey, batchSubdirectory, ensureBatchDirectory, openBatchCache, publishBatchArtifact, verifiedBatchOutput}
+    from "./batch_cache";
+import {BatchFrame, BatchGroup, BatchLayout} from "./batch_catalog";
+import {BatchExposure, BatchGroupProduct, integrateBatchGroup, measureBatchExposure, selectBatchReference} from "./batch_integration";
+import {BatchManifest, batchJson, layoutBatchManifest, loadBatchManifest, parseBatchJson, saveBatchManifest} from "./batch_manifest";
+import {checkBatchSources, reduceBatchLight, verifyBatchSources} from "./batch_reduction";
+
+const maximumReportBytes = 16 * 1024 * 1024;
+
+export struct BatchOutputFile {path: string; sha256: string; bytes: int;}
+export struct BatchGroupResult {
+    id: string;
+    target: string;
+    filter: string;
+    status: string;
+    image: BatchOutputFile | null = null;
+    coverage: BatchOutputFile | null = null;
+    inputs: int[];
+    weights: float[];
+    reference: int = -1;
+    issues: string[];
+    reused: bool = false;
+}
+
+export struct BatchRunReport {
+    version: int = 1;
+    key: string;
+    manifestPath: string;
+    directory: string;
+    phase: string = "calibrating";
+    message: string = "";
+    done: int = 0;
+    total: int = 0;
+    cachedInputs: int = 0;
+    groups: BatchGroupResult[];
+    diagnostics: string[];
+}
+
+export fn loadBatchRunReport(path: &string): Result<BatchRunReport, string> =>
+    parseBatchJson<BatchRunReport>(readFileTextBounded(path, maximumReportBytes)?);
+
+export fn saveBatchRunReport(path: &string, report: &BatchRunReport): Result<null, string> {
+    const json = batchJson(report)?;
+    if json.length >= maximumReportBytes { return Err("Batch report exceeds 16 MiB"); }
+    writeTextAtomic(path, json + "\n", AtomicWriteMode.Replace)?;
+    return Ok(null);
+}
+
+fn reuseFile(path: &BatchOutputFile, directory: &string): bool {
+    return match parent(path.path) {
+        Ok(actual) => (actual ?? "") == directory && verifiedBatchOutput(path.path, path.sha256, path.bytes),
+        Err(_) => false,
+    };
+}
+
+fn groupRecord(directory: &string, id: &string): Result<string, string> {
+    if id == "" || (fileName(id)? ?? "") != id || startsWith(id, ".") { return Err("Invalid batch group identifier"); }
+    return join(directory, "group-" + id + ".json");
+}
+
+fn reusedGroup(directory: &string, group: &BatchGroup): BatchGroupResult | null {
+    const loaded = match groupRecord(directory, group.id) {
+        Ok(path) => match readFileTextBounded(path, maximumReportBytes) {
+            Ok(text) => parseBatchJson<BatchGroupResult>(text), Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let row = match loaded { Ok(value) => value, Err(_) => { return null; }, };
+    if row.status != "done" || row.id != group.id || row.inputs.length == 0 || row.inputs.length != row.weights.length {
+        return null;
+    }
+    match &row.image {
+        image: BatchOutputFile => { if !reuseFile(image, directory) { return null; } },
+        null => { return null; },
+    };
+    match &row.coverage {
+        coverage: BatchOutputFile => { if !reuseFile(coverage, directory) { return null; } }, null => {},
+    };
+    row.reused = true;
+    return row;
+}
+
+fn announce(report: &BatchRunReport, onProgress: fn(&BatchRunReport): Result<null, string>): Result<null, string> {
+    saveBatchRunReport(join(report.directory, "report.yasip-batch.json")?, report)?;
+    return onProgress(report);
+}
+
+fn describeInput(input: &BatchFrame): string => input.source.path + " [" + toString(input.source.index) + "]";
+
+fn publishFile(directory: &string, name: &string, artifact: &BatchArtifact): Result<BatchOutputFile, string> =>
+    Ok(new BatchOutputFile {path: publishBatchArtifact(directory, name, artifact)?, sha256: artifact.sha256, bytes: artifact.bytes});
+
+fn publishGroup(directory: &string, group: &BatchGroup, product: &BatchGroupProduct): Result<BatchGroupResult, string> {
+    const stem = group.id + "_master";
+    const image = publishFile(directory, stem, product.image)?;
+    const coverage: BatchOutputFile | null = match &product.coverage {
+        value: BatchArtifact => publishFile(directory, group.id + "_coverage", value)?, null => null,
+    };
+    const row = new BatchGroupResult {id: group.id, target: group.target, filter: group.filter, status: "done",
+        image: image, coverage: coverage, inputs: clone(product.input), weights: clone(product.weights),
+        reference: product.reference, issues: clone(product.issues), reused: product.image.reused};
+    return Ok(row);
+}
+
+fn failedGroup(group: &BatchGroup, error: &string, status: &string): BatchGroupResult =>
+    new BatchGroupResult {id: group.id, target: group.target, filter: group.filter, status: status, inputs: [], weights: [], issues: [error]};
+
+fn newGroupResult(directory: &string, cache: &BatchCache, manifest: &BatchManifest, group: &BatchGroup,
+    members: &BatchExposure[], common: BatchExposure | null): BatchGroupResult {
+    if !group.complete { return failedGroup(group, tr("В плане отсутствует необходимая калибровка"), "blocked"); }
+    const integrated = integrateBatchGroup(cache, manifest.frames, group, members, common, manifest.options);
+    const published = match integrated {
+        Ok(product) => publishGroup(directory, group, product), Err(reason) => Err(reason),
+    };
+    return match published {
+        Ok(row) => row, Err(reason) => failedGroup(group, reason, "failed"),
+    };
+}
+
+fn groupExposures(group: &BatchGroup, layout: &BatchLayout, exposures: &Map<int,BatchExposure>): BatchExposure[] {
+    let result: BatchExposure[] = [];
+    for (let i = 0; i < group.routes.length; i += 1) {
+        const route = &layout.routes[group.routes[i]];
+        match exposures.get(route.light) {
+            value: BatchExposure => { result.pushMove(value); }, null => {},
+        };
+    }
+    return result;
+}
+
+fn sharedReferences(manifest: &BatchManifest, layout: &BatchLayout, exposures: &Map<int,BatchExposure>,
+    reused: &Map<string,BatchGroupResult>): Result<Map<string,BatchExposure>, string> {
+    let references = Map<string,BatchExposure>.make();
+    if !manifest.options.align || !manifest.options.sharedReference { return Ok(references); }
+    let candidates = Map<string,BatchExposure[]>.make();
+    let pinned = Map<string,int>.make();
+    for (let i = 0; i < layout.groups.length; i += 1) {
+        const group = &layout.groups[i];
+        if !group.complete { continue; }
+        let members = candidates.get(group.referenceSet) ?? [];
+        members.pushAll(groupExposures(group, layout, exposures));
+        candidates.set(group.referenceSet, members);
+        match reused.get(group.id) {
+            row: BatchGroupResult => {
+                if (pinned.get(group.referenceSet) ?? row.reference) != row.reference {
+                    return Err("Saved batch groups disagree about their common registration reference");
+                }
+                pinned.set(group.referenceSet, row.reference);
+            }, null => {},
+        };
+    }
+    const keys = candidates.keys();
+    for (let i = 0; i < keys.length; i += 1) {
+        const values = candidates.get(keys[i]) ?? [];
+        const saved = pinned.get(keys[i]);
+        if saved != null {
+            match exposures.get(saved) {
+                value: BatchExposure => { references.set(keys[i], value); },
+                null => { return Err("The previously used shared registration reference is unavailable"); },
+            };
+            continue;
+        }
+        match selectBatchReference(values, manifest.frames, manifest.options)? {
+            value: BatchExposure => { references.set(keys[i], value); }, null => {},
+        };
+    }
+    return Ok(references);
+}
+
+export fn runBatch(manifest: &BatchManifest, output: &string,
+    onProgress: fn(&BatchRunReport): Result<null, string>): Result<BatchRunReport, string> {
+    const layout = layoutBatchManifest(manifest)?;
+    const sources = verifyBatchSources(manifest)?;
+    const key = batchRecipeKey("batch-run", [batchJson(manifest)?])?;
+    const root = ensureBatchDirectory(output)?;
+    const directory = batchSubdirectory(root, "batch-" + slice(key, 0, 16))?;
+    const path = join(directory, "plan.yasip-batch.json")?;
+    if metadata(path)? == null {
+        match saveBatchManifest(path, manifest, AtomicWriteMode.CreateNew) {
+            Ok(_) => {}, Err(error) => { if metadata(path)? == null { return Err(error); } },
+        };
+    }
+    if batchRecipeKey("batch-run", [batchJson(loadBatchManifest(path)?)?])? != key {
+        return Err("Batch destination belongs to a different plan");
+    }
+    const cache = openBatchCache(root)?;
+    let report = new BatchRunReport {key: key, manifestPath: path, directory: directory, groups: [],
+        diagnostics: clone(layout.diagnostics), total: layout.routes.length + layout.groups.length,
+        message: tr("Проверены исходные кадры")};
+    announce(report, clone(onProgress))?;
+    let reused = Map<string,BatchGroupResult>.make();
+    for (let i = 0; i < layout.groups.length; i += 1) {
+        const group = &layout.groups[i];
+        if group.complete {
+            match reusedGroup(directory, group) {
+                item: BatchGroupResult => { reused.set(group.id, item); }, null => {},
+            };
+        }
+    }
+    let exposures = Map<int,BatchExposure>.make();
+    let preparationErrors = Map<int,string>.make();
+    let needsCalibration = Map<int,bool>.make();
+    const allComplete = reused.values().length == layout.groups.length;
+    if !allComplete {
+        for (let i = 0; i < layout.groups.length; i += 1) {
+            const group = &layout.groups[i];
+            if !group.complete || (reused.has(group.id) && !(manifest.options.align && manifest.options.sharedReference)) { continue; }
+            for (let j = 0; j < group.routes.length; j += 1) { needsCalibration.set(group.routes[j], true); }
+        }
+    }
+    for (let i = 0; i < layout.routes.length; i += 1) {
+        if needsCalibration.has(i) {
+            const route = &layout.routes[i];
+            const prepared = match reduceBatchLight(cache, sources, manifest.frames, route, manifest.options) {
+                Ok(artifact) => measureBatchExposure(route.light, artifact, manifest.options),
+                Err(reason) => Err(reason),
+            };
+            match prepared {
+                Ok(item) => {
+                    report.message = item.artifact.reused ? tr("Восстановлен откалиброванный кадр") : tr("Откалиброван кадр");
+                    if item.artifact.reused { report.cachedInputs += 1; }
+                    exposures.set(route.light, item);
+                },
+                Err(error) => {
+                    preparationErrors.set(route.light, describeInput(manifest.frames[route.light]) + ": " + error);
+                    report.message = tr("Ошибка подготовки кадра");
+                },
+            };
+        } else { report.message = tr("Используется сохранённый результат"); }
+        report.done += 1;
+        onProgress(report)?;
+    }
+    if !allComplete { checkBatchSources(sources)?; }
+    const references = allComplete ? Map<string,BatchExposure>.make() : sharedReferences(manifest, layout, exposures, reused)?;
+    report.phase = "integrating";
+    for (let i = 0; i < layout.groups.length; i += 1) {
+        const group = &layout.groups[i];
+        let result = match reused.get(group.id) {
+            row: BatchGroupResult => row,
+            null => newGroupResult(directory, cache, manifest, group, groupExposures(group, layout, exposures), references.get(group.referenceSet)),
+        };
+        if !reused.has(group.id) {
+            for (let j = 0; j < group.routes.length; j += 1) {
+                const id = layout.routes[group.routes[j]].light;
+                match preparationErrors.get(id) {
+                    error: string => {
+                        result.issues.push(error);
+                        if result.status == "done" { result.status = "partial"; }
+                    }, null => {},
+                };
+            }
+            if result.status == "done" {
+                writeTextAtomic(groupRecord(directory, group.id)?, batchJson(result)? + "\n", AtomicWriteMode.Replace)?;
+            }
+        }
+        report.message = result.status == "done" ? tr("Готова группа ") + group.filter : tr("Проверьте группу ") + group.filter;
+        report.groups.pushMove(result);
+        report.done += 1;
+        announce(report, clone(onProgress))?;
+    }
+    report.phase = "complete";
+    for (let i = 0; i < report.groups.length; i += 1) {
+        if report.groups[i].status != "done" { report.phase = "partial"; break; }
+    }
+    report.message = report.phase == "complete" ? tr("Серия обработана") : tr("Обработка завершена с ошибками групп");
+    announce(report, onProgress)?;
+    return Ok(report);
+}

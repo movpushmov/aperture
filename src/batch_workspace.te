@@ -1,0 +1,283 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {FileMetadata, metadata} from "std/fs";
+import {clone} from "std/memory";
+import {join, parent} from "std/path";
+import {Store, store} from "std/reactivity";
+import {DocumentDialogError} from "std/system/documents/dialogs";
+import {documentDialogs} from "./file_panels";
+import {Future, ownFuture, sleep} from "std/tasks";
+import {startsWith, toString, trim} from "std/text";
+import {WindowSize, Node} from "std/ui";
+import {BatchInput, BatchLayout} from "./batch_catalog_types";
+import {BatchManifest, BatchPlanRequest, batchJson, layoutBatchManifest, loadBatchManifest} from "./batch_manifest";
+import {BatchPanelAction, BatchPanelDiagnostic, BatchPanelForm, BatchPanelGroup, BatchPanelPhase, BatchPanelResult, BatchPanelState,
+    appendBatchPanelPaths, batchPanel, newBatchPanelForm, readBatchPanelOptions, readBatchPanelOutput, restoreBatchPanel} from "./batch_panel";
+import {BatchOutputFile, BatchRunReport, loadBatchRunReport} from "./batch_pipeline";
+import {processBatchInWorker, scanBatchInWorker} from "./batch_worker";
+
+struct SavedPlan {manifest: BatchManifest; request: string;}
+
+export struct BatchWorkspace {
+    visible: Store<bool>;
+    private form: BatchPanelForm;
+    private state: Store<BatchPanelState>;
+    private task: Store<Future<null> | null>;
+    private generation: Store<int>;
+    private planned: Store<SavedPlan | null>;
+}
+
+export fn newBatchWorkspace(): BatchWorkspace => new BatchWorkspace {
+    visible: store(false), form: newBatchPanelForm(), state: store(new BatchPanelState {}),
+    task: store<Future<null> | null>(null), generation: store(0), planned: store<SavedPlan | null>(null),
+};
+
+fn batchError(workspace: &BatchWorkspace, error: &string) {
+    workspace.state.value.error = clone(error);
+    workspace.state.value.phase = BatchPanelPhase.Failed;
+}
+
+export fn stopBatchWorkspace(workspace: &BatchWorkspace) {
+    const running = workspace.task.value;
+    match running {
+        active: Future<null> => {
+            workspace.generation.value += 1;
+            workspace.task.value = null;
+            active.cancel();
+            reportFailure(workspace.state.update(state => {
+                state.phase = BatchPanelPhase.Stopped;
+                state.status = tr("Остановлено. Сохранённые результаты доступны при повторном запуске.");
+            }));
+        }, null => {},
+    };
+}
+
+fn batchInputs(form: &BatchPanelForm): Result<BatchPlanRequest, string> =>
+    Ok(new BatchPlanRequest {inputs: form.inputs.value, options: readBatchPanelOptions(form)?, allImages: form.allImages.value});
+
+fn showBatchLayout(workspace: &BatchWorkspace, manifest: &BatchManifest, layout: &BatchLayout) {
+    let groups: BatchPanelGroup[] = [];
+    let diagnostics: BatchPanelDiagnostic[] = [];
+    for (let i = 0; i < layout.diagnostics.length; i += 1) {
+        const detail = layout.diagnostics[i];
+        diagnostics.pushMove(new BatchPanelDiagnostic {message: detail, blocking: startsWith(detail, "ERROR")});
+    }
+    for (let i = 0; i < layout.groups.length; i += 1) {
+        const group = &layout.groups[i];
+        let nights: string[] = [];
+        let exposures: float[] = [];
+        for (let j = 0; j < group.routes.length; j += 1) {
+            const light = &manifest.frames[layout.routes[group.routes[j]].light];
+            if light.session != "" && !nights.includes(light.session) { nights.push(light.session); }
+            if light.exposure >= 0.0 && !exposures.includes(light.exposure) { exposures.push(light.exposure); }
+        }
+        groups.pushMove(new BatchPanelGroup {id: group.id, target: group.target, filter: group.filter,
+            nights: nights, exposures: exposures, lights: group.routes.length, complete: group.complete});
+    }
+    reportFailure(workspace.state.update(state => {
+        state.groups = clone(groups); state.diagnostics = clone(diagnostics);
+        state.status = tr("Проверено изображений ") + toString(manifest.frames.length);
+        state.error = ""; state.results = []; state.completed = 0; state.total = 0;
+    }));
+}
+
+fn showBatchReport(workspace: &BatchWorkspace, report: &BatchRunReport) {
+    let results: BatchPanelResult[] = [];
+    let diagnostics: BatchPanelDiagnostic[] = [];
+    for (let i = 0; i < report.diagnostics.length; i += 1) {
+        const detail = report.diagnostics[i];
+        diagnostics.pushMove(new BatchPanelDiagnostic {message: detail, blocking: startsWith(detail, "ERROR")});
+    }
+    for (let i = 0; i < report.groups.length; i += 1) {
+        const group = &report.groups[i];
+        match &group.image {
+            file: BatchOutputFile => {
+                results.pushMove(new BatchPanelResult {path: file.path, group: group.id, target: group.target,
+                    filter: group.filter, reused: group.reused});
+            }, null => {},
+        };
+        for (let j = 0; j < group.issues.length; j += 1) {
+            diagnostics.pushMove(new BatchPanelDiagnostic {message: group.issues[j], source: group.id, blocking: group.status != "done"});
+        }
+    }
+    reportFailure(workspace.state.update(state => {
+        state.completed = report.done; state.total = report.total; state.status = report.message;
+        state.results = clone(results); state.diagnostics = clone(diagnostics);
+        if report.phase == "complete" || report.phase == "partial" { state.phase = BatchPanelPhase.Complete; }
+    }));
+}
+
+async fn workBatch(workspace: BatchWorkspace, request: BatchPlanRequest, saved: BatchManifest | null, stamp: string,
+    output: string, execute: bool, generation: int): null {
+    await sleep(1);
+    const loaded: Result<BatchManifest, string> = match saved {
+        manifest: BatchManifest => Ok(manifest),
+        null => await ownFuture(scanBatchInWorker(request)),
+    };
+    if generation != workspace.generation.value { return null; }
+    const manifest = match loaded {
+        Ok(value) => value,
+        Err(error) => { reportFailure(workspace.task.set(null)); batchError(workspace, error); return null; },
+    };
+    const layout = match layoutBatchManifest(manifest) {
+        Ok(value) => value,
+        Err(error) => { reportFailure(workspace.task.set(null)); batchError(workspace, error); return null; },
+    };
+    reportFailure(workspace.planned.set(new SavedPlan {manifest: clone(manifest), request: stamp}));
+    showBatchLayout(workspace, manifest, layout);
+    if execute {
+        reportFailure(workspace.state.update(state => { state.phase = BatchPanelPhase.Running; }));
+        const target = clone(workspace);
+        const result = await ownFuture(processBatchInWorker(manifest, output, progress => {
+            if generation == target.generation.value { showBatchReport(target, progress); }
+        }));
+        if generation != workspace.generation.value { return null; }
+        match result {
+            Ok(report) => { showBatchReport(workspace, report); },
+            Err(error) => { batchError(workspace, error); },
+        };
+    } else {
+        reportFailure(workspace.state.update(state => { state.phase = BatchPanelPhase.Idle; }));
+    }
+    reportFailure(workspace.task.set(null));
+    return null;
+}
+
+fn startBatch(workspace: &BatchWorkspace, execute: bool): Result<null, string> {
+    if workspace.task.value != null { return Ok(null); }
+    const request = batchInputs(workspace.form)?;
+    if request.inputs.length == 0 { return Err(tr("Выберите кадры серии")); }
+    const output = trim(readBatchPanelOutput(workspace.form));
+    if execute && output == "" { return Err(tr("Выберите папку результата")); }
+    const signature = batchJson(request)?;
+    const saved: BatchManifest | null = match workspace.planned.value {
+        plan: SavedPlan => execute && plan.request == signature ? clone(plan.manifest) : null,
+        null => null,
+    };
+    const generation = workspace.generation.value + 1;
+    workspace.generation.value = generation;
+    reportFailure(workspace.state.update(state => {
+        state.phase = BatchPanelPhase.Analyzing; state.status = tr("Проверяю заголовки и состав серии"); state.error = "";
+        state.completed = 0; state.total = 0;
+    }));
+    workspace.task.value = workBatch(clone(workspace), request, saved, signature, output, execute, generation);
+    return Ok(null);
+}
+
+fn restorePlan(workspace: &BatchWorkspace, path: &string): Result<null, string> {
+    const manifest = loadBatchManifest(path)?;
+    const layout = layoutBatchManifest(manifest)?;
+    let inputs: BatchInput[] = [];
+    for (let i = 0; i < manifest.frames.length; i += 1) {
+        const frame = &manifest.frames[i];
+        inputs.pushMove(new BatchInput {path: frame.source.path, index: frame.source.index,
+            role: frame.role, session: frame.session, filter: frame.filter, target: frame.target});
+    }
+    const folder = parent(path)? ?? "";
+    const previous = loadBatchRunReport(join(folder, "report.yasip-batch.json")?);
+    const destination = match &previous {
+        Ok(_) => parent(folder)? ?? folder, Err(_) => trim(readBatchPanelOutput(workspace.form)),
+    };
+    restoreBatchPanel(workspace.form, inputs, manifest.options, destination, false);
+    const request = batchInputs(workspace.form)?;
+    showBatchLayout(workspace, manifest, layout);
+    workspace.planned.value = new SavedPlan {manifest: manifest, request: batchJson(request)?};
+    workspace.state.value.phase = BatchPanelPhase.Idle;
+    workspace.state.value.status = tr("Открыт сохранённый план");
+    match previous {
+        Ok(report) => {
+            showBatchReport(workspace, report);
+            if report.phase != "complete" && report.phase != "partial" {
+                workspace.state.value.phase = BatchPanelPhase.Stopped;
+            }
+        }, Err(_) => {},
+    };
+    return Ok(null);
+}
+
+fn addBatchPaths(workspace: &BatchWorkspace, paths: &string[]): Result<null, string> {
+    appendBatchPanelPaths(workspace.form, paths)?;
+    workspace.planned.value = null;
+    workspace.state.value = new BatchPanelState {status: tr("Готово к проверке серии")};
+    return Ok(null);
+}
+
+@cfg(os == "macos") {
+    import {AppKitPanelMode, AppKitPanelRequest, NSOpenPanel} from "native/macos/AppKit";
+
+    fn chooseBatchFiles(workspace: &BatchWorkspace): Result<null, string> {
+        const target = clone(workspace);
+        const request = new AppKitPanelRequest {mode: AppKitPanelMode.MultiFile, title: tr("Кадры пакетной обработки"),
+            extensions: ["fit", "fits", "fts", "fz", "xisf"], suggestedName: null, startDirectory: null, allowMultiple: true};
+        return NSOpenPanel.withSelection(request, paths => addBatchPaths(target, paths));
+    }
+
+    fn chooseBatchOutput(workspace: &BatchWorkspace): Result<null, string> {
+        const form = clone(workspace.form);
+        const request = new AppKitPanelRequest {mode: AppKitPanelMode.OpenFolder, title: tr("Папка результата"),
+            extensions: [], suggestedName: null, startDirectory: null, allowMultiple: false};
+        return NSOpenPanel.withSelection(request, paths => {
+            if paths.length != 1 { return Err(tr("Выберите папку результата")); }
+            form.params.values.output = paths[0];
+            return Ok(null);
+        });
+    }
+}
+@cfg(os == "windows") {
+    import {pickFiles, pickFolder} from "./file_panels";
+    fn chooseBatchFiles(workspace: &BatchWorkspace): Result<null, string> {
+        match pickFiles(tr("Кадры пакетной обработки")) {
+            Ok(paths) => { return addBatchPaths(workspace, paths); },
+            Err(reason) => { return reason == "cancelled" ? Ok(null) : Err(reason); },
+        }
+    }
+    fn chooseBatchOutput(workspace: &BatchWorkspace): Result<null, string> {
+        const path = pickFolder(workspace.form.params.fields.output.value)?;
+        if path != "" { workspace.form.params.values.output = path; }
+        return Ok(null);
+    }
+}
+@cfg(os != "windows" && os != "macos") {
+    fn chooseBatchFiles(workspace: &BatchWorkspace): Result<null, string> {
+        const target = clone(workspace);
+        return dialogError(documentDialogs().withOpenFile(path => addBatchPaths(target, [path])));
+    }
+    fn chooseBatchOutput(workspace: &BatchWorkspace): Result<null, string> {
+        return Err(tr("Введите путь к папке результата в поле"));
+    }
+}
+
+fn dialogError(result: Result<null, DocumentDialogError>): Result<null, string> => match result {
+    Ok(_) => Ok(null),
+    Err(error) => match error {
+        DocumentDialogError.Cancelled => Ok(null),
+        DocumentDialogError.Unavailable => Err(tr("Системный диалог недоступен")),
+        DocumentDialogError.Failed(reason) => Err(reason),
+    },
+};
+
+fn dispatchBatch(workspace: &BatchWorkspace, action: BatchPanelAction, openResult: fn(&string): Result<null, string>): Result<null, string> {
+    return match action {
+        BatchPanelAction.ChooseFiles => chooseBatchFiles(workspace),
+        BatchPanelAction.ChooseOutput => chooseBatchOutput(workspace),
+        BatchPanelAction.Restore => {
+            const target = clone(workspace);
+            dialogError(documentDialogs().withOpenFile(path => restorePlan(target, path)))
+        },
+        BatchPanelAction.Analyze => startBatch(workspace, false),
+        BatchPanelAction.Start => startBatch(workspace, true),
+        BatchPanelAction.Stop => { stopBatchWorkspace(workspace); Ok(null) },
+        BatchPanelAction.OpenResult(path) => { openResult(path)?; workspace.visible.value = false; Ok(null) },
+        BatchPanelAction.Close => { stopBatchWorkspace(workspace); workspace.visible.value = false; Ok(null) },
+    };
+}
+
+export fn batchWorkspaceNode(workspace: &BatchWorkspace, size: &WindowSize, openResult: fn(&string): Result<null, string>): Node {
+    const target = clone(workspace);
+    const open = clone(openResult);
+    return batchPanel(workspace.form, workspace.state.value, size, action => {
+        match dispatchBatch(target, action, clone(open)) {
+            Ok(_) => {}, Err(error) => { if error != "cancelled" { batchError(target, error); } },
+        };
+    });
+}

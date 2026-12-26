@@ -1,0 +1,37 @@
+import {applyLanguage} from "./system_language";
+import {loadPreferences} from "./aperture/studio_state";
+import {configureRuntime} from "./aperture/resources";
+import {eprint} from "std/io";
+import {args} from "std/process";
+import {isWasmWorker, runWasmWorker} from "./plugins/runner";
+import {isImageWorker, runImageWorker} from "./process_worker";
+import {isStatisticsJob, runStatisticsWorker} from "./statistics_job";
+import {isStackWorker, runStackWorker} from "./stack_job";
+import {isQualityWorker, runQualityWorker} from "./quality_job";
+import {isBatchWorker, runBatchWorker} from "./batch_worker";
+import {isGraphWorker, runGraphWorker} from "./aperture/worker";
+import {runViewerPaths} from "./viewer";
+
+async fn main(): int {
+    match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; } }
+    const language = match loadPreferences() { Ok(prefs) => prefs.language, Err(_) => "auto" };
+    applyLanguage(language);
+    match args() {
+        Ok(arguments) => {
+            if isWasmWorker(arguments) { return runWasmWorker(arguments); }
+            if isImageWorker(arguments) { return runImageWorker(arguments); }
+            if isStatisticsJob(arguments) { return runStatisticsWorker(arguments); }
+            if isStackWorker(arguments) { return runStackWorker(arguments); }
+            if isQualityWorker(arguments) { return runQualityWorker(arguments); }
+            if isBatchWorker(arguments) { return runBatchWorker(arguments); }
+            if isGraphWorker(arguments) { return runGraphWorker(arguments); }
+            if arguments.length > 0 && arguments[0] == "--classic" {
+                let paths: string[] = [];
+                for (let i = 1; i < arguments.length; i += 1) { paths.push(arguments[i]); }
+                return runViewerPaths(paths, true);
+            }
+            return runViewerPaths(arguments, false);
+        },
+        Err(error) => { eprint(error); return 1; },
+    };
+}

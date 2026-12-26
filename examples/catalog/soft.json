@@ -1,0 +1,14 @@
+{
+  "api": 1,
+  "kind": "image.tile",
+  "id": "aperture.soft",
+  "name": "Мягкий контраст",
+  "version": "1.0.0",
+  "parameter": {
+    "label": "Сила",
+    "min": 0,
+    "max": 2,
+    "default": 0.5
+  },
+  "halo": 6
+}

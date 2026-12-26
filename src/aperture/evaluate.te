@@ -1,0 +1,479 @@
+import {tr} from "../localization";
+import {integrateSnr, SnrOptions} from "./snr";
+import {reportFailure} from "../diagnostics";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {Map} from "std/maps";
+import {clone, replace} from "std/memory";
+import {toString} from "std/text";
+import {BatchArtifact, BatchCache, batchRecipeKey, mirrorArtifact, loadBatchArtifact, reusedBatchArtifact, storeBatchImage} from "../batch_cache";
+import {batchJson, parseBatchJson} from "../batch_manifest";
+import {Image} from "../image";
+import {NamedImage, blendWithMask} from "../image_views";
+import {inspectBundle, parameterValue} from "../plugins/bundle";
+import {installedBundle} from "../plugins/catalog";
+import {runGroupPlugin, runNodeFile} from "../plugins/runner";
+import {loadFits} from "../fits";
+import {ImageAsset, loadImageAsset, readAssetImage, resolveAssetIndex, verifyFingerprints} from "../registration_plan_assets";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {canonicalize, exists, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {Child, start, stop, poll} from "std/process";
+import {executablePath} from "std/platform";
+import {min, max} from "std/math";
+import {monotonicNanos} from "std/time";
+import {configureWorker, filterRecipe} from "./compute";
+import {starMaskImage, starBackground} from "./filters";
+import {join} from "std/path";
+import {GraphNode, NodeDefinition, NodeSettings, ProcessingGraph, graphInput, parameterValues, producesMask, nodeIndex, topologicalOrder, validateGraph} from "./graph";
+import {maximumProjectBytes, isImage, inputEdge, edgeOutput, outputCount, imagePorts, multiInput, missingInputs, portLabel} from "./graph";
+import {combineImages} from "./composite";
+import {checkGroupPlugins, runOperation} from "./operations";
+
+export struct GraphResult {
+    id: int;
+    lane: int = 0;
+    state: string;
+    artifact: BatchArtifact | null = null;
+    detail: string = "";
+}
+
+export struct GraphReport {
+    results: GraphResult[];
+    finished: int = 0;
+    total: int = 0;
+    reused: int = 0;
+    failed: int = 0;
+    waiting: int = 0;
+    complete: bool = false;
+}
+
+struct EvaluationCache {local: BatchCache; shared: BatchCache | null; backend: int; reuse: bool;}
+
+fn reuse(cache: &EvaluationCache, key: &string, mask: bool): BatchArtifact | null {
+    if !cache.reuse { return null; }
+    const local = reusedBatchArtifact(cache.local, key);
+    if local != null { return local; }
+    const disk = clone(cache.shared);
+    if disk == null { return null; }
+    const hit = reusedBatchArtifact(disk, key);
+    if hit == null { return null; }
+    return match mirrorArtifact(cache.local, key, hit, mask) { Ok(copy) => copy, Err(_) => null };
+}
+
+fn storeResult(cache: &EvaluationCache, key: &string, image: &Image, mask: bool): Result<BatchArtifact, string> {
+    return storeBatchImage(cache.local, key, image, clone(cache.shared), mask);
+}
+
+struct OperationIdentity {
+    kind: string;
+    command: string;
+    settings: NodeSettings;
+    arguments: string[] | null;
+    definition: NodeDefinition | null;
+    pluginDigest: string;
+}
+
+fn keyOf(id: int, lane: int): string => toString(id) + "/" + toString(lane);
+struct OutputRef {id: int; lane: int;}
+
+// Inputs belong to the operation, regardless of which result is selected.
+// Invalidating one input dirties every result, including both stellar planes.
+fn reachable(graph: &ProcessingGraph, target: int, lane: int, forward: bool): Result<Map<string,bool>, string> {
+    let needed = Map<string,bool>.make();
+    if target == 0 { return Ok(needed); }
+    const row = nodeIndex(graph, target);
+    if row < 0 || lane >= outputCount(graph.nodes[row]) { return Err(tr("Выбранный выход отсутствует")); }
+    let pending: OutputRef[] = [];
+    for (let k = 0; k < outputCount(graph.nodes[row]); k += 1) {
+        if lane >= 0 && k != lane { continue; }
+        pending.pushMove(new OutputRef {id: target, lane: k});
+        needed.set(keyOf(target, k), true);
+    }
+    for (let i = 0; i < pending.length; i += 1) {
+        const id = pending[i].id;
+        const slot = pending[i].lane;
+        for (let j = 0; j < graph.edges.length; j += 1) {
+            const edge = &graph.edges[j];
+            if forward {
+                if edge.from != id || edgeOutput(edge) != slot { continue; }
+            } else if edge.to != id { continue; }
+            const next = forward ? edge.to : edge.from;
+            const first = forward ? 0 : edgeOutput(edge);
+            const end = forward ? outputCount(graph.nodes[nodeIndex(graph, next)]) : first + 1;
+            for (let k = first; k < end; k += 1) {
+                const key = keyOf(next, k);
+                if needed.has(key) { continue; }
+                needed.set(key, true);
+                pending.pushMove(new OutputRef {id: next, lane: k});
+            }
+        }
+    }
+    return Ok(needed);
+}
+
+export fn retainedResults(graph: &ProcessingGraph, saved: &GraphReport, id: int, lane: int): GraphReport {
+    const at = nodeIndex(graph, id);
+    let result = new GraphReport {results: [], complete: true};
+    if at < 0 { return result; }
+    const affected = match reachable(graph, id, -1, true) {
+        Ok(entries) => entries, Err(_) => { return result; },
+    };
+    for (let i = 0; i < saved.results.length; i += 1) {
+        const row = &saved.results[i];
+        const pos = nodeIndex(graph, row.id);
+        if pos < 0 || row.lane >= outputCount(graph.nodes[pos]) || affected.has(keyOf(row.id, row.lane)) { continue; }
+        result.results.pushMove(clone(row));
+        if row.artifact != null { result.finished += 1; }
+        if row.state == "failed" { result.failed += 1; }
+    }
+    result.total = result.results.length;
+    return result;
+}
+
+fn upstream(graph: &ProcessingGraph, id: int, port: &string, artifacts: &Map<string,BatchArtifact>): BatchArtifact | null {
+    const cable = inputEdge(graph, id, port, 0);
+    if cable == null { return null; }
+    return artifacts.get(keyOf(cable.from, edgeOutput(cable)));
+}
+
+fn sourceArtifact(cache: &EvaluationCache, node: &GraphNode, assets: &mut Map<string,ImageAsset>): Result<BatchArtifact, string> {
+    const asset = loadImageAsset(node.path, assets)?;
+    const index = resolveAssetIndex(asset, node.frame)?;
+    const key = batchRecipeKey("aperture-source-v1", [asset.sha256, toString(index)])?;
+    const hit = reuse(cache, key, producesMask(node));
+    if hit != null { return Ok(hit); }
+    return storeResult(cache, key, readAssetImage(asset, index)?, false);
+}
+
+fn pluginValue(node: &GraphNode): Result<float | null, string> {
+    const installed = installedBundle(node.command)?;
+    const module = inspectBundle(installed.bytes)?;
+    if (node.definition?.halo ?? 0) != installed.manifest.halo || (node.definition?.mask ?? false) != installed.manifest.mask {
+        return Err(tr("Изменились настройки обработки WASM-модуля"));
+    }
+    if node.pluginDigest == "" || encodeHex(sha256(module.wasm)) != node.pluginDigest {
+        return Err(tr("Установленный WASM-модуль отличается от сохранённой версии ноды"));
+    }
+    if installed.manifest.parameter == null { return Ok(null); }
+    return Ok(parameterValue(installed.manifest, node.settings.value)?);
+}
+
+fn pluginOutput(node: &GraphNode, input: &BatchArtifact, parameter: float | null): Result<Image, string> {
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-wasm-node-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const file = join(canonicalize(temporary.path())?, "result.fits")?;
+    const def = clone(node.definition);
+    const extra: float[] = def == null ? [] : parameterValues(def, node.settings);
+    runNodeFile(node.command, input.path, file, parameter, node.pluginDigest, extra)?;
+    return loadFits(file);
+}
+
+export fn previewOperation(node: &GraphNode, source: &Image, views: &NamedImage[]): Result<Image, string> {
+    if node.kind == "custom" { checkGroupPlugins(node)?; }
+    if node.kind != "plugin" { return runOperation(node, source, views); }
+    const def = clone(node.definition);
+    const extra: float[] = def == null ? [] : parameterValues(def, node.settings);
+    return runGroupPlugin(node.command, source, pluginValue(node)?, node.pluginDigest, extra);
+}
+
+fn processArtifact(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtifact,
+    mask: &BatchArtifact | null): Result<BatchArtifact, string> {
+    if node.kind == "custom" { checkGroupPlugins(node)?; }
+    const parameter = node.kind == "plugin" ? pluginValue(node)? : null;
+    const identity = batchJson(new OperationIdentity {kind: node.kind, command: node.command, settings: clone(node.settings),
+        arguments: clone(node.arguments), definition: clone(node.definition), pluginDigest: node.pluginDigest})?;
+    const maskHash = match &mask { value: BatchArtifact => value.sha256, null => "" };
+    const recipe = filterRecipe(cache.backend, node.kind, mask != null);
+    const key = batchRecipeKey("aperture-operation-v2", [toString(recipe), identity, input.sha256, maskHash])?;
+    const hit = reuse(cache, key, producesMask(node));
+    if hit != null { return Ok(hit); }
+    const image = loadBatchArtifact(input)?;
+    let views: NamedImage[] = [];
+    match &mask {
+        value: BatchArtifact => { views.pushMove(new NamedImage {id: "Mask", image: loadBatchArtifact(value)?}); },
+        null => {},
+    };
+    let output = node.kind == "plugin" ? pluginOutput(node, input, parameter)? : runOperation(node, image, views)?;
+    if views.length > 0 { blendWithMask(image, output, views[0].image, false)?; }
+    const actual = filterRecipe(cache.backend, node.kind, mask != null);
+    const storageKey = actual == recipe ? key :
+        batchRecipeKey("aperture-operation-v2", [toString(actual), identity, input.sha256, maskHash])?;
+    return storeResult(cache, storageKey, output, producesMask(node));
+}
+
+fn compositeArtifact(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
+    lane: int, artifacts: &Map<string,BatchArtifact>): Result<BatchArtifact, string> {
+    const missing = missingInputs(graph, node, lane);
+    if missing != "" { return Err(tr("Подключите входы ") + missing); }
+    const ports = imagePorts(node.kind, node.slots);
+    let parts = [node.kind, batchJson(node.settings)?];
+    let sources: BatchArtifact[] = [];
+    let connected = 0;
+    for (let i = 0; i < ports.length; i += 1) {
+        if (node.kind == "lrgb-combine" || node.kind == "snr") && graphInput(graph, node.id, ports[i]) == 0 { continue; }
+        if node.kind != "snr" { connected = connected | (1 << i); }
+        const item = upstream(graph, node.id, ports[i], artifacts);
+        if item == null { return Err(tr("Ветка ") + portLabel(ports[i]) + tr(" не рассчитана")); }
+        parts.push(ports[i]);
+        parts.push(item.sha256);
+        sources.pushMove(item);
+    }
+    const recipe = filterRecipe(cache.backend, node.kind);
+    const key = batchRecipeKey(recipe == 0 ? "aperture-composite-v1" : "aperture-composite-gpu-" + toString(recipe), parts)?;
+    const hit = reuse(cache, key, false);
+    if hit != null { return Ok(hit); }
+    if node.kind == "snr" {
+        const options = clone(node.settings.snr) ?? new SnrOptions {};
+        const combined = integrateSnr(sources.length, options, i => loadBatchArtifact(sources[i]))?;
+        return storeResult(cache, key, combined, false);
+    }
+    let frames: Image[] = [];
+    for (let i = 0; i < sources.length; i += 1) { frames.pushMove(loadBatchArtifact(sources[i])?); }
+    const result = combineImages(node.kind, frames, node.settings.value, connected, node.settings.mode)?;
+    const actual = filterRecipe(cache.backend, node.kind);
+    const storageKey = actual == recipe ? key : batchRecipeKey(actual == 0 ?
+        "aperture-composite-v1" : "aperture-composite-gpu-" + toString(actual), parts)?;
+    return storeResult(cache, storageKey, result, false);
+}
+
+// One PSF analysis supplies both named outputs. A result image only aliases
+// the artifact, so fan-out never copies a FITS file or mutates its samples.
+fn starPair(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtifact): Result<BatchArtifact[], string> {
+    const parts = [input.sha256, batchJson(node.settings)?];
+    const maskKey = batchRecipeKey("aperture-remove-stars-mask-v1", parts)?;
+    const skyKey = batchRecipeKey("aperture-remove-stars-background-v1", parts)?;
+    const maskHit = reuse(cache, maskKey, true);
+    const skyHit = reuse(cache, skyKey, false);
+    if maskHit != null && skyHit != null { return Ok([maskHit, skyHit]); }
+    const image = loadBatchArtifact(input)?;
+    const mask = maskHit != null ? loadBatchArtifact(maskHit)? : starMaskImage(image, node.settings)?;
+    const first = maskHit != null ? maskHit : storeResult(cache, maskKey, mask, true)?;
+    const second = skyHit != null ? skyHit : storeResult(cache, skyKey, starBackground(image, mask), false)?;
+    return Ok([first, second]);
+}
+
+struct BranchJob {
+    cache: EvaluationCache;
+    node: GraphNode;
+    input: BatchArtifact;
+    mask: BatchArtifact | null;
+    backend: int = 0;
+    memory: int = 1;
+    threads: int = 1;
+}
+
+fn branchJob(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
+    artifacts: &Map<string,BatchArtifact>): Result<BranchJob, string> {
+    const input = upstream(graph, node.id, "image", artifacts);
+    if input == null { return Err(graphInput(graph, node.id, "image") == 0 ? tr("Подключите вход изображения") : tr("Исходная ветка не рассчитана")); }
+    const mask = upstream(graph, node.id, "mask", artifacts);
+    if graphInput(graph, node.id, "mask") != 0 && mask == null { return Err(tr("Ветка маски не рассчитана")); }
+    return Ok(new BranchJob {cache: clone(cache), node: clone(node), input: input, mask: mask});
+}
+
+fn processBranch(job: &BranchJob): Result<BatchArtifact[], string> {
+    if job.node.kind == "remove-stars" { return starPair(job.cache, job.node, job.input); }
+    return Ok([processArtifact(job.cache, job.node, job.input, job.mask)?]);
+}
+
+fn compute(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
+    assets: &mut Map<string,ImageAsset>, artifacts: &Map<string,BatchArtifact>): Result<BatchArtifact[], string> {
+    if node.kind == "source" { return Ok([sourceArtifact(cache, node, assets)?]); }
+    if multiInput(node.kind) { return Ok([compositeArtifact(cache, graph, node, 0, artifacts)?]); }
+    const job = branchJob(cache, graph, node, artifacts)?;
+    if node.kind == "image" { return Ok([clone(job.input)]); }
+    return processBranch(job);
+}
+
+// Independent unary operations use the same executable as the graph worker.
+// Only paths, digests and settings cross the process boundary.
+export const branchFlag = "--aperture-branch-worker";
+export struct BranchLimits {directory: string; backend: int; threads: int; memory: int;}
+struct Running {child: Child; path: string; row: int;}
+struct Response {outputs: BatchArtifact[]; error: string = "";}
+
+export fn runBranchWorker(input: &string, output: &string): Result<null, string> {
+    const job = parseBatchJson<BranchJob>(readFileTextBounded(input, maximumProjectBytes)?)?;
+    configureWorker(job.backend, job.threads, job.memory)?;
+    const answer = match processBranch(job) {
+        Ok(values) => new Response {outputs: values},
+        Err(error) => new Response {outputs: [], error: error},
+    };
+    writeTextAtomic(output, batchJson(answer)?, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+fn launch(job: BranchJob, row: int, limits: &BranchLimits, count: int): Result<Running, string> {
+    let request = job;
+    request.backend = limits.backend;
+    request.threads = limits.threads == 0 ? 1 : max(1, limits.threads / count);
+    request.memory = max(1, limits.memory / count);
+    const path = join(limits.directory, "branch-" + toString(row))?;
+    writeTextAtomic(path + ".json", batchJson(request)?, AtomicWriteMode.CreateNew)?;
+    const child = start(executablePath()?, [branchFlag, path + ".json", path + ".result"], limits.directory)?;
+    return Ok(new Running {child: child, path: path + ".result", row: row});
+}
+
+@cfg(os == "windows") {
+    import native fn pauseWorker(ms: u32): void from "kernel32.dll" as "Sleep";
+    fn yieldWorker() { unsafe pauseWorker(u32(5)); }
+} else {
+    import native fn pauseWorker(us: u32): int from "c" as "usleep";
+    fn yieldWorker() { const ignored = unsafe pauseWorker(u32(5000)); }
+}
+
+fn collect(item: &Running): Result<BatchArtifact[], string> {
+    defer { stop(item.child); }
+    const started = monotonicNanos();
+    let lastCheck = started;
+    while true {
+        const chunk = poll(item.child)?;
+        if chunk.exitStatus != null { break; }
+        // The branch publishes its response atomically before native teardown.
+        // A delayed driver shutdown must not hold up other finished branches.
+        const now = monotonicNanos();
+        if now - lastCheck > u64(250000000) {
+            if exists(item.path)? { break; }
+            lastCheck = now;
+        }
+        if now - started > u64(1800000000000) { return Err(tr("Превышено время ожидания операции")); }
+        yieldWorker();
+    }
+    const answer = parseBatchJson<Response>(readFileTextBounded(item.path, maximumProjectBytes)?)?;
+    if answer.error != "" { return Err(answer.error); }
+    return Ok(clone(answer.outputs));
+}
+
+fn finishRows(report: &mut GraphReport, artifacts: &mut Map<string,BatchArtifact>, row: int,
+    outcome: Result<BatchArtifact[], string>) {
+    const id = report.results[row].id;
+    for (let i = row; i < report.results.length && report.results[i].id == id; i += 1) {
+        const lane = report.results[i].lane;
+        match &outcome {
+            Ok(values) => {
+                if lane >= values.length {
+                    report.failed += 1;
+                    report.finished += 1;
+                    report.results[i] = new GraphResult {id: id, lane: lane, state: "failed", detail: tr("Нет результата для этого выхода")};
+                    continue;
+                }
+                const value = &values[lane];
+                if value.reused { report.reused += 1; }
+                artifacts.set(keyOf(id, lane), clone(value));
+                report.results[i] = new GraphResult {id: id, lane: lane, state: value.reused ? "cached" : "ready", artifact: clone(value)};
+            },
+            Err(error) => {
+                report.failed += 1;
+                report.results[i] = new GraphResult {id: id, lane: lane, state: "failed", detail: error};
+            },
+        };
+        report.finished += 1;
+    }
+}
+
+fn inputsReady(graph: &ProcessingGraph, node: &GraphNode, waiting: &Map<int,bool>): bool {
+    if node.kind == "source" { return true; }
+    if missingInputs(graph, node, 0) != "" { return false; }
+    if waiting.size() == 0 { return true; }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if edge.to == node.id && waiting.has(edge.from) { return false; }
+    }
+    return true;
+}
+
+export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache,
+    onProgress: fn(&GraphReport): Result<null, string>, shared: BatchCache | null = null,
+    backend: int = 1, allowReuse: bool = true, targetLane: int = -1, limits: BranchLimits | null = null,
+    editing: bool = false): Result<GraphReport, string> {
+    const layers = new EvaluationCache {local: clone(cache), shared: shared, backend: backend, reuse: allowReuse};
+    validateGraph(graph)?;
+    const order = topologicalOrder(graph)?;
+    const needed = reachable(graph, target, targetLane, false)?;
+    let report = new GraphReport {results: []};
+    let artifacts = Map<string,BatchArtifact>.make();
+    let assets = Map<string,ImageAsset>.make();
+    let nodeRows: int[] = [];
+    let waiting = Map<int,bool>.make();
+    for (let i = 0; i < order.length; i += 1) {
+        const node = &graph.nodes[order[i]];
+        // During editing a multi-port node can be only partially wired.
+        // Leave that subgraph pending. Explicit target requests still fail
+        // with the precise missing-port error.
+        if editing && target == 0 && !inputsReady(graph, node, waiting) {
+            waiting.set(node.id, true);
+            report.waiting += 1;
+            continue;
+        }
+        for (let k = 0; k < outputCount(node); k += 1) {
+            if target != 0 && !needed.has(keyOf(node.id, k)) { continue; }
+            nodeRows.push(order[i]);
+            report.results.pushMove(new GraphResult {id: node.id, lane: k, state: "queued"});
+        }
+    }
+    report.total = report.results.length;
+    onProgress(report)?;
+    let row = 0;
+    while row < nodeRows.length {
+        // No two adjacent operations can depend on each other without an
+        // intervening image in the topological order.
+        let starts: int[] = [];
+        const cap = limits == null ? 1 : min(3, min(limits.memory, limits.threads == 0 ? 3 : limits.threads));
+        let end = row;
+        let bytes = i64(0);
+        while end < nodeRows.length && starts.length < max(1, cap) {
+            const node = &graph.nodes[nodeRows[end]];
+            const unary = !isImage(node) && !multiInput(node.kind);
+            if starts.length > 0 && !unary { break; }
+            if unary && limits != null {
+                const item = upstream(graph, node.id, "image", artifacts);
+                bytes += i64(item?.bytes ?? 0) * 8;
+                if starts.length > 0 && bytes > i64(limits.memory) * 1073741824 { break; }
+            }
+            starts.push(end);
+            while end < nodeRows.length && report.results[end].id == node.id { report.results[end].state = "running"; end += 1; }
+            if !unary { break; }
+        }
+        onProgress(report)?;
+        let running: Running[] = [];
+        for (let i = 0; i < starts.length; i += 1) {
+            const startRow = starts[i];
+            const node = &graph.nodes[nodeRows[startRow]];
+            if limits != null && i + 1 < starts.length {
+                match branchJob(layers, graph, node, artifacts) {
+                    Ok(job) => {
+                        match launch(job, startRow, limits, starts.length) {
+                            Ok(task) => { running.pushMove(task); continue; },
+                            Err(_) => {},
+                        };
+                    },
+                    Err(_) => {},
+                };
+            }
+            const outcome = compute(layers, graph, node, assets, artifacts);
+            finishRows(report, artifacts, startRow, outcome);
+        }
+        for (let i = 0; i < running.length; i += 1) {
+            const outcome = collect(running[i]);
+            finishRows(report, artifacts, running[i].row, outcome);
+        }
+        onProgress(report)?;
+        row = end;
+    }
+    verifyFingerprints(assets)?;
+    report.complete = true;
+    onProgress(report)?;
+    return Ok(report);
+}
+
+export fn graphResult(report: &GraphReport | null, id: int, lane: int = 0): GraphResult | null {
+    match &report {
+        value: GraphReport => {
+            for (let i = 0; i < value.results.length; i += 1) {
+                if value.results[i].id == id && value.results[i].lane == lane { return clone(value.results[i]); }
+            }
+        }, null => {},
+    };
+    return null;
+}

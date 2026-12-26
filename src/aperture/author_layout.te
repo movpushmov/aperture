@@ -1,0 +1,56 @@
+import {max, min, round} from "std/math";
+
+// One coordinate system for rendering, clicks and drops, including a horizontally scrolled chain.
+export struct ChainLayout {
+    count: int;
+    width: float;
+    left: float;
+    right: float;
+    first: float;
+    stride: float;
+    card: float;
+    halfHeight: float;
+    stagger: float;
+    port: float;
+    scale: float;
+    zoom: float;
+}
+
+export fn chainLayout(view: float, height: float, count: int, zoom: float): ChainLayout {
+    const extended = count >= 3;
+    const span = 800.0 + 212.0 * float(max(0, count - 3));
+    const space = max(1.0, view - 48.0);
+    const initial = min(1.225, max(0.82, space / span));
+    const vertical = max(0.5, (height - 156.0) / 286.0);
+    const scale = min(vertical, zoom == 0.0 ? space / span : initial * zoom);
+    const width = max(view, span * scale + 48.0);
+    const start = (width - span * scale) * 0.5;
+    const inset = extended ? 72.0 : 100.0;
+    const first = count <= 1 ? 400.0 : extended ? 188.0 : 267.0;
+    return new ChainLayout {count: count, width: width, left: start + inset * scale, right: width - start - inset * scale,
+        first: start + first * scale, stride: (extended ? 212.0 : 264.0) * scale, card: (extended ? 180.0 : 190.0) * scale,
+        halfHeight: (extended ? 61.0 : 58.0) * scale, stagger: (extended ? 73.0 : 59.0) * scale,
+        port: (extended ? 64.0 : 92.0) * scale, scale: scale, zoom: scale / initial};
+}
+
+export fn chainCenter(g: &ChainLayout, i: int): float => g.first + float(i) * g.stride;
+export fn chainOffset(g: &ChainLayout, i: int): float =>
+    g.count <= 1 || i < 0 || i >= g.count ? 0.0 : i % 2 == 0 ? -g.stagger : g.stagger;
+
+export fn chainSlot(g: &ChainLayout, x: float): int =>
+    max(0, min(g.count, int(round((x - g.first) / g.stride + 0.5))));
+
+export fn chainGap(g: &ChainLayout, at: int): float {
+    const left = at == 0 ? g.left : chainCenter(g, at - 1) + g.card * 0.5;
+    const right = at == g.count ? g.right : chainCenter(g, at) - g.card * 0.5;
+    return (left + right) * 0.5;
+}
+
+export fn chainHit(g: &ChainLayout, x: float, y: float): int {
+    const at = int(round((x - g.first) / g.stride));
+    if at < 0 || at >= g.count { return -1; }
+    const dx = x - chainCenter(g, at);
+    const dy = y - chainOffset(g, at);
+    if dx < -g.card * 0.5 || dx > g.card * 0.5 || dy < -g.halfHeight || dy > g.halfHeight { return -1; }
+    return at;
+}

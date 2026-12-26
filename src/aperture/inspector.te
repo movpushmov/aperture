@@ -1,0 +1,619 @@
+import {tr} from "../localization";
+import {nodeLabel} from "./graph";
+import {signalIndex, signalTools, signalValue} from "./signal_tools";
+import {numberText, intensityText} from "./values";
+import {Field} from "std/forms";
+import {parseValue} from "../plugins/runner";
+import {openAuthor} from "./author";
+import {floor, min, max, round} from "std/math";
+import {toneTool} from "./tone-map";
+import {tonePanel} from "./tone-panel";
+import {toneBins} from "./tone-histogram";
+import {clone, read} from "std/memory";
+import {toString} from "std/text";
+import {Align, TextInput, Text, Button, Row, Canvas, Column, Custom, EventKind, Node, Overflow, Popup, Scroll, Slider, line, rect, strokeRect, styledText, withClip} from "std/ui";
+import {portTint, accent, amber, fault, field, ink, muted, outline, paper, secondary, surface} from "./appearance";
+import {Socket} from "./wiring";
+import {sourceDisplay} from "./sources";
+import {isImage, outputName, inputEdge, inputPorts, outputCount, multiInput, missingInputs, portLabel, shownLane, GraphNode, NodeSettings, graphInput, producesMask, toolName, nodeIndex} from "./graph";
+import {panelMotion} from "./motion";
+import {toneControls, shownResult, selectLane, GraphCompare, GraphMenu, GraphThumbnail, GraphWorkspace, activeGraph, assignCompare, chooseGraphSource,
+    selectGraphNode, commitGraphParameters, cutGraphInput, deleteGraphNode, nodePreview, restoreGraphParameters, setCompareMode,
+    showCodeEditor, startImageExport, toggleGraphMenu} from "./session";
+import {glyph, roundPhoto, rule, iconButton, action, bar, caption, gap, menuItem, spacer} from "./widgets";
+
+import {Event} from "std/ui";
+import {viewportPointerLocation} from "../viewport_geometry";
+import {navigatePreview, previewBounds, PreviewNav} from "./preview-nav";
+import {toggleStf, refreshGraphPreview} from "./session";
+
+fn zoomGesture(session: &GraphWorkspace, image: &GraphThumbnail, event: &Event, canvas: &Canvas, pan: bool): bool {
+    let nav = session.previewNav.value;
+    const wasFit = nav.factor == 1.0;
+    const ratio = float(image.info.sourceWidth) / float(image.info.sourceHeight);
+    if !navigatePreview(nav, canvas, ratio, event, viewportPointerLocation(session.pointer), pan) { return false; }
+    const start = wasFit && nav.factor > 1.0;
+    session.previewNav.value = nav;
+    if start { refreshGraphPreview(session); }
+    return true;
+}
+
+fn zoomed(image: &GraphThumbnail, canvas: &Canvas, nav: &PreviewNav): Result<null,string> {
+    const ratio = float(image.info.sourceWidth) / float(image.info.sourceHeight);
+    const area = previewBounds(canvas, ratio, nav);
+    const raster = clone(image.raster);
+    return withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => raster.draw(area));
+}
+
+fn interactivePreview(session: &GraphWorkspace, image: &GraphThumbnail, key: u64, width: float, height: float, title: &string): Node {
+    const current = clone(image);
+    const target = clone(session);
+    const nav = session.previewNav.value;
+    return (new Column {width: width, height: height, radius: 14.0, overflow: Overflow.Hidden, background: paper,
+        children: [(new Custom {key: key, label: title, width: width, height: height, capturePointer: true,
+            handle: (event, canvas) => zoomGesture(target, current, event, canvas, true),
+            drawResult: canvas => {
+                zoomed(current, canvas, nav)?;
+                roundPhoto(canvas.x, canvas.y, canvas.width, canvas.height, 14.0, surface);
+                return Ok(null);
+            }}).render()]}).render();
+}
+
+fn previewControls(session: &GraphWorkspace, width: float): Node {
+    const target = clone(session);
+    const zoom = session.previewNav.value.factor;
+    const label = zoom == 1.0 ? tr("Ctrl + колесо") : numberText(round(zoom * 100.0) / 100.0) + "×";
+    const compact = width < 280.0;
+    const cell = compact ? 55.0 : 103.0;
+    return bar([previewAction(692010, compact ? "STF" : "STF · Ctrl+A", cell, () => toggleStf(target), session.stf.value),
+        (new Text {value: label, width: width - cell - 84.0, align: Align.Center, size: 12.0, color: muted}).render(),
+        previewAction(692011, tr("Вписать"), 72.0, () => { target.previewNav.value = new PreviewNav {}; })]);
+}
+
+fn paintThumbnail(image: &GraphThumbnail, canvas: &Canvas): Result<null, string> {
+    const ratio = float(image.info.sourceWidth) / float(image.info.sourceHeight);
+    const width = min(canvas.width, canvas.height * ratio);
+    const height = width / ratio;
+    if width <= 0.0 || height <= 0.0 { return Ok(null); }
+    return image.raster.draw(new Canvas {x: canvas.x + (canvas.width - width) * 0.5,
+        y: canvas.y + (canvas.height - height) * 0.5, width: width, height: height, focused: false});
+}
+
+fn emptyPreview(width: float, height: float, message: &string): Node =>
+    (new Column {width: width, height: height, padding: 16.0, background: paper, border: outline, borderWidth: 1.0,
+        gap: 8.0, radius: 11.0, children: [caption(message, 13.0, muted, false, 4)]}).render();
+
+export fn framePreview(image: &GraphThumbnail, key: u64, width: float, height: float, title: &string): Node {
+    const current = clone(image);
+    return (new Column {width: width, height: height, radius: 14.0, overflow: Overflow.Hidden, background: paper,
+        children: [(new Custom {key: key, label: title, width: width, height: height,
+            drawResult: canvas => {
+                paintThumbnail(current, canvas)?;
+                roundPhoto(canvas.x, canvas.y, canvas.width, canvas.height, min(14.0, canvas.width * 0.10), key == 660009 ? u32(0xff202126) : surface);
+                return Ok(null);
+            }}).render()]}).render();
+}
+
+fn splitPreview(session: &GraphWorkspace, a: &GraphThumbnail, b: &GraphThumbnail, width: float, height: float): Node {
+    const left = clone(a);
+    const right = clone(b);
+    const at = session.compare.value.split;
+    const nav = session.previewNav.value;
+    const owner = clone(session);
+    return (new Column {width: width, height: height, radius: 14.0, overflow: Overflow.Hidden, background: paper, children: [
+        (new Custom {key: 610210, label: tr("Разделитель сравнения"), width: width, height: height, capturePointer: true,
+            handle: (event, canvas) => {
+                if event.kind == EventKind.Scroll { return zoomGesture(owner, left, event, canvas, false); }
+                if event.kind == EventKind.PointerCancel { owner.compareDrag.value = false; return true; }
+                if event.kind == EventKind.PointerDown && event.code == 0 { owner.compareDrag.value = true; }
+                if !owner.compareDrag.value || (event.kind != EventKind.PointerDown &&
+                    event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp) { return false; }
+                owner.compare.value.split = max(0.0, min(1.0, (event.x - canvas.x) / canvas.width));
+                if event.kind == EventKind.PointerUp { owner.compareDrag.value = false; }
+                return true;
+            },
+            drawResult: canvas => {
+                const splitX = canvas.width * at;
+                zoomed(right, canvas, nav)?;
+                if splitX > 0.0 {
+                    withClip(canvas.x, canvas.y, splitX, canvas.height, () => zoomed(left, canvas, nav))?;
+                }
+                line(canvas.x + splitX + 1.0, canvas.y, canvas.x + splitX + 1.0, canvas.y + canvas.height, 2.0, ink);
+                roundPhoto(canvas.x, canvas.y, canvas.width, canvas.height, 14.0, surface);
+                const cx = canvas.x + max(16.0, min(canvas.width - 16.0, splitX));
+                const cy = canvas.y + canvas.height * 0.5;
+                rect(cx - 16.0, cy - 16.0, 32.0, 32.0, 16.0, ink);
+                line(cx, cy - 7.0, cx, cy + 7.0, 1.3, paper);
+                for (let i = -1; i <= 1; i += 2) {
+                    const side = float(i);
+                    line(cx + side * 3.0, cy - 4.0, cx + side * 7.0, cy, 1.6, paper);
+                    line(cx + side * 3.0, cy + 4.0, cx + side * 7.0, cy, 1.6, paper);
+                }
+                return Ok(null);
+            }}).render()
+    ]}).render();
+}
+
+fn nodeTitle(session: &GraphWorkspace, id: int): string {
+    const graph = activeGraph(session);
+    const at = nodeIndex(graph, id);
+    return at < 0 ? tr("Не выбрана") : nodeLabel(graph.nodes[at]);
+}
+
+fn compareKey(letter: &string, title: &string, name: &string, w: float, first: bool): Node =>
+    (new Row {width: w, gap: 10.0, align: Align.Center, children: [
+        (new Column {width: 24.0, height: 24.0, padding: 4.0, radius: 7.0, align: Align.Center,
+            background: first ? u32(0xff3c344b) : u32(0xff29384f),
+            children: [caption(letter, 13.0, first ? u32(0xffd8c6fc) : accent, true)]}).render(),
+        (new Column {width: max(1.0, w - 34.0), gap: 1.0, children: [caption(title, 14.0, secondary), caption(name, 12.0, muted)]}).render()
+    ]}).render();
+
+fn comparison(session: &GraphWorkspace, mode: &GraphCompare, width: float, height: float): Node[] {
+    const target = clone(session);
+    const left = nodePreview(session, mode.a);
+    const right = nodePreview(session, mode.b);
+    const after = nodeTitle(session, mode.b);
+    const before = nodeTitle(session, mode.a);
+    const sameSize = left == null || right == null ||
+        (left.info.sourceWidth == right.info.sourceWidth && left.info.sourceHeight == right.info.sourceHeight);
+    const pair = mode.mode == "pair";
+    const cell = (width - 12.0) * 0.5;
+    const imageHeight = (pair || !sameSize ? cell : width) * 0.96;
+    const top = max(10.0, (height - imageHeight - 273.0) * 0.5);
+    const toggle = (new Row {width: 168.0, height: 36.0, padding: 3.0, radius: 10.0, gap: 2.0, background: paper, children: [
+        (new Button {key: 610212, value: tr("Рядом"), width: 61.0, height: 30.0, padding: 3.0, size: 13.0, align: Align.Center,
+            color: pair ? ink : muted, background: pair ? field : u32(0), radius: 7.0, onClick: () => setCompareMode(target, "pair")}).render(),
+        (new Button {key: 610213, value: tr("Разделитель"), width: 99.0, height: 30.0, padding: 3.0, size: 13.0, align: Align.Center,
+            color: pair ? muted : ink, background: pair ? u32(0) : field, radius: 7.0, onClick: () => setCompareMode(target, "split")}).render(),
+    ]}).render();
+    const close = iconButton(610211, tr("Закрыть"), "close", 28.0, () => setCompareMode(target, "off"), 16.0);
+    const title = width < 330.0 ? bar([caption(tr("Сравнение"), 16.0, ink), spacer(), close]) :
+        bar([caption(tr("Сравнение"), 16.0, ink), close, spacer(), clone(toggle)]);
+    let panel = [gap(top), title, previewControls(session, width)];
+    if width < 330.0 { panel.pushMove(toggle); }
+    else { panel.pushMove(gap(0.0)); }
+    panel.pushMove((new Row {width: width, height: 39.0, gap: 12.0, align: Align.Center, children: [
+        compareKey("A", tr("До"), before, cell, true), compareKey("B", tr("После"), after, cell, false)
+    ]}).render());
+    if left == null || right == null {
+        panel.pushMove(emptyPreview(width, 160.0, tr("Рассчитайте обе ноды для сравнения")));
+        return panel;
+    }
+    if mode.mode == "split" && sameSize {
+        panel.pushMove(splitPreview(session, left, right, width, width * 0.96));
+    } else {
+        panel.pushMove(bar([interactivePreview(session, left, 610215, cell, cell * 0.96, before),
+            interactivePreview(session, right, 610216, cell, cell * 0.96, after)], 12.0));
+        if !pair { panel.pushMove(caption(tr("Для разделителя нужны кадры одного размера"), 12.0, amber, false, 2)); }
+    }
+    const format = left.info.channels == right.info.channels ?
+        (left.info.channels == 3 ? "RGB · Float32" : tr("Моно · Float32")) : tr("RGB / Моно · Float32");
+    const widthType = width < 300.0 ? 99.0 : 144.0;
+    panel.pushMove(bar([
+        (new Text {value: sourceLabel(session, mode.a), width: width - widthType - 6.0, size: 13.0, color: muted, maxLines: 1}).render(),
+        (new Text {value: format, width: widthType, size: 12.0, color: muted, align: Align.End, maxLines: 1}).render()
+    ]));
+    return panel;
+}
+
+fn sourceLabel(session: &GraphWorkspace, id: int): string {
+    const graph = activeGraph(session);
+    let current = id;
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const pos = nodeIndex(graph, current);
+        if pos < 0 { break; }
+        if graph.nodes[pos].kind == "source" {
+            return sourceDisplay(graph.nodes[pos]);
+        }
+        const node = &graph.nodes[pos];
+        if node.kind == "snr" { return nodeLabel(node); }
+        if multiInput(node.kind) {
+            const names = inputPorts(node);
+            let used = "";
+            for (let j = 0; j < names.length; j += 1) {
+                if graphInput(graph, current, names[j]) != 0 { used += portLabel(names[j]); }
+            }
+            return used == "" ? nodeLabel(node) : nodeLabel(node) + " · " + used;
+        }
+        const cable = inputEdge(graph, current, "image", 0);
+        if cable == null { break; }
+        current = cable.from;
+    }
+    return "";
+}
+
+fn previewAction(key: u64, label: &string, width: float, press: fn(): void, chosen: bool = false): Node =>
+    (new Button {key: key, value: label, width: width, height: 30.0, radius: 8.0, size: 13.0,
+        align: Align.Center, background: chosen ? u32(0xff29384f) : u32(0), color: chosen ? accent : muted,
+        focusColor: accent, focusWidth: 1.0, padding: 4.0, onClick: press}).render();
+
+fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, height: float): Node[] {
+    const target = clone(session);
+    const compare = session.compare.value;
+    if compare.mode != "off" && compare.a != 0 && compare.b != 0 { return comparison(session, compare, width, height); }
+    if node == null { return [caption(tr("Выберите ноду на графе"), 13.0)]; }
+    const id = node.id;
+    const output = nodePreview(session, id);
+    let rows: Node[] = [gap(max(0.0, (height - width * 0.96 - 244.0) * 0.5)),
+        (new Row {width: width, height: 26.0, gap: 10.0, align: Align.Start, children: [glyph(node.kind, 20.0), caption(nodeLabel(node), 16.0, ink)]}).render()];
+    if output == null {
+        const record = shownResult(session, id);
+        const needed = missingInputs(activeGraph(session), node, shownLane(node));
+        const message = needed != "" ? tr("Подключите входы ") + needed :
+            record != null && record.detail != "" ? record.detail : tr("Результат появится после пересчёта");
+        rows.pushMove(emptyPreview(width, width * 0.96, message));
+        rows.pushMove(bar([caption(sourceLabel(session, id), 13.0), spacer(), caption("Float32", 11.5)], 5.0));
+        rows.pushMove(caption(" ", 11.5));
+    } else {
+        rows.pushMove(previewControls(session, width));
+        rows.pushMove(interactivePreview(session, output, 610219, width, width * 0.96, nodeLabel(node)));
+        const imageType = producesMask(node) ? tr("Маска") : output.info.channels == 3 ? "RGB" : tr("Моно");
+        const size = toString(output.info.sourceWidth) + " × " + toString(output.info.sourceHeight);
+        rows.pushMove(bar([(new Text {value: sourceLabel(session, id), size: 13.0, color: muted, width: width - 110.0, maxLines: 1}).render(),
+            (new Text {value: imageType + " · Float32", width: 105.0, align: Align.End, color: muted, size: 12.0}).render()], 5.0));
+        rows.pushMove(gap(max(1.0, (height - width * 0.96 - 300.0) * 0.5)));
+        rows.pushMove(caption(size, 11.5));
+        if output.info.snr != "" { rows.pushMove(stackReport(output.info.snr, width, 696012)); }
+    }
+    rows.pushMove(bar([
+        previewAction(610220, tr("В A"), 45.0, () => assignCompare(target, id, true), compare.a == id),
+        previewAction(610221, tr("В B"), 45.0, () => assignCompare(target, id, false), compare.b == id),
+        spacer(),
+        previewAction(610222, tr("Экспорт…"), 80.0, () => startImageExport(target)),
+    ]));
+    return rows;
+}
+
+fn sliderField(key: u64, label: &string, spelling: &string, value: float, low: float, high: float, step: float,
+    width: float, change: fn(float): void): Node =>
+    (new Column {gap: 4.0, width: width, children: [
+        bar([caption(label, 12.0, muted), spacer(), caption(spelling, 12.0, ink)]),
+        (new Slider {key: key, label: label, min: low, max: high, step: step, value: max(low, min(high, value)),
+            accent: accent, track: field, width: width, onChange: change}).render(),
+    ]}).render();
+
+fn parameterInput(key: u64, label: &string, input: &Field<string>, width: float): Node => (
+    <Column gap={4.0} width={width}>
+        {caption(label, 12.0)}
+        <TextInput
+            background={paper}
+            color={ink}
+            field={input}
+            focusColor={accent}
+            key={key}
+            label={label}
+            padding={9.0}
+            radius={8.0}
+            size={13.0}
+            width={width}
+        />
+    </Column>
+);
+
+fn groupControl(key: u64, label: &string, editor: &Field<string>, width: float): Node {
+    const value = match parseValue(editor.value) { Ok(v) => v, Err(_) => -1.0 };
+    if value < 0.0 || value > 1.0 { return parameterInput(key, label, editor, width); }
+    const target = clone(editor);
+    return sliderField(key, label, intensityText(value), value, 0.0, 1.0, 0.01, width, amount => {
+        target.value = numberText(round(amount * 100.0) / 100.0);
+    });
+}
+
+fn histogram(preview: &GraphThumbnail | null, channel: &string): int[] {
+    if preview == null { return []; }
+    const bins = clone(preview.histogram);
+    if bins == null { return []; }
+    const axis = clone(channel);
+    return read(bins, values => toneBins(values, axis));
+}
+
+import {snrPanel, stackReport} from "./snr-panel";
+import {ghsPanel} from "./ghs-panel";
+import {currentGhs} from "./tone-state";
+fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+    const target = clone(session);
+    const draft = session.parameters.value;
+    const signal = signalIndex(node.kind);
+    let rows: Node[] = [];
+    if node.kind == "snr" {
+        rows = snrPanel(session, node, width);
+        rows.pushMove(action(610243, tr("Применить"), width, () => commitGraphParameters(target), true));
+        return rows;
+    }
+    if node.kind == "ghs" {
+        const id = graphInput(activeGraph(session), node.id, "image");
+        const editor = toneControls(session);
+        rows = ghsPanel(editor, width, histogram(nodePreview(session, id), currentGhs(editor).channel));
+        rows.pushMove(action(610243, tr("Применить"), width, () => commitGraphParameters(target), true));
+        return rows;
+    }
+    if toneTool(node.kind) {
+        const id = graphInput(activeGraph(session), node.id, "image");
+        const editor = toneControls(session);
+        const channel = editor.channel.value;
+        const draftImage = session.draftImage.value;
+        const output = draftImage == null ? nodePreview(session, node.id) : draftImage;
+        rows = tonePanel(editor, width, histogram(nodePreview(session, id), channel), histogram(output, channel));
+        rows.pushMove(action(610243, tr("Применить"), width, () => commitGraphParameters(target), true));
+        return rows;
+    }
+    if node.kind == "align" {
+        const cell = (width - 6.0) * 0.5;
+        return [
+            caption(tr("Опора задаёт сетку. Второй кадр совмещается по звёздам со сдвигом, поворотом и масштабом."), 13.0, muted, false, 4),
+            caption(tr("Интерполяция"), 14.0, ink, true),
+            bar([action(641080, tr("Билинейная"), cell, () => { target.parameters.value.mode = ""; }, false, draft.mode == ""),
+                action(641081, tr("Ближайшая"), cell, () => { target.parameters.value.mode = "nearest"; }, false, draft.mode == "nearest")]),
+            caption(tr("Нужны одинаковые размеры, порядок строк и минимум четыре общие звезды."), 13.0, muted, false, 4),
+            action(610243, tr("Применить"), width, () => commitGraphParameters(target), true),
+        ];
+    }
+    if node.kind == "rgb-combine" || node.kind == "lrgb-combine" {
+        rows.pushMove(caption(tr("Выравнивать по каналу"), 14.0, ink, true));
+        const modes = node.kind == "rgb-combine" ? ["", "r", "g", "b"] : ["", "l", "r", "g", "b"];
+        let choices: Node[] = [];
+        const cell = (width + 6.0) / float(modes.length) - 6.0;
+        for (let i = 0; i < modes.length; i += 1) {
+            const mode = modes[i];
+            choices.pushMove(action(u64(641090) + u64(i), mode == "" ? tr("Нет") : portLabel(mode), cell,
+                () => { target.parameters.value.mode = mode; }, false, draft.mode == mode));
+        }
+        rows.pushMove(bar(choices));
+        rows.pushMove(caption(tr("Звёзды остальных каналов совмещаются с опорным перед сборкой."), 13.0, muted, false, 3));
+        if node.kind == "rgb-combine" {
+            rows.pushMove(action(610243, tr("Применить"), width, () => commitGraphParameters(target), true));
+            return rows;
+        }
+    }
+    if node.kind == "lrgb-combine" { rows.pushMove(caption(tr("Нужен хотя бы один канал. Пустые R, G и B берутся из L или заполняются нулём. Без L яркость RGB сохраняется."), 13.0, muted, false, 3)); }
+    if node.kind == "mix" { rows.pushMove(caption(tr("0% оставляет кадр A, 100% — кадр B."), 13.0, muted, false, 2)); }
+    if signal >= 0 { rows.pushMove(caption(tr(signalTools[signal].note), 13.0, muted, false, 4)); }
+    if node.kind == "deconvolution" {
+        rows.pushMove(caption(tr("Модель PSF"), 14.0, ink, true));
+        const cell = (width - 6.0) * 0.5;
+        rows.pushMove(bar([action(610231, tr("По звёздам"), cell,
+            () => { target.parameters.value.mode = "stars"; }, false, draft.mode == "stars"),
+            action(610232, tr("Ручная PSF"), cell, () => { target.parameters.value.mode = "manual"; }, false, draft.mode != "stars")]));
+        rows.pushMove(sliderField(610233, tr("Итерации"), toString(draft.iterations), float(draft.iterations), 1.0, 64.0, 1.0,
+            width, value => { target.parameters.value.iterations = int(round(value)); }));
+        rows.pushMove(sliderField(610234, tr("Регуляризация"), numberText(round(draft.regularization * 1000.0) / 1000.0),
+            draft.regularization, 0.0, 0.25, 0.005, width,
+            value => { target.parameters.value.regularization = value; }));
+    }
+    if node.kind == "background" {
+        const cell = (width - 12.0) / 3.0;
+        rows.pushMove(bar([
+            action(610235, tr("Плоскость"), cell, () => { target.parameters.value.mode = "plane"; }, false, draft.mode == "plane"),
+            action(610236, tr("Степень 2"), cell, () => { target.parameters.value.mode = "quadratic"; }, false, draft.mode == "quadratic"),
+            action(610237, tr("Степень 3"), cell, () => { target.parameters.value.mode = "cubic"; }, false, draft.mode == "cubic"),
+        ]));
+    }
+    if node.kind == "builtin" {
+        const fields = session.fields.value;
+        for (let i = 0; i < fields.length; i += 1) {
+            rows.pushMove(parameterInput(u64(610250) + u64(i), fields[i].name, fields[i].input, width));
+        }
+    } else if node.kind == "plugin" || node.kind == "custom" {
+        const definition = clone(node.definition);
+        const label = definition == null ? tr("Значение") : definition.parameter;
+        if definition != null && definition.kind == "group" {
+            const steps = clone(definition.steps) ?? [];
+            let names = "";
+            for (let i = 0; i < steps.length; i += 1) {
+                if i != 0 { names += "  +  "; }
+                names += steps[i].title == "" ? tr(toolName(steps[i].kind)) : steps[i].title;
+            }
+            rows.pushMove(caption(names, 13.0, muted, false, 4));
+            rows.pushMove(action(610249, tr("Открыть внутренний граф"), width, () => openAuthor(target, 0, true)));
+            if definition.exposed < 0 {
+                rows.pushMove(caption(tr("Значения операций заданы внутри ноды."), 13.0, muted, false, 2));
+                return rows;
+            }
+            rows.pushMove(caption(tr("Или дважды щёлкните по ноде"), 12.0));
+        }
+        const group = definition != null && definition.kind == "group";
+        rows.pushMove(group ? groupControl(610239, label, session.number, width) : parameterInput(610239, label, session.number, width));
+        const more = session.fields.value;
+        for (let i = 0; i < more.length; i += 1) {
+            const key = u64(618100) + u64(i);
+            rows.pushMove(group ? groupControl(key, more[i].name, more[i].input, width) :
+                parameterInput(key, more[i].name, more[i].input, width));
+        }
+        if definition != null && definition.kind == "expression" {
+            rows.pushMove(action(610240, tr("Редактировать код"), width, () => showCodeEditor(target, true)));
+        }
+        if definition != null && definition.teyra != "" {
+            rows.pushMove(action(610249, tr("Редактировать Teyra"), width, () => openAuthor(target, 1, true)));
+        }
+        if node.origin != "" { rows.pushMove(caption(node.origin + " · " + node.revision, 11.0, muted, false, 2)); }
+    } else if node.kind != "deconvolution" && node.kind != "soften-mask" {
+        const label = node.kind == "mix" ? tr("Доля B") : node.kind == "lrgb-combine" ? tr("Доля L") : signal >= 0 ? tr(signalTools[signal].parameter) : (node.kind == "star-mask" || node.kind == "remove-stars") ? tr("Порог выделения") :
+            node.kind == "background" ? tr("Сила коррекции") : tr("Интенсивность");
+        rows.pushMove(sliderField(610241, label, signalValue(node.kind, draft.value),
+            draft.value, 0.0, 1.0, 0.01, width, value => {
+                target.parameters.value.value = value;
+            }));
+    }
+    if (signal >= 0 && signalTools[signal].radius) || node.kind == "soften-mask" || node.kind == "detail" || node.kind == "denoise" || node.kind == "star-mask" || node.kind == "remove-stars" ||
+        node.kind == "range-mask" || (node.kind == "deconvolution" && draft.mode != "stars") {
+        const lower = node.kind == "deconvolution" ? 0.35 : 0.0;
+        rows.pushMove(sliderField(610242, tr("Радиус"), numberText(round(draft.radius * 10.0) / 10.0) + " px",
+            draft.radius, lower, 12.0, 0.1, width, value => {
+                target.parameters.value.radius = value;
+            }));
+    }
+    rows.pushMove(action(610243, tr("Применить"), width, () => commitGraphParameters(target), true));
+    return rows;
+}
+
+fn laneSelector(session: &GraphWorkspace, node: &GraphNode, width: float): Node {
+    const target = clone(session);
+    const lane = shownLane(node);
+    const count = outputCount(node);
+    const id = node.id;
+    return bar([iconButton(618224, tr("Предыдущий выход"), "left", 31.0,
+        () => selectLane(target, id, (lane + count - 1) % count)), spacer(),
+        (new Text {value: outputName(node, lane) + "  ·  " + toString(lane + 1) + tr(" из ") + toString(count),
+            width: width - 106.0, align: Align.Center, maxLines: 1, size: 13.0, color: accent, bold: true}).render(), spacer(),
+        iconButton(618225, tr("Следующий выход"), "right", 31.0, () => selectLane(target, id, (lane + 1) % count))]);
+}
+
+fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+    const target = clone(session);
+    const graph = activeGraph(session);
+    const ports = inputPorts(node);
+    const lane = 0;
+    const id = node.id;
+    let rows: Node[] = [caption(tr("Входы"), 13.0, ink, true)];
+    for (let i = 0; i < ports.length; i += 1) {
+        const name = ports[i];
+        const edge = inputEdge(graph, id, name, lane);
+        const idx = nodeIndex(graph, edge?.from ?? 0);
+        let text = node.kind == "lrgb-combine" || name == "mask" ? tr("Необязательно…") : tr("Подключить…");
+        if idx >= 0 && edge != null {
+            const other = &graph.nodes[idx];
+            text = other.kind == "source" ? sourceDisplay(other) : nodeLabel(other) + "  ·  #" + toString(other.id);
+        }
+        const socket = new Socket {id: id, port: name, lane: lane};
+        let row = [(new Text {value: portLabel(name), width: 47.0, color: portTint(name), size: 13.0, bold: true}).render(),
+            action(u64(693000 + i), text, width - (idx < 0 ? 53.0 : 89.0), () => {
+                target.picker.value = clone(socket); target.modal.value = "pick-output"; target.notice.value = "";
+            })];
+        if idx >= 0 {
+            row.pushMove(iconButton(u64(694000 + i), tr("Отсоединить ") + portLabel(name), "close", 30.0,
+                () => cutGraphInput(target, id, name, lane), 15.0));
+        }
+        rows.pushMove(bar(row));
+    }
+    rows.pushMove(rule(width));
+    return rows;
+}
+
+fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+    const target = clone(session);
+    const id = node.id;
+    const graph = activeGraph(session);
+    let rows: Node[] = [];
+    if node.kind == "snr" && node.slots > 5 {
+        rows.pushMove((new Scroll {key: 696013, width: width, height: 165.0, padding: 0.0, children: [
+            (new Column {width: width - 8.0, gap: 6.0, children: inputRows(session, node, width - 8.0)}).render()]}).render());
+    } else if !isImage(node) { rows.pushAll(inputRows(session, node, width)); }
+    if node.kind == "source" {
+        rows.pushMove(caption(node.path, 12.0, muted, false, 3));
+        rows.pushMove(action(618223, tr("Добавить исходники…"), width, () => chooseGraphSource(target, false, 0)));
+        rows.pushMove(action(610244, tr("Заменить исходник…"), width, () => chooseGraphSource(target, false, id)));
+    } else if node.kind == "image" {
+        const producer = graphInput(graph, id, "image");
+        const at = nodeIndex(graph, producer);
+        if at >= 0 {
+            rows.pushMove(caption(tr("Создано операцией «") + nodeLabel(graph.nodes[at]) + "»", 13.0, muted, false, 2));
+            rows.pushMove(action(618226, tr("К параметрам операции"), width, () => selectGraphNode(target, producer)));
+        }
+        rows.pushMove(caption(tr("Тяните связь от выхода изображения к каждой нужной операции."), 13.0, muted, false, 3));
+        rows.pushMove(action(610245, tr("Экспорт результата…"), width, () => startImageExport(target), true));
+    } else {
+        rows.pushAll(operationParameters(session, node, width));
+        const draft = session.draftImage.value;
+        const error = session.draftError.value;
+        if error != "" { rows.pushMove(caption(error, 12.0, fault, false, 3)); }
+        else if draft != null || session.draftTask.value != null {
+            const h = min(225.0, width * 0.62);
+            rows.pushMove(bar([caption(tr("Быстрое превью"), 13.0, accent), spacer(),
+                caption(session.draftTask.value != null ? tr("Обновление…") : toString(session.studio.prefs.value.previewScale) + "%")]));
+            if draft != null { rows.pushMove(previewControls(session, width)); }
+            rows.pushMove(draft == null ? emptyPreview(width, h, "") : interactivePreview(session, draft, 618080, width, h, nodeLabel(node)));
+            if draft != null && draft.info.snr != "" && node.kind == "snr" { rows.pushMove(stackReport(draft.info.snr, width, 696014)); }
+        }
+    }
+    const record = shownResult(session, id);
+    if record != null && record.detail != "" { rows.pushMove(caption(record.detail, 12.0, fault, false, 4)); }
+    if node.kind != "image" { rows.pushMove(action(610248, isImage(node) ? tr("Удалить исходник") : tr("Удалить операцию и результаты"), width, () => deleteGraphNode(target, id))); }
+    return rows;
+}
+
+fn nodeHistory(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+    const target = clone(session);
+    const history = clone(node.history) ?? [];
+    let rows: Node[] = [];
+    if history.length == 0 { rows.pushMove(caption(tr("У ноды пока нет сохранённых изменений"), 12.0, muted, false, 2)); }
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+        const revision = clone(history[i]);
+        rows.pushMove((new Column {width: width, padding: 10.0, gap: 5.0, background: field, radius: 8.0, children: [
+            caption(history[i].date, 10.5), caption(history[i].description, 13.0, ink, true),
+            action(u64(610270) + u64(i), tr("Восстановить параметры"), width - 20.0, () => restoreGraphParameters(target, revision)),
+        ]}).render());
+    }
+    return rows;
+}
+
+fn sections(session: &GraphWorkspace, tab: int, width: float): Node {
+    const target = clone(session);
+    const titles = [tr("Превью"), tr("Параметры"), tr("История")];
+    let options: Node[] = [];
+    const sizes = [61.0, 91.0, 67.0];
+    const marks = [51.0, 76.0, 56.0];
+    const space = min(16.0, max(0.0, (width - 219.0) * 0.5));
+    const inset = max(0.0, (width - 219.0 - 2.0 * space) * 0.5);
+    options.pushMove((new Row {width: inset}).render());
+    for (let i = 0; i < titles.length; i += 1) {
+        const index = i;
+        const text = titles[i];
+        const slot = sizes[i] * min(1.0, width / 219.0);
+        const mark = min(slot, marks[i]);
+        if i > 0 { options.pushMove((new Row {width: space}).render()); }
+        options.pushMove((new Button {key: u64(610201) + u64(i), value: text, width: slot, height: 56.0, padding: 0.0,
+            color: i == tab ? ink : muted, background: u32(0),
+            drawContent: c => {
+                styledText(text, c.x, c.y + 20.0, c.width, c.width < 80.0 && index == 1 ? 12.5 : 13.8, index == tab ? ink : muted, 0, 1, Align.Center);
+                if index == tab { rect(c.x + (c.width - mark) * 0.5, c.y + c.height - 2.0, mark, 2.0, 0.0, 0xff7faefa); }
+                return Ok(null);
+            }, onClick: () => { target.menu.value = GraphMenu.Closed; target.tab.value = index; }}).render());
+    }
+    return (new Row {width: width, height: 56.0, gap: 0.0, children: options}).render();
+}
+
+export fn inspectorPane(session: &GraphWorkspace, width: float, height: float, allowMenu: bool): Node {
+    const content = max(1.0, width - 34.0);
+    const tab = session.tab.value;
+    const node = current(session);
+    let body: Node[] = [];
+    if node != null && outputCount(node) > 1 && tab != 2 { body.pushMove(laneSelector(session, node, content)); }
+    const offset = body.length > 0 ? 46.0 : 0.0;
+    if tab == 0 { body.pushAll(previewPane(session, node, content, height - offset)); }
+    else if node == null { body = [caption(tr("Выберите ноду на графе"), 13.0)]; }
+    else {
+        body.pushMove(gap(12.0));
+        const preview = nodePreview(session, node.id);
+        let image: Node[] = [];
+        if preview != null { image.pushMove(framePreview(preview, 610217, content * 0.25, content * 0.24, nodeLabel(node))); }
+        else {
+            image.pushMove((new Column {width: content * 0.25, height: content * 0.24, radius: 12.0,
+                padding: max(0.0, (content * 0.24 - 22.0) * 0.5), background: paper, align: Align.Center, children: [
+                    glyph(session.previewTask.value != null || session.currentTask.value != null ? "clock" : node.kind, 22.0, muted)]}).render());
+        }
+        const format = producesMask(node) ? tr("Маска · Float32") : preview == null ? "Float32" :
+            preview.info.channels == 3 ? "RGB · Float32" : tr("Моно · Float32");
+        image.pushMove((new Column {width: content * 0.7, gap: 5.0, children: [
+            caption(nodeLabel(node), 15.0, ink), caption(sourceLabel(session, node.id)), caption(format, 12.0),
+        ]}).render());
+        body.pushMove(bar(image, 12.0));
+        body.pushMove(gap(3.0));
+        body.pushMove(rule(content));
+        body.pushMove(gap(3.0));
+        if tab == 1 { body.pushAll(parameterPane(session, node, content)); }
+        else { body.pushAll(nodeHistory(session, node, content)); }
+    }
+    const revision = toString(tab) + "/" + toString(node?.id ?? 0) + "/" + session.compare.value.mode;
+    const panel = panelMotion("graph-inspector", revision,
+        (new Column {width: content, gap: 12.0, children: body}).render());
+    return (new Column {width: width - 6.0, height: height, padding: 0.0, gap: 0.0, background: surface, align: Align.Center, children: [
+        sections(session, tab, content), rule(content),
+        (new Scroll {key: 610204, width: content, height: max(1.0, height - 58.0), padding: 0.0, children: [panel]}).render(),
+    ]}).render();
+}
+
+fn current(session: &GraphWorkspace): GraphNode | null {
+    const graph = activeGraph(session);
+    const at = nodeIndex(graph, graph.selected);
+    return at < 0 ? null : clone(graph.nodes[at]);
+}

@@ -1,0 +1,48 @@
+// Bind Teyra's bounded SVG parser to the same raster as the SDL desktop UI.
+import {Pointer, fromAddress} from "std/ffi";
+import {source} from "./raster";
+export struct Point { x: float; y: float; }
+export fn validCoordinate(v: float): bool => v >= -1000000.0 && v <= 1000000.0;
+export fn maximum(a: float, b: float): float => a > b ? a : b;
+export fn minimum(a: float, b: float): float => a < b ? a : b;
+
+import native fn start(c: Pointer): void from "libcairo-2.dll" as "cairo_new_path";
+import native fn close(c: Pointer): void from "libcairo-2.dll" as "cairo_close_path";
+import native fn move(c: Pointer, x: float, y: float): void from "libcairo-2.dll" as "cairo_move_to";
+import native fn line(c: Pointer, x: float, y: float): void from "libcairo-2.dll" as "cairo_line_to";
+import native fn curve(c: Pointer, x1: float, y1: float, x2: float, y2: float, x: float, y: float): void from "libcairo-2.dll" as "cairo_curve_to";
+import native fn current(c: Pointer, x: &mut float, y: &mut float): void from "libcairo-2.dll" as "cairo_get_current_point";
+import native fn save(c: Pointer): void from "libcairo-2.dll" as "cairo_save";
+import native fn restore(c: Pointer): void from "libcairo-2.dll" as "cairo_restore";
+import native fn thickness(c: Pointer, w: float): void from "libcairo-2.dll" as "cairo_set_line_width";
+import native fn cap(c: Pointer, kind: int): void from "libcairo-2.dll" as "cairo_set_line_cap";
+import native fn join(c: Pointer, kind: int): void from "libcairo-2.dll" as "cairo_set_line_join";
+import native fn paint(c: Pointer): void from "libcairo-2.dll" as "cairo_fill_preserve";
+import native fn outline(c: Pointer): void from "libcairo-2.dll" as "cairo_stroke";
+
+export unsafe fn pathStart(c: u64) { start(fromAddress(c)); }
+export unsafe fn pathMove(c: u64, x: float, y: float) { move(fromAddress(c),x,y); }
+export unsafe fn pathLine(c: u64, x: float, y: float) { line(fromAddress(c),x,y); }
+export unsafe fn pathClose(c: u64) { close(fromAddress(c)); }
+export unsafe fn pathCurve(c: u64, a: float, b: float, d: float, e: float, x: float, y: float) {
+    curve(fromAddress(c),a,b,d,e,x,y);
+}
+export unsafe fn pathQuad(c: u64, a: float, b: float, x: float, y: float) {
+    let px = 0.0;
+    let py = 0.0;
+    current(fromAddress(c), px, py);
+    curve(fromAddress(c), (px+2.0*a)/3.0, (py+2.0*b)/3.0, (x+2.0*a)/3.0, (y+2.0*b)/3.0, x, y);
+}
+export unsafe fn pathPaint(c: u64, fill: u32, stroke: u32, width: float) {
+    save(fromAddress(c));
+    if (fill >> 24) != u32(0) { source(c,fill); paint(fromAddress(c)); }
+    if (stroke >> 24) != u32(0) && width > 0.0 {
+        source(c,stroke);
+        thickness(fromAddress(c),width);
+        cap(fromAddress(c),1);
+        join(fromAddress(c),1);
+        outline(fromAddress(c));
+    }
+    start(fromAddress(c));
+    restore(fromAddress(c));
+}

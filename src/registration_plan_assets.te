@@ -1,0 +1,141 @@
+import {sha256Buffer} from "std/crypto/sha256_buffer";
+import {Poll} from "std/tasks";
+import {Sha256, sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {FileMetadata, canonicalize, readFileBounded, readFileRange} from "std/fs";
+import {clone, read, share} from "std/memory";
+import {Map} from "std/maps";
+import {min} from "std/math";
+import {indexOf, toString} from "std/text";
+import {AstroSource, astroFormatName, astroSource} from "./formats";
+import {Image} from "./image";
+
+const fingerprintBlockBytes = 1024 * 1024;
+
+// Keep scratch space bounded even for large survey frames. On desktop
+// sha256Buffer completes synchronously through the OS crypto provider.
+export const digestBufferLimit = 32 * 1024 * 1024;
+
+export fn imageDigest(buffer: &Shared<u8[]>): Result<string, string> {
+    if read(buffer, bytes => bytes.length) <= digestBufferLimit {
+        match sha256Buffer(buffer).poll() {
+            Poll.Ready(result) => { return Ok(encodeHex(result?)); },
+            _ => {},
+        };
+    }
+    return Ok(read(buffer, bytes => encodeHex(sha256(bytes))));
+}
+
+@cfg(os == "windows") {
+    import {Pointer, free, fromAddress, readBytes, utf16} from "std/ffi";
+    import {allocate} from "std/raw";
+    import native fn fileHash(path: Pointer, length: int, out: Pointer): int from "aperture_compute.dll" as "ap_sha256_file";
+
+    fn fastFingerprint(path: &string, size: int): Result<string, string> {
+        const name = utf16(path)?.address();
+        defer { unsafe free(unsafe fromAddress(name)); }
+        const out = unsafe allocate(32);
+        const address = out.address();
+        if address == 0 { return Err("Cannot allocate image digest"); }
+        defer { unsafe free(unsafe fromAddress(address)); }
+        if unsafe fileHash(unsafe fromAddress(name), size, unsafe fromAddress(address)) != 1 {
+            return Err("Cannot hash the image file");
+        }
+        return Ok(encodeHex(unsafe readBytes(&out, 32)?));
+    }
+} else {
+    fn fastFingerprint(path: &string, size: int): Result<string, string> {
+        if size > digestBufferLimit { return Err("Use streaming for large files"); }
+        const bytes = readFileBounded(path, size)?;
+        if bytes.length != size { return Err("Image file changed while reading"); }
+        return imageDigest(share(bytes));
+    }
+}
+
+export struct ImageAsset {
+    source: AstroSource;
+    stamp: FileMetadata;
+    sha256: string;
+}
+
+fn fingerprint(source: &AstroSource, stamp: &FileMetadata): Result<string, string> {
+    if stamp.size <= i64(0) || stamp.size > i64(2147483647) {
+        return Err("Image file exceeds the supported native file range: " + source.path);
+    }
+    source.verifySnapshot(stamp)?;
+    const size = int(stamp.size);
+    match fastFingerprint(source.path, size) {
+        Ok(value) => { source.verifySnapshot(stamp)?; return Ok(value); },
+        Err(_) => {},
+    };
+    let digest = Sha256.make();
+    let at = 0;
+    while at < size {
+        const length = min(fingerprintBlockBytes, size - at);
+        const bytes = readFileRange(source.path, at, length)?;
+        if bytes.length != length { return Err("File changed while calculating SHA-256: " + source.path); }
+        digest.update(bytes)?;
+        at += length;
+    }
+    source.verifySnapshot(stamp)?;
+    return Ok(encodeHex(digest.finish()?));
+}
+
+export fn loadImageAsset(path: &string, cache: &mut Map<string, ImageAsset>): Result<ImageAsset, string> {
+    if path == "" || indexOf(path, "\u0000", 0) >= 0 { return Err("Invalid image input path"); }
+    const target = canonicalize(path)?;
+    match cache.get(target) {
+        existing: ImageAsset => { existing.source.verifySnapshot(existing.stamp)?; return Ok(existing); },
+        null => {},
+    };
+    const source = astroSource(target)?;
+    if source.path != target { return Err("Image asset path changed while opening: " + path); }
+    const stamp = source.snapshot()?;
+    const sha256 = fingerprint(source, stamp)?;
+    const asset = new ImageAsset {source: source, stamp: stamp, sha256: sha256};
+    cache.set(target, clone(asset));
+    return Ok(asset);
+}
+
+export fn verifyAssetFingerprint(asset: &ImageAsset): Result<null, string> {
+    if fingerprint(asset.source, asset.stamp)? != asset.sha256 {
+        return Err("Image asset SHA-256 changed while reading: " + asset.source.path);
+    }
+    return Ok(null);
+}
+
+export fn verifyFingerprints(cache: &Map<string, ImageAsset>): Result<null, string> {
+    const assets = cache.values();
+    for (let i = 0; i < assets.length; i += 1) { verifyAssetFingerprint(assets[i])?; }
+    return Ok(null);
+}
+
+export fn requireImageAsset(path: &string, byteCount: int, sha256: &string, format: &string,
+    cache: &mut Map<string, ImageAsset>): Result<ImageAsset, string> {
+    const asset = loadImageAsset(path, cache)?;
+    if path != asset.source.path { return Err("The canonical image asset path changed: " + path); }
+    if asset.stamp.size != i64(byteCount) || asset.sha256 != sha256 {
+        return Err("Image asset SHA-256 differs from the saved record: " + path);
+    }
+    if astroFormatName(asset.source.format) != format { return Err("Image asset format differs from the saved record: " + path); }
+    return Ok(asset);
+}
+
+export fn resolveAssetIndex(asset: &ImageAsset, requested: int | null): Result<int, string> {
+    const index = requested ?? -1;
+    if index >= 0 { return Ok(index); }
+    if requested != null { return Err("The image index cannot be negative"); }
+    const frames = asset.source.images()?;
+    if frames.length == 0 { return Err("No supported image frame in " + asset.source.path); }
+    return Ok(frames[0].index);
+}
+
+export fn readAssetImage(asset: &ImageAsset, index: int): Result<Image, string> {
+    asset.source.verifySnapshot(asset.stamp)?;
+    const image = match asset.source.load(index) {
+        Ok(value) => value,
+        Err(error) => { return Err("Image frame " + asset.source.path + " [" + toString(index) + "]: " + error); },
+    };
+    asset.source.verifySnapshot(asset.stamp)?;
+    return Ok(image);
+}

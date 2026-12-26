@@ -1,0 +1,54 @@
+import {tr} from "./localization";
+import {reportFailure} from "./diagnostics";
+import {clone} from "std/memory";
+import {DocumentMask, Documents, clearMaskOverlay, openImage, prepareImage, refreshMaskOverlay} from "./documents";
+import {ProjectDocument, WorkspaceProject, closeProject, loadProject} from "./project";
+
+export fn snapshotProject(book: &Documents): WorkspaceProject {
+    let project = new WorkspaceProject {activeId: book.activeId, documents: [], syncNavigation: book.syncNavigation};
+    for (let i = 0; i < book.items.length; i += 1) {
+        const item = &book.items[i];
+        const image = item.image.value;
+        const mask = item.mask.value;
+        project.documents.pushMove(new ProjectDocument {id: item.id, title: image.title, image: clone(image.source),
+            history: item.history.value, linear: image.linear, midtone: image.midtone,
+            maskId: mask.id, maskEnabled: mask.enabled, maskInverted: mask.inverted, maskVisible: mask.visible,
+            viewState: item.viewState.value});
+    }
+    return project;
+}
+
+fn discardPreviews(book: &Documents) {
+    for (let j = 0; j < book.items.length; j += 1) {
+        clearMaskOverlay(book.items[j]);
+        reportFailure(book.items[j].image.value.raster.close());
+    }
+}
+
+export fn openProjectDocuments(path: &string): Result<Documents, string> {
+    const project = loadProject(path)?;
+    let book = new Documents {activeId: project.activeId, syncNavigation: project.syncNavigation};
+    for (let i = 0; i < project.documents.length; i += 1) {
+        const item = &project.documents[i];
+        match prepareImage(clone(item.image), item.title, item.linear, item.midtone) {
+            Ok(image) => {
+                const mask = new DocumentMask {id: clone(item.maskId), enabled: item.maskEnabled, inverted: item.maskInverted, visible: item.maskVisible};
+                const document = openImage(item.id, image, clone(item.history), mask, tr("Проект открыт"));
+                document.viewState.value = clone(item.viewState);
+                book.items.pushMove(document);
+            },
+            Err(reason) => {
+                // Until every preview is ready, the loaded project owns all checkpoint files.
+                discardPreviews(book);
+                closeProject(project);
+                return Err(reason);
+            },
+        };
+    }
+    for (let i = 0; i < book.items.length; i += 1) {
+        match refreshMaskOverlay(book, book.items[i], false) {
+            Ok(_) => {}, Err(reason) => { discardPreviews(book); closeProject(project); return Err(reason); },
+        };
+    }
+    return Ok(book);
+}

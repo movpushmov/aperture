@@ -1,0 +1,271 @@
+import {isFinite, min} from "std/math";
+import {toString} from "std/text";
+import {BayerPattern, bayerColor, storedBayerPattern} from "./debayer";
+import {DrizzleBox, DropTransform, dropBox, dropCenterX, dropCenterY, dropTransform, overlapArea, sourceBox}
+    from "./drizzle_footprint";
+import {cardKey} from "./fits";
+import {isIdentity, scaleSquared} from "./geometry";
+import {Image, maximumSamples, missingSample, sampleCount, validateImage} from "./image";
+import {StackFrame, maximumStackSamples} from "./processing";
+import {PixelTransform, transformedCards} from "./wcs_geometry";
+
+const tileEdge = 256;
+
+export struct DrizzleOptions {
+    scale: int = 2;
+    drop: float = 0.9;
+    cfa: bool = false;
+    pattern: BayerPattern | null = null;
+    coverage: bool = false;
+}
+
+export struct DrizzleResult {
+    image: Image;
+    coverage: Image | null = null;
+}
+
+struct DrizzleFrame {
+    transform: DropTransform;
+    cfa: bool;
+    phases: int[4];
+}
+
+struct DetectorSample {
+    value: float[3] = [0.0, 0.0, 0.0];
+    valid: int = 0;
+}
+
+struct DrizzleCell { signal: float = 0.0; coverage: float = 0.0; }
+
+export fn validateDrizzleOptions(options: &DrizzleOptions): Result<null, string> {
+    if options.scale < 1 || i64(options.scale) * i64(options.scale) > i64(maximumSamples) {
+        return Err("Drizzle scale must be a positive output sampling multiplier within the image limit");
+    }
+    if !isFinite(options.drop) || options.drop <= 0.0 || options.drop > 1.0 {
+        return Err("The square Drizzle drop size must be greater than zero and at most one");
+    }
+    if !options.cfa && options.pattern != null { return Err("A Bayer pattern requires CFA Drizzle"); }
+    return Ok(null);
+}
+
+fn bayerLayoutKey(key: &string): bool =>
+    key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF" || key == "BAYOFFX" || key == "BAYOFFY";
+
+fn hasBayerLayout(image: &Image): bool {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if bayerLayoutKey(cardKey(image.cards[i])) { return true; }
+    }
+    return false;
+}
+
+fn prepareFrame(frame: &StackFrame, options: &DrizzleOptions, inputChannels: int): Result<DrizzleFrame, string> {
+    if !isFinite(frame.weight) || frame.weight <= 0.0 || frame.weight > 1000000.0 {
+        return Err("Frame weight must be finite, positive, and at most 1000000");
+    }
+    const magnification = scaleSquared(frame.mapping);
+    if !isFinite(magnification) || magnification < 0.25 || magnification > 4.0
+        || !isFinite(frame.mapping.offsetX) || !isFinite(frame.mapping.offsetY) {
+        return Err("A Drizzle mapping needs finite offsets and a scale between 0.5 and 2");
+    }
+    if frame.image.channels != inputChannels { return Err("All Drizzle frames must have the same channel count"); }
+    let phases: int[4] = [0, 0, 0, 0];
+    if options.cfa {
+        if frame.image.channels != 1 { return Err("CFA Drizzle requires raw single-plane Bayer frames"); }
+        const stored = match options.pattern {
+            explicit: BayerPattern => explicit,
+            null => storedBayerPattern(frame.image)?,
+        };
+        phases = [bayerColor(stored, 0, 0), bayerColor(stored, 1, 0), bayerColor(stored, 0, 1), bayerColor(stored, 1, 1)];
+    } else if frame.image.channels == 1 && hasBayerLayout(frame.image) {
+        return Err("Use CFA Drizzle or debayer the mosaic before ordinary Drizzle");
+    }
+    return Ok(new DrizzleFrame {transform: dropTransform(frame.mapping, options.scale, options.drop), cfa: options.cfa, phases: phases});
+}
+
+fn frameError(index: int, error: &string): string => "Drizzle frame " + toString(index + 1) + ": " + error;
+
+fn prepareFrames(frames: &StackFrame[], options: &DrizzleOptions): Result<DrizzleFrame[], string> {
+    const channels = frames[0].image.channels;
+    let framesPrepared: DrizzleFrame[] = [];
+    let total = i64(0);
+    for (let index = 0; index < frames.length; index += 1) {
+        const frame = &frames[index];
+        match validateImage(frame.image) {
+            Ok(count) => { total += i64(count); },
+            Err(error) => { return Err(frameError(index, error)); },
+        };
+        if total > i64(maximumStackSamples) { return Err("Drizzle input exceeds the stack sample budget"); }
+        match prepareFrame(frame, options, channels) {
+            Ok(prepared) => { framesPrepared.pushMove(prepared); },
+            Err(error) => { return Err(frameError(index, error)); },
+        };
+    }
+    return Ok(framesPrepared);
+}
+
+fn readSample(image: &Image, frame: &DrizzleFrame, x: int, y: int, plane: int): DetectorSample {
+    const offset = y * image.width + x;
+    let sample = new DetectorSample {};
+    if frame.cfa {
+        const value = float(image.samples[offset]);
+        if isFinite(value) {
+            const channel = frame.phases[(y & 1) * 2 + (x & 1)];
+            sample.value[channel] = value;
+            sample.valid = 1 << channel;
+        }
+        return sample;
+    }
+    for (let channel = 0; channel < image.channels; channel += 1) {
+        const value = float(image.samples[channel * plane + offset]);
+        if isFinite(value) {
+            sample.value[channel] = value;
+            sample.valid |= 1 << channel;
+        }
+    }
+    return sample;
+}
+
+fn addSample(cell: &mut DrizzleCell, value: float, coverage: float): void {
+    cell.signal += value * coverage;
+    cell.coverage += coverage;
+}
+
+fn accumulateFrame(cells: &mut DrizzleCell[], tile: &DrizzleBox, frame: &StackFrame, prepared: &DrizzleFrame,
+    options: &DrizzleOptions): void {
+    const image = &frame.image;
+    const source = sourceBox(tile, image.width, image.height, frame.mapping, options.scale, options.drop);
+    const plane = image.width * image.height;
+    const tileWidth = tile.right - tile.left;
+    const tileArea = tileWidth * (tile.bottom - tile.top);
+    const transform = &prepared.transform;
+    for (let y = source.top; y < source.bottom; y += 1) {
+        for (let x = source.left; x < source.right; x += 1) {
+            const sample = readSample(image, prepared, x, y, plane);
+            if sample.valid == 0 { continue; }
+            const centerX = dropCenterX(transform, x, y);
+            const centerY = dropCenterY(transform, x, y);
+            const cellsHit = dropBox(tile, centerX, centerY, transform.extent);
+            for (let row = cellsHit.top; row < cellsHit.bottom; row += 1) {
+                const rowOffset = (row - tile.top) * tileWidth - tile.left;
+                for (let column = cellsHit.left; column < cellsHit.right; column += 1) {
+                    const area = overlapArea(transform, centerX, centerY, column, row);
+                    if area <= 0.0 { continue; }
+                    const weight = frame.weight * area;
+                    const target = rowOffset + column;
+                    for (let channel = 0; channel < 3; channel += 1) {
+                        if (sample.valid & (1 << channel)) != 0 {
+                            const at = channel * tileArea + target;
+                            addSample(cells[at], sample.value[channel], weight);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn filledSamples(count: int): f32[] {
+    let samples: f32[] = [];
+    samples.reserve(count);
+    for (let i = 0; i < count; i += 1) { samples.push(f32(0.0)); }
+    return samples;
+}
+
+fn drizzleTile(samples: &mut f32[], coverage: &mut f32[], tile: &DrizzleBox, width: int, height: int, channels: int,
+    frames: &StackFrame[], prepared: &DrizzleFrame[], options: &DrizzleOptions): void {
+    const tileWidth = tile.right - tile.left;
+    const tileArea = tileWidth * (tile.bottom - tile.top);
+    const plane = width * height;
+    let cells: DrizzleCell[] = [];
+    cells.reserve(tileArea * channels);
+    for (let i = 0; i < tileArea * channels; i += 1) { cells.pushMove(new DrizzleCell {}); }
+    for (let index = 0; index < frames.length; index += 1) {
+        accumulateFrame(cells, tile, frames[index], prepared[index], options);
+    }
+    const missing = missingSample();
+    for (let channel = 0; channel < channels; channel += 1) {
+        for (let y = tile.top; y < tile.bottom; y += 1) {
+            const local = channel * tileArea + (y - tile.top) * tileWidth - tile.left;
+            const position = channel * plane + y * width;
+            for (let x = tile.left; x < tile.right; x += 1) {
+                const cell = &cells[local + x];
+                samples[position + x] = cell.coverage > 0.0 ? f32(cell.signal / cell.coverage) : missing;
+                if options.coverage { coverage[position + x] = f32(cell.coverage); }
+            }
+        }
+    }
+}
+
+fn drizzleCards(reference: &Image, width: int, height: int, channels: int, options: &DrizzleOptions): Result<string[], string> {
+    let cards: string[] = [];
+    for (let i = 0; i < reference.cards.length; i += 1) {
+        const key = cardKey(reference.cards[i]);
+        if channels == 3 && (bayerLayoutKey(key) || key == "COLORTYP") { continue; }
+        cards.push(reference.cards[i]);
+    }
+    const metadata = new Image {width: reference.width, height: reference.height, channels: channels, samples: [], cards: cards};
+    // Preserve the reference field of view. In zero-based pixel centers,
+    // old = (new + 0.5)/scale - 0.5, the same mapping used by resize.
+    const fraction = 1.0 / float(options.scale);
+    const offset = (fraction - 1.0) * 0.5;
+    const mapping = new PixelTransform {scaleX: fraction, scaleY: fraction, offsetX: offset, offsetY: offset};
+    let transformed = transformedCards(metadata, width, height, mapping, true)?;
+    const method = options.cfa ? "CFA Drizzle" : "Drizzle";
+    transformed.push("HISTORY YASIP " + method + ": scale " + toString(options.scale) + ", drop " + toString(options.drop));
+    return Ok(transformed);
+}
+
+fn coverageCards(science: &string[]): string[] {
+    let cards: string[] = [];
+    for (let i = 0; i < science.length; i += 1) {
+        if cardKey(science[i]) != "BUNIT" { cards.push(science[i]); }
+    }
+    cards.push("BUNIT   = '1' / Dimensionless weighted coverage");
+    cards.push("HISTORY Drizzle coverage: sum of weight times fraction of output pixel");
+    return cards;
+}
+
+// A detector value contributes by its intersection area with each unit
+// output pixel times the frame weight. Divide by those same weights to
+// preserve surface brightness, and leave uncovered channel samples undefined.
+export fn integrateDrizzle(frames: &StackFrame[], options: &DrizzleOptions): Result<DrizzleResult, string> {
+    validateDrizzleOptions(options)?;
+    if frames.length == 0 { return Err("Supply at least one frame for Drizzle"); }
+    if !isIdentity(frames[0].mapping) { return Err("The first Drizzle frame defines the reference grid and needs identity mapping"); }
+    return integrateDrizzleOnGrid(frames, frames[0].image, options);
+}
+
+export fn integrateDrizzleOnGrid(frames: &StackFrame[], reference: &Image, options: &DrizzleOptions): Result<DrizzleResult, string> {
+    validateDrizzleOptions(options)?;
+    if frames.length == 0 { return Err("Supply at least one frame for Drizzle"); }
+    validateImage(reference)?;
+    if frames[0].image.channels != reference.channels { return Err("Drizzle inputs and output grid must agree on channel count"); }
+    const outputWidth = i64(reference.width) * i64(options.scale);
+    const outputHeight = i64(reference.height) * i64(options.scale);
+    if outputWidth < i64(1) || outputHeight < i64(1) || outputWidth > i64(maximumSamples) || outputHeight > i64(maximumSamples) {
+        return Err("Drizzle output dimensions exceed the image limit");
+    }
+    const width = int(outputWidth);
+    const height = int(outputHeight);
+    const channels = options.cfa ? 3 : reference.channels;
+    const count = sampleCount(width, height, channels)?;
+    const prepared = prepareFrames(frames, options)?;
+    const cards = drizzleCards(reference, width, height, channels, options)?;
+    let samples = filledSamples(count);
+    let coverage: f32[] = [];
+    if options.coverage { coverage = filledSamples(count); }
+    // Bound the double-precision accumulation independently of the output
+    // dimensions. Project only the detector rows that can overlap each tile.
+    for (let top = 0; top < height; top += tileEdge) {
+        for (let left = 0; left < width; left += tileEdge) {
+            const tile = new DrizzleBox {left: left, top: top, right: min(width, left + tileEdge), bottom: min(height, top + tileEdge)};
+            drizzleTile(samples, coverage, tile, width, height, channels, frames, prepared, options);
+        }
+    }
+    let weighted: Image | null = null;
+    if options.coverage {
+        weighted = new Image {width: width, height: height, channels: channels, samples: coverage, cards: coverageCards(cards)};
+    }
+    const image = new Image {width: width, height: height, channels: channels, samples: samples, cards: cards};
+    return Ok(new DrizzleResult {image: image, coverage: weighted});
+}

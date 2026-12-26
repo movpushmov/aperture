@@ -1,0 +1,192 @@
+import {reverse} from "std/collections";
+
+export fn tileUInt(bytes: &u8[], offset: int, length: int): u64 {
+    let value = u64(0);
+    for (let i = 0; i < length; i += 1) { value = (value << 8) | u64(bytes[offset + i]); }
+    return value;
+}
+
+struct Bits {start: int; length: int; at: int = 0;}
+
+fn skip(cursor: &mut Bits, count: int): Result<null, string> {
+    if count < 0 || count > cursor.length - cursor.at { return Err("Truncated FITS tile bit stream"); }
+    cursor.at += count;
+    return Ok(null);
+}
+
+fn take(bytes: &u8[], cursor: &mut Bits, count: int): Result<int, string> {
+    const start = cursor.at;
+    skip(cursor, count)?;
+    let value = 0;
+    for (let i = start; i < cursor.at; i += 1) {
+        value = (value << 1) | ((int(bytes[cursor.start + i / 8]) >> (7 - i % 8)) & 1);
+    }
+    return Ok(value);
+}
+
+export fn checkRiceTile(bytes: &u8[], begin: int, length: int, count: int, unit: int, block: int): Result<null, string> {
+    let cursor = new Bits {start: begin, length: length * 8};
+    skip(cursor, unit * 8)?;
+    let index = 0;
+    const flags = unit == 1 ? 3 : unit == 2 ? 4 : 5;
+    const raw = unit == 1 ? 6 : unit == 2 ? 14 : 25;
+    while index < count {
+        const left = count - index;
+        const pixels = left < block ? left : block;
+        const mode = take(bytes, cursor, flags)? - 1;
+        if mode > raw { return Err("Invalid FITS Rice block mode"); }
+        if mode == raw {
+            skip(cursor, pixels * unit * 8)?;
+        } else if mode >= 0 {
+            for (let i = 0; i < pixels; i += 1) {
+                while take(bytes, cursor, 1)? == 0 {}
+                skip(cursor, mode)?;
+            }
+        }
+        index += pixels;
+    }
+    if cursor.length - cursor.at >= 8 { return Err("Excess bytes in FITS Rice tile"); }
+    return Ok(null);
+}
+
+fn huffman(bytes: &u8[], cursor: &mut Bits): Result<int, string> {
+    let code = take(bytes, cursor, 3)?;
+    if code < 4 { return Ok(1 << code); }
+    code = (code << 1) | take(bytes, cursor, 1)?;
+    if code < 13 {
+        const values = [3, 5, 10, 12, 15];
+        return Ok(values[code - 8]);
+    }
+    code = (code << 1) | take(bytes, cursor, 1)?;
+    if code < 31 {
+        const values = [6, 7, 9, 11, 13];
+        return Ok(values[code - 26]);
+    }
+    return Ok(take(bytes, cursor, 1)? == 0 ? 0 : 14);
+}
+
+fn quadCodes(bytes: &u8[], cursor: &mut Bits, width: int, height: int): Result<u8[], string> {
+    let codes: u8[] = [];
+    const mode = take(bytes, cursor, 4)?;
+    if mode == 0 {
+        for (let i = 0; i < width * height; i += 1) { codes.push(u8(take(bytes, cursor, 4)?)); }
+        return Ok(codes);
+    }
+    if mode != 15 { return Err("Invalid FITS HCOMPRESS plane marker"); }
+    let widths = [width];
+    let heights = [height];
+    while widths[widths.length - 1] > 1 || heights[heights.length - 1] > 1 {
+        const parentWidth = (widths[widths.length - 1] + 1) / 2;
+        const parentHeight = (heights[heights.length - 1] + 1) / 2;
+        widths.push(parentWidth);
+        heights.push(parentHeight);
+    }
+    codes.push(u8(huffman(bytes, cursor)?));
+    let level = widths.length - 2;
+    while level >= 0 {
+        const columns = widths[level];
+        let next: u8[] = [];
+        next.reserve(columns * heights[level]);
+        for (let i = columns * heights[level] - 1; i >= 0; i -= 1) {
+            const x = i % columns;
+            const y = i / columns;
+            const parent = int(codes[y / 2 * widths[level + 1] + x / 2]);
+            const mask = 8 >> ((y % 2) * 2 + x % 2);
+            next.push((parent & mask) == 0 ? u8(0) : u8(huffman(bytes, cursor)?));
+        }
+        reverse(next);
+        codes = next;
+        level -= 1;
+    }
+    return Ok(codes);
+}
+
+fn quadrant(bytes: &u8[], cursor: &mut Bits, width: int, height: int, planes: int): Result<int, string> {
+    const columns = (width + 1) / 2;
+    const rows = (height + 1) / 2;
+    let signs: u8[] = [];
+    signs.reserve(columns * rows);
+    for (let i = 0; i < columns * rows; i += 1) { signs.push(u8(0)); }
+    for (let plane = 0; plane < planes; plane += 1) {
+        const codes = quadCodes(bytes, cursor, columns, rows)?;
+        for (let i = 0; i < signs.length; i += 1) { signs[i] = signs[i] | codes[i]; }
+    }
+    let populated = 0;
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            const mask = 8 >> ((y % 2) * 2 + x % 2);
+            if (int(signs[y / 2 * columns + x / 2]) & mask) != 0 { populated += 1; }
+        }
+    }
+    return Ok(populated);
+}
+
+export fn checkHTile(bytes: &u8[], begin: int, length: int, width: int, height: int,
+    maximumPlanes: int): Result<null, string> {
+    if length < 26 || width < 2 || height < 2 || tileUInt(bytes, begin, 2) != u64(0xdd99)
+        || tileUInt(bytes, begin + 2, 4) != u64(height) || tileUInt(bytes, begin + 6, 4) != u64(width)
+        || tileUInt(bytes, begin + 10, 4) > u64(2147483647) {
+        return Err("Invalid FITS HCOMPRESS tile header or dimensions");
+    }
+    const a = int(bytes[begin + 22]);
+    const b = int(bytes[begin + 23]);
+    const c = int(bytes[begin + 24]);
+    if a > maximumPlanes || b > maximumPlanes || c > maximumPlanes { return Err("Invalid FITS HCOMPRESS bit planes"); }
+    let cursor = new Bits {start: begin + 25, length: (length - 25) * 8};
+    const oddX = (width + 1) / 2;
+    const oddY = (height + 1) / 2;
+    let signs = quadrant(bytes, cursor, oddX, oddY, a)?;
+    signs += quadrant(bytes, cursor, width / 2, oddY, b)?;
+    signs += quadrant(bytes, cursor, oddX, height / 2, b)?;
+    signs += quadrant(bytes, cursor, width / 2, height / 2, c)?;
+    if take(bytes, cursor, 4)? != 0 { return Err("Missing FITS HCOMPRESS end marker"); }
+    const padding = (8 - cursor.at % 8) % 8;
+    skip(cursor, padding)?;
+    skip(cursor, signs)?;
+    if cursor.length - cursor.at >= 8 { return Err("Excess bytes in FITS HCOMPRESS tile"); }
+    return Ok(null);
+}
+
+export fn checkPlioTile(bytes: &u8[], begin: int, length: int, pixels: int): Result<null, string> {
+    if length < 6 || length % 2 != 0 { return Err("Truncated FITS PLIO tile header"); }
+    const words = length / 2;
+    const format = tileUInt(bytes, begin + 4, 2);
+    const first = tileUInt(bytes, begin + 2, 2);
+    let at = 3;
+    if format > u64(0) && format < u64(32768) {
+        if format != u64(words) { return Err("Invalid FITS PLIO tile length"); }
+    } else {
+        if length < 14 { return Err("Truncated FITS PLIO tile header"); }
+        const low = tileUInt(bytes, begin + 6, 2);
+        const high = tileUInt(bytes, begin + 8, 2);
+        if low > u64(32767) || high > u64(32767) || high * u64(32768) + low != u64(words)
+            || first < u64(7) || first > u64(words) {
+            return Err("Invalid FITS PLIO tile dimensions");
+        }
+        at = int(first);
+    }
+    let pixel = 0;
+    let value = 1;
+    while at < words && pixel < pixels {
+        const instruction = int(tileUInt(bytes, begin + at * 2, 2));
+        const op = instruction / 4096;
+        const operand = instruction % 4096;
+        at += 1;
+        if op == 0 || op == 4 || op == 5 { pixel += operand; }
+        else if op == 1 {
+            if at >= words { return Err("Truncated FITS PLIO sample"); }
+            const high = int(tileUInt(bytes, begin + at * 2, 2));
+            if high >= 4096 { return Err("Invalid FITS PLIO sample width"); }
+            value = high * 4096 + operand;
+            at += 1;
+        } else if op == 2 || op == 6 {
+            value += operand;
+            if op == 6 { pixel += 1; }
+        } else if op == 3 || op == 7 {
+            value -= operand;
+            if op == 7 { pixel += 1; }
+        } else { return Err("Invalid FITS PLIO opcode"); }
+        if value < 0 || value > 16777215 || pixel > pixels { return Err("Invalid FITS PLIO extent or sample value"); }
+    }
+    return Ok(null);
+}

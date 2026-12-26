@@ -1,0 +1,54 @@
+import {tr} from "./localization";
+import {Pointer, free, fromAddress, readUtf16, utf16} from "std/ffi";
+import {allocate, release} from "std/raw";
+import {DocumentPickerMode, DocumentPickerRequest} from "std/system/documents";
+import {DocumentDialogError, DocumentDialogs, documentDialogsWithProvider} from "std/system/documents/dialogs";
+import {toString} from "std/text";
+
+import native fn present(mode: int, title: Pointer, suggested: Pointer, initial: Pointer, paths: Pointer,
+    limit: int, stride: int): int from "aperture_desktop.dll" as "ap_dialog";
+
+fn panel(mode: int, title: &string, name: &string, start: &string): Result<string[], string> {
+    const caption = utf16(title)?.address();
+    defer { unsafe free(unsafe fromAddress(caption)); }
+    const suggested = utf16(name)?.address();
+    defer { unsafe free(unsafe fromAddress(suggested)); }
+    const initial = utf16(start)?.address();
+    defer { unsafe free(unsafe fromAddress(initial)); }
+    const limit = mode == 3 ? 32 : 1;
+    const stride = 32768;
+    const paths = (unsafe allocate(u64(limit * stride * 2))).address();
+    defer { unsafe release(unsafe fromAddress(paths)); }
+    const count = unsafe present(mode, unsafe fromAddress(caption), unsafe fromAddress(suggested),
+        unsafe fromAddress(initial), unsafe fromAddress(paths), limit, stride);
+    if count < 0 || count > limit { return Err(tr("Ошибка выбора файла Windows ") + toString(count)); }
+    let selected: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+        selected.push((unsafe readUtf16(unsafe fromAddress(paths + u64(i * stride * 2)), stride))?);
+    }
+    return Ok(selected);
+}
+
+fn choose(request: &DocumentPickerRequest, selected: fn(&string): void): Result<null, DocumentDialogError> {
+    const save = request.mode == DocumentPickerMode.SaveFile;
+    match panel(save ? 1 : 0, save ? tr("Сохранить") : tr("Открыть"), request.suggestedName ?? "", request.startDirectory ?? "") {
+        Ok(paths) => {
+            if paths.length == 0 { return Err(DocumentDialogError.Cancelled); }
+            selected(paths[0]);
+            return Ok(null);
+        },
+        Err(reason) => { return Err(DocumentDialogError.Failed(reason)); },
+    }
+}
+
+export fn documentDialogs(): DocumentDialogs => documentDialogsWithProvider(true, true, choose);
+
+export fn pickFiles(title: &string): Result<string[], string> {
+    const paths = panel(3, title, "", "")?;
+    return paths.length == 0 ? Err("cancelled") : Ok(paths);
+}
+
+export fn pickFolder(initial: &string): Result<string, string> {
+    const paths = panel(2, tr("Выберите папку"), "", initial)?;
+    return Ok(paths.length == 0 ? "" : paths[0]);
+}

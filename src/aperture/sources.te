@@ -1,0 +1,141 @@
+import {tr} from "../localization";
+import {absFloat, max, min} from "std/math";
+import {clone} from "std/memory";
+import {fileName} from "std/path";
+import {endsWith, slice, replaceAll, split, toLowerCase, toString} from "std/text";
+import {digestName} from "../batch_cache";
+import {AstroFrame} from "../formats";
+import {appendOperation, GraphEdge, GraphNode, ProcessingGraph, cardHeightFor, imagePorts, maximumGraphNodes,
+    newSourceNode, nextNodeId, nodeIndex, toolDefaults, toolName, validateGraph} from "./graph";
+
+export struct SourceInput {path: string; frame: AstroFrame;}
+
+export fn sourceName(path: &string): string =>
+    match fileName(path) { Ok(name) => name ?? tr("Исходник"), Err(_) => tr("Исходник") };
+
+// Packed projects store frames by hash. A short label and frame number
+// keep the source identifiable even when the original path is unavailable.
+export fn sourceDisplay(node: &GraphNode): string {
+    let name = sourceName(node.path);
+    if name.length == 69 && (endsWith(name, ".fits") || endsWith(name, ".xisf")) {
+        if digestName(slice(name, 0, 64)) { name = node.title == "Исходник" ? tr("Кадр ") + toString(node.id) : node.title; }
+    }
+    const frame = node.frame ?? 0;
+    return frame == 0 ? name : "#" + toString(frame) + " · " + name;
+}
+
+export fn sourceLabelText(input: &SourceInput): string {
+    const name = sourceName(input.path);
+    return input.frame.index == 0 ? name : name + " · #" + toString(input.frame.index);
+}
+
+export fn canStack(inputs: &SourceInput[]): bool {
+    if inputs.length < 2 || inputs.length > maximumGraphNodes - 2 { return false; }
+    const first = &inputs[0].frame;
+    for (let i = 1; i < inputs.length; i += 1) {
+        const next = &inputs[i].frame;
+        if next.width != first.width || next.height != first.height || next.channels != first.channels { return false; }
+    }
+    return true;
+}
+
+export fn suggestedComposition(inputs: &SourceInput[]): string {
+    if inputs.length != 3 && inputs.length != 4 { return ""; }
+    const base = &inputs[0].frame;
+    for (let i = 0; i < inputs.length; i += 1) {
+        const frame = &inputs[i].frame;
+        if frame.channels != 1 || frame.width != base.width || frame.height != base.height { return ""; }
+    }
+    return inputs.length == 3 ? "rgb-combine" : "lrgb-combine";
+}
+
+// Use whole filename tokens only. Never infer the mapping of narrowband
+// filters. The order remains editable before any edges are created.
+fn channelHint(input: &SourceInput): int {
+    let name = toLowerCase(sourceName(input.path) + " " + input.frame.name);
+    const delimiters = ["_", "-", ".", "(", ")", "[", "]"];
+    for (let i = 0; i < delimiters.length; i += 1) { name = replaceAll(name, delimiters[i], " "); }
+    const parts = split(name, " ");
+    let hint = -1;
+    for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        const at = part == "r" || part == "red" ? 0 : part == "g" || part == "green" ? 1 :
+            part == "b" || part == "blue" ? 2 : part == "l" || part == "lum" || part == "luminance" ? 3 : -1;
+        if at < 0 { continue; }
+        if hint >= 0 && hint != at { return -1; }
+        hint = at;
+    }
+    return hint;
+}
+
+export fn orderChannels(inputs: &SourceInput[]): SourceInput[] {
+    if suggestedComposition(inputs) == "" { return clone(inputs); }
+    let slots = [-1, -1, -1, -1];
+    for (let i = 0; i < inputs.length; i += 1) {
+        const slot = channelHint(inputs[i]);
+        if slot < 0 || slot >= inputs.length || slots[slot] != -1 { return clone(inputs); }
+        slots[slot] = i;
+    }
+    let ordered: SourceInput[] = [];
+    for (let i = 0; i < inputs.length; i += 1) { ordered.pushMove(clone(inputs[slots[i]])); }
+    return ordered;
+}
+
+// Work on a private candidate so a missing file, bad HDU or node limit
+// never leaves half of a multi-file selection in a project.
+export fn withSources(previous: &ProcessingGraph, inputs: &SourceInput[], compose: bool = false,
+    replaceId: int = 0, reference: string = "", stack: bool = false): Result<ProcessingGraph, string> {
+    if inputs.length == 0 { return Err(tr("Выберите исходные кадры")); }
+    let graph = clone(previous);
+    if replaceId != 0 {
+        const row = nodeIndex(graph, replaceId);
+        if row < 0 || graph.nodes[row].kind != "source" || inputs.length != 1 || compose {
+            return Err(tr("Для замены выберите один исходный кадр"));
+        }
+        const source = newSourceNode(replaceId, inputs[0].path, inputs[0].frame.index)?;
+        graph.nodes[row].path = source.path;
+        graph.nodes[row].frame = source.frame;
+        graph.nodes[row].channels = inputs[0].frame.channels;
+        graph.selected = replaceId;
+        validateGraph(graph)?;
+        return Ok(graph);
+    }
+    if stack && (!compose || !canStack(inputs)) { return Err(tr("Для SNR нужны два или больше однотипных кадров одного размера")); }
+    const kind = stack ? "snr" : compose ? suggestedComposition(inputs) : "";
+    if compose && kind == "" { return Err(tr("Нужны три или четыре монохромных кадра одинакового размера")); }
+    const empty = graph.nodes.length == 0;
+    const needed = inputs.length + (compose ? 2 : 0);
+    if graph.nodes.length + needed > maximumGraphNodes { return Err(tr("Слишком много исходников для этого графа")); }
+    let x = empty ? 0.0 : graph.nodes[0].x;
+    let y = 0.0;
+    for (let i = 0; i < graph.nodes.length; i += 1) { x = min(x, graph.nodes[i].x); }
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const neighbor = &graph.nodes[i];
+        if compose || absFloat(x - neighbor.x) < 190.0 { y = max(y, neighbor.y + 125.0 + cardHeightFor(neighbor) * 0.5); }
+    }
+    const first = nextNodeId(graph);
+    for (let i = 0; i < inputs.length; i += 1) {
+        let node = newSourceNode(first + i, inputs[i].path, inputs[i].frame.index)?;
+        node.x = x;
+        node.channels = inputs[i].frame.channels;
+        const position = kind == "lrgb-combine" ? (i + 1) % 4 : i;
+        node.y = y + 224.0 * float(position);
+        graph.nodes.pushMove(node);
+    }
+    graph.selected = first;
+    if compose {
+        const combine = first + inputs.length;
+        y += float(inputs.length - 1) * 112.0;
+        x += 282.0;
+        let settings = toolDefaults(kind);
+        if !stack { settings.mode = clone(reference); }
+        const result = appendOperation(graph, new GraphNode {id: combine, slots: stack ? inputs.length + 1 : 2, title: toolName(kind), kind: kind, x: x, y: y, settings: settings});
+        const ports = imagePorts(kind, inputs.length);
+        for (let i = 0; i < ports.length; i += 1) {
+            graph.edges.pushMove(new GraphEdge {from: first + i, to: combine, port: ports[i]});
+        }
+        graph.selected = stack ? combine : result;
+    }
+    validateGraph(graph)?;
+    return Ok(graph);
+}

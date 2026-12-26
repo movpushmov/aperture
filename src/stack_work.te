@@ -1,0 +1,92 @@
+import {clone, read, share, write} from "std/memory";
+import {toString} from "std/text";
+import {BayerPattern, bayerPatternName, parseBayerPattern} from "./debayer";
+import {DrizzleOptions, DrizzleResult} from "./drizzle";
+import {FileStackRequest, StackJob, executeStackJob, executeStackSource, integratePreparedStack} from "./jobs";
+import {loadNormalizationPlan, loadNormalizedFramesFrom} from "./normalization_plan";
+import {loadRegisteredFramesFrom, loadRegistrationPlan} from "./registration_plan";
+import {StackFrame} from "./processing";
+import {beginQualityRead, loadQualityReport, readQualityFrame, verifyQualityRead} from "./quality_report";
+import {QualityReport} from "./quality_report_types";
+
+export struct StackWork {
+    job: StackJob;
+    plan: string = "";
+    normalizedPlan: bool = false;
+    qualityPath: string = "";
+    quality: QualityReport | null = null;
+}
+
+export fn stackPlanPattern(path: &string, normalized: bool): Result<string | null,string> {
+    if normalized {
+        const plan = loadNormalizationPlan(path)?;
+        return Ok(clone(plan.cfa));
+    }
+    const plan = loadRegistrationPlan(path)?;
+    return Ok(clone(plan.cfa));
+}
+
+fn usePlanCfa(request: &mut FileStackRequest, cfa: string | null, normalized: bool): Result<null, string> {
+    const bayer = cfa ?? "";
+    if bayer == "" { return Ok(null); }
+    const pattern: BayerPattern | null = bayer == "auto" ? null : parseBayerPattern(bayer)?;
+    const input = clone(request.drizzle);
+    match input {
+        options: DrizzleOptions => {
+            if normalized {
+                match &options.pattern {
+                    requested: BayerPattern => {
+                        if bayerPatternName(requested) != bayer { return Err("The requested Bayer pattern conflicts with the saved normalization plan"); }
+                    }, null => {},
+                };
+            }
+            request.drizzle = new DrizzleOptions {scale: options.scale, drop: options.drop, coverage: options.coverage, cfa: true,
+                pattern: options.pattern == null ? pattern : options.pattern};
+        },
+        null => { return Err("This raw Bayer plan requires CFA Drizzle"); },
+    };
+    return Ok(null);
+}
+
+export fn executeStackWork(work: &StackWork): Result<DrizzleResult, string> {
+    if (work.plan != "" || work.qualityPath != "" || work.quality != null) &&
+        (work.job.request.allImages || work.job.request.xisfWeights || work.job.request.weightKeyword != "") {
+        return Err("A saved report or plan defines its image indices and weights");
+    }
+    if work.qualityPath != "" || work.quality != null {
+        if work.plan != "" || (work.qualityPath != "" && work.quality != null) {
+            return Err("Supply one input report or plan");
+        }
+        const report = match &work.quality {
+            review: QualityReport => clone(review), null => loadQualityReport(work.qualityPath)?,
+        };
+        const opened = beginQualityRead(report)?;
+        const selected = clone(opened.selection);
+        const session = share(opened);
+        let request = clone(work.job.request);
+        request.start = 0;
+        request.reference = selected.reference;
+        request.weights = clone(selected.weights);
+        request.indices = clone(selected.indices);
+        const job = new StackJob {paths: clone(selected.paths), request: request, masters: clone(work.job.masters)};
+        let result = executeStackSource(job, index => write(session, source => readQualityFrame(source, index)))?;
+        read(session, source => verifyQualityRead(source))?;
+        result.image.cards.push("HISTORY YASIP: accepted " + toString(selected.paths.length) + " of " +
+            toString(report.frames.length) + " frames from quality review");
+        return Ok(result);
+    }
+    if work.plan == "" { return executeStackJob(work.job); }
+    let request = clone(work.job.request);
+    let frames: StackFrame[] = [];
+    if work.normalizedPlan {
+        const plan = loadNormalizationPlan(work.plan)?;
+        if request.normalization != null { return Err("The loaded plan already contains a local normalization"); }
+        usePlanCfa(request, clone(plan.cfa), true)?;
+        frames = loadNormalizedFramesFrom(plan)?;
+    } else {
+        const plan = loadRegistrationPlan(work.plan)?;
+        usePlanCfa(request, clone(plan.cfa), false)?;
+        frames = loadRegisteredFramesFrom(plan)?;
+    }
+    return integratePreparedStack(frames, request, work.normalizedPlan);
+}

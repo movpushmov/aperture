@@ -1,0 +1,218 @@
+import {FLOAT32_MAX, absFloat, isFinite} from "std/math";
+import {expect} from "std/testing";
+import {Image, missingSample} from "../src/image";
+import {acceptsMask, acceptsNodeMask, GraphNode, GraphStep, NodeDefinition, NodeSettings, graphTool, groupStep, maskResult, toolDefaults, toolName, validateDefinition} from "../src/aperture/graph";
+import {runOperation} from "../src/aperture/operations";
+import {displayScale, displayLevels} from "../src/aperture/preview_scale";
+import {renderPreview} from "../src/tone";
+import {channelTool, signalTools, signalIndex} from "../src/aperture/signal_tools";
+
+fn effect(image: &Image, kind: &string, value: float): Result<Image, string> =>
+    runOperation(new GraphNode {id: 1, title: toolName(kind), kind: kind, settings: new NodeSettings {value: value, radius: 1.0}}, image, []);
+
+fn mono(): Image => new Image {width: 5, height: 1, channels: 1,
+    samples: [f32(-0.25), f32(0.0), f32(0.25), f32(1.0), f32(2.0)], cards: ["CRPIX1  = 3.0"]};
+
+fn rgb(): Image => new Image {width: 3, height: 1, channels: 3,
+    samples: [f32(0.2), f32(0.8), f32(-0.2), f32(0.9), f32(0.3), f32(0.4), f32(0.6), f32(0.9), f32(1.4)],
+    cards: ["CRPIX1  = 2.0", "BAYERPAT= 'RGGB'"]};
+
+fn light(image: &Image, i: int): float =>
+    0.2126 * float(image.samples[i]) + 0.7152 * float(image.samples[i + 3]) + 0.0722 * float(image.samples[i + 6]);
+
+test "All signal tools dispatch through native graph execution and keep WCS" {
+    const input = rgb();
+    const tools = signalTools;
+    expect(tools.length).toBe(24);
+    for (let i = 0; i < tools.length; i += 1) {
+        const t = &tools[i];
+        expect(signalIndex(t.kind)).toBe(i);
+        expect(toolName(t.kind)).toBe(t.title);
+        expect(graphTool(t.kind)).toBe(true);
+        expect(groupStep(t.kind, "")).toBe(true);
+        expect(maskResult(t.kind)).toBe(t.mask);
+        const output = effect(input, t.kind, toolDefaults(t.kind).value)?;
+        expect(output.channels).toBe(t.mask || channelTool(t.kind) ? 1 : 3);
+        expect(output.cards[0]).toBe(input.cards[0]);
+        expect(output.width).toBe(input.width);
+        expect(output.height).toBe(input.height);
+        for (let j = 0; j < output.samples.length; j += 1) {
+            const v = float(output.samples[j]);
+            expect(isFinite(v)).toBe(true);
+            if t.mask { expect(v >= 0.0 && v <= 1.0).toBe(true); }
+        }
+        if t.mask || channelTool(t.kind) { expect(output.cards[1] != input.cards[1]).toBe(true); }
+    }
+}
+
+test "Exposure, pedestal and negative retain signed Float32 and reject overflow" {
+    let frame = mono();
+    const gain = effect(frame, "exposure", 0.625)?;
+    expect(gain.samples[0]).toBe(f32(-0.5));
+    expect(gain.samples[4]).toBe(f32(4.0));
+    const negative = effect(frame, "negative", 1.0)?;
+    expect(negative.samples[0]).toBe(f32(1.25));
+    expect(negative.samples[4]).toBe(f32(-1.0));
+    const shifted = effect(frame, "pedestal", 0.55)?;
+    expect(shifted.samples[1]).toBe(f32(0.01));
+    frame.samples[1] = f32(FLOAT32_MAX);
+    expect(effect(frame, "exposure", 1.0)).toBeErr();
+    expect(effect(frame, "red-blue", 0.5)).toBeErr();
+}
+
+test "Stretching is monotone through zero, white and highlights" {
+    const frame = mono();
+    const names = ["asinh", "compress"];
+    for (let i = 0; i < names.length; i += 1) {
+        const out = effect(frame, names[i], 0.6)?;
+        expect(out.samples[0]).toBe(-out.samples[2]);
+        expect(out.samples[1]).toBe(f32(0.0));
+        expect(out.samples[2] > f32(0.25)).toBe(true);
+        expect(out.samples[3]).toBe(f32(1.0));
+        expect(out.samples[4] > f32(1.0)).toBe(true);
+        const neutral = effect(frame, names[i], 0.0)?;
+        expect(neutral.samples[4]).toBe(frame.samples[4]);
+    }
+}
+
+test "Color operations preserve luminance or change only the selected channels" {
+    const frame = rgb();
+    const smooth = effect(frame, "chroma-denoise", 1.0)?;
+    const grey = effect(frame, "saturation", 0.0)?;
+    const green = effect(frame, "green-cast", 1.0)?;
+    const warm = effect(frame, "red-blue", 1.0)?;
+    for (let i = 0; i < 3; i += 1) {
+        expect(absFloat(light(frame, i) - light(smooth, i)) < 0.000001).toBe(true);
+        expect(absFloat(light(frame, i) - float(grey.samples[i])) < 0.000001).toBe(true);
+        expect(grey.samples[i]).toBe(grey.samples[i+6]);
+        expect(green.samples[i]).toBe(frame.samples[i]);
+        expect(warm.samples[i+3]).toBe(frame.samples[i+3]);
+    }
+    expect(green.samples[3]).toBe(f32(0.4));
+    expect(warm.samples[0]).toBe(f32(0.4));
+}
+
+test "Median and mask morphology treat borders, isolated pixels and constant frames consistently" {
+    const input = new Image {width: 3, height: 3, channels: 1,
+        samples: [f32(0.0),f32(0.0),f32(0.0),f32(0.0),f32(1.0),f32(0.0),f32(0.0),f32(0.0),f32(0.0)]};
+    const expanded = effect(input, "dilate-mask", 1.0)?;
+    const reduced = effect(input, "erode-mask", 1.0)?;
+    const filtered = effect(input, "median", 1.0)?;
+    const high = effect(expanded, "high-pass", 1.0)?;
+    const inverse = effect(input, "invert-mask", 1.0)?;
+    for (let i = 0; i < 9; i += 1) {
+        expect(expanded.samples[i]).toBe(f32(1.0));
+        expect(reduced.samples[i]).toBe(f32(0.0));
+        expect(filtered.samples[i]).toBe(f32(0.0));
+        expect(absFloat(float(high.samples[i])) < 0.000001).toBe(true);
+        expect(inverse.samples[i]).toBe(f32(1.0) - input.samples[i]);
+    }
+}
+
+test "Groups apply the exposed value to a signal step" {
+    const def = new NodeDefinition {id: "test.signal", name: "Exposure", kind: "group", exposed: 0,
+        steps: [new GraphStep {kind: "exposure", settings: new NodeSettings {value: 0.5}}]};
+    validateDefinition(def)?;
+    const result = runOperation(new GraphNode {id: 1, title: "Exposure", kind: "custom", definition: def,
+        settings: new NodeSettings {value: 0.625}}, mono(), [])?;
+    expect(result.samples[4]).toBe(f32(4.0));
+}
+
+test "A group can derive a monochrome mask from RGB and grow it" {
+    const definition = new NodeDefinition {id: "test.dilation", name: "Lights", kind: "group", exposed: 0, mask: true,
+        steps: [new GraphStep {kind: "lights-mask", settings: toolDefaults("lights-mask")},
+            new GraphStep {kind: "dilate-mask", settings: toolDefaults("dilate-mask")}]};
+    validateDefinition(definition)?;
+    const result = runOperation(new GraphNode {id: 1, title: "Lights", kind: "custom", definition: definition,
+        settings: new NodeSettings {value: 0.3}}, rgb(), [])?;
+    expect(result.channels).toBe(1);
+    expect(result.samples.length).toBe(3);
+    expect(result.samples[1] >= result.samples[0]).toBe(true);
+}
+
+test "Plane extraction is lossless by default including signed and HDR data, with no CFA tags" {
+    let source = rgb();
+    const kinds = ["red-plane", "green-plane", "blue-plane"];
+    for (let c = 0; c < 3; c += 1) {
+        const plane = effect(source, kinds[c], 0.5)?;
+        expect(plane.channels).toBe(1);
+        expect(plane.samples.length).toBe(3);
+        for (let i = 0; i < 3; i += 1) { expect(plane.samples[i]).toBe(source.samples[c * 3 + i]); }
+        expect(plane.cards[0]).toBe(source.cards[0]);
+        expect(plane.cards[1] != source.cards[1]).toBe(true);
+        expect(acceptsMask(kinds[c])).toBe(false);
+        expect(effect(mono(), kinds[c], 0.5)).toBeErr();
+    }
+    source.samples[0] = missingSample();
+    const blue = effect(source, "blue-plane", 0.625)?;
+    expect(blue.samples[0]).toBe(f32(1.2));
+    expect(isFinite(float(effect(source, "red-plane", 0.5)?.samples[0]))).toBe(false);
+    source.samples[0] = f32(FLOAT32_MAX);
+    expect(effect(source, "red-plane", 1.0)).toBeErr();
+}
+
+test "Luminance and red excess preserve WCS and the signed difference" {
+    const source = rgb();
+    const l = effect(source, "luminance", 0.5)?;
+    const delta = effect(source, "red-excess", 1.0)?;
+    expect(delta.samples[2] < f32(-1.0)).toBe(true);
+    for (let i = 0; i < 3; i += 1) {
+        expect(absFloat(float(l.samples[i]) - light(source, i)) < 0.000001).toBe(true);
+    }
+    const passthrough = effect(mono(), "luminance", 0.5)?;
+    expect(passthrough.samples[0]).toBe(f32(-0.25));
+    expect(l.cards[0]).toBe(source.cards[0]);
+}
+
+test "Midtone and saturation masks protect black, neutral and undefined pixels" {
+    const frame = new Image {width: 4, height: 1, channels: 3,
+        samples: [f32(0.0),f32(0.5),f32(1.0),missingSample(), f32(0.0),f32(0.5),f32(0.0),f32(0.5),
+                  f32(0.0),f32(0.5),f32(0.0),f32(0.5)]};
+    const middle = effect(frame, "midtones-mask", 1.0)?;
+    const colorful = effect(frame, "saturation-mask", 0.2)?;
+    expect(middle.samples[0]).toBe(f32(0.0));
+    expect(middle.samples[1]).toBe(f32(1.0));
+    expect(middle.samples[3]).toBe(f32(0.0));
+    for (let i = 0; i < 4; i += 1) { expect(colorful.samples[i]).toBe(i == 2 ? f32(1.0) : f32(0.0)); }
+    expect(effect(mono(), "saturation-mask", 0.2)).toBeErr();
+}
+
+test "Impulse suppression handles corners, preserves dark pixels and ignores absent neighbours" {
+    const frame = new Image {width: 5, height: 1, channels: 1, samples: [f32(3.0),f32(-0.5),missingSample(),f32(1.0),f32(1.0)]};
+    const result = effect(frame, "bright-impulses", 1.0)?;
+    expect(result.samples[0]).toBe(f32(-0.5));
+    expect(result.samples[1]).toBe(f32(-0.5));
+    expect(isFinite(float(result.samples[2]))).toBe(false);
+    expect(result.samples[3]).toBe(f32(1.0));
+    expect(result.samples[4]).toBe(f32(1.0));
+    const single = new Image {width: 1, height: 1, channels: 1, samples: [f32(4.0)]};
+    expect(effect(single, "bright-impulses", 1.0)?.samples[0]).toBe(f32(4.0));
+}
+
+test "A group without exposed controls uses its saved values and rejects incompatible mask blending" {
+    const def = new NodeDefinition {id: "test.fixed", name: "Blue", kind: "group", exposed: -1,
+        steps: [new GraphStep {kind: "blue-plane", settings: new NodeSettings {value: 0.5}},
+                new GraphStep {kind: "exposure", settings: new NodeSettings {value: 0.625}}]};
+    validateDefinition(def)?;
+    const node = new GraphNode {id: 1, title: "Blue", kind: "custom", definition: def, settings: new NodeSettings {value: 0.0}};
+    expect(acceptsNodeMask(node)).toBe(false);
+    const output = runOperation(node, rgb(), [])?;
+    expect(output.channels).toBe(1);
+    expect(output.samples[0]).toBe(f32(1.2));
+}
+
+test "A/B can share the display transfer and a slight overshoot does not brighten a developed frame" {
+    const frame = new Image {width: 4, height: 1, channels: 1, samples: [f32(-0.01),f32(0.25),f32(0.5),f32(1.03)]};
+    const scale = displayScale(frame, false);
+    expect(scale.midtone).toBe(0.5);
+    const view = renderPreview(frame, displayLevels(scale), scale.midtone)?;
+    expect(int(view.rgba[4])).toBe(64);
+    const raw = new Image {width: 4, height: 1, channels: 1, samples: [f32(110.0), f32(140.0), f32(210.0), f32(600.0)]};
+    const a = displayScale(raw, false);
+    const brighter = effect(raw, "exposure", 0.625)?;
+    const first = renderPreview(raw, displayLevels(a), a.midtone)?;
+    const second = renderPreview(brighter, displayLevels(a), a.midtone)?;
+    expect(second.rgba[4] > first.rgba[4]).toBe(true);
+    expect(displayScale(raw, true).midtone).toBe(0.5);
+    expect(raw.samples[1]).toBe(f32(140.0));
+}

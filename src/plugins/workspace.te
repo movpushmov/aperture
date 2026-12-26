@@ -1,0 +1,676 @@
+import {Json, JsonEntry, parse, stringify} from "std/json";
+import {isFinite} from "std/math";
+import {clone} from "std/memory";
+import {fromUtf8, toString, utf8} from "std/text";
+import {workspaceBufferBytes} from "./admission";
+import {ProcessStep, readProcessStep} from "../recipe";
+import {CanvasDrawing, canvasColor, parseCanvasDrawing} from "./workspace_canvas";
+import {WorkspaceViewPreset, WorkspaceViewSnapshot, readViewPreset, viewSnapshotJson} from "./workspace_navigation";
+import {checkedObject, checkedText, jsonValue, numberField, stringField, validPluginId} from "./bundle";
+
+export enum LayoutMode { Append, Replace }
+export enum Placement { Toolbar, Sidebar, Footer }
+export enum WorkspaceEvent { Mount, Action, Change, Document, View, Resize, Dismiss }
+export enum WidgetKind { Row, Column, Scroll, Text, Button, Slider, Toggle, Input, Canvas, Spacer, Preview, Inspector, Status }
+export enum HostCommand {
+    Open, Save, SaveStretched, SaveXisf, Stack, Rejection, Plugins, Processes, Detach, Undo, Redo, History, Cancel,
+    Documents, NextView, PreviousView, DuplicateView, ToggleMaskOverlay, ExportFrames,
+    Navigation, Statistics, ZoomFit, ZoomActual, ZoomIn, ZoomOut, SyncNavigation, ExtractPreview, Batch
+}
+export enum WidgetAlignment { Start, Center, End, Between }
+export enum WorkspaceRegion { Toolbar, Preview, Inspector, Status }
+export enum RegionOperation { Prepend, Append, Replace }
+export enum WindowChrome { System, Unified }
+
+export struct WorkspaceDocument {
+    title: string;
+    width: int;
+    height: int;
+    channels: int;
+}
+
+export struct WorkspaceInput {
+    event: WorkspaceEvent;
+    action: string = "";
+    value: float | bool | string | null = null;
+    state: string = "";
+    document: WorkspaceDocument | null = null;
+    history: WorkspaceHistory | null = null;
+    pointer: WorkspacePointer | null = null;
+    view: WorkspaceViewSnapshot | null = null;
+    viewport: WorkspaceViewport | null = null;
+}
+
+export struct WorkspaceHistory { revision: int; revisions: int; }
+export struct WorkspacePointer { x: float; y: float; modifiers: int; }
+export struct WorkspaceViewport { width: float; height: float; scale: float; }
+
+export struct WindowDimensions {
+    width: int;
+    height: int;
+}
+
+export struct WindowPosition {
+    x: float;
+    y: float;
+}
+
+export struct WindowPatch {
+    title: string | null = null;
+    dimensions: WindowDimensions | null = null;
+    position: WindowPosition | null = null;
+    titleVisible: bool | null = null;
+    resizable: bool | null = null;
+    chrome: WindowChrome | null = null;
+    controlsVisible: bool | null = null;
+    movableByBackground: bool | null = null;
+    reset: bool = false;
+}
+
+export fn WindowPatch.isEmpty(self: &Self): bool =>
+    self.title == null && self.dimensions == null && self.position == null &&
+        self.titleVisible == null && self.resizable == null && self.chrome == null &&
+        self.controlsVisible == null && self.movableByBackground == null && !self.reset;
+
+export fn WindowPatch.then(self: &Self, next: &WindowPatch): WindowPatch {
+    if next.reset { return clone(next); }
+    return new WindowPatch {title: next.title == null ? self.title : next.title,
+        dimensions: next.dimensions == null ? clone(self.dimensions) : clone(next.dimensions),
+        position: next.position == null ? clone(self.position) : clone(next.position),
+        titleVisible: next.titleVisible == null ? self.titleVisible : next.titleVisible,
+        resizable: next.resizable == null ? self.resizable : next.resizable,
+        chrome: next.chrome == null ? self.chrome : next.chrome,
+        controlsVisible: next.controlsVisible == null ? self.controlsVisible : next.controlsVisible,
+        movableByBackground: next.movableByBackground == null ? self.movableByBackground : next.movableByBackground,
+        reset: self.reset};
+}
+
+export struct WidgetStyle {
+    width: float | null = null;
+    height: float | null = null;
+    flex: float = 1.0;
+    padding: float | null = null;
+    gap: float = 0.0;
+    radius: float = 0.0;
+    color: u32 | null = null;
+    background: u32 | null = null;
+    size: float | null = null;
+    bold: bool = false;
+    lines: int = 0;
+    align: WidgetAlignment = WidgetAlignment.Start;
+    justify: WidgetAlignment = WidgetAlignment.Start;
+}
+
+export struct Widget {
+    kind: WidgetKind;
+    key: int = 0;
+    text: string = "";
+    action: string = "";
+    command: HostCommand | null = null;
+    run: ProcessStep | null = null;
+    view: WorkspaceViewPreset | null = null;
+    minimum: float = 0.0;
+    maximum: float = 1.0;
+    value: float = 0.0;
+    step: float = 0.0;
+    checked: bool = false;
+    inputValue: string = "";
+    placeholder: string = "";
+    drawing: CanvasDrawing | null = null;
+    style: WidgetStyle;
+    children: Widget[] = [];
+}
+
+export struct RegionChange {
+    region: WorkspaceRegion;
+    operation: RegionOperation;
+    layout: Widget;
+}
+
+export struct WorkspacePanel {
+    key: int;
+    title: string;
+    dismiss: string;
+    size: WindowDimensions;
+    anchor: WindowPosition | null;
+    modal: bool;
+    layout: Widget;
+}
+
+export struct WorkspaceSurface {
+    background: u32 | null = null;
+    padding: float | null = null;
+    gap: float | null = null;
+    recoveryBar: bool = true;
+    observeView: bool = false;
+    observeWindow: bool = false;
+}
+
+export struct ImageEffect {
+    value: float | null;
+}
+
+export struct WorkspaceReply {
+    mode: LayoutMode;
+    placement: Placement;
+    layout: Widget | null;
+    regions: RegionChange[] = [];
+    panels: WorkspacePanel[] = [];
+    surface: WorkspaceSurface;
+    window: WindowPatch;
+    state: string;
+    apply: ImageEffect | null;
+}
+
+fn eventName(event: WorkspaceEvent): string {
+    return match event {
+        WorkspaceEvent.Mount => "mount",
+        WorkspaceEvent.Action => "action",
+        WorkspaceEvent.Change => "change",
+        WorkspaceEvent.Document => "document",
+        WorkspaceEvent.View => "view",
+        WorkspaceEvent.Resize => "resize",
+        WorkspaceEvent.Dismiss => "dismiss",
+    };
+}
+
+export fn encodeWorkspaceRequest(input: &WorkspaceInput): Result<u8[], string> {
+    const document: Json = match &input.document {
+        image: WorkspaceDocument => Json.Object([
+            new JsonEntry {key: "title", value: Json.String(image.title)},
+            new JsonEntry {key: "width", value: Json.Number(toString(image.width))},
+            new JsonEntry {key: "height", value: Json.Number(toString(image.height))},
+            new JsonEntry {key: "channels", value: Json.Number(toString(image.channels))},
+        ]),
+        null => Json.Null,
+    };
+    const value: Json = match input.value {
+        sample: float => Json.Number(toString(sample)),
+        checked: bool => Json.Boolean(checked),
+        text: string => Json.String(text),
+        null => Json.Null,
+    };
+    let fields = [
+        new JsonEntry {key: "event", value: Json.String(eventName(input.event))},
+        new JsonEntry {key: "action", value: Json.String(input.action)},
+        new JsonEntry {key: "value", value: value},
+        new JsonEntry {key: "state", value: Json.String(input.state)},
+        new JsonEntry {key: "document", value: document},
+    ];
+    match &input.history {
+        history: WorkspaceHistory => {
+            fields.pushMove(new JsonEntry {key: "history", value: Json.Object([
+                new JsonEntry {key: "revision", value: Json.Number(toString(history.revision))},
+                new JsonEntry {key: "revisions", value: Json.Number(toString(history.revisions))},
+                new JsonEntry {key: "canUndo", value: Json.Boolean(history.revision > 0)},
+                new JsonEntry {key: "canRedo", value: Json.Boolean(history.revision + 1 < history.revisions)},
+            ])});
+        },
+        null => {},
+    };
+    match &input.pointer {
+        pointer: WorkspacePointer => {
+            fields.pushMove(new JsonEntry {key: "pointer", value: Json.Object([
+                new JsonEntry {key: "x", value: Json.Number(toString(pointer.x))},
+                new JsonEntry {key: "y", value: Json.Number(toString(pointer.y))},
+                new JsonEntry {key: "modifiers", value: Json.Number(toString(pointer.modifiers))},
+            ])});
+        },
+        null => {},
+    };
+    match &input.view {
+        view: WorkspaceViewSnapshot => { fields.pushMove(new JsonEntry {key: "view", value: viewSnapshotJson(view)}); }, null => {},
+    };
+    match &input.viewport {
+        viewport: WorkspaceViewport => {
+            fields.pushMove(new JsonEntry {key: "window", value: Json.Object([
+                new JsonEntry {key: "width", value: Json.Number(toString(viewport.width))},
+                new JsonEntry {key: "height", value: Json.Number(toString(viewport.height))},
+                new JsonEntry {key: "scale", value: Json.Number(toString(viewport.scale))},
+            ])});
+        }, null => {},
+    };
+    const bytes = utf8(stringify(Json.Object(fields))?)?;
+    if bytes.length > workspaceBufferBytes { return Err("WASM workspace request exceeds 64 KiB"); }
+    return Ok(bytes);
+}
+
+export fn encodeWorkspaceRequestForApi(input: &WorkspaceInput, api: int): Result<u8[], string> {
+    if api < 2 || api > 5 { return Err("Unsupported workspace API"); }
+    if api == 5 { return encodeWorkspaceRequest(input); }
+    if input.event == WorkspaceEvent.Resize || input.event == WorkspaceEvent.Dismiss {
+        return Err("Window and panel events require workspace.ui API 5");
+    }
+    let legacy = clone(input);
+    legacy.viewport = null;
+    if api < 4 {
+        if input.event == WorkspaceEvent.View { return Err("View events require workspace.ui API 4"); }
+        match &input.value { _text: string => { return Err("Text input requires workspace.ui API 4"); }, _ => {} };
+        legacy.history = null;
+        legacy.pointer = null;
+        legacy.view = null;
+    }
+    return encodeWorkspaceRequest(legacy);
+}
+
+fn optionalString(value: &Json, field: &string): Result<string | null, string> {
+    return match value.getOrNull(field) {
+        entry: Json => Ok(jsonValue(entry.asString())?),
+        null => Ok(null),
+    };
+}
+
+fn optionalNumber(value: &Json, field: &string): Result<float | null, string> {
+    return match value.getOrNull(field) {
+        entry: Json => {
+            const number = jsonValue(entry.asFloat())?;
+            if !isFinite(number) { return Err("Invalid number for " + field); }
+            return Ok(number);
+        },
+        null => Ok(null),
+    };
+}
+
+fn optionalBool(value: &Json, field: &string): Result<bool | null, string> {
+    return match value.getOrNull(field) {
+        entry: Json => Ok(jsonValue(entry.asBool())?),
+        null => Ok(null),
+    };
+}
+
+fn intField(value: &Json, field: &string, fallback: int): Result<int, string> {
+    return match value.getOrNull(field) {
+        entry: Json => jsonValue(entry.asInt()),
+        null => Ok(fallback),
+    };
+}
+
+fn numberRange(value: &Json, field: &string, low: float, high: float): Result<float | null, string> {
+    const number = optionalNumber(value, field)?;
+    if number != null && (number < low || number > high) { return Err("Value outside workspace range for " + field); }
+    return Ok(number);
+}
+
+fn color(value: &Json, field: &string): Result<u32 | null, string> {
+    const hex = optionalString(value, field)?;
+    if hex == null { return Ok(null); }
+    return match canvasColor(hex) { Ok(word) => Ok(word), Err(_) => Err("Use #RRGGBB or #AARRGGBB for " + field) };
+}
+
+fn alignment(name: &string, between: bool): Result<WidgetAlignment, string> {
+    return match name {
+        "start" => Ok(WidgetAlignment.Start),
+        "center" => Ok(WidgetAlignment.Center),
+        "end" => Ok(WidgetAlignment.End),
+        "between" => between ? Ok(WidgetAlignment.Between) : Err("Use start, center or end for align"),
+        _ => Err("Invalid workspace alignment"),
+    };
+}
+
+fn readStyle(value: &Json): Result<WidgetStyle, string> {
+    checkedObject(value, ["width", "height", "flex", "padding", "gap", "radius", "color", "background",
+        "size", "bold", "lines", "align", "justify"])?;
+    const lines = intField(value, "lines", 0)?;
+    if lines < 0 || lines > 12 { return Err("Window text line limit is outside 0..12"); }
+    const bold = match value.getOrNull("bold") {
+        entry: Json => jsonValue(entry.asBool())?,
+        null => false,
+    };
+    return Ok(new WidgetStyle {
+        width: numberRange(value, "width", 12.0, 3200.0)?,
+        height: numberRange(value, "height", 12.0, 2000.0)?,
+        flex: numberRange(value, "flex", 0.01, 20.0)? ?? 1.0,
+        padding: numberRange(value, "padding", 0.0, 64.0)?,
+        gap: numberRange(value, "gap", 0.0, 64.0)? ?? 0.0,
+        radius: numberRange(value, "radius", 0.0, 64.0)? ?? 0.0,
+        color: color(value, "color")?,
+        background: color(value, "background")?,
+        size: numberRange(value, "size", 9.0, 64.0)?,
+        bold: bold,
+        lines: lines,
+        align: alignment(optionalString(value, "align")? ?? "start", false)?,
+        justify: alignment(optionalString(value, "justify")? ?? "start", true)?,
+    });
+}
+
+fn readKind(name: &string, api: int): Result<WidgetKind, string> {
+    return match name {
+        "row" => Ok(WidgetKind.Row),
+        "column" => Ok(WidgetKind.Column),
+        "scroll" => Ok(WidgetKind.Scroll),
+        "text" => Ok(WidgetKind.Text),
+        "button" => Ok(WidgetKind.Button),
+        "slider" => Ok(WidgetKind.Slider),
+        "toggle" => api >= 3 ? Ok(WidgetKind.Toggle) : Err("A toggle requires workspace.ui API 3"),
+        "input" => api >= 4 ? Ok(WidgetKind.Input) : Err("A text field requires workspace.ui API 4"),
+        "canvas" => api >= 4 ? Ok(WidgetKind.Canvas) : Err("A canvas requires workspace.ui API 4"),
+        "spacer" => Ok(WidgetKind.Spacer),
+        "preview" => Ok(WidgetKind.Preview),
+        "inspector" => Ok(WidgetKind.Inspector),
+        "status" => Ok(WidgetKind.Status),
+        _ => Err("Unknown workspace widget " + name),
+    };
+}
+
+fn api4Command(api: int, name: &string, command: HostCommand): Result<HostCommand, string> =>
+    api >= 4 ? Ok(command) : Err(name + " requires workspace.ui API 4");
+
+fn readCommand(name: &string, api: int): Result<HostCommand, string> {
+    return match name {
+        "open" => Ok(HostCommand.Open),
+        "save" => Ok(HostCommand.Save),
+        "save-stretched" => Ok(HostCommand.SaveStretched),
+        "save-xisf" => Ok(HostCommand.SaveXisf),
+        "stack" => Ok(HostCommand.Stack),
+        "rejection" => Ok(HostCommand.Rejection),
+        "plugins" => Ok(HostCommand.Plugins),
+        "processes" => Ok(HostCommand.Processes),
+        "detach" => Ok(HostCommand.Detach),
+        "undo" => Ok(HostCommand.Undo),
+        "redo" => api4Command(api, "Redo", HostCommand.Redo),
+        "history" => api4Command(api, "History", HostCommand.History),
+        "cancel" => Ok(HostCommand.Cancel),
+        "documents" => api4Command(api, name, HostCommand.Documents),
+        "export-frames" => api4Command(api, name, HostCommand.ExportFrames),
+        "navigation" => api4Command(api, name, HostCommand.Navigation),
+        "statistics" => api4Command(api, name, HostCommand.Statistics),
+        "zoom-fit" => api4Command(api, name, HostCommand.ZoomFit),
+        "zoom-actual" => api4Command(api, name, HostCommand.ZoomActual),
+        "zoom-in" => api4Command(api, name, HostCommand.ZoomIn),
+        "zoom-out" => api4Command(api, name, HostCommand.ZoomOut),
+        "sync-navigation" => api4Command(api, name, HostCommand.SyncNavigation),
+        "extract-preview" => api4Command(api, name, HostCommand.ExtractPreview),
+        "next-view" => api4Command(api, name, HostCommand.NextView),
+        "previous-view" => api4Command(api, name, HostCommand.PreviousView),
+        "duplicate-view" => api4Command(api, name, HostCommand.DuplicateView),
+        "toggle-mask-overlay" => api4Command(api, name, HostCommand.ToggleMaskOverlay),
+        "batch" => api >= 5 ? Ok(HostCommand.Batch) : Err("batch requires workspace.ui API 5"),
+        _ => Err("Unknown YASIP command " + name),
+    };
+}
+
+struct LayoutLimits {
+    api: int;
+    count: int = 0;
+    keys: int[] = [];
+}
+
+fn checkKey(limits: &mut LayoutLimits, key: int): Result<null, string> {
+    if key < 1 || key > 1000000 { return Err("Workspace widget key must be within 1..1000000"); }
+    for (let i = 0; i < limits.keys.length; i += 1) {
+        if limits.keys[i] == key { return Err("Duplicate workspace widget key " + toString(key)); }
+    }
+    limits.keys.push(key);
+    return Ok(null);
+}
+
+fn readWidget(value: &Json, depth: int, limits: &mut LayoutLimits): Result<Widget, string> {
+    limits.count += 1;
+    if depth > 12 || limits.count > 192 { return Err("Workspace layout exceeds 12 levels or 192 widgets"); }
+    let fields = ["kind", "key", "text", "action", "command", "style", "children", "min", "max", "value", "step"];
+    if limits.api >= 4 { fields.pushAll(["run", "commands", "placeholder", "view"]); }
+    checkedObject(value, fields)?;
+    const kind = readKind(stringField(value, "kind")?, limits.api)?;
+    const key = intField(value, "key", 0)?;
+    const needsKey = kind == WidgetKind.Button || kind == WidgetKind.Slider || kind == WidgetKind.Toggle || kind == WidgetKind.Scroll ||
+        kind == WidgetKind.Preview || kind == WidgetKind.Inspector || kind == WidgetKind.Input || kind == WidgetKind.Canvas;
+    if needsKey || key != 0 { checkKey(limits, key)?; }
+    const style = match value.getOrNull("style") {
+        entry: Json => readStyle(entry)?,
+        null => new WidgetStyle {},
+    };
+    let widget = new Widget {kind: kind, key: key, style: style};
+    const text = optionalString(value, "text")?;
+    if text != null {
+        checkedText(text, "widget text", 512)?;
+        widget.text = text;
+    }
+    const isControl = kind == WidgetKind.Button || kind == WidgetKind.Slider || kind == WidgetKind.Toggle ||
+        kind == WidgetKind.Input || kind == WidgetKind.Canvas;
+    if (isControl || kind == WidgetKind.Text) && widget.text == "" {
+        return Err("Workspace text and controls require a label");
+    }
+    const action = optionalString(value, "action")?;
+    const command = optionalString(value, "command")?;
+    if action != null {
+        if !validPluginId(action) || !isControl {
+            return Err("Invalid workspace widget action");
+        }
+        widget.action = action;
+    }
+    if command != null {
+        if kind != WidgetKind.Button || action != null { return Err("A command requires a button without an action"); }
+        widget.command = readCommand(command, limits.api)?;
+    }
+    match value.getOrNull("run") {
+        entry: Json => {
+            if kind != WidgetKind.Button || action != null || command != null { return Err("A process needs its own workspace button"); }
+            widget.run = readProcessStep(entry)?;
+        },
+        null => {},
+    };
+    match value.getOrNull("view") {
+        entry: Json => {
+            if kind != WidgetKind.Button || action != null || command != null || widget.run != null { return Err("A view preset needs its own workspace button"); }
+            widget.view = readViewPreset(entry)?;
+        }, null => {},
+    };
+    if kind == WidgetKind.Button && action == null && command == null && widget.run == null && widget.view == null {
+        return Err("A button needs an action, command, or process");
+    }
+    if kind == WidgetKind.Canvas { widget.drawing = parseCanvasDrawing(jsonValue(value.get("commands"))?)?; }
+    else if value.has("commands") { return Err("Drawing commands require a canvas"); }
+    if value.has("placeholder") && kind != WidgetKind.Input { return Err("A placeholder requires a text field"); }
+    if kind == WidgetKind.Slider {
+        if action == null { return Err("A slider needs an action"); }
+        const minimum = numberField(value, "min")?;
+        const maximum = numberField(value, "max")?;
+        const current = numberField(value, "value")?;
+        const step = optionalNumber(value, "step")? ?? 0.0;
+        if !isFinite(minimum) || !isFinite(maximum) || !isFinite(maximum - minimum) || !isFinite(current) ||
+            minimum >= maximum || current < minimum || current > maximum || step < 0.0 || step > maximum - minimum {
+            return Err("Invalid workspace slider range, value or step");
+        }
+        widget.minimum = minimum;
+        widget.maximum = maximum;
+        widget.value = current;
+        widget.step = step;
+    } else {
+        if value.has("min") || value.has("max") || value.has("step") { return Err("Slider range requires a slider"); }
+        if kind == WidgetKind.Toggle {
+            if action == null { return Err("A toggle needs an action"); }
+            widget.checked = jsonValue(jsonValue(value.get("value"))?.asBool())?;
+        } else if kind == WidgetKind.Input {
+            if action == null { return Err("A text field needs an action"); }
+            widget.inputValue = optionalString(value, "value")? ?? "";
+            widget.placeholder = optionalString(value, "placeholder")? ?? "";
+            if widget.inputValue.length > 8192 { return Err("Text field value exceeds 8192 UTF-16 code units"); }
+            if widget.placeholder.length > 512 { return Err("Text field placeholder exceeds 512 UTF-16 code units"); }
+        } else if value.has("value") {
+            return Err("A value requires a slider, text field or toggle");
+        }
+    }
+    match value.getOrNull("children") {
+        entry: Json => {
+            if kind != WidgetKind.Row && kind != WidgetKind.Column && kind != WidgetKind.Scroll {
+                return Err("Only rows, columns and scroll widgets can have children");
+            }
+            const children = jsonValue(entry.asArray())?;
+            for (let i = 0; i < children.length; i += 1) {
+                widget.children.pushMove(readWidget(children[i], depth + 1, limits)?);
+            }
+        },
+        null => {},
+    };
+    return Ok(widget);
+}
+
+fn normalizedPosition(value: &Json): Result<WindowPosition, string> {
+    checkedObject(value, ["x", "y"])?;
+    const x = numberRange(value, "x", 0.0, 1.0)?;
+    const y = numberRange(value, "y", 0.0, 1.0)?;
+    if x == null || y == null { return Err("Window position needs x and y"); }
+    return Ok(new WindowPosition {x: x, y: y});
+}
+
+fn readWindow(value: &Json, api: int): Result<WindowPatch, string> {
+    let fields = ["title", "width", "height"];
+    if api >= 3 { fields.pushAll(["position", "titleVisible", "resizable"]); }
+    if api >= 5 { fields.pushAll(["chrome", "controlsVisible", "movableByBackground", "reset"]); }
+    checkedObject(value, fields)?;
+    const title = optionalString(value, "title")?;
+    if title != null { checkedText(title, "window title", 96)?; }
+    const chrome: WindowChrome | null = match optionalString(value, "chrome")? {
+        name: string => match name {
+            "system" => WindowChrome.System,
+            "unified" => WindowChrome.Unified,
+            _ => { return Err("Window chrome must be system or unified"); },
+        },
+        null => null,
+    };
+    let patch = new WindowPatch {title: title, titleVisible: optionalBool(value, "titleVisible")?,
+        resizable: optionalBool(value, "resizable")?, chrome: chrome,
+        controlsVisible: optionalBool(value, "controlsVisible")?, movableByBackground: optionalBool(value, "movableByBackground")?,
+        reset: optionalBool(value, "reset")? ?? false};
+    if value.has("width") || value.has("height") {
+        const width = intField(value, "width", 0)?;
+        const height = intField(value, "height", 0)?;
+        if width < 400 || width > 3200 || height < 300 || height > 2000 {
+            return Err("Window dimensions must be within 400×300 and 3200×2000 points");
+        }
+        patch.dimensions = new WindowDimensions {width: width, height: height};
+    }
+    match value.getOrNull("position") {
+        entry: Json => { patch.position = normalizedPosition(entry)?; },
+        null => {},
+    };
+    return Ok(patch);
+}
+
+fn readRegions(value: &Json, limits: &mut LayoutLimits): Result<RegionChange[], string> {
+    const entries = jsonValue(value.asArray())?;
+    if entries.length > 4 { return Err("A reply can change up to four workspace regions"); }
+    let changes: RegionChange[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+        const entry = &entries[i];
+        checkedObject(entry, ["region", "operation", "layout"])?;
+        const region: WorkspaceRegion = match stringField(entry, "region")? {
+            "toolbar" => WorkspaceRegion.Toolbar,
+            "preview" => WorkspaceRegion.Preview,
+            "inspector" => WorkspaceRegion.Inspector,
+            "status" => WorkspaceRegion.Status,
+            _ => { return Err("Unknown workspace region"); },
+        };
+        for (let j = 0; j < changes.length; j += 1) {
+            if changes[j].region == region { return Err("Repeated workspace region"); }
+        }
+        const operation: RegionOperation = match stringField(entry, "operation")? {
+            "prepend" => RegionOperation.Prepend,
+            "append" => RegionOperation.Append,
+            "replace" => RegionOperation.Replace,
+            _ => { return Err("Workspace region operation must be prepend, append or replace"); },
+        };
+        const layout = readWidget(jsonValue(entry.get("layout"))?, 1, limits)?;
+        changes.pushMove(new RegionChange {region: region, operation: operation, layout: layout});
+    }
+    return Ok(changes);
+}
+
+fn readPanels(value: &Json, limits: &mut LayoutLimits): Result<WorkspacePanel[], string> {
+    const entries = jsonValue(value.asArray())?;
+    if entries.length > 4 { return Err("A reply can open up to four workspace panels"); }
+    let panels: WorkspacePanel[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+        const entry = &entries[i];
+        checkedObject(entry, ["key", "title", "dismiss", "width", "height", "anchor", "modal", "layout"])?;
+        const key = intField(entry, "key", 0)?;
+        checkKey(limits, key)?;
+        const title = stringField(entry, "title")?;
+        checkedText(title, "panel title", 96)?;
+        const dismiss = stringField(entry, "dismiss")?;
+        if !validPluginId(dismiss) { return Err("Invalid workspace panel dismissal action"); }
+        const width = intField(entry, "width", 360)?;
+        const height = intField(entry, "height", 260)?;
+        if width < 180 || width > 1000 || height < 120 || height > 1400 {
+            return Err("Workspace panel dimensions must be within 180×120 and 1000×1400 points");
+        }
+        const modal = optionalBool(entry, "modal")? ?? false;
+        if modal && i + 1 != entries.length { return Err("The modal workspace panel must be the last panel"); }
+        const anchor: WindowPosition | null = match entry.getOrNull("anchor") {
+            position: Json => normalizedPosition(position)?,
+            null => null,
+        };
+        const layout = readWidget(jsonValue(entry.get("layout"))?, 1, limits)?;
+        panels.pushMove(new WorkspacePanel {key: key, title: title, dismiss: dismiss,
+            size: new WindowDimensions {width: width, height: height}, anchor: anchor, modal: modal, layout: layout});
+    }
+    return Ok(panels);
+}
+
+fn readSurface(value: &Json, api: int): Result<WorkspaceSurface, string> {
+    let fields = ["background", "padding", "gap", "recoveryBar"];
+    if api >= 4 { fields.push("observeView"); }
+    if api >= 5 { fields.push("observeWindow"); }
+    checkedObject(value, fields)?;
+    return Ok(new WorkspaceSurface {background: color(value, "background")?,
+        padding: numberRange(value, "padding", 0.0, 32.0)?, gap: numberRange(value, "gap", 0.0, 32.0)?,
+        recoveryBar: optionalBool(value, "recoveryBar")? ?? true, observeView: optionalBool(value, "observeView")? ?? false,
+        observeWindow: optionalBool(value, "observeWindow")? ?? false});
+}
+
+export fn decodeWorkspaceReply(bytes: &u8[], api: int): Result<WorkspaceReply, string> {
+    if api < 2 || api > 5 { return Err("Unsupported workspace API"); }
+    if bytes.length == 0 || bytes.length > workspaceBufferBytes { return Err("Invalid WASM workspace reply size"); }
+    const root = parse(fromUtf8(bytes)?)?;
+    let fields = ["mode", "placement", "layout", "state", "window", "apply"];
+    if api >= 3 { fields.pushAll(["regions", "surface"]); }
+    if api >= 5 { fields.push("panels"); }
+    checkedObject(root, fields)?;
+    const mode: LayoutMode = match stringField(root, "mode")? {
+        "append" => LayoutMode.Append,
+        "replace" => LayoutMode.Replace,
+        _ => { return Err("Workspace mode must be append or replace"); },
+    };
+    const placement: Placement = match optionalString(root, "placement")? ?? "toolbar" {
+        "toolbar" => Placement.Toolbar,
+        "sidebar" => Placement.Sidebar,
+        "footer" => Placement.Footer,
+        _ => { return Err("Unknown workspace placement"); },
+    };
+    const state = optionalString(root, "state")? ?? "";
+    if state.length > 8192 { return Err("Workspace state exceeds 8192 UTF-16 code units"); }
+    let limits = new LayoutLimits {api: api};
+    const layout: Widget | null = match root.getOrNull("layout") {
+        tree: Json => readWidget(tree, 1, limits)?,
+        null => null,
+    };
+    if (api == 2 || mode == LayoutMode.Replace) && layout == null { return Err("Workspace layout is required"); }
+    const regions: RegionChange[] = match root.getOrNull("regions") {
+        entry: Json => readRegions(entry, limits)?,
+        null => [],
+    };
+    if mode == LayoutMode.Replace && regions.length > 0 {
+        return Err("Workspace regions require append mode");
+    }
+    const panels: WorkspacePanel[] = match root.getOrNull("panels") {
+        entry: Json => readPanels(entry, limits)?,
+        null => [],
+    };
+    const surface = match root.getOrNull("surface") {
+        entry: Json => readSurface(entry, api)?,
+        null => new WorkspaceSurface {},
+    };
+    const window = match root.getOrNull("window") {
+        entry: Json => readWindow(entry, api)?,
+        null => new WindowPatch {},
+    };
+    const apply: ImageEffect | null = match root.getOrNull("apply") {
+        entry: Json => {
+            checkedObject(entry, ["value"])?;
+            new ImageEffect {value: optionalNumber(entry, "value")?}
+        },
+        null => null,
+    };
+    return Ok(new WorkspaceReply {mode: mode, placement: placement, state: state, layout: layout, regions: regions, panels: panels,
+        surface: surface, window: window, apply: apply});
+}

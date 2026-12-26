@@ -1,0 +1,214 @@
+import {batchInput} from "../src/batch_panel_widgets";
+import {clone, read, share, write} from "std/memory";
+import {createScope, scoped, store} from "std/reactivity";
+import {expect} from "std/testing";
+import {Column, Event, EventKind, Node, TextInput, textInputSession, UiRect, UiRenderBackend, UiRenderDrawing, UiRenderInput, WindowSize,
+    prepareUiRenderer, withUiRenderInput} from "std/ui";
+import {BatchGroupingOptions, BatchInput} from "../src/batch_catalog_types";
+import {BatchOptions} from "../src/batch_options";
+import {BatchPanelAction, BatchPanelDiagnostic, BatchPanelForm, BatchPanelGroup, BatchPanelPhase, BatchPanelResult, BatchPanelState,
+    BatchPanelTab, appendBatchPanelPaths, batchPanel, newBatchPanelForm, readBatchPanelOptions, readBatchPanelOutput,
+    restoreBatchPanel} from "../src/batch_panel";
+
+test "Staged files retain detector role, observing night, grouping overrides and physical image index" {
+    const form = newBatchPanelForm();
+    form.kind.set("darkflat")?;
+    form.params.values.night = " 2026-11-05 ";
+    form.params.values.target = " M31 ";
+    form.params.values.filter = " Ha ";
+    form.params.values.index = "3";
+    form.allImages.set(true)?;
+    expect(appendBatchPanelPaths(form, ["/series/one.fits", "/series/one.fits", "/series/two.xisf"])?).toBe(2);
+    expect(appendBatchPanelPaths(form, ["/series/two.xisf"])?).toBe(0);
+    let inputs = form.inputs.get();
+    expect(inputs[0].role).toBe("darkflat");
+    expect(inputs[0].session).toBe("2026-11-05");
+    expect(inputs[0].target).toBe("M31");
+    expect(inputs[0].filter).toBe("Ha");
+    expect(inputs[1].index ?? -1).toBe(3);
+    form.kind.set("light")?;
+    form.params.values.index = "0";
+    expect(appendBatchPanelPaths(form, ["/series/two.xisf"])?).toBe(1);
+    form.params.values.index = "-1";
+    expect(appendBatchPanelPaths(form, ["/series/three.fit"])).toBeErr();
+    form.params.values.index = "";
+    expect(appendBatchPanelPaths(form, ["/series/three.fit", ""])).toBeErr();
+    inputs = form.inputs.get();
+    expect(inputs.length).toBe(3);
+    expect(inputs[2].role).toBe("light");
+    expect(inputs[2].index ?? -1).toBe(0);
+    expect(form.allImages.get()).toBe(true);
+}
+
+test "Manifest restore repopulates editable options and delegates active constraints to the pipeline" {
+    const form = newBatchPanelForm();
+    let options = new BatchOptions {grouping: new BatchGroupingOptions {}, align: false, sharedReference: false, cfa: "none", debayerMethod: "vng",
+        normalization: "offset", spacing: 64, rejection: "sigma", rejectLow: 2.5, minStars: 10, maxFwhm: 3.5, qualityWeights: false};
+    options.grouping.bias = "required";
+    options.grouping.dark = "off";
+    options.grouping.exposureTolerance = 0.2;
+    const fields = form.params.fields;
+    fields.night.value = "old";
+    fields.index.value = "4";
+    fields.output.value = "/old";
+    restoreBatchPanel(form, [new BatchInput {path: "/series/data.fits", index: 1, role: "light", allImages: false}],
+        options, "/out/checkpoint", true);
+    expect(readBatchPanelOutput(form)).toBe("/out/checkpoint");
+    expect(fields.night.value).toBe("");
+    expect(fields.index.value).toBe("");
+    expect(fields.output.value).toBe("/out/checkpoint");
+    expect(fields.spacing.value).toBe("64");
+    expect(form.inputs.get()[0].index ?? -1).toBe(1);
+    expect(form.allImages.get()).toBe(true);
+    expect(form.tab.get()).toBe(BatchPanelTab.Auto);
+    form.params.values.exposureTolerance = "0,25";
+    form.params.values.maxFwhm = "3,2";
+    const effective = readBatchPanelOptions(form)?;
+    expect(effective.grouping.exposureTolerance).toBe(0.25);
+    expect(effective.grouping.bias).toBe("required");
+    expect(effective.grouping.dark).toBe("off");
+    expect(effective.align).toBe(false);
+    expect(effective.spacing).toBe(64);
+    expect(effective.maxFwhm ?? 0.0).toBe(3.2);
+    expect(effective.rejectLow ?? 0.0).toBe(2.5);
+    form.params.values.minStars = "999";
+    expect(readBatchPanelOptions(form)).toBeErr();
+    form.params.values.minStars = "10";
+    form.options.update(draft => { draft.drizzleScale = 2; draft.cfaDrizzle = true; })?;
+    expect(readBatchPanelOptions(form)).toBeErr();
+    form.options.update(draft => { draft.cfa = "auto"; draft.coverage = true; })?;
+    form.params.values.drizzleScale = "3";
+    form.params.values.drizzleDrop = "0,85";
+    const drizzle = readBatchPanelOptions(form)?;
+    expect(drizzle.drizzleScale).toBe(3);
+    expect(drizzle.drizzleDrop).toBe(0.85);
+    expect(drizzle.rejection).toBe("off");
+    expect(drizzle.rejectLow == null).toBe(true);
+    expect(drizzle.cfaDrizzle && drizzle.coverage).toBe(true);
+    form.params.values.drizzleScale = "0";
+    expect(readBatchPanelOptions(form)).toBeErr();
+}
+
+fn event(kind: int, key: u64, width: float = 1180.0, height: float = 760.0): Event => new Event {
+    kind: kind, key: key, code: 0, x: 0.0, y: 0.0, width: width, height: height, scale: 1.0, seconds: 0.0,
+    text: "", flags: 0, selectionAnchor: 0, selectionFocus: 0};
+
+fn hasTitle(titles: &string[], value: &string): bool {
+    for (let i = 0; i < titles.length; i += 1) { if titles[i] == value { return true; } }
+    return false;
+}
+
+test "Mounted batch panel keeps the real file, output, run and restore controls visible and actionable at both widths" {
+    const form = newBatchPanelForm();
+    const state = store(new BatchPanelState {});
+    const received = share<BatchPanelAction[]>([]);
+    const painted = share<string[]>([]);
+    const resultKey = share<u64>(u64(0));
+    const renderer = prepareUiRenderer(new WindowSize {width: 1180.0, height: 760.0}, size => {
+        const dialog = batchPanel(form, state.get(), size, action => write(received, entries => { entries.pushMove(clone(action)); }));
+        // The actual child tree is painted and dispatched through Teyra's renderer.
+        // The modal surface itself is provided by the AppKit host.
+        return match &dialog {
+            Node.Dialog(modal) => (new Column {width: modal.width, padding: modal.padding, gap: modal.gap, children: clone(modal.children)}).render(),
+            _ => clone(dialog),
+        };
+    }, () => true)?;
+    defer { const _ = renderer.close(); }
+    const backend = share(new UiRenderBackend {clear: _ => true,
+        rect: (_x, _y, _w, _h, _r, _c) => true, text: (_v, _x, _y, _w, _s, _c) => true, measureText: (_v, _w, _s, _c) => 15.0,
+        semanticText: (_k, value, _x, _y, _w, _h) => { write(painted, out => { out.push(value); }); return true; },
+        buttonRegion: (key, title, _x, _y, _w, _h) => {
+            if title == "Открыть результат" { write(resultKey, value => { value = key; }); }
+            return true;
+        }, buttonFocused: _ => false});
+    const drawing = share(new UiRenderDrawing {styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true,
+        measureStyled: (_v, _w, _s, _style, _n) => 15.0, pushClip: (_x, _y, _w, _h) => true, popClip: () => true,
+        strokeRect: (_x, _y, _w, _h, _r, _s, _c) => true});
+    const input = share(new UiRenderInput {region: (_k, _label, _v, _x, _y, _w, _h, _cx, _cy, _ch) => true,
+        layout: (_key, _x, _y, _w, _s, _c) => true,
+        caret: (_v, _w, _s, _c, _start, _end, _t) => new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0},
+        selection: (_v, _x, _y, _w, _s, _c, _sel, _start, _end) => true,
+        accessible: (_key, _v, _bounds, _anchor, _focus) => true});
+    const draw: fn(float,float):Result<int,string> = (width, height) => withUiRenderInput(backend, drawing, input,
+        () => renderer.dispatch(event(EventKind.Draw, u64(0), width, height)));
+    draw(1180.0, 760.0)?;
+    expect(renderer.visibleButtonBounds(u64(120013)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(120010)) != null).toBe(true);
+    renderer.dispatch(event(EventKind.Activate, u64(120023)))?;
+    expect(form.kind.get()).toBe("darkflat");
+    renderer.dispatch(event(EventKind.Activate, u64(120032)))?;
+    expect(form.allImages.get()).toBe(true);
+    renderer.dispatch(event(EventKind.Activate, u64(120013)))?;
+    renderer.dispatch(event(EventKind.Activate, u64(120010)))?;
+    expect(appendBatchPanelPaths(form, ["/series/bias.fits", "/series/lights.xisf"])?).toBe(2);
+    form.params.values.output = "/integration";
+    draw(500.0, 470.0)?;
+    expect(renderer.visibleButtonBounds(u64(120013)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(120002)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(120003)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(120005)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(120001)) != null).toBe(true);
+    renderer.dispatch(event(EventKind.Activate, u64(120002), 500.0, 470.0))?;
+    state.set(new BatchPanelState {groups: [new BatchPanelGroup {id: "group-1", target: "M31", filter: "Ha",
+        nights: ["2026-11-02", "2026-11-03"], exposures: [60.0, 120.0], lights: 17}],
+        diagnostics: [new BatchPanelDiagnostic {message: "Нет совместимого мастер-флэта", source: "lights.xisf", blocking: true}]})?;
+    draw(1180.0, 760.0)?;
+    const titles = read(painted, values => clone(values));
+    expect(hasTitle(titles, "Нет совместимого мастер-флэта")).toBe(true);
+    expect(hasTitle(titles, "M31 · Ha")).toBe(true);
+    expect(hasTitle(titles, "Ночи · 2026-11-02, 2026-11-03")).toBe(true);
+    renderer.dispatch(event(EventKind.Activate, u64(120003)))?;
+    state.set(new BatchPanelState {phase: BatchPanelPhase.Running, status: "Сложение группы M31", completed: 1, total: 2})?;
+    draw(500.0, 470.0)?;
+    expect(renderer.visibleButtonBounds(u64(120004)) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(u64(120003)) == null).toBe(true);
+    renderer.dispatch(event(EventKind.Activate, u64(120004), 500.0, 470.0))?;
+    state.set(new BatchPanelState {phase: BatchPanelPhase.Stopped})?;
+    draw(500.0, 470.0)?;
+    renderer.dispatch(event(EventKind.Activate, u64(120005), 500.0, 470.0))?;
+    state.set(new BatchPanelState {phase: BatchPanelPhase.Complete,
+        results: [new BatchPanelResult {path: "/integration/M31-Ha.fits", target: "M31", filter: "Ha", reused: true}]})?;
+    draw(1180.0, 760.0)?;
+    const open = read(resultKey, value => value);
+    expect(open > u64(0) && renderer.visibleButtonBounds(open) != null).toBe(true);
+    renderer.dispatch(event(EventKind.Activate, open))?;
+    const actions = read(received, entries => clone(entries));
+    expect(actions.length).toBe(7);
+    expect(match &actions[0] { BatchPanelAction.ChooseFiles => true, _ => false }).toBe(true);
+    expect(match &actions[1] { BatchPanelAction.ChooseOutput => true, _ => false }).toBe(true);
+    expect(match &actions[2] { BatchPanelAction.Analyze => true, _ => false }).toBe(true);
+    expect(match &actions[3] { BatchPanelAction.Start => true, _ => false }).toBe(true);
+    expect(match &actions[4] { BatchPanelAction.Stop => true, _ => false }).toBe(true);
+    expect(match &actions[5] { BatchPanelAction.Restore => true, _ => false }).toBe(true);
+    expect(match &actions[6] { BatchPanelAction.OpenResult(path) => path == "/integration/M31-Ha.fits", _ => false }).toBe(true);
+}
+
+fn outputControl(form: &BatchPanelForm): TextInput {
+    const view = batchInput(120011, "Папка результата", form.params.fields.output, 300.0);
+    return match view {
+        Node.Column(column) => match &column.children[1] {
+            Node.TextInput(input) => clone(input),
+            _ => { panic("Expected a text input"); },
+        },
+        _ => { panic("Expected a labelled control"); },
+    };
+}
+
+test "Typing updates batch values in the active window and restores into the same control" {
+    const form = newBatchPanelForm();
+    const scope = createScope();
+    const input = scoped(scope, () => outputControl(form));
+    const session = textInputSession();
+    let focus = event(EventKind.Focus, 120011);
+    focus.code = 1;
+    const _ = session.dispatch(input, focus);
+    let edit = event(EventKind.Text, 120011);
+    edit.text = "/images";
+    const _ = session.dispatch(input, edit);
+    expect(scoped(scope, () => readBatchPanelOutput(form))).toBe("/images");
+    expect(scoped(scope, () => outputControl(form).model.value.text())).toBe("/images");
+    expect(readBatchPanelOutput(form)).toBe("");
+    scoped(scope, () => { form.params.values.output = "/restored"; });
+    expect(scoped(scope, () => input.model.value.text())).toBe("/restored");
+    scope.dispose()?;
+}

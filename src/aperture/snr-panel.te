@@ -1,0 +1,156 @@
+import {tr} from "../localization";
+import {min, max, absFloat, round} from "std/math";
+import {clone} from "std/memory";
+import {toString, split, replaceAll} from "std/text";
+import {Canvas, Column, Custom, Event, EventKind, Node, Scroll, Slider, strokeRect} from "std/ui";
+import {SnrArea, SnrOptions, validSnr} from "./snr";
+import {RegionPick, GraphWorkspace, GraphThumbnail, activeGraph, nodePreview, refreshGraphPreview} from "./session";
+import {GraphNode, nodeIndex, graphInput, inputPorts} from "./graph";
+import {sourceDisplay} from "./sources";
+import {numberText} from "./values";
+import {action, bar, caption, checkOption, spacer} from "./widgets";
+import {accent, amber, green, field, ink, muted, fault} from "./appearance";
+
+fn options(session: &GraphWorkspace): SnrOptions => clone(session.parameters.value.snr) ?? new SnrOptions {};
+
+fn changeReference(session: &GraphWorkspace, index: int) {
+    let s = options(session);
+    s.reference = index;
+    session.parameters.value.snr = s;
+    refreshGraphPreview(session);
+}
+
+fn outline(canvas: &Canvas, area: &(SnrArea | null), color: u32) {
+    if area == null { return; }
+    strokeRect(canvas.x + canvas.width * area.x, canvas.y + canvas.height * area.y,
+        canvas.width * area.w, canvas.height * area.h, 0.0, 1.8, color);
+}
+
+export fn pickArea(session: &GraphWorkspace, canvas: &Canvas, event: &Event): bool {
+    let pick = session.region.value;
+    if pick.mode == 0 || canvas.width <= 0.0 || canvas.height <= 0.0 { return false; }
+    const x = max(0.0, min(1.0, (event.x - canvas.x) / canvas.width));
+    const y = max(0.0, min(1.0, (event.y - canvas.y) / canvas.height));
+    if event.kind == EventKind.PointerDown && event.code == 0 {
+        session.region.value = new RegionPick {mode: pick.mode, x: x, y: y};
+        return true;
+    }
+    if pick.x < 0.0 { return false; }
+    if event.kind == EventKind.PointerCancel {
+        session.region.value = new RegionPick {mode: pick.mode};
+        return true;
+    }
+    if event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp { return false; }
+    const area = new SnrArea {x: min(x, pick.x), y: min(y, pick.y), w: absFloat(x - pick.x), h: absFloat(y - pick.y)};
+    if event.kind == EventKind.PointerMove { pick.pending = area; session.region.value = pick; return true; }
+    let s = options(session);
+    if area.w * canvas.width >= 2.0 && area.h * canvas.height >= 2.0 {
+        if pick.mode == 1 { s.background = area; } else { s.signal = area; }
+        session.parameters.value.snr = clone(s);
+    }
+    session.region.value = new RegionPick {mode: s.background == null ? 1 : s.signal == null ? 2 : pick.mode};
+    return true;
+}
+
+fn regionImage(session: &GraphWorkspace, image: &GraphThumbnail, width: float, settings: &SnrOptions): Node {
+    const target = clone(session);
+    const pick = session.region.value;
+    const raster = clone(image.raster);
+    const s = clone(settings);
+    const ratio = float(image.info.sourceWidth) / float(image.info.sourceHeight);
+    const w = min(width, 240.0 * ratio);
+    return (new Custom {key: 696010, label: tr("Общие области на опорном кадре"), width: w, height: w / ratio,
+        capturePointer: true, handle: (event, canvas) => pickArea(target, canvas, event),
+        drawResult: canvas => {
+            raster.draw(canvas)?;
+            outline(canvas, s.background, accent);
+            outline(canvas, s.signal, amber);
+            outline(canvas, pick.pending, green);
+            return Ok(null);
+        }}).render();
+}
+
+export fn stackReport(summary: &string, width: float, key: u64): Node {
+    const lines = split(summary, "\n");
+    let items: Node[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+        let label = replaceAll(lines[i], "adaptive", tr("По контрасту"));
+        label = replaceAll(label, "threshold", tr("По порогу"));
+        label = replaceAll(label, "manual", tr("Вручную"));
+        label = replaceAll(replaceAll(label, " aligned", tr(" · по звёздам")), " registered input", tr(" · без сдвига"));
+        label = replaceAll(replaceAll(replaceAll(label, "BG ", tr("Фон ")), " SIG ", tr("   Сигнал ")), " REF ", tr(" · опора "));
+        items.pushMove(caption(label, 12.0, i < 2 ? accent : ink, false, 2));
+    }
+    const height = min(185.0, float(lines.length) * 30.0);
+    return (new Scroll {key: key, width: width, height: height, padding: 0.0,
+        children: [(new Column {width: width - 8.0, gap: 5.0, children: items}).render()]}).render();
+}
+
+export fn snrPanel(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+    const graph = activeGraph(session);
+    const ports = inputPorts(node);
+    let ids: int[] = [];
+    for (let i = 0; i < ports.length; i += 1) {
+        const id = graphInput(graph, node.id, ports[i]);
+        if id != 0 { ids.push(id); }
+    }
+    const target = clone(session);
+    const s = options(session);
+    const count = ids.length;
+    let rows = [caption(tr("Усреднение SNR²  ·  ") + toString(count), 15.0, ink, true)];
+    if count < 2 { rows.pushMove(caption(tr("Подключите минимум два кадра"), 12.0, amber)); return rows; }
+    const index = s.reference;
+    const id = index < count ? ids[index] : 0;
+    const at = nodeIndex(graph, id);
+    const reference = nodePreview(session, id);
+    const name = at < 0 ? tr("Выберите опорный кадр") : graph.nodes[at].kind == "source" ? sourceDisplay(graph.nodes[at]) : graph.nodes[at].title;
+    rows.pushMove(bar([action(696001, "‹", 36.0, () => changeReference(target, index <= 0 || index >= count ? count - 1 : index - 1)),
+        caption(tr("Опора  ") + toString(index + 1) + " / " + toString(count), 13.0, ink), spacer(),
+        action(696002, "›", 36.0, () => changeReference(target, (index + 1) % count))]));
+    rows.pushMove(caption(name, 12.0, muted));
+    rows.pushMove(checkOption(696003, tr("Выровнять по звёздам"), width, s.align, () => {
+        let current = options(target);
+        current.align = !current.align;
+        target.parameters.value.snr = current;
+    }));
+    rows.pushMove(checkOption(696004, tr("Медиана сигнала вместо среднего"), width, s.medianSignal, () => {
+        let current = options(target);
+        current.medianSignal = !current.medianSignal;
+        target.parameters.value.snr = current;
+    }));
+    const mode = session.region.value.mode;
+    const cell = (width - 12.0) / 3.0;
+    rows.pushMove(bar([action(696005, tr("Авто"), cell, () => {
+        let current = options(target);
+        current.background = null;
+        current.signal = null;
+        target.parameters.value.snr = current;
+        target.region.value = new RegionPick {};
+    }, false, mode == 0), action(696006, tr("Фон"), cell, () => { target.region.value = new RegionPick {mode: 1}; }, false, mode == 1),
+        action(696007, tr("Сигнал"), cell, () => { target.region.value = new RegionPick {mode: 2}; }, false, mode == 2)]));
+    if mode == 0 {
+        rows.pushMove(caption(tr("Среднее + медиана ≥ ") + numberText(s.threshold), 13.0, ink));
+        rows.pushMove((new Slider {key: 696008, label: tr("Порог сигнала"), min: 0.0, max: 2.0, step: 0.001,
+            value: s.threshold, width: width, accent: accent, track: field, onChange: value => {
+                let current = options(target);
+                current.threshold = round(value * 1000.0) / 1000.0;
+                target.parameters.value.snr = current;
+            }}).render());
+        rows.pushMove(checkOption(696009, tr("Если темно, выбирать по контрасту"), width, s.adaptive, () => {
+            let current = options(target);
+            current.adaptive = !current.adaptive;
+            target.parameters.value.snr = current;
+        }));
+    } else {
+        rows.pushMove(caption(mode == 1 ? tr("Обведите участок чистого фона") : tr("Обведите участок сигнала"), 13.0, mode == 1 ? accent : amber));
+        if reference != null { rows.pushMove(regionImage(session, reference, width, s)); }
+        else { rows.pushMove(caption(tr("Ожидание опорного кадра…"))); }
+        if !validSnr(s) { rows.pushMove(caption(tr("Нужны две непересекающиеся области"), 12.0, fault, false, 2)); }
+    }
+    const output = nodePreview(session, node.id);
+    if output != null && output.info.snr != "" {
+        rows.pushMove(caption(tr("Последний расчёт · полный размер"), 12.0, muted));
+        rows.pushMove(stackReport(output.info.snr, width, 696011));
+    }
+    return rows;
+}

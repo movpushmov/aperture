@@ -1,0 +1,238 @@
+import {ZipArchive, ZipCompressionMethod, ZipEntry, ZipError, ZipLimits, ZipWriteEntry, ZipWriteOptions, ZipWriter} from "std/archive/zip";
+import {readFileBounded} from "std/fs";
+import {Json, JsonAccessError, parse} from "std/json";
+import {clone} from "std/memory";
+import {isFinite} from "std/math";
+import {codeUnitAt, fromUtf8, trim, utf8} from "std/text";
+import {ModuleProfile, admitModule, maximumModuleBytes, supportsImage} from "./admission";
+
+export const extension = ".yasip-plugin";
+export const maxBundleBytes = 1114112;
+const maxManifestBytes = 16384;
+
+export struct PluginParameter {
+    label: string;
+    minimum: float;
+    maximum: float;
+    initial: float;
+}
+
+export struct PluginManifest {
+    api: int;
+    id: string;
+    name: string;
+    version: string;
+    parameter: PluginParameter | null;
+    profile: ModuleProfile;
+    halo: int = 0;
+    mask: bool = false;
+}
+
+export struct PluginBundle {
+    manifest: PluginManifest;
+    wasm: u8[];
+}
+
+fn unit(text: &string, index: int): int =>
+    match codeUnitAt(text, index) { Ok(value) => value, Err(_) => -1 };
+
+export fn validPluginId(value: &string): bool {
+    if value.length < 2 || value.length > 48 { return false; }
+    const first = unit(value, 0);
+    if first < 97 || first > 122 { return false; }
+    let previous = first;
+    let index = 1;
+    while index < value.length {
+        const code = unit(value, index);
+        const token = (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+        const separator = code == 46 || code == 45 || code == 95;
+        if !token && (!separator || index + 1 == value.length || previous == 46 || previous == 45 || previous == 95) {
+            return false;
+        }
+        previous = code;
+        index += 1;
+    }
+    return true;
+}
+
+export fn checkedText(value: &string, field: &string, limit: int): Result<null, string> {
+    if value.length == 0 || value.length > limit || trim(value) != value {
+        return Err("Invalid length or whitespace in the plug-in " + field);
+    }
+    utf8(value)?;
+    let index = 0;
+    while index < value.length {
+        const code = unit(value, index);
+        if code < 32 || (code >= 127 && code <= 159) || code == 8232 || code == 8233 ||
+            (code >= 8234 && code <= 8238) || (code >= 8294 && code <= 8297) {
+            return Err("Control characters are forbidden in the plug-in " + field);
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+fn versionText(value: &string): bool {
+    if value.length == 0 || value.length > 24 { return false; }
+    let index = 0;
+    while index < value.length {
+        const code = unit(value, index);
+        if !((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+            code == 43 || code == 45 || code == 46) { return false; }
+        index += 1;
+    }
+    return true;
+}
+
+export fn jsonValue<T>(result: Result<T, JsonAccessError>): Result<T, string> =>
+    match result { Ok(value) => Ok(value), Err(error) => Err(error.message) };
+
+export fn checkedObject(value: &Json, keys: &string[]): Result<null, string> {
+    const entries = jsonValue(value.asObject())?;
+    let index = 0;
+    while index < entries.length {
+        const key = entries[index].key;
+        let matchIndex = 0;
+        while matchIndex < keys.length && key != keys[matchIndex] { matchIndex += 1; }
+        if matchIndex == keys.length { return Err("Unsupported plug-in field " + key); }
+        let previous = 0;
+        while previous < index {
+            if entries[previous].key == key { return Err("Repeated plug-in field " + key); }
+            previous += 1;
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+export fn stringField(value: &Json, key: &string): Result<string, string> {
+    const entry = jsonValue(value.get(key))?;
+    return jsonValue(entry.asString());
+}
+
+export fn numberField(value: &Json, key: &string): Result<float, string> {
+    const entry = jsonValue(value.get(key))?;
+    return jsonValue(entry.asFloat());
+}
+
+fn parameter(value: &Json): Result<PluginParameter | null, string> {
+    match value.getOrNull("parameter") {
+        null => { return Ok(null); },
+        entry: Json => {
+            match &entry { Json.Null => { return Ok(null); }, _ => {} };
+            checkedObject(entry, ["label", "min", "max", "default"])?;
+            const label = stringField(entry, "label")?;
+            checkedText(label, "parameter label", 32)?;
+            const minimum = numberField(entry, "min")?;
+            const maximum = numberField(entry, "max")?;
+            const initial = numberField(entry, "default")?;
+            if !isFinite(minimum) || !isFinite(maximum) || !isFinite(maximum - minimum) ||
+                !isFinite(initial) || maximum <= minimum || initial < minimum || initial > maximum {
+                return Err("The plug-in parameter needs a finite increasing range containing its default");
+            }
+            return Ok(new PluginParameter {label: label, minimum: minimum, maximum: maximum, initial: initial});
+        },
+    };
+}
+
+fn readProfile(root: &Json, api: int): Result<ModuleProfile, string> {
+    const kind = stringField(root, "kind")?;
+    if api == 1 && (kind == "image.tile" || kind == "node.channel") {
+        if kind == "image.tile" { checkedObject(root, ["api", "kind", "id", "name", "version", "parameter", "halo", "mask"])?; }
+        else { checkedObject(root, ["api", "kind", "id", "name", "version", "parameter", "mask"])?; }
+        return Ok(kind == "image.tile" ? ModuleProfile.Image : ModuleProfile.Channel);
+    }
+    if (api >= 2 && api <= 5) && kind == "workspace.ui" {
+        checkedObject(root, ["api", "kind", "id", "name", "version", "parameter", "image"])?;
+        const image = match root.getOrNull("image") {
+            entry: Json => jsonValue(entry.asBool())?,
+            null => false,
+        };
+        return Ok(image ? ModuleProfile.ImageWorkspace : ModuleProfile.Workspace);
+    }
+    return Err("Expected image.tile / node.channel API 1 or workspace.ui API 2 through 5");
+}
+
+fn parseManifest(bytes: &u8[]): Result<PluginManifest, string> {
+    if bytes.length == 0 || bytes.length > maxManifestBytes { return Err("Plug-in manifest exceeds 16 KiB"); }
+    const text = fromUtf8(bytes)?;
+    const root = parse(text)?;
+    const api = jsonValue(jsonValue(root.get("api"))?.asInt())?;
+    const profile = readProfile(root, api)?;
+    const id = stringField(root, "id")?;
+    const title = stringField(root, "name")?;
+    const version = stringField(root, "version")?;
+    if !validPluginId(id) { return Err("Invalid plug-in ID, use lowercase ASCII with internal dots, dashes or underscores"); }
+    checkedText(title, "name", 64)?;
+    if !versionText(version) { return Err("Invalid plug-in version"); }
+    const setting = parameter(root)?;
+    const mask = match root.getOrNull("mask") {entry: Json => jsonValue(entry.asBool())?, null => false};
+    const halo = match root.getOrNull("halo") {entry: Json => jsonValue(entry.asInt())?, null => 0};
+    if halo < 0 || halo > 16 { return Err("A tile halo must be between 0 and 16 pixels"); }
+    if !supportsImage(profile) && setting != null { return Err("An image parameter requires the image capability"); }
+    return Ok(new PluginManifest {api: api, id: id, name: title, version: version, parameter: setting, profile: profile, halo: halo, mask: mask});
+}
+
+export fn parameterValue(manifest: &PluginManifest, requested: float | null): Result<float, string> {
+    if !supportsImage(manifest.profile) { return Err("This plug-in only provides a workspace interface"); }
+    match &manifest.parameter {
+        setting: PluginParameter => {
+            const value = requested ?? setting.initial;
+            if !isFinite(value) || value < setting.minimum || value > setting.maximum {
+                return Err("Plug-in parameter is outside the manifest range");
+            }
+            return Ok(value);
+        },
+        null => {
+            if requested != null { return Err("This plug-in has no configurable parameter"); }
+            return Ok(0.0);
+        },
+    };
+}
+
+fn limits(): ZipLimits => new ZipLimits {maxBytes: maxBundleBytes, maxEntries: 2, maxEntryBytes: maximumModuleBytes,
+    maxTotalUncompressedBytes: maximumModuleBytes + maxManifestBytes, maxNameBytes: 32};
+
+fn zipValue<T>(result: Result<T, ZipError>): Result<T, string> =>
+    match result {Ok(value) => Ok(value), Err(error) => Err("Plug-in archive: " + error.message)};
+
+fn readEntry(archive: &ZipArchive, path: &string, limit: int): Result<u8[], string> {
+    match archive.entryByName(path) {
+        entry: ZipEntry => {
+            if entry.isDirectory || entry.uncompressedSize <= 0 || entry.uncompressedSize > limit {
+                return Err("Invalid plug-in archive size for " + path);
+            }
+            return zipValue(archive.readEntry(entry));
+        },
+        null => { return Err("Plug-in archive is missing " + path); },
+    };
+}
+
+export fn inspectBundle(bytes: &u8[]): Result<PluginBundle, string> {
+    const archive = zipValue(ZipArchive.parse(bytes, limits()))?;
+    if archive.entryCount() != 2 { return Err("A plug-in archive must contain manifest.json and module.wasm"); }
+    const json = readEntry(archive, "manifest.json", maxManifestBytes)?;
+    const manifest = parseManifest(json)?;
+    const wasm = readEntry(archive, "module.wasm", maximumModuleBytes)?;
+    admitModule(wasm, manifest.profile)?;
+    return Ok(new PluginBundle {manifest: manifest, wasm: wasm});
+}
+
+export fn loadBundle(path: &string): Result<PluginBundle, string> {
+    const bytes = readFileBounded(path, maxBundleBytes)?;
+    return inspectBundle(bytes);
+}
+
+export fn packBundle(manifestPath: &string, modulePath: &string): Result<u8[], string> {
+    const manifest = readFileBounded(manifestPath, maxManifestBytes)?;
+    return bundleBytes(manifest, readFileBounded(modulePath, maximumModuleBytes)?);
+}
+
+export fn bundleBytes(manifest: &u8[], module: &u8[]): Result<u8[], string> {
+    const profile = parseManifest(manifest)?.profile;
+    admitModule(module, profile)?;
+    let writer = zipValue(ZipWriter.make(new ZipWriteOptions {sorted: true}, limits()))?;
+    zipValue(writer.add(new ZipWriteEntry {name: "manifest.json", data: clone(manifest), method: ZipCompressionMethod.Stored}))?;
+    zipValue(writer.add(new ZipWriteEntry {name: "module.wasm", data: clone(module), method: ZipCompressionMethod.Stored}))?;
+    return zipValue(writer.build());
+}

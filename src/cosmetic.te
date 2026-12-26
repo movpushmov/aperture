@@ -1,0 +1,229 @@
+import {isFinite} from "std/math";
+import {clone} from "std/memory";
+import {parse} from "std/schema";
+import {slice, toLowerCase, toString, trim} from "std/text";
+import {CosmeticCounts, CosmeticKernel, cosmeticBytes, finishCosmeticPlane, markCosmeticOutliers} from "./cosmetic_kernel";
+import {BayerPattern, bayerColor, bayerPatternName, parseBayerPattern, storedBayerPattern} from "./debayer";
+import {cardKey} from "./fits";
+import {Image, rowsTopDown, validateImage} from "./image";
+import {NamedImage, validViewId} from "./image_views";
+
+export enum CosmeticProduct { Corrected, Map }
+
+export struct CosmeticOptions {
+    hotSigma: float = 6.0;
+    coldSigma: float = 6.0;
+    cfa: string = "auto";
+    repairMissing: bool = true;
+    mapId: string = "";
+    darkId: string = "";
+    detectTarget: bool = true;
+    radius: int = 2;
+    product: CosmeticProduct = CosmeticProduct.Corrected;
+}
+
+fn validOptions(options: &CosmeticOptions): Result<null, string> {
+    if !isFinite(options.hotSigma) || options.hotSigma < 0.0 || !isFinite(options.coldSigma) || options.coldSigma < 0.0 {
+        return Err("Cosmetic hot and cold sigma must be finite and nonnegative (0 disables detection)");
+    }
+    if options.radius < 1 || options.radius > 4 { return Err("Cosmetic detection radius must be in [1,4]"); }
+    if options.mapId != "" && !validViewId(options.mapId) { return Err("Invalid cosmetic defect-map view ID"); }
+    if options.darkId != "" && !validViewId(options.darkId) { return Err("Invalid cosmetic master-dark view ID"); }
+    const mode = toLowerCase(trim(options.cfa));
+    if mode != "auto" && mode != "off" { parseBayerPattern(mode)?; }
+    return Ok(null);
+}
+
+fn threshold(value: &string): Result<float, string> => match parse<float>(trim(value)) {
+    Ok(v) => Ok(v), Err(_) => Err("Invalid cosmetic sigma: " + value)
+};
+
+fn enabled(value: &string): Result<bool, string> => match toLowerCase(trim(value)) {
+    "true" => Ok(true), "false" => Ok(false), "1" => Ok(true), "0" => Ok(false),
+    _ => Err("Cosmetic switches accept true or false")
+};
+
+export fn parseCosmetic(arguments: &string[], start: int): Result<CosmeticOptions, string> {
+    if start < 0 || start > arguments.length || arguments.length - start > 9 {
+        return Err("Expected hot sigma, cold sigma, CFA, repair missing, map ID, dark ID, detect target, radius and product");
+    }
+    let options = new CosmeticOptions {};
+    const count = arguments.length - start;
+    if count > 0 { options.hotSigma = threshold(arguments[start])?; }
+    if count > 1 { options.coldSigma = threshold(arguments[start + 1])?; }
+    if count > 2 { options.cfa = trim(arguments[start + 2]); }
+    if count > 3 { options.repairMissing = enabled(arguments[start + 3])?; }
+    if count > 4 { options.mapId = trim(arguments[start + 4]); }
+    if count > 5 { options.darkId = trim(arguments[start + 5]); }
+    if count > 6 { options.detectTarget = enabled(arguments[start + 6])?; }
+    if count > 7 {
+        options.radius = match parse<int>(trim(arguments[start + 7])) {
+            Ok(v) => v, Err(_) => { return Err("Cosmetic detection radius must be an integer"); }
+        };
+    }
+    if count > 8 {
+        const product = toLowerCase(trim(arguments[start + 8]));
+        if product == "map" { options.product = CosmeticProduct.Map; }
+        else if product != "corrected" { return Err("Cosmetic product must be corrected or map"); }
+    }
+    validOptions(options)?;
+    return Ok(options);
+}
+
+export fn cosmeticViewIds(options: &CosmeticOptions): string[] {
+    let ids: string[] = [];
+    if options.mapId != "" { ids.push(options.mapId); }
+    if options.darkId != "" && options.darkId != options.mapId { ids.push(options.darkId); }
+    return ids;
+}
+
+fn patternFor(image: &Image, mode: &string, inherited: BayerPattern | null): Result<BayerPattern | null, string> {
+    if image.channels != 1 || mode == "off" { return Ok(null); }
+    if mode != "auto" { return Ok(parseBayerPattern(mode)?); }
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(image.cards[i]) == "BAYERPAT" { return Ok(storedBayerPattern(image)?); }
+    }
+    return Ok(inherited);
+}
+
+const unusedView = -2;
+const activeView = -1;
+
+fn sourceIndex(target: &Image, id: &string, role: &string, views: &NamedImage[], activeId: &string): Result<int, string> {
+    if id.length == 0 { return Ok(unusedView); }
+    if id == activeId { return Ok(activeView); }
+    let found = unusedView;
+    for (let i = 0; i < views.length; i += 1) {
+        if views[i].id != id { continue; }
+        if found != unusedView { return Err("Ambiguous cosmetic " + role + " view " + id); }
+        found = i;
+    }
+    if found < 0 { return Err("Missing cosmetic " + role + " view " + id); }
+    const source = &views[found].image;
+    validateImage(source)?;
+    if source.width != target.width || source.height != target.height {
+        return Err("Cosmetic " + role + " view " + id + " must match the target dimensions");
+    }
+    return Ok(found);
+}
+
+fn darkFlags(dark: &Image, mode: &string, inherited: BayerPattern | null, options: &CosmeticOptions): Result<u8[], string> {
+    const pattern = patternFor(dark, mode, inherited)?;
+    const kernel = new CosmeticKernel {radius: options.radius, step: pattern == null ? 1 : 2,
+        hot: options.hotSigma, cold: options.coldSigma, protectStars: false};
+    let flags = cosmeticBytes(dark.samples.length);
+    const area = dark.width * dark.height;
+    for (let c = 0; c < dark.channels; c += 1) {
+        markCosmeticOutliers(dark, c, flags, c * area, kernel);
+    }
+    return Ok(flags);
+}
+
+fn selected(source: &Image, flags: &u8[], index: int): bool {
+    if flags.length != 0 { return flags[index] != u8(0); }
+    const value = source.samples[index];
+    return isFinite(value) && value > f32(0.0);
+}
+
+fn overlay(target: &Image, plane: int, pattern: BayerPattern | null, targetTopDown: bool,
+    source: &Image, sourceFlags: &u8[], marked: &mut u8[]) {
+    const area = target.width * target.height;
+    const flipped = targetTopDown != rowsTopDown(source);
+    for (let y = 0; y < target.height; y += 1) {
+        const srcRow = (flipped ? target.height - 1 - y : y) * target.width;
+        for (let x = 0; x < target.width; x += 1) {
+            const at = srcRow + x;
+            let yes = false;
+            if source.channels == 1 || target.channels == 3 {
+                yes = selected(source, sourceFlags, (source.channels == 1 ? 0 : plane * area) + at);
+            } else {
+                // A monochrome sensor uses the union of an RGB defect map.
+                // A mosaic instead uses the sensor filter at this location.
+                match pattern {
+                    p: BayerPattern => { yes = selected(source, sourceFlags, bayerColor(p, x, y) * area + at); },
+                    null => { yes = selected(source, sourceFlags, at) || selected(source, sourceFlags, area + at) ||
+                        selected(source, sourceFlags, 2 * area + at); }
+                }
+            }
+            if yes { marked[y * target.width + x] = u8(1); }
+        }
+    }
+}
+
+fn addHistory(cards: &mut string[], text: &string) {
+    for (let offset = 0; offset < text.length; offset += 72) {
+        const end = offset + 72 < text.length ? offset + 72 : text.length;
+        cards.push("HISTORY " + slice(text, offset, end));
+    }
+}
+
+fn outputCards(image: &Image, options: &CosmeticOptions, pattern: BayerPattern | null, counts: &CosmeticCounts): string[] {
+    const map = options.product == CosmeticProduct.Map;
+    let cards: string[] = [];
+    for (let i = 0; i < image.cards.length; i += 1) {
+        const card = &image.cards[i];
+        if map {
+            const key = cardKey(card);
+            if key == "BUNIT" || key == "BAYERPAT" || key == "XBAYROFF" || key == "YBAYROFF" ||
+                key == "BAYOFFX" || key == "BAYOFFY" || key == "COLORTYP" || key == "FILTER" ||
+                key == "DATAMIN" || key == "DATAMAX" { continue; }
+        }
+        cards.push(clone<string>(card));
+    }
+    if map {
+        cards.push("BUNIT   = '1'                  / dimensionless defect flags");
+        addHistory(cards, "YASIP CosmeticCorrection map 1=marked 0=unmarked count=" + toString(counts.marked));
+    } else {
+        addHistory(cards, "YASIP CosmeticCorrection repaired=" + toString(counts.repaired) +
+            " without_donor=" + toString(counts.marked - counts.repaired));
+    }
+    const phase = match pattern { p: BayerPattern => bayerPatternName(p), null => "off" };
+    addHistory(cards, "Cosmetic hot=" + toString(options.hotSigma) + " cold=" + toString(options.coldSigma) +
+        " radius=" + toString(options.radius) + " CFA=" + phase);
+    addHistory(cards, "Cosmetic target_detection=" + (options.detectTarget ? "on" : "off") +
+        " repair_missing=" + (options.repairMissing ? "on" : "off"));
+    if options.mapId != "" { addHistory(cards, "Cosmetic defect map " + options.mapId); }
+    if options.darkId != "" { addHistory(cards, "Cosmetic master dark " + options.darkId); }
+    return cards;
+}
+
+export fn applyCosmetic(target: &Image, options: &CosmeticOptions, views: &NamedImage[]): Result<Image, string> =>
+    applyCosmetic(target, options, views, "");
+
+export fn applyCosmetic(target: &Image, options: &CosmeticOptions, views: &NamedImage[], activeId: &string): Result<Image, string> {
+    const count = validateImage(target)?;
+    validOptions(options)?;
+    const mode = toLowerCase(trim(options.cfa));
+    if target.channels == 3 && mode != "off" && mode != "auto" {
+        return Err("An explicit cosmetic Bayer pattern requires a single-plane target");
+    }
+    const pattern = patternFor(target, mode, null)?;
+    const kernel = new CosmeticKernel {radius: options.radius, step: pattern == null ? 1 : 2,
+        hot: options.hotSigma, cold: options.coldSigma, protectStars: true};
+    const map = sourceIndex(target, options.mapId, "defect-map", views, activeId)?;
+    const dark = sourceIndex(target, options.darkId, "master-dark", views, activeId)?;
+    let darkMarks: u8[] = [];
+    if dark == activeView { darkMarks = darkFlags(target, mode, pattern, options)?; }
+    if dark >= 0 { darkMarks = darkFlags(views[dark].image, mode, pattern, options)?; }
+    const none: u8[] = [];
+    const topDown = rowsTopDown(target);
+    const area = target.width * target.height;
+    const mapOnly = options.product == CosmeticProduct.Map;
+    let counts = new CosmeticCounts {};
+    let output: f32[] = [];
+    output.reserve(count);
+    for (let c = 0; c < target.channels; c += 1) {
+        let flags = cosmeticBytes(area);
+        if map == activeView { overlay(target, c, pattern, topDown, target, none, flags); }
+        if map >= 0 { overlay(target, c, pattern, topDown, views[map].image, none, flags); }
+        if dark == activeView { overlay(target, c, pattern, topDown, target, darkMarks, flags); }
+        if dark >= 0 { overlay(target, c, pattern, topDown, views[dark].image, darkMarks, flags); }
+        for (let i = 0; i < area; i += 1) {
+            if !isFinite(target.samples[c * area + i]) { flags[i] = options.repairMissing ? u8(1) : u8(0); }
+        }
+        if options.detectTarget { markCosmeticOutliers(target, c, flags, 0, kernel); }
+        finishCosmeticPlane(target, c, flags, kernel.step, options.radius, mapOnly, output, counts);
+    }
+    return Ok(new Image {width: target.width, height: target.height, channels: target.channels,
+        samples: output, cards: outputCards(target, options, pattern, counts)});
+}

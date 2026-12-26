@@ -1,0 +1,180 @@
+import {absFloat, isNaN} from "std/math";
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {cardKey, decodeFits, encodeFits} from "../src/fits";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+import {Combine, StackFrame, StackOptions, StackProduct, integrate, validateStackOptions} from "../src/processing";
+import {RejectionMethod, RejectionSettings, defaultRejection, parseRejectionMethod,
+    rejectionMethodName, validateRejection} from "../src/stack_rejection";
+
+fn frames(values: &float[], weights: &float[]): StackFrame[] {
+    let result: StackFrame[] = [];
+    for (let i = 0; i < values.length; i += 1) {
+        result.pushMove(new StackFrame {weight: weights.length == 0 ? 1.0 : weights[i],
+            image: new Image {width:1, height:1, channels:1, samples:[f32(values[i])],
+                cards:["BUNIT   = 'ADU'", "CRPIX1  =                  4.0"]}});
+    }
+    return result;
+}
+
+fn limits(method: RejectionMethod, low: float, high: float): RejectionSettings =>
+    new RejectionSettings {method:method, low:low, high:high};
+
+fn result(input: &StackFrame[], settings: &RejectionSettings, product: StackProduct, combine: Combine): Result<float,string> {
+    const image = integrate(input, new StackOptions {method:combine, product:product, rejection:clone<RejectionSettings>(settings)})?;
+    return Ok(float(image.samples[0]));
+}
+
+fn counts(input: &StackFrame[], settings: &RejectionSettings, low: int, high: int): Result<null,string> {
+    expect(result(input, settings, StackProduct.LowRejectedSamples, Combine.WeightedMean)?).toBe(float(low));
+    expect(result(input, settings, StackProduct.HighRejectedSamples, Combine.Median)?).toBe(float(high));
+    expect(result(input, settings, StackProduct.RejectedSamples, Combine.Median)?).toBe(float(low + high));
+    return Ok(null);
+}
+
+fn close(actual: float, expected: float) { expect(absFloat(actual - expected) < 2.0e-6).toBe(true); }
+
+test "Sigma revisits both sides after outlier removal, applies frame weights only to the survivors" {
+    const input = frames([-100.0,-13.0,-2.0,-1.0,0.0,1.0,2.0,3.0,4.0,14.0,100.0],
+        [10000.0,1000.0,1.0,2.0,1.0,1.0,1.0,1.0,3.0,2000.0,4000.0]);
+    const setting = limits(RejectionMethod.Sigma,1.8,1.8);
+    counts(input, setting, 2, 2)?;
+    close(result(input,setting,StackProduct.Integrated,Combine.WeightedMean)?, 14.0 / 10.0);
+    expect(result(input,setting,StackProduct.Integrated,Combine.Median)?).toBe(1.0);
+    const high = frames([0.0,0.0,0.0,1.0,1.0,1.0,3.0,15.0,99.0],[]);
+    const onlyHigh = limits(RejectionMethod.Sigma,0.0,2.0);
+    counts(high, onlyHigh, 0, 2)?;
+    close(result(high,onlyHigh,StackProduct.Integrated,Combine.WeightedMean)?, 6.0 / 7.0);
+}
+
+test "Winsorized rejection estimates scale robustly and integrates original retained signal" {
+    const input = frames([9.0,9.5,10.0,10.25,10.75,11.0,100.0,101.0],[]);
+    const classical = defaultRejection(RejectionMethod.Sigma);
+    const winsorized = defaultRejection(RejectionMethod.Winsorized);
+    counts(input, classical, 0, 0)?;
+    counts(input, winsorized, 0, 2)?;
+    close(result(input,winsorized,StackProduct.Integrated,Combine.WeightedMean)?,60.5/6.0);
+    expect(result(input,winsorized,StackProduct.Integrated,Combine.Median)?).toBe(10.125);
+    const plateau = frames([7.0,7.0,7.0,7.0,93.0,-5.0],[]);
+    counts(plateau,winsorized,1,1)?;
+    const upper = limits(RejectionMethod.Winsorized,0.0,3.0);
+    counts(plateau,upper,0,1)?;
+    close(result(plateau,upper,StackProduct.Integrated,Combine.WeightedMean)?,4.6);
+}
+
+test "Percentile uses positive or negative median magnitude in a single pass and includes equality at either bound" {
+    const setting = defaultRejection(RejectionMethod.Percentile);
+    const pos = frames([50.0,80.0,90.0,100.0,100.0,110.0,111.0,150.0],[]);
+    counts(pos,setting,1,2)?;
+    expect(result(pos,setting,StackProduct.Integrated,Combine.WeightedMean)?).toBe(96.0);
+    const neg = frames([-140.0,-121.0,-120.0,-105.0,-100.0,-100.0,-90.0,-89.0,-80.0],[]);
+    counts(neg,setting,2,2)?;
+    expect(result(neg,setting,StackProduct.Integrated,Combine.WeightedMean)?).toBe(-103.0);
+    counts(neg,limits(RejectionMethod.Percentile,0.2,0.0),2,0)?;
+    const zero = frames([-7.0,0.0,0.0,0.5,100.0],[]);
+    counts(zero,setting,0,0)?;
+    close(result(zero,setting,StackProduct.Integrated,Combine.WeightedMean)?,18.7);
+}
+
+test "MinMax breaks tied ranks by arrival order and leaves the attached weights intact for large stacks" {
+    let values: float[] = [];
+    let weights: float[] = [];
+    let expected = 0.0;
+    let keptWeight = 0.0;
+    for (let i = 0; i < 45; i += 1) {
+        const v = float(i % 3 - 1);
+        const weight = float(i + 1);
+        values.push(v); weights.push(weight);
+        if v == -1.0 && i <= 9 || v == 1.0 && i >= 29 { continue; }
+        expected += v * weight;
+        keptWeight += weight;
+    }
+    const input = frames(values,weights);
+    const setting = limits(RejectionMethod.MinMax,4.0,6.0);
+    counts(input,setting,4,6)?;
+    close(result(input,setting,StackProduct.Integrated,Combine.WeightedMean)?,expected/keptWeight);
+    expect(result(input,setting,StackProduct.Integrated,Combine.Median)?).toBe(0.0);
+    const small = frames([100.0,-5.0,10.0],[]);
+    counts(small,defaultRejection(RejectionMethod.MinMax),1,1)?;
+    expect(result(small,defaultRejection(RejectionMethod.MinMax),StackProduct.Integrated,Combine.WeightedMean)?).toBe(10.0);
+}
+
+test "Finite coverage controls rejection per RGB plane and all three count maps preserve WCS" {
+    let input: StackFrame[] = [];
+    for (let i = 0; i < 6; i += 1) {
+        const lowCoverage = i == 3 ? f32(-42.5) : (i == 4 ? f32(4.5) : missingSample());
+        const invalid = i == 1 ? float32FromBits(u32(0xff800000)) : (i == 4 ? float32FromBits(u32(0x7f800000)) : missingSample());
+        input.pushMove(new StackFrame {image: new Image {width:1,height:1,channels:3,
+            samples:[i < 4 ? f32(12.0) : (i == 4 ? f32(250) : f32(-40)), lowCoverage, invalid],
+            cards:["BUNIT   = 'ADU'","CRVAL1  =                 15.5"]}});
+    }
+    const settings = defaultRejection(RejectionMethod.MinMax);
+    const integrated = integrate(input,new StackOptions {rejection:clone(settings)})?;
+    expect(float(integrated.samples[0])).toBe(12.0);
+    expect(float(integrated.samples[1])).toBe(-19.0);
+    expect(isNaN(float(integrated.samples[2]))).toBe(true);
+    const products: StackProduct[] = [StackProduct.RejectedSamples, StackProduct.LowRejectedSamples, StackProduct.HighRejectedSamples];
+    for (let i=0; i<products.length; i+=1) {
+        const prior = integrate(input,new StackOptions {rejection:clone(settings),product:products[i]})?;
+        const saved = decodeFits(encodeFits(prior)?)?;
+        expect(float(saved.samples[0])).toBe(i == 0 ? 2.0 : 1.0);
+        expect(float(saved.samples[1])).toBe(0.0);
+        expect(isNaN(float(saved.samples[2]))).toBe(true);
+        let units = 0;
+        let wcs = 0;
+        for (let k=0; k<saved.cards.length; k+=1) {
+            if cardKey(saved.cards[k]) == "BUNIT" { units += 1; }
+            if cardKey(saved.cards[k]) == "CRVAL1" { wcs += 1; }
+        }
+        expect(units).toBe(1); expect(wcs).toBe(1);
+        expect(prior.cards[1]).toBe("BUNIT   = 'count   '");
+    }
+    const sparse = frames([float(missingSample()),0.0,200.0,float(missingSample())],[]);
+    counts(sparse,limits(RejectionMethod.Sigma,0.1,0.1),0,0)?;
+    counts(sparse,limits(RejectionMethod.Winsorized,0.1,0.1),0,0)?;
+    counts(sparse,limits(RejectionMethod.Percentile,0.01,0.01),0,0)?;
+}
+
+test "Rejection policies preserve useful finite samples when aggressive cuts would empty the stack" {
+    const input=frames([1.0,1.0,9.0,9.0],[]);
+    counts(input,limits(RejectionMethod.Sigma,0.01,0.01),0,0)?;
+    counts(input,limits(RejectionMethod.Winsorized,0.01,0.01),0,0)?;
+    counts(input,limits(RejectionMethod.Percentile,0.01,0.01),0,0)?;
+    const same=frames([-4.5,-4.5,-4.5,-4.5,-4.5],[]);
+    counts(same,defaultRejection(RejectionMethod.Winsorized),0,0)?;
+    expect(result(same,limits(RejectionMethod.MinMax,4.0,0.0),StackProduct.Integrated,Combine.Median)?).toBe(-4.5);
+}
+
+test "Weighted integration with configured rejection handles HDR cancellation and tiny positive frame weights" {
+    const disabled=limits(RejectionMethod.Sigma,0.0,0.0);
+    close(result(frames([1.0e30,1.0,-1.0e30],[]),disabled,StackProduct.Integrated,Combine.WeightedMean)?,1.0/3.0);
+    const underflow=frames([1.0e-29,3.0e-29],[1.0e-310,1.0e-310]);
+    const measured=result(underflow,disabled,StackProduct.Integrated,Combine.WeightedMean)?;
+    expect(absFloat(measured/2.0e-29 - 1.0) < 2.0e-7).toBe(true);
+}
+
+test "Legacy MAD values stay bit-exact while low and high maps split the original count" {
+    const data=frames([10.0,9.0,10.0,11.0,10.0,100.0,-100.0],[1.0,2.0,1.0,1.0,1.0,1.0,1.0]);
+    const average=integrate(data,new StackOptions {sigma:3.0})?;
+    expect(float32Bits(average.samples[0])).toBe(float32Bits(f32(59.0/6.0)));
+    const products: StackProduct[]=[StackProduct.RejectedSamples,StackProduct.LowRejectedSamples,StackProduct.HighRejectedSamples];
+    for (let i=0; i<products.length; i+=1) {
+        const map=integrate(data,new StackOptions {sigma:3.0,product:products[i]})?;
+        expect(float(map.samples[0])).toBe(i==0 ? 2.0 : 1.0);
+    }
+}
+
+test "Rejection configuration validates side units, explicit legacy conflicts and required frame counts" {
+    expect(rejectionMethodName(parseRejectionMethod("Winsorized")?)).toBe("winsorized");
+    expect(parseRejectionMethod("unknown")).toBeErr();
+    expect(validateRejection(limits(RejectionMethod.Sigma,-1.0,2.0),5)).toBeErr();
+    expect(validateRejection(limits(RejectionMethod.Winsorized,float(missingSample()),2.0),5)).toBeErr();
+    expect(validateRejection(limits(RejectionMethod.Percentile,1.1,0.2),5)).toBeErr();
+    expect(validateRejection(limits(RejectionMethod.MinMax,0.5,1.0),5)).toBeErr();
+    expect(validateRejection(limits(RejectionMethod.MinMax,8.0,1.0),9)).toBeErr();
+    expect(validateRejection(defaultRejection(RejectionMethod.Sigma),2)).toBeErr();
+    expect(validateStackOptions(new StackOptions {sigma:3.0,rejection:defaultRejection(RejectionMethod.Winsorized)},10)).toBeErr();
+    expect(validateStackOptions(new StackOptions {product:StackProduct.LowRejectedSamples},10)).toBeErr();
+    expect(validateStackOptions(new StackOptions {method:Combine.Median,sigma:3.0},9)).toBeErr();
+    expect(validateStackOptions(new StackOptions {method:Combine.Median,rejection:defaultRejection(RejectionMethod.Sigma)},9)).toBeOk();
+}

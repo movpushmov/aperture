@@ -1,0 +1,117 @@
+import {sort, swap} from "std/collections";
+import {absFloat, isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {Image, validateImage} from "./image";
+import {sortedMedian} from "./processing";
+import {PsfCandidate, fitPsf} from "./frame_analysis_psf";
+import {AnalysisGuide, AnalysisSky, analysisGuide, analysisSky, detectionSky} from "./frame_analysis_sky";
+import {FrameAnalysis, FrameAnalysisOptions, FrameMetrics, PsfStar} from "./frame_analysis_types";
+export {FrameAnalysis, FrameAnalysisOptions, FrameMetrics, PsfStar} from "./frame_analysis_types";
+
+fn byStrength(a: &PsfCandidate, b: &PsfCandidate): int {
+    if a.signal != b.signal { return a.signal > b.signal ? -1 : 1; }
+    if a.y != b.y { return a.y - b.y; }
+    return a.x - b.x;
+}
+
+// A weakest-first heap keeps memory and the number of nonlinear fits bounded,
+// including on imperfect detector maps containing millions of sharp peaks.
+fn addPeak(peaks: &mut PsfCandidate[], peak: &PsfCandidate, limit: int) {
+    if peaks.length < limit {
+        peaks.push(clone(peak));
+        let child = peaks.length-1;
+        while child > 0 {
+            const parent = (child-1)/2;
+            if byStrength(peaks[child],peaks[parent]) <= 0 { break; }
+            swap(peaks,child,parent);
+            child = parent;
+        }
+        return;
+    }
+    if byStrength(peak,peaks[0]) >= 0 { return; }
+    peaks[0] = clone(peak);
+    let at = 0;
+    while 2*at+1 < limit {
+        let child = 2*at+1;
+        if child+1 < limit && byStrength(peaks[child+1],peaks[child]) > 0 { child += 1; }
+        if byStrength(peaks[child],peaks[at]) <= 0 { break; }
+        swap(peaks,child,at);
+        at = child;
+    }
+}
+
+fn candidates(g: &AnalysisGuide, sky: &AnalysisSky, limit: int): PsfCandidate[] {
+    let peaks: PsfCandidate[] = [];
+    const noise = sky.noise ?? 0.0;
+    for (let y = 2; y+2 < g.height; y += 1) {
+        for (let x = 2; x+2 < g.width; x += 1) {
+            const at = y*g.width+x;
+            const value = float(g.values[at]);
+            if !isFinite(value) { continue; }
+            const background = detectionSky(sky,g,x,y);
+            const signal = value-background;
+            if signal <= max(5.5*noise,4.0e-7*absFloat(background)) { continue; }
+            let peak = true;
+            let support = 0;
+            const wing = background + max(1.8*noise,0.12*signal);
+            for (let dy = -1; dy <= 1 && peak; dy += 1) {
+                for (let dx = -1; dx <= 1; dx += 1) {
+                    if dx == 0 && dy == 0 { continue; }
+                    const neighbor = at+dy*g.width+dx;
+                    const v = float(g.values[neighbor])-sky.xSlope*float(dx)-sky.ySlope*float(dy);
+                    if v > value || (v == value && neighbor < at) { peak = false; break; }
+                    if v > wing { support += 1; }
+                }
+            }
+            if peak && support >= 3 { addPeak(peaks,new PsfCandidate {x:x,y:y,signal:signal},limit); }
+        }
+    }
+    sort(peaks,byStrength);
+    return peaks;
+}
+
+fn middle(values: &mut float[]): float | null {
+    if values.length == 0 { return null; }
+    sort(values);
+    return sortedMedian(values);
+}
+
+fn alreadyMeasured(objects: &PsfStar[], star: &PsfStar): bool {
+    for (let i = 0; i < objects.length; i += 1) {
+        const other = &objects[i];
+        const dx = other.x-star.x;
+        const dy = other.y-star.y;
+        const radius = 0.5*min(star.minor,other.minor);
+        if dx*dx+dy*dy < radius*radius { return true; }
+    }
+    return false;
+}
+
+export fn analyzeFrame(image: &Image, options: &FrameAnalysisOptions): Result<FrameAnalysis,string> {
+    validateImage(image)?;
+    if options.maxStars < 1 || options.maxStars > 4096 { return Err("maxStars must be between 1 and 4096"); }
+    const guide = analysisGuide(image,options.cfa)?;
+    const sky = analysisSky(guide);
+    let objects: PsfStar[] = [];
+    let widths: float[] = [];
+    let shapes: float[] = [];
+    let signals: float[] = [];
+    if sky.background != null {
+        const peaks = candidates(guide,sky,min(65536,max(512,options.maxStars*16)));
+        for (let i = 0; i < peaks.length && objects.length < options.maxStars; i += 1) {
+            match fitPsf(guide,sky,peaks[i]) {
+                star: PsfStar => {
+                    if alreadyMeasured(objects,star) { continue; }
+                    widths.push(star.fwhm);
+                    shapes.push(star.eccentricity);
+                    match star.snr { value: float => { signals.push(value); }, null => {}, };
+                    objects.pushMove(star);
+                },
+                null => {},
+            };
+        }
+    }
+    const metrics = new FrameMetrics {stars:objects.length,fwhm:middle(widths),eccentricity:middle(shapes),
+        noise:sky.noise,background:sky.background,gradient:sky.background == null ? null : sky.gradient,snr:middle(signals)};
+    return Ok(new FrameAnalysis {metrics:metrics,objects:objects});
+}

@@ -1,0 +1,19 @@
+export struct FrameAnalysisOptions { cfa: string = "auto"; maxStars: int = 128; }
+
+export struct FrameMetrics {
+    stars: int = 0;
+    fwhm: float | null = null;
+    eccentricity: float | null = null;
+    noise: float | null = null;
+    background: float | null = null;
+    gradient: float | null = null;
+    snr: float | null = null;
+}
+
+export struct PsfStar {
+    x: float; y: float;
+    major: float; minor: float; angle: float;
+    fwhm: float; eccentricity: float; flux: float; snr: float | null;
+}
+
+export struct FrameAnalysis { metrics: FrameMetrics; objects: PsfStar[]; }

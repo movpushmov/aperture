@@ -1,0 +1,273 @@
+import {clone} from "std/memory";
+import {combineImages} from "../src/aperture/composite";
+import {absFloat, isFinite} from "std/math";
+import {expect} from "std/testing";
+import {padEnd, utf8Lossy} from "std/text";
+import {decodeFits, encodeFits} from "../src/fits";
+import {Similarity, projectX, projectY} from "../src/geometry";
+import {Image, float32Bits, float32FromBits, imageStats, missingSample, sampleCount} from "../src/image";
+import {Combine, StackFrame, StackOptions, StackProduct, calibrate, calibrateBayer, integrate} from "../src/processing";
+import {register} from "../src/registration";
+import {DisplayRange, applyStretch, reducePreview, renderPreview} from "../src/tone";
+
+fn mono(width: int, height: int, samples: f32[]): Image =>
+    new Image {width: width, height: height, channels: 1, samples: samples};
+
+fn isError<T>(result: Result<T, string>): bool => match result {Err(_) => true, Ok(_) => false};
+
+fn knownUnsignedFits(): u8[] {
+    let header = padEnd("SIMPLE  =                    T", 80)
+        + padEnd("BITPIX  =                   16", 80)
+        + padEnd("NAXIS   =                    2", 80)
+        + padEnd("NAXIS1  =                    3", 80)
+        + padEnd("NAXIS2  =                    1", 80)
+        + padEnd("BSCALE  =                  2D0", 80)
+        + padEnd("BZERO   =              +65536", 80)
+        + padEnd("BLANK   =               -32767", 80)
+        + padEnd("CRPIX1  =                    2", 80)
+        + "END";
+    header = padEnd(header, 2880);
+    let bytes = utf8Lossy(header);
+    // Big-endian -32768, -32767 (undefined), and +32767 respectively.
+    bytes.push(u8(128));
+    bytes.push(u8(0));
+    bytes.push(u8(128));
+    bytes.push(u8(1));
+    bytes.push(u8(127));
+    bytes.push(u8(255));
+    while bytes.length < 5760 { bytes.push(u8(0)); }
+    return bytes;
+}
+
+fn checkScaledFits(): Result<null, string> {
+    let bytes = knownUnsignedFits();
+    const result = decodeFits(bytes)?;
+    expect(result.width).toBe(3);
+    expect(float(result.samples[0])).toBe(0.0);
+    expect(isFinite(result.samples[1])).toBe(false);
+    expect(float(result.samples[2])).toBe(131070.0);
+    expect(result.cards.length).toBe(1);
+    const stats = imageStats(result)?;
+    expect(stats.valid).toBe(2);
+    bytes.pop();
+    expect(isError(decodeFits(bytes))).toBe(true);
+    return Ok(null);
+}
+
+fn checkFloatFits(): Result<null, string> {
+    let source = new Image {
+        width: 2, height: 1, channels: 3,
+        samples: [float32FromBits(u32(0x80000000)), f32(1.25), f32(-2.5), f32(12000.0), missingSample(), f32(0.000001)],
+        cards: ["CRPIX1  =                    2", "BZERO   =                32768"],
+    };
+    const file = encodeFits(source)?;
+    expect(file.length).toBe(5760);
+    const copy = decodeFits(file)?;
+    expect(copy.channels).toBe(3);
+    expect(copy.cards.length).toBe(1);
+    expect(float32Bits(copy.samples[0])).toBe(u32(0x80000000));
+    expect(float32Bits(copy.samples[2])).toBe(float32Bits(source.samples[2]));
+    expect(float32Bits(copy.samples[5])).toBe(float32Bits(source.samples[5]));
+    expect(isFinite(copy.samples[4])).toBe(false);
+    return Ok(null);
+}
+
+fn checkCalibration(): Result<null, string> {
+    const light = mono(3, 1, [f32(100.0), f32(40.0), f32(10.0)]);
+    const bias = mono(3, 1, [f32(10.0), f32(10.0), f32(10.0)]);
+    const dark = mono(3, 1, [f32(30.0), f32(30.0), f32(30.0)]);
+    const flat = mono(3, 1, [f32(4.0), f32(2.0), f32(0.0)]);
+    const result = calibrate(light, bias, dark, flat, 0.5)?;
+    expect(float(result.samples[0])).toBe(60.0);
+    expect(float(result.samples[1])).toBe(30.0);
+    expect(isFinite(result.samples[2])).toBe(false);
+    return Ok(null);
+}
+
+test "CFA flat normalization retains relative signal across four Bayer phases" {
+    const light = mono(2, 2, [f32(30.0), f32(40.0), f32(50.0), f32(60.0)]);
+    const bias = mono(2, 2, [f32(10.0), f32(10.0), f32(10.0), f32(10.0)]);
+    const dark = mono(2, 2, [f32(20.0), f32(20.0), f32(20.0), f32(20.0)]);
+    const flat = mono(2, 2, [f32(0.5), f32(1.0), f32(1.5), f32(2.0)]);
+    const result = calibrateBayer(light, bias, dark, flat, 1.0)?;
+    expect(result.samples).toBe([f32(10.0), f32(20.0), f32(30.0), f32(40.0)]);
+    const faulty = mono(2, 2, [f32(0.5), f32(1.0), missingSample(), f32(2.0)]);
+    expect(isError(calibrateBayer(light, bias, dark, faulty, 1.0))).toBe(true);
+}
+
+fn checkIntegration(): Result<null, string> {
+    const frames = [
+        new StackFrame {image: mono(3, 1, [f32(2.0), missingSample(), f32(4.0)])},
+        new StackFrame {
+            image: mono(3, 1, [f32(123.0), f32(6.0), f32(8.0)]),
+            mapping: new Similarity {offsetX: 1.0}, weight: 3.0,
+        },
+    ];
+    const average = integrate(frames, new StackOptions {})?;
+    expect(float(average.samples[0])).toBe(5.0);
+    expect(float(average.samples[1])).toBe(8.0);
+    expect(float(average.samples[2])).toBe(4.0);
+    const median = integrate(frames, new StackOptions {method: Combine.Median})?;
+    expect(float(median.samples[0])).toBe(4.0);
+    return Ok(null);
+}
+
+fn checkBilinear(): Result<null, string> {
+    const frames = [
+        new StackFrame {image: mono(3, 2, [f32(2.0), f32(2.0), f32(2.0), f32(2.0), f32(2.0), f32(2.0)])},
+        new StackFrame {
+            image: mono(3, 2, [f32(4.0), f32(8.0), f32(12.0), f32(12.0), f32(16.0), f32(20.0)]),
+            mapping: new Similarity {offsetX: 0.5, offsetY: 0.25},
+        },
+    ];
+    const average = integrate(frames, new StackOptions {})?;
+    expect(float(average.samples[0])).toBe(5.0);
+    expect(float(average.samples[1])).toBe(7.0);
+    expect(float(average.samples[2])).toBe(2.0);
+    expect(float(average.samples[3])).toBe(2.0);
+    return Ok(null);
+}
+
+fn checkRejection(): Result<null, string> {
+    const manifest = [f32(10.0), f32(9.0), f32(10.0), f32(11.0), f32(10.0), f32(100.0), f32(-100.0)];
+    let frames: StackFrame[] = [];
+    let index = 0;
+    while index < manifest.length {
+        let second = missingSample();
+        if index < 5 { second = index == 4 ? f32(80.0) : f32(20.0); }
+        let third = missingSample();
+        if index < 3 { third = index == 2 ? f32(40.0) : f32(10.0); }
+        let image = mono(4, 1, [manifest[index], second, third, missingSample()]);
+        image.cards.push("BUNIT   = 'adu     '");
+        image.cards.push("CRPIX1  =                    3");
+        frames.pushMove(new StackFrame {image: image, weight: index == 1 ? 2.0 : 1.0});
+        index += 1;
+    }
+    const average = integrate(frames, new StackOptions {sigma: 3.0})?;
+    expect(absFloat(float(average.samples[0]) - 59.0 / 6.0) < 0.000001).toBe(true);
+    expect(float(average.samples[1])).toBe(20.0);
+    expect(float(average.samples[2])).toBe(17.5);
+    const map = integrate(frames, new StackOptions {sigma: 3.0, product: StackProduct.RejectedSamples})?;
+    expect(float(map.samples[0])).toBe(2.0);
+    expect(float(map.samples[1])).toBe(1.0);
+    expect(float(map.samples[2])).toBe(0.0);
+    expect(isFinite(map.samples[3])).toBe(false);
+    expect(map.cards[0]).toBe("CRPIX1  =                    3");
+    expect(map.cards[1]).toBe("BUNIT   = 'count   '");
+    expect(isError(integrate(frames, new StackOptions {product: StackProduct.RejectedSamples}))).toBe(true);
+    return Ok(null);
+}
+
+fn starField(mapping: &Similarity): Image {
+    const width = 96;
+    const height = 80;
+    const xs = [14.4, 25.75, 71.4, 60.8, 18.05, 54.42, 82.4, 28.2, 70.6, 40.9];
+    const ys = [16.2, 51.5, 21.3, 46.6, 34.7, 67.7, 47.1, 65.8, 64.2, 27.3];
+    let columns: float[] = [];
+    let rows: float[] = [];
+    let star = 0;
+    while star < xs.length {
+        columns.push(projectX(mapping, xs[star], ys[star]));
+        rows.push(projectY(mapping, xs[star], ys[star]));
+        star += 1;
+    }
+    let samples: f32[] = [];
+    let y = 0;
+    while y < height {
+        let x = 0;
+        while x < width {
+            let value = 20.0 + float((x * 17 + y * 13) % 11) * 0.007;
+            star = 0;
+            while star < xs.length {
+                const dx = float(x) - columns[star];
+                const dy = float(y) - rows[star];
+                const bell = 1.0 - (dx * dx + dy * dy) / 16.0;
+                if bell > 0.0 { value += (40.0 + 3.5 * float(star)) * bell * bell * bell * bell; }
+                star += 1;
+            }
+            samples.push(f32(value));
+            x += 1;
+        }
+        y += 1;
+    }
+    return mono(width, height, samples);
+}
+
+fn checkRegistration(): Result<null, string> {
+    const reference = starField(new Similarity {});
+    const expected = new Similarity {real: 1.023, imaginary: 0.074, offsetX: 4.4, offsetY: -3.65};
+    let moving = starField(expected);
+    const found = register(reference, moving)?;
+    const corrected = combineImages("align", [clone(reference), clone(moving)], 0.5)?;
+    const rgb = combineImages("rgb-combine", [clone(moving), clone(reference), clone(moving)], 0.5, 7, "g")?;
+    const peak = 46 * reference.width + 61;
+    expect(absFloat(float(corrected.samples[peak]) - float(reference.samples[peak])) < 7.0).toBe(true);
+    expect(rgb.samples[peak]).toBe(corrected.samples[peak]);
+    expect(rgb.samples[peak + reference.width * reference.height]).toBe(reference.samples[peak]);
+    expect(combineImages("lrgb-combine", [clone(reference)], 0.5, 8, "g")).toBeErr();
+    expect(found.matched >= 9).toBe(true);
+    expect(found.meanSquareError < 0.02).toBe(true);
+    expect(absFloat(found.mapping.offsetX - 4.4) < 0.12).toBe(true);
+    expect(absFloat(found.mapping.offsetY + 3.65) < 0.12).toBe(true);
+    expect(absFloat(projectX(found.mapping, 90.0, 75.0) - 90.92) < 0.12).toBe(true);
+    expect(absFloat(projectY(found.mapping, 90.0, 75.0) - 79.735) < 0.12).toBe(true);
+    moving.cards.push("ROWORDER= 'TOP-DOWN'");
+    expect(isError(register(reference, moving))).toBe(true);
+    return Ok(null);
+}
+
+fn checkAmbiguousRegistration() {
+    const width = 65;
+    let samples: f32[] = [];
+    let index = 0;
+    while index < width * width {
+        const dx = (index % width) % 16 - 8;
+        const dy = (index / width) % 16 - 8;
+        const norm = dx * dx + dy * dy;
+        samples.push(norm <= 9 ? f32(100.0 / float(1 + norm)) : f32(1.0));
+        index += 1;
+    }
+    const field = mono(width, width, samples);
+    expect(isError(register(field, field))).toBe(true);
+}
+
+fn checkTone(): Result<null, string> {
+    const input = mono(2, 2, [f32(0.0), f32(0.2), f32(0.8), f32(1.0)]);
+    const range = new DisplayRange {black: 0.0, white: 1.0};
+    const linear = renderPreview(input, range, 0.5)?;
+    expect(linear.rgba[0]).toBe(u8(204));
+    expect(linear.rgba[4]).toBe(u8(255));
+    expect(linear.rgba[8]).toBe(u8(0));
+    const stretched = applyStretch(input, range, 0.2)?;
+    expect(float(stretched.samples[1]) > 0.49 && float(stretched.samples[1]) < 0.51).toBe(true);
+    expect(float32Bits(input.samples[1])).toBe(float32Bits(f32(0.2)));
+    const reduced = reducePreview(input, 1)?;
+    expect(reduced.width).toBe(1);
+    expect(reduced.height).toBe(1);
+    expect(float(reduced.samples[0])).toBe(0.5);
+    return Ok(null);
+}
+
+test "FITS applies FITS integer scaling and blank semantics" { checkScaledFits()?; }
+test "FITS writes block-aligned Float32 with header cards" { checkFloatFits()?; }
+test "Oversized shapes are rejected before buffer allocation" {
+    expect(isError(sampleCount(2147483647, 2147483647, 3))).toBe(true);
+}
+test "Master bias, scaled dark and flat are applied in linear data" { checkCalibration()?; }
+test "Integration uses weights and excludes unavailable pixels" { checkIntegration()?; }
+test "Bilinear resampling interpolates at pixel centers and keeps valid edges" { checkBilinear()?; }
+test "Sigma rejection clips both tails and counts finite rejected samples" { checkRejection()?; }
+test "Star matching recovers fractional shift, rotation and scale" { checkRegistration()?; }
+test "A symmetric star field cannot establish a unique registration" { checkAmbiguousRegistration(); }
+test "Screen preview flips FITS rows and stretch preserves source samples" { checkTone()?; }
+
+import {SnrOptions, integrateSnr} from "../src/aperture/snr";
+
+test "SNR registers the moving exposure to a non-first reference before sampling common regions" {
+    const reference = starField(new Similarity {});
+    const moving = starField(new Similarity {real: 1.023, imaginary: 0.074, offsetX: 4.4, offsetY: -3.65});
+    const frames = [moving, clone(reference)];
+    const result = integrateSnr(2, new SnrOptions {reference: 1}, i => Ok(clone(frames[i])))?;
+    const peak = 46 * reference.width + 61;
+    expect(absFloat(float(result.samples[peak]) - float(reference.samples[peak])) < 7.0).toBe(true);
+}

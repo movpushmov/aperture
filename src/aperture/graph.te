@@ -1,0 +1,889 @@
+import {tr} from "../localization";
+import {GhsSettings, validGhs} from "./ghs";
+import {SnrOptions, validSnr} from "./snr";
+import {ToneLayer, validTone} from "./tone-map";
+import {channelTool, signalIndex, signalTools} from "./signal_tools";
+import {canonicalize, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {Map} from "std/maps";
+import {absFloat, isFinite, max} from "std/math";
+import {clone, replace} from "std/memory";
+import {isFullyQualified} from "std/path";
+import {indexOf, toString, trim, utf8} from "std/text";
+import {batchJson, parseBatchJson} from "../batch_manifest";
+import {validPluginId} from "../plugins/bundle";
+import {processByCommand} from "../processes";
+
+export const apertureName = "Апертура";
+export const projectExtension = ".aperture-project";
+export const maximumProjectBytes = 8 * 1024 * 1024;
+export const maximumGraphNodes = 512;
+
+export struct ExternalParameter {step: int = -1; label: string; initial: float;}
+
+export struct NodeSettings {
+    ghs: GhsSettings | null = null;
+    snr: SnrOptions | null = null;
+    tones: ToneLayer[] | null = null;
+    extra: float[] | null = null;
+    value: float = 0.5;
+    radius: float = 2.0;
+    iterations: int = 24;
+    regularization: float = 0.02;
+    mode: string = "";
+}
+
+export struct GraphStep {
+    kind: string;
+    command: string = "";
+    arguments: string[] | null = null;
+    settings: NodeSettings;
+    title: string = "";
+    pluginDigest: string = "";
+    halo: int = 0;
+}
+
+export struct NodeDefinition {
+    api: int = 1;
+    id: string;
+    name: string;
+    kind: string;
+    expression: string = "";
+    bundle: string = "";
+    teyra: string = "";
+    mask: bool = false;
+    halo: int = 0;
+    parameter: string = "Интенсивность";
+    initial: float = 0.5;
+    steps: GraphStep[] | null = null;
+    exposed: int = -1;
+    parameters: ExternalParameter[] | null = null;
+}
+
+export struct NodeRevision {date: string; settings: NodeSettings; description: string; arguments: string[] | null = null;}
+
+export struct GraphNode {
+    slots: int = 2;
+    id: int;
+    kind: string;
+    title: string;
+    x: float = 0.0;
+    y: float = 0.0;
+    settings: NodeSettings;
+    // Zero-based preview choice. Absent on single-output legacy projects.
+    view: int | null = null;
+    // Read only when expanding pre-v2 projects.
+    copies: int | null = null;
+    path: string = "";
+    frame: int | null = null;
+    // Source metadata is optional in portable projects. The decoder still
+    // verifies the actual channel count at evaluation time.
+    channels: int | null = null;
+    command: string = "";
+    arguments: string[] | null = null;
+    pluginDigest: string = "";
+    definition: NodeDefinition | null = null;
+    origin: string = "";
+    revision: string = "";
+    history: NodeRevision[] | null = null;
+}
+
+export struct GraphEdge {
+    from: int; to: int; port: string = "image";
+    output: int | null = null;
+    input: int | null = null;
+}
+
+export fn isImage(node: &GraphNode): bool => node.kind == "source" || node.kind == "image";
+// Images have one reusable value. Operation slots belong to the signature.
+export fn outputCount(node: &GraphNode): int => node.kind == "remove-stars" ? 2 : 1;
+export fn shownLane(node: &GraphNode): int => node.view ?? 0;
+export fn edgeInput(edge: &GraphEdge): int => edge.input ?? 0;
+export fn edgeOutput(edge: &GraphEdge): int => edge.output ?? 0;
+
+export struct ProcessingGraph {title: string; selected: int = 0; nodes: GraphNode[]; edges: GraphEdge[];}
+// Unversioned documents on disk use the original schema. New projects start at v2.
+export struct GraphProject {title: string; version: int = 1; active: int = 0; graphs: ProcessingGraph[];}
+
+export fn blankGraph(title: &string): ProcessingGraph => new ProcessingGraph {title: title, nodes: [], edges: []};
+export fn blankProject(title: &string): GraphProject => new GraphProject {title: title, version: 2, graphs: [blankGraph("Граф обработки")]};
+
+export fn nodeIndex(graph: &ProcessingGraph, id: int): int {
+    for (let i = 0; i < graph.nodes.length; i += 1) { if graph.nodes[i].id == id { return i; } }
+    return -1;
+}
+
+export fn inputEdge(graph: &ProcessingGraph, id: int, port: &string, lane: int): GraphEdge | null {
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if edge.to == id && edge.port == port && edgeInput(edge) == lane { return clone(edge); }
+    }
+    return null;
+}
+
+export fn graphInput(graph: &ProcessingGraph, id: int, port: &string, lane: int = 0): int {
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if edge.to == id && edge.port == port && edgeInput(edge) == lane { return edge.from; }
+    }
+    return 0;
+}
+
+export fn maskResult(kind: &string): bool {
+    const index = signalIndex(kind);
+    return index >= 0 ? signalTools[index].mask : kind == "star-mask" || kind == "soften-mask" || kind == "range-mask";
+}
+
+export fn maskAt(node: &GraphNode, slot: int): bool =>
+    (node.kind == "image" && node.command == "mask") || (node.kind == "remove-stars" && slot == 0) ||
+    maskResult(node.kind) || ((node.kind == "plugin" || node.kind == "custom") && (node.definition?.mask ?? false));
+
+export fn producesMask(node: &GraphNode): bool => maskAt(node, shownLane(node));
+
+export fn outputName(node: &GraphNode, slot: int): string => match node.kind {
+    "remove-stars" => slot == 0 ? "star_mask" : "background",
+    "rgb-combine" => "RGB", "lrgb-combine" => "LRGB",
+    _ => node.title,
+};
+
+export fn acceptsMask(kind: &string): bool =>
+    !multiInput(kind) && kind != "source" && kind != "image" && kind != "remove-stars" && kind != "soften-mask" && !maskResult(kind) && !channelTool(kind);
+
+export fn acceptsNodeMask(node: &GraphNode): bool {
+    if !acceptsMask(node.kind) || producesMask(node) { return false; }
+    if node.kind != "custom" { return true; }
+    const steps = node.definition?.steps ?? [];
+    for (let i = 0; i < steps.length; i += 1) {
+        if channelTool(steps[i].kind) || maskResult(steps[i].kind) { return false; }
+    }
+    return true;
+}
+
+// The order here defines the port labels, pixel planes and recipe identity.
+export fn multiInput(kind: &string): bool => kind == "rgb-combine" || kind == "lrgb-combine" || kind == "mix" || kind == "align" || kind == "snr";
+
+import {codeUnitAt} from "std/text";
+// Avoid rebuilding a full list of names for every cable on a large stack.
+export fn stackSlot(port: &string, slots: int): int {
+    if port.length < 2 || port.length > 4 || indexOf(port, "F", 0) != 0 { return 0; }
+    let n = 0;
+    for (let i = 1; i < port.length; i += 1) {
+        const digit = match codeUnitAt(port, i) { Ok(v) => v - 48, Err(_) => { return 0; } };
+        if digit < 0 || digit > 9 || (i == 1 && digit == 0) { return 0; }
+        n = n * 10 + digit;
+    }
+    return n <= slots ? n : 0;
+}
+
+export fn imagePorts(kind: &string, slots: int = 2): string[] => match kind {
+    "snr" => {
+        let names: string[] = [];
+        for (let i = 1; i <= max(2, slots) && i <= maximumGraphNodes; i += 1) { names.push("F" + toString(i)); }
+        names
+    },
+    "source" => [],
+    "rgb-combine" => ["r", "g", "b"],
+    "lrgb-combine" => ["r", "g", "b", "l"],
+    "align" => ["reference", "moving"],
+    "mix" => ["first", "second"],
+    _ => ["image"],
+};
+
+export fn inputPorts(node: &GraphNode): string[] {
+    if node.kind == "lrgb-combine" { return ["l", "r", "g", "b"]; }
+    let ports = imagePorts(node.kind, node.slots);
+    if acceptsNodeMask(node) { ports.push("mask"); }
+    return ports;
+}
+
+export fn portLabel(port: &string): string => match port {
+    "r" => "R", "g" => "G", "b" => "B", "l" => "L",
+    "reference" => tr("Опора"), "moving" => tr("Кадр"),
+    "first" => "A", "second" => "B", "mask" => tr("Маска"), "image" => tr("Кадр"), _ => indexOf(port, "F", 0) == 0 ? port : tr("Выход"),
+};
+
+export fn missingInputs(graph: &ProcessingGraph, node: &GraphNode, lane: int): string {
+    if node.kind == "snr" {
+        let count = 0;
+        for (let i = 0; i < graph.edges.length; i += 1) {
+            if graph.edges[i].to == node.id { count += 1; }
+        }
+        return count >= 2 ? "" : tr("минимум два кадра");
+    }
+    const ports = imagePorts(node.kind, node.slots);
+    if node.kind == "lrgb-combine" && node.settings.mode != "" && graphInput(graph, node.id, node.settings.mode) == 0 {
+        return portLabel(node.settings.mode);
+    }
+    let text = "";
+    for (let i = 0; i < ports.length; i += 1) {
+        if graphInput(graph, node.id, ports[i]) != 0 {
+            if node.kind == "lrgb-combine" { return ""; }
+            continue;
+        }
+        if text != "" { text += ", "; }
+        text += portLabel(ports[i]);
+    }
+    return node.kind == "lrgb-combine" ? tr("L, R, G или B (хотя бы один)") : text;
+}
+
+export fn graphTool(kind: &string): bool =>
+    kind == "remove-stars" || kind == "background" || kind == "ghs" || kind == "stretch" || kind == "curves" || kind == "star-mask" || kind == "detail" ||
+    kind == "deconvolution" || kind == "denoise" || kind == "soften-mask" || kind == "range-mask" || signalIndex(kind) >= 0;
+
+export fn toolName(kind: &string): string => match kind {
+    "rgb-combine" => "Сборка RGB",
+    "lrgb-combine" => "Сборка LRGB",
+    "align" => "Выравнивание по звёздам",
+    "ghs" => "Растяжение GHS",
+    "snr" => "Усреднение SNR²",
+    "mix" => "Смешивание",
+    "source" => "Исходник",
+    "image" => "Изображение",
+    "remove-stars" => "Удаление звёзд",
+    "background" => "Коррекция фона",
+    "stretch" => "Растяжение",
+    "curves" => "Кривые",
+    "star-mask" => "Маска звёзд",
+    "range-mask" => "Маска диапазона",
+    "detail" => "Локальные детали",
+    "deconvolution" => "Деконволюция",
+    "denoise" => "Шумоподавление",
+    "soften-mask" => "Уточнение маски",
+    _ => { const index = signalIndex(kind); index >= 0 ? signalTools[index].title : "Операция" },
+};
+
+export fn toolDefaults(kind: &string): NodeSettings => match kind {
+    "lrgb-combine" => new NodeSettings {value: 1.0},
+    "background" => new NodeSettings {value: 0.68, mode: "plane"},
+    "stretch" => new NodeSettings {value: 0.46},
+    "curves" => new NodeSettings {value: 0.54},
+    "remove-stars" => new NodeSettings {value: 0.15, radius: 1.0},
+    "star-mask" => new NodeSettings {value: 0.42, radius: 1.0},
+    "detail" => new NodeSettings {value: 0.20, radius: 2.0},
+    "deconvolution" => new NodeSettings {mode: "stars"},
+    "denoise" => new NodeSettings {value: 0.24, radius: 1.0},
+    "soften-mask" => new NodeSettings {radius: 2.0},
+    _ => { const index = signalIndex(kind); new NodeSettings {value: index >= 0 ? signalTools[index].initial : 0.5} },
+};
+
+export fn stepLabel(kind: &string): string {
+    const i = signalIndex(kind);
+    if i >= 0 { return tr(signalTools[i].parameter); }
+    return match kind {
+        "curves" => tr("Контраст"), "background" => tr("Сила"), "star-mask" => tr("Порог выделения"), "remove-stars" => tr("Порог выделения"),
+        "denoise" => tr("Шумоподавление"), "plugin" => tr("Значение"), _ => tr("Интенсивность"),
+    };
+}
+
+export fn validNodeTitle(value: &string): bool =>
+    value == trim(value) && value.length > 0 && value.length <= 120 &&
+    indexOf(value, "\u0000", 0) < 0 && indexOf(value, "\n", 0) < 0 && indexOf(value, "\r", 0) < 0;
+
+export fn parameterValues(def: &NodeDefinition, settings: &NodeSettings): float[] {
+    const controls = clone(def.parameters) ?? [];
+    const values = clone(settings.extra) ?? [];
+    let result: float[] = [];
+    for (let i = 0; i < controls.length; i += 1) {
+        result.push(i < values.length ? values[i] : controls[i].initial);
+    }
+    return result;
+}
+
+// Flat group steps have no node definition. Preserve the effective WASM
+// arguments even if the source graph omitted unedited defaults.
+export fn stepSettings(node: &GraphNode): NodeSettings {
+    let settings = clone(node.settings);
+    const definition = clone(node.definition);
+    if definition != null && definition.kind == "wasm" && definition.parameters != null {
+        settings.extra = parameterValues(definition, settings);
+    }
+    return settings;
+}
+
+export fn groupValue(def: &NodeDefinition, settings: &NodeSettings, index: int, fallback: float): float {
+    if index == def.exposed { return settings.value; }
+    const controls = clone(def.parameters) ?? [];
+    for (let i = 0; i < controls.length; i += 1) {
+        if controls[i].step == index { return parameterValues(def, settings)[i]; }
+    }
+    return fallback;
+}
+
+fn validValues(settings: &NodeSettings): bool {
+    const values = clone(settings.extra) ?? [];
+    if values.length > 31 { return false; }
+    for (let i = 0; i < values.length; i += 1) {
+        if !isFinite(values[i]) || absFloat(values[i]) > 1000000.0 { return false; }
+    }
+    return true;
+}
+
+fn validTools(kind: &string, settings: &NodeSettings): bool {
+    const stretch = clone(settings.ghs);
+    const stack = clone(settings.snr);
+    if stretch != null && (kind != "ghs" || !validGhs(stretch)) { return false; }
+    if stack != null && (kind != "snr" || !validSnr(stack)) { return false; }
+    return validTone(kind, settings.tones);
+}
+
+fn validSettings(settings: &NodeSettings): bool =>
+    validValues(settings) &&
+    isFinite(settings.value) && isFinite(settings.radius) && isFinite(settings.regularization) &&
+    absFloat(settings.value) <= 1000000.0 && settings.radius >= 0.0 && settings.radius <= 64.0 &&
+    settings.regularization >= 0.0 && settings.regularization <= 1.0 &&
+    settings.iterations >= 1 && settings.iterations <= 128 && settings.mode.length <= 40;
+
+export fn validateDefinition(definition: &NodeDefinition): Result<null, string> {
+    if definition.api != 1 || !validPluginId(definition.id) || !validNodeTitle(definition.name) ||
+        !validNodeTitle(definition.parameter) || !isFinite(definition.initial) || absFloat(definition.initial) > 1000000.0 {
+        return Err(tr("Некорректный манифест ноды"));
+    }
+    if definition.halo < 0 || definition.halo > 16 { return Err(tr("Недопустимая ширина перекрытия")); }
+    if definition.teyra.length > 32768 || (definition.kind != "wasm" && definition.teyra != "") { return Err(tr("Некорректный исходный код Teyra")); }
+    const steps = clone(definition.steps);
+    const controls = clone(definition.parameters) ?? [];
+    if controls.length > 31 || (definition.kind == "expression" && controls.length != 0) { return Err(tr("Недопустимое число внешних параметров")); }
+    for (let i = 0; i < controls.length; i += 1) {
+        const item = &controls[i];
+        if !validNodeTitle(item.label) || !isFinite(item.initial) || absFloat(item.initial) > 1000000.0 {
+            return Err(tr("Проверьте название и значение внешнего параметра"));
+        }
+        if definition.kind == "group" {
+            if steps == null || item.step < 0 || item.step >= steps.length || item.step == definition.exposed {
+                return Err(tr("Укажите отдельную операцию для каждого параметра"));
+            }
+            for (let j = 0; j < i; j += 1) {
+                if controls[j].step == item.step { return Err(tr("Параметр операции уже добавлен")); }
+            }
+        } else if item.step != -1 { return Err(tr("Недопустимая привязка параметра WASM")); }
+    }
+    if definition.kind == "expression" && trim(definition.expression) != "" && definition.expression.length <= 32768 &&
+        definition.bundle == "" && steps == null { return Ok(null); }
+    if definition.kind == "wasm" && definition.bundle != "" && definition.expression == "" && steps == null { return Ok(null); }
+    if definition.kind == "group" && steps != null && steps.length > 0 && steps.length <= 32 &&
+        definition.exposed >= -1 && definition.exposed < steps.length && definition.bundle == "" && definition.expression == "" {
+        if definition.exposed == -1 && controls.length > 0 { return Err(tr("Укажите основной параметр группы")); }
+        for (let i = 0; i < steps.length; i += 1) {
+            const step = &steps[i];
+            if step.kind == "plugin" && (step.pluginDigest.length != 64 || !validNodeTitle(step.title) || step.halo < 0 || step.halo > 16) {
+                return Err(tr("В группе отсутствует версия WASM-плагина"));
+            }
+            if !validSettings(step.settings) || !validTools(step.kind, step.settings) || !groupStep(step.kind, step.command) {
+                return Err(tr("Недопустимая операция внутри группы"));
+            }
+        }
+        return Ok(null);
+    }
+    return Err(tr("Манифест должен содержать выражение, последовательность операций или путь к WASM-бандлу"));
+}
+
+export fn groupStep(kind: &string, command: &string): bool =>
+    (kind == "plugin" && validPluginId(command)) || (graphTool(kind) && kind != "remove-stars" && kind != "soften-mask" && kind != "range-mask") || (kind == "builtin" && command != "range-mask" && processByCommand(command) != null);
+
+// Resolve the image branch in processing order. Drawing and exporting a
+// selected group must agree even when adjacent cards belong to other lanes.
+fn forwardBranch(graph: &ProcessingGraph, start: int, finish: int): Result<int[], string> {
+    let reversed: int[] = [];
+    let id = finish;
+    while id != 0 {
+        const at = nodeIndex(graph, id);
+        if at < 0 { return Err(tr("Операция группы отсутствует")); }
+        const node = &graph.nodes[at];
+        if node.kind == "source" { break; }
+        if node.kind == "image" {
+            id = graphInput(graph, id, "image");
+            if id != 0 {
+                const producer = nodeIndex(graph, id);
+                if producer < 0 || isImage(graph.nodes[producer]) { return Err(tr("Нет операции для изображения")); }
+            }
+            continue;
+        }
+        if outputCount(node) != 1 || !groupStep(node.kind, node.command) || (node.kind == "plugin" && producesMask(node)) || graphInput(graph, id, "mask") != 0 {
+            return Err(tr("Выберите последовательность операций и плагинов с одним входом изображения"));
+        }
+        if reversed.length >= graph.nodes.length { return Err(tr("Цикл в выделенной ветке")); }
+        reversed.push(at);
+        if id == start { break; }
+        id = graphInput(graph, id, "image");
+    }
+    if reversed.length < 1 || (start != 0 && id != start) { return Err(tr("Свяжите выбранные операции последовательно")); }
+    let ordered: int[] = [];
+    for (let i = reversed.length - 1; i >= 0; i -= 1) { ordered.push(reversed[i]); }
+    return Ok(ordered);
+}
+
+export fn groupMembers(graph: &ProcessingGraph, first: int, last: int): Result<int[], string> {
+    return match forwardBranch(graph, first, last) {
+        Ok(indices) => Ok(indices),
+        Err(reason) => {
+            if first == 0 || first == last { return Err(reason); }
+            forwardBranch(graph, last, first)
+        },
+    };
+}
+
+fn validateNode(node: &GraphNode): Result<null, string> {
+    if node.id < 1 || node.id > 1000000 || !validNodeTitle(node.title) ||
+        !isFinite(node.x) || !isFinite(node.y) || absFloat(node.x) > 100000.0 || absFloat(node.y) > 100000.0 ||
+        !validSettings(node.settings) || !validTools(node.kind, node.settings) || node.origin.length > 4096 || node.revision.length > 64 {
+        return Err(tr("Некорректные свойства ноды"));
+    }
+    match &node.arguments {
+        entries: string[] => {
+            if entries.length > 16 { return Err(tr("Слишком много параметров ноды")); }
+            for (let i = 0; i < entries.length; i += 1) {
+                if entries[i].length > 32768 { return Err(tr("Слишком длинный параметр ноды")); }
+            }
+        },
+        null => {},
+    };
+    match &node.history {
+        entries: NodeRevision[] => {
+            if entries.length > 32 { return Err(tr("Слишком много ревизий ноды")); }
+            for (let i = 0; i < entries.length; i += 1) {
+                if entries[i].date.length > 80 || entries[i].description.length > 300 || !validSettings(entries[i].settings) || !validTools(node.kind, entries[i].settings) {
+                    return Err(tr("Некорректная история ноды"));
+                }
+            }
+        },
+        null => {},
+    };
+    if node.kind == "source" {
+        const channels = node.channels ?? 1;
+        if (channels != 1 && channels != 3) || node.path.length > 4096 || !isFullyQualified(node.path)? || (node.frame ?? 0) < 0 {
+            return Err(tr("Укажите абсолютный путь и физический кадр исходника"));
+        }
+    } else if node.kind == "builtin" && processByCommand(node.command) == null {
+        return Err(tr("Неизвестный штатный процесс ") + node.command);
+    } else if node.kind == "plugin" {
+        const pluginDef = clone(node.definition);
+        if pluginDef != null && pluginDef.parameters != null { validateDefinition(pluginDef)?; }
+        if !validPluginId(node.command) { return Err(tr("Неизвестный идентификатор WASM")); }
+    } else if node.kind == "custom" {
+        const definition = clone(node.definition);
+        if definition == null { return Err(tr("В ноде отсутствует код или описание группы")); }
+        validateDefinition(definition)?;
+        if definition.kind == "wasm" { return Err(tr("WASM-ноду нужно связать с установленным бандлом")); }
+    } else if multiInput(node.kind) {
+        if node.kind == "snr" && (node.slots < 2 || node.slots > maximumGraphNodes) { return Err(tr("Неверное число входов SNR")); }
+        const mode = &node.settings.mode;
+        if node.kind == "align" && mode != "" && mode != "nearest" { return Err(tr("Неизвестная интерполяция")); }
+        if (node.kind == "rgb-combine" || node.kind == "lrgb-combine") &&
+            mode != "" && mode != "r" && mode != "g" && mode != "b" && !(node.kind == "lrgb-combine" && mode == "l") {
+            return Err(tr("Неизвестный опорный канал"));
+        }
+        if node.settings.value < 0.0 || node.settings.value > 1.0 { return Err(tr("Доля смешивания должна быть от 0 до 1")); }
+    } else if !graphTool(node.kind) && node.kind != "image" && node.kind != "builtin" {
+        return Err(tr("Неизвестный вид ноды ") + node.kind);
+    }
+    return Ok(null);
+}
+
+export fn checkPort(origin: &GraphNode, destination: &GraphNode, port: &string): Result<null, string> {
+    if origin.id == destination.id { return Err(tr("Укажите другую ноду")); }
+    if destination.kind == "source" { return Err(tr("У исходного кадра нет входа")); }
+    if isImage(origin) == isImage(destination) { return Err(tr("Соедините изображение с операцией")); }
+    if destination.kind == "image" && port != "image" { return Err(tr("У изображения только один вход")); }
+    if port == "mask" {
+        if !acceptsNodeMask(destination) { return Err(tr("У этой ноды нет входа маски")); }
+        if !producesMask(origin) { return Err(tr("К ромбу подключается только маска")); }
+        return Ok(null);
+    }
+    if destination.kind == "snr" {
+        if stackSlot(port, destination.slots) == 0 { return Err(tr("Неизвестный вход SNR")); }
+        return Ok(null);
+    }
+    const ports = imagePorts(destination.kind, destination.slots);
+    for (let i = 0; i < ports.length; i += 1) { if port == ports[i] { return Ok(null); } }
+    return Err(tr("Неизвестный вход ноды"));
+}
+
+export fn topologicalOrder(graph: &ProcessingGraph): Result<int[], string> {
+    if graph.nodes.length > maximumGraphNodes || graph.edges.length > 4096 {
+        return Err(tr("Слишком много нод или связей"));
+    }
+    let pairs = Map<string,bool>.make();
+    let positions = Map<int,int>.make();
+    let incoming: int[] = [];
+    let outputs: int[][] = [];
+    let parents: int[] = [];
+    let planes: int[] = [];
+    let ports = Map<string,bool>.make();
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        if node.id < 1 || node.kind == "output" || (node.copies ?? 1) != 1 ||
+            shownLane(node) < 0 || shownLane(node) >= outputCount(node) { return Err(tr("Некорректная форма ноды")); }
+        if positions.has(node.id) { return Err(tr("Повторяющийся идентификатор ноды")); }
+        positions.set(node.id, i);
+        parents.push(-1);
+        planes.push(0);
+        incoming.push(0);
+        outputs.pushMove([]);
+    }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        const source = positions.get(edge.from) ?? -1;
+        const target = positions.get(edge.to) ?? -1;
+        if source < 0 || target < 0 || source == target { return Err(tr("Связь ссылается на недоступную ноду")); }
+        const origin = &graph.nodes[source];
+        const destination = &graph.nodes[target];
+        checkPort(origin, destination, edge.port)?;
+        const slot = edgeOutput(edge);
+        if slot < 0 || slot >= outputCount(origin) || edgeInput(edge) != 0 { return Err(tr("Такого порта нет")); }
+        const pair = toString(edge.from) + "/" + toString(edge.to);
+        if pairs.has(pair) { return Err(tr("Изображение уже подключено к этой операции")); }
+        pairs.set(pair, true);
+        if !isImage(origin) {
+            const out = toString(edge.from) + ":" + toString(slot);
+            if ports.has(out) { return Err(tr("Выход операции уже связан с изображением")); }
+            ports.set(out, true);
+            if destination.command != (maskAt(origin, slot) ? "mask" : "") { return Err(tr("Тип результата не совпадает с выходом операции")); }
+        }
+        const portId = toString(edge.to) + "/" + edge.port;
+        if ports.has(portId) { return Err(tr("К входу уже подключена нода")); }
+        ports.set(portId, true);
+        if edge.port == "image" { parents[target] = source; }
+        incoming[target] += 1;
+        outputs[source].push(target);
+    }
+    let order: int[] = [];
+    for (let i = 0; i < incoming.length; i += 1) {
+        const node = &graph.nodes[i];
+        if node.kind == "image" && incoming[i] != 1 { return Err(tr("У результата должна быть одна операция")); }
+        if !isImage(node) && outputs[i].length != outputCount(node) { return Err(tr("У каждого выхода операции должно быть своё изображение")); }
+        if incoming[i] == 0 { order.push(i); }
+    }
+    for (let i = 0; i < order.length; i += 1) {
+        const children = &outputs[order[i]];
+        for (let j = 0; j < children.length; j += 1) {
+            const target = children[j];
+            incoming[target] -= 1;
+            if incoming[target] == 0 { order.push(target); }
+        }
+    }
+    if order.length != graph.nodes.length { return Err(tr("Связь замкнула цикл обработки")); }
+    // Propagate only known geometry. Third-party operations can change it.
+    // This also catches a rewire upstream of an already connected RGB input.
+    for (let i = 0; i < order.length; i += 1) {
+        const at = order[i];
+        const node = &graph.nodes[at];
+        const parent = parents[at];
+        const kind = node.kind;
+        if kind == "source" { planes[at] = node.channels ?? 0; }
+        else if kind == "rgb-combine" || kind == "lrgb-combine" { planes[at] = 3; }
+        else if maskResult(kind) || channelTool(kind) || (kind == "image" && producesMask(node)) { planes[at] = 1; }
+        else if parent >= 0 && (graphTool(kind) || kind == "image") { planes[at] = planes[parent]; }
+        if planes[at] != 3 { continue; }
+        for (let j = 0; j < outputs[at].length; j += 1) {
+            const destination = graph.nodes[outputs[at][j]].kind;
+            if destination == "rgb-combine" || destination == "lrgb-combine" {
+                return Err(tr("Для сборки каналов нужен монохромный кадр"));
+            }
+        }
+    }
+    return Ok(order);
+}
+
+export fn validateGraph(graph: &ProcessingGraph): Result<null, string> {
+    if !validNodeTitle(graph.title) || (graph.selected != 0 && nodeIndex(graph, graph.selected) < 0) {
+        return Err(tr("Проверьте имя графа и выбранную ноду"));
+    }
+    for (let i = 0; i < graph.nodes.length; i += 1) { validateNode(graph.nodes[i])?; }
+    topologicalOrder(graph)?;
+    return Ok(null);
+}
+
+export fn validateGraphProject(project: &GraphProject): Result<null, string> {
+    if project.version != 2 || !validNodeTitle(project.title) || project.graphs.length == 0 ||
+        project.graphs.length > 32 || project.active < 0 || project.active >= project.graphs.length {
+        return Err(tr("Некорректный проект «Апертуры»"));
+    }
+    for (let i = 0; i < project.graphs.length; i += 1) { validateGraph(project.graphs[i])?; }
+    return Ok(null);
+}
+
+export fn loadGraphProject(path: &string): Result<GraphProject, string> {
+    const project = parseBatchJson<GraphProject>(readFileTextBounded(canonicalize(path)?, maximumProjectBytes)?)?;
+    return upgradeProject(project);
+}
+
+export fn saveGraphProject(path: &string, project: &GraphProject, mode: AtomicWriteMode): Result<null, string> {
+    validateGraphProject(project)?;
+    const payload = batchJson(project)?;
+    if utf8(payload)?.length >= maximumProjectBytes { return Err(tr("Проект превышает допустимый размер")); }
+    writeTextAtomic(path, payload + "\n", mode)?;
+    return Ok(null);
+}
+
+export fn nextNodeId(graph: &ProcessingGraph): int {
+    let id = 0;
+    for (let i = 0; i < graph.nodes.length; i += 1) { id = max(id, graph.nodes[i].id); }
+    return id + 1;
+}
+
+fn unlink(graph: &mut ProcessingGraph, to: int, port: &string, lane: int) {
+    let edges: GraphEdge[] = [];
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if edge.to != to || edge.port != port || edgeInput(edge) != lane { edges.pushMove(clone(edge)); }
+    }
+    graph.edges = edges;
+}
+
+export fn resultImage(graph: &ProcessingGraph, id: int, slot: int = 0): int {
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if edge.from == id && edgeOutput(edge) == slot { return edge.to; }
+    }
+    return 0;
+}
+
+// Build all structural links together. They live as long as their operation.
+export fn appendOperation(graph: &mut ProcessingGraph, operation: GraphNode, firstId: int = 0): int {
+    const id = operation.id;
+    const first = firstId > 0 ? firstId : max(nextNodeId(graph), id + 1);
+    const count = outputCount(operation);
+    graph.nodes.pushMove(clone(operation));
+    for (let slot = 0; slot < count; slot += 1) {
+        graph.nodes.pushMove(new GraphNode {id: first + slot, kind: "image", title: outputName(operation, slot),
+            command: maskAt(operation, slot) ? "mask" : "", settings: new NodeSettings {},
+            x: operation.x + 226.0, y: operation.y + (float(slot) - float(count - 1) * 0.5) * 224.0});
+        graph.edges.pushMove(new GraphEdge {from: id, to: first + slot, output: slot});
+    }
+    return first;
+}
+
+export fn updateResult(graph: &mut ProcessingGraph, id: int) {
+    const at = nodeIndex(graph, id);
+    if at < 0 || isImage(graph.nodes[at]) { return; }
+    for (let i = 0; i < outputCount(graph.nodes[at]); i += 1) {
+        const pos = nodeIndex(graph, resultImage(graph, id, i));
+        if pos < 0 { continue; }
+        const name = outputName(graph.nodes[at], i);
+        const mask = maskAt(graph.nodes[at], i);
+        graph.nodes[pos].title = name;
+        graph.nodes[pos].command = mask ? "mask" : "";
+    }
+}
+
+// Keep one free socket at the end. Interior gaps preserve cable identities.
+fn resizeStack(graph: &mut ProcessingGraph, row: int) {
+    if graph.nodes[row].kind != "snr" { return; }
+    const id = graph.nodes[row].id;
+    let last = graph.nodes[row].slots;
+    while last > 0 && graphInput(graph, id, "F" + toString(last)) == 0 { last -= 1; }
+    graph.nodes[row].slots = last >= maximumGraphNodes ? maximumGraphNodes : max(2, last + 1);
+}
+
+export fn disconnectGraph(graph: &mut ProcessingGraph, to: int, port: &string, lane: int = 0) {
+    const row = nodeIndex(graph, to);
+    if row >= 0 && !isImage(graph.nodes[row]) && lane == 0 { unlink(graph, to, port, lane); resizeStack(graph, row); }
+}
+
+export fn connectGraph(graph: &mut ProcessingGraph, from: int, to: int, port: &string, output: int = 0,
+    lane: int = 0, reassign: bool = false): Result<null, string> {
+    const row = nodeIndex(graph, to);
+    const origin = nodeIndex(graph, from);
+    if row < 0 || origin < 0 || !isImage(graph.nodes[origin]) || isImage(graph.nodes[row]) {
+        return Err(tr("Тяните связь от изображения к операции"));
+    }
+    checkPort(graph.nodes[origin], graph.nodes[row], port)?;
+    if lane != 0 || output != 0 { return Err(tr("Такого порта нет")); }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        if graph.edges[i].from == from && graph.edges[i].to == to { return Err(tr("Изображение уже подключено к этой операции")); }
+    }
+    if !reassign && graphInput(graph, to, port) != 0 { return Err(tr("Вход занят. Отключите его правой кнопкой")); }
+    let candidate = clone(graph);
+    if reassign { unlink(candidate, to, port, 0); }
+    candidate.edges.pushMove(new GraphEdge {from: from, to: to, port: port});
+    topologicalOrder(candidate)?;
+    graph.edges = replace(candidate.edges, []);
+    resizeStack(graph, row);
+    return Ok(null);
+}
+
+export fn removeGraphNode(graph: &mut ProcessingGraph, id: int): bool {
+    const row = nodeIndex(graph, id);
+    if row < 0 || graph.nodes[row].kind == "image" { return false; }
+    let removed = Map<int,bool>.make();
+    removed.set(id, true);
+    if !isImage(graph.nodes[row]) {
+        for (let k = 0; k < outputCount(graph.nodes[row]); k += 1) { removed.set(resultImage(graph, id, k), true); }
+    }
+    let edges: GraphEdge[] = [];
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if !removed.has(edge.to) && !removed.has(edge.from) { edges.pushMove(clone(edge)); }
+    }
+    graph.edges = edges;
+    for (let i = graph.nodes.length - 1; i >= 0; i -= 1) {
+        if removed.has(graph.nodes[i].id) { graph.nodes.splice(i, 1); }
+    }
+    for (let i = 0; i < graph.nodes.length; i += 1) { resizeStack(graph, i); }
+    if removed.has(graph.selected) { graph.selected = graph.nodes.length > 0 ? graph.nodes[0].id : 0; }
+    return true;
+}
+
+export fn expandedCard(node: &GraphNode): bool => multiInput(node.kind) || outputCount(node) > 1;
+
+export fn cardHeightFor(node: &GraphNode): float {
+    if isImage(node) { return 198.0; }
+    if node.kind == "snr" { return 50.0 + float(node.slots) * 26.0; }
+    return multiInput(node.kind) ? 50.0 + float(imagePorts(node.kind, node.slots).length) * 26.0 : 108.0;
+}
+
+export fn arrangeGraph(graph: &mut ProcessingGraph): Result<null, string> {
+    const order = topologicalOrder(graph)?;
+    let stage = Map<int,int>.make();
+    let lanes = Map<int,int>.make();
+    let depth = 0;
+    let pitch = 224.0;
+    for (let i = 0; i < graph.nodes.length; i += 1) { pitch = max(pitch, cardHeightFor(graph.nodes[i]) + 26.0); }
+    for (let i = 0; i < order.length; i += 1) {
+        const node = &mut graph.nodes[order[i]];
+        let column = 0;
+        for (let j = 0; j < graph.edges.length; j += 1) {
+            const edge = &graph.edges[j];
+            if edge.to == node.id { column = max(column, (stage.get(edge.from) ?? 0) + 1); }
+        }
+        const lane = lanes.get(column) ?? 0;
+        stage.set(node.id, column);
+        lanes.set(column, lane + 1);
+        depth = max(depth, column + 1);
+        node.x = 226.0 * float(column);
+        node.y = pitch * float(lane);
+    }
+    // Pack long chains in alternating rows. A row is as high as its
+    // widest parallel stage so the next row cannot overlap its branches.
+    if depth <= 6 {
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            const column = stage.get(graph.nodes[i].id) ?? 0;
+            graph.nodes[i].y -= float((lanes.get(column) ?? 1) - 1) * pitch * 0.5;
+        }
+    }
+    if depth > 6 {
+        let columns = 4;
+        while columns * columns < depth * 2 { columns += 1; }
+        let y = 0.0;
+        let row = 0;
+        for (let start = 0; start < depth; start += columns) {
+            let tracks = 1;
+            for (let i = 0; i < columns; i += 1) { tracks = max(tracks, lanes.get(start + i) ?? 1); }
+            for (let i = 0; i < graph.nodes.length; i += 1) {
+                const node = &mut graph.nodes[i];
+                const col = (stage.get(node.id) ?? 0) - start;
+                if col < 0 || col >= columns { continue; }
+                node.x = float(col) * 292.0;
+                if row % 2 != 0 { node.x = float(columns - 1 - col) * 292.0; }
+                node.y = y + node.y;
+            }
+            y += float(tracks) * pitch;
+            row += 1;
+        }
+    }
+    return Ok(null);
+}
+
+export fn newSourceNode(id: int, path: &string, frame: int | null): Result<GraphNode, string> {
+    const resolved = canonicalize(path)?;
+    return Ok(new GraphNode {id: id, kind: "source", title: "Исходник",
+        path: resolved, frame: frame, settings: new NodeSettings {}});
+}
+
+export fn transferGraph(graph: &ProcessingGraph, path: &string, frame: int | null): Result<ProcessingGraph, string> {
+    let copy = clone(graph);
+    if copy.title.length > 112 { return Err(tr("Сократите название графа перед копированием")); }
+    copy.title += tr(" · копия");
+    let sources = 0;
+    const resolved = canonicalize(path)?;
+    for (let i = 0; i < copy.nodes.length; i += 1) {
+        if copy.nodes[i].kind == "source" { sources += 1; copy.nodes[i].path = resolved; copy.nodes[i].frame = frame; copy.nodes[i].channels = null; }
+        copy.nodes[i].history = null;
+    }
+    if sources != 1 { return Err(tr("Для переноса на другой снимок в графе должен быть один исходник")); }
+    validateGraph(copy)?;
+    return Ok(copy);
+}
+
+fn oldSlot(id: int, lane: int): string => toString(id) + "/" + toString(lane);
+
+// The old graph could repeat an operation on several independent inputs.
+// Expand each used instance and resolve old cables by (id, slot), never by order.
+export fn upgradeGraph(old: &ProcessingGraph): Result<ProcessingGraph, string> {
+    if old.nodes.length > maximumGraphNodes || old.edges.length > 4096 { return Err(tr("Слишком большой граф")); }
+    let graph = blankGraph(old.title);
+    let next = nextNodeId(old);
+    let objects = Map<string,int>.make();
+    let images = Map<string,int>.make();
+    let sinks = Map<string,bool>.make();
+    let instances = 0;
+    for (let i = 0; i < old.nodes.length; i += 1) {
+        const node = &old.nodes[i];
+        const count = node.copies ?? 1;
+        if count < 1 || count > 4096 || instances + count > 4096 || shownLane(node) < 0 || shownLane(node) >= count ||
+            node.id < 1 || node.id > 1000000 || objects.has(oldSlot(node.id, 0)) || node.kind == "image" ||
+            node.kind == "remove-stars" || (node.kind == "source" && count != 1) { return Err(tr("Некорректная нода старого графа")); }
+        instances += count;
+        for (let j = 0; j < count; j += 1) {
+            const key = oldSlot(node.id, j);
+            let copy = clone(node);
+            copy.view = null;
+            copy.copies = null;
+            if j != 0 { copy.id = next; next += 1; }
+            objects.set(key, copy.id);
+            if node.kind == "output" { continue; }
+            if old.selected == node.id && shownLane(node) == j { graph.selected = copy.id; }
+            if node.kind == "source" {
+                images.set(key, copy.id);
+                graph.nodes.pushMove(copy);
+            } else {
+                const generated = appendOperation(graph, copy, next);
+                images.set(key, generated);
+                next += 1;
+            }
+            if graph.nodes.length > maximumGraphNodes { return Err(tr("После переноса в графе слишком много нод")); }
+        }
+    }
+    for (let i = 0; i < old.edges.length; i += 1) {
+        const edge = &old.edges[i];
+        const key = oldSlot(edge.to, edgeInput(edge));
+        const at = nodeIndex(old, edge.to);
+        const from = images.get(oldSlot(edge.from, edgeOutput(edge))) ?? 0;
+        const to = objects.get(key) ?? 0;
+        if at < 0 || from == 0 || to == 0 { return Err(tr("Потеряна связь старого проекта")); }
+        if old.nodes[at].kind == "output" {
+            if edge.port != "image" || sinks.has(key) { return Err(tr("Неверный вход результата")); }
+            sinks.set(key, true);
+            if edge.to == old.selected && edgeInput(edge) == shownLane(old.nodes[at]) { graph.selected = from; }
+            continue;
+        }
+        graph.edges.pushMove(new GraphEdge {from: from, to: to, port: edge.port});
+    }
+    if graph.selected == 0 && graph.nodes.length > 0 { graph.selected = graph.nodes[graph.nodes.length - 1].id; }
+    arrangeGraph(graph)?;
+    return Ok(graph);
+}
+
+export fn upgradeProject(input: GraphProject): Result<GraphProject, string> {
+    let project = input;
+    if project.version == 1 && project.graphs.length <= 32 {
+        for (let i = 0; i < project.graphs.length; i += 1) {
+            const converted = upgradeGraph(project.graphs[i])?;
+            project.graphs[i] = converted;
+        }
+        project.version = 2;
+    }
+    validateGraphProject(project)?;
+    return Ok(project);
+}
+
+// The model keeps stable default labels in both locales. A source file,
+// extension name or user-supplied project title is never a catalog key.
+export fn nodeLabel(node: &GraphNode): string {
+    if node.kind == "custom" || node.kind == "plugin" || node.definition != null { return node.title; }
+    if node.kind != "image" && node.title != toolName(node.kind) { return node.title; }
+    return tr(node.title);
+}
+
+export fn projectLabel(title: &string): string => title == "Новый проект" ? tr(title) : title;
+export fn graphLabel(title: &string): string => title == "Граф обработки" ? tr(title) : title;

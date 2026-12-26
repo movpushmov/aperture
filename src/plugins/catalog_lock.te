@@ -1,0 +1,24 @@
+import {tr} from "../localization";
+// Serialize removal and replacement. A new installation already uses an
+// atomic create-only write, and enabled state is a separate per-ID preference.
+@cfg(os == "macos" || os == "linux") {
+    import {Pointer, free, fromAddress, utf8} from "std/ffi";
+    import native fn openDirectory(path: Pointer, flags: int, ...mode: int): int from "c" as "open";
+    import native fn lockDirectory(fd: int, operation: int): int from "c" as "flock";
+    import native fn closeDirectory(fd: int): int from "c" as "close";
+    @cfg(os == "macos") { const closeOnExec = 0x01000000; }
+    else { const closeOnExec = 0x80000; }
+
+    export fn withCatalogLock<T>(directory: &string, action: &fn():Result<T, string>): Result<T, string> {
+        const encoded = utf8(directory)?;
+        const address = encoded.address();
+        defer { unsafe free(unsafe fromAddress(address)); }
+        const fd = unsafe openDirectory(unsafe fromAddress(address), closeOnExec, 0);
+        if fd < 0 { return Err(tr("Не удалось открыть каталог плагинов для изменения")); }
+        defer { unsafe closeDirectory(fd); }
+        if unsafe lockDirectory(fd, 6) != 0 { return Err(tr("Каталог изменяется в другом процессе. Повторите выбор.")); }
+        return action();
+    }
+} else {
+    export fn withCatalogLock<T>(directory: &string, action: &fn():Result<T, string>): Result<T, string> => action();
+}

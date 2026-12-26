@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified archives as the latest stable GitHub release
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aperture-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, macOS, ARM64, aperture]
+    timeout-minutes: 120
+    env:
+      APERTURE_REPOSITORY: ${{ github.repository }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the source tree and toolchain
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$HOME"
+          test "$(uname -m)" = arm64
+          if [ -n "${APERTURE_SDK_APP:-}" ]; then
+            : "${APERTURE_SDK_ARCHIVES:?Provide the matching ZIP files and SHA256SUMS}"
+            echo "::add-mask::$APERTURE_SDK_APP"
+            echo "::add-mask::$APERTURE_SDK_ARCHIVES"
+            compiler="$APERTURE_SDK_APP/Contents/Resources/NodeSDK/bin/teyra"
+          else
+            : "${TEYRA_ROOT:?Set TEYRA_ROOT or configure the public release SDK}"
+            echo "::add-mask::$TEYRA_ROOT"
+            compiler="$TEYRA_ROOT/bin/teyra"
+          fi
+          "$compiler" --version | grep -F '0.106.0'
+          echo "APERTURE_COMPILER=$compiler" >> "$GITHUB_ENV"
+          python3 scripts/version.py
+          python3 scripts/release.py --check-source
+          python3 -m unittest discover -s scripts
+          (cd updater && go vet ./... && go test ./...)
+      - name: Build and test macOS arm64
+        run: |
+          set -euo pipefail
+          ./build-macos.sh
+          export YASIP_CFITSIO_LIBRARY="$PWD/dist/libcfitsio.dylib"
+          export TEYRA_UI_LIBRARY="$PWD/dist/Aperture.app/Contents/MacOS/libteyra_ui_native.dylib"
+          "$APERTURE_COMPILER" check . --all-targets
+          "$APERTURE_COMPILER" check src/cli.te --all-targets
+          "$APERTURE_COMPILER" test tests --jobs 1 --memory-check
+          python3 scripts/package.py dist/Aperture.app Aperture.app "dist/Aperture-$(python3 scripts/version.py)-macOS-arm64.zip"
+      - name: Build Windows x64
+        run: ./build-windows.sh
+      - name: Build Linux x64
+        run: ./build-linux.sh
+      - name: Verify all archives using the updater and scan release contents
+        run: |
+          set -euo pipefail
+          export APERTURE_RELEASE_DIR="$PWD/dist"
+          APERTURE_VERSION="$(python3 scripts/version.py)"
+          export APERTURE_VERSION
+          (cd updater && go test -count=1 ./...)
+          python3 scripts/release.py
+          (cd dist/release && shasum -a 256 -c SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aperture-release
+          path: dist/release/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: aperture-release
+          path: dist/release
+      - name: Exercise the packaged CLI, WASM runtime and compiler on Windows
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $archive = Get-Item dist/release/Aperture-*-Windows-x64.zip
+          python windows/verify.py $archive.FullName
+
+  linux:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: aperture-release
+          path: dist/release
+      - name: Open the demo and compile a node on Debian 13
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src -e DEBIAN_FRONTEND=noninteractive debian:trixie-slim bash -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends unzip ca-certificates xvfb xauth x11-utils fonts-dejavu-core \
+              zenity libsdl3-0 libcurl3t64-gnutls libcurl4t64 libpangocairo-1.0-0 libgssapi-krb5-2
+            bash linux/verify.sh dist/release/Aperture-*-Linux-x64.zip
+          '
+
+  publish:
+    if: inputs.publish
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: aperture-release
+          path: dist/release
+      - name: Check the GitHub asset digests before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/publish.py dist/release

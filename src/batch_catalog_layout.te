@@ -1,0 +1,375 @@
+import {sortBy} from "std/collections";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {Map} from "std/maps";
+import {absFloat, floor, isFinite, min, round} from "std/math";
+import {clone} from "std/memory";
+import {fileName} from "std/path";
+import {PlainDate} from "std/time";
+import {TextBuilder, indexOf, padStart, slice, toLowerCase, toString, trim, utf8} from "std/text";
+import {batchRole} from "./batch_catalog_metadata";
+import {BatchFlatRoute, BatchFrame, BatchGroup, BatchGroupingOptions, BatchLayout, BatchRoute, maximumBatchFrames}
+    from "./batch_catalog_types";
+import {bayerPatternName, parseBayerPattern, shiftBayerPattern} from "./debayer";
+import {documentId} from "./documents_ids";
+import {validateQualitySource} from "./quality_report_json";
+
+const maximumCalibrationLinks = 1000000;
+
+fn calibrationMode(value: &string): bool => value == "off" || value == "optional" || value == "required";
+
+export fn validateBatchGroupingOptions(options: &BatchGroupingOptions): Result<null, string> {
+    if !calibrationMode(options.bias) || !calibrationMode(options.dark) || !calibrationMode(options.flat) {
+        return Err("Batch calibration modes are off, optional, or required");
+    }
+    if !isFinite(options.exposureTolerance) || options.exposureTolerance < 0.0
+        || !isFinite(options.temperatureTolerance) || options.temperatureTolerance < 0.0 {
+        return Err("Batch exposure and temperature tolerances must be finite and nonnegative");
+    }
+    return Ok(null);
+}
+
+fn frameName(frame: &BatchFrame): string {
+    const name = match fileName(frame.source.path) { Ok(value) => value ?? frame.source.path, Err(_) => frame.source.path, };
+    return name + " [" + toString(frame.source.index) + "]";
+}
+
+fn safeLabel(value: &string): bool => value.length <= 4096 && indexOf(value, "\u0000", 0) < 0;
+
+export fn validateBatchCatalogue(frames: &BatchFrame[]): Result<null, string> {
+    if frames.length == 0 || frames.length > maximumBatchFrames { return Err("Batch catalogue requires between 1 and 4096 physical images"); }
+    let seen = Map<string, bool>.make();
+    for (let i = 0; i < frames.length; i += 1) {
+        const frame = &frames[i];
+        validateQualitySource(frame.source)?;
+        if frame.role == "auto" || batchRole(frame.role)? != frame.role {
+            return Err("Unresolved batch frame role for " + frameName(frame));
+        }
+        if !isFinite(frame.exposure) || (frame.exposure < 0.0 && frame.exposure != -1.0)
+            || !isFinite(frame.temperature ?? 0.0) || !isFinite(frame.gain ?? 0.0) || !isFinite(frame.offset ?? 0.0)
+            || !isFinite(frame.rotation ?? 0.0) || frame.binX < 1 || frame.binX > 128 || frame.binY < 1 || frame.binY > 128
+            || frame.originX < 0 || frame.originY < 0 || frame.originX > 100000000 || frame.originY > 100000000
+            || (frame.gainKind != "" && frame.gainKind != "gain" && frame.gainKind != "iso") {
+            return Err("Invalid batch capture parameters for " + frameName(frame));
+        }
+        if frame.cfa != "" && (frame.source.channels != 1 || (frame.cfa != "RGGB" && frame.cfa != "BGGR"
+            && frame.cfa != "GBRG" && frame.cfa != "GRBG")) {
+            return Err("Invalid stored Bayer pattern for " + frameName(frame));
+        }
+        if !safeLabel(frame.session) || !safeLabel(frame.target) || !safeLabel(frame.filter) || !safeLabel(frame.camera)
+            || !safeLabel(frame.readMode) || !safeLabel(frame.sensorSection) || !safeLabel(frame.dataSection) || !safeLabel(frame.optics) {
+            return Err("Invalid batch metadata label for " + frameName(frame));
+        }
+        const key = frame.source.path + "\u0000" + toString(frame.source.index);
+        if seen.has(key) { return Err("Duplicate physical batch frame " + frameName(frame)); }
+        seen.set(key, true);
+    }
+    return Ok(null);
+}
+
+fn normalized(value: &string): string => toLowerCase(trim(value));
+
+fn joined(parts: &string[]): string {
+    let key = TextBuilder.make();
+    for (let i = 0; i < parts.length; i += 1) {
+        key.append(toString(parts[i].length));
+        key.append(":");
+        key.append(parts[i]);
+    }
+    return key.finish();
+}
+
+fn numeric(value: float | null): string {
+    if value == null { return ""; }
+    return value == 0.0 ? "0" : toString(value);
+}
+
+fn rotationKey(value: float | null): string {
+    if value == null { return ""; }
+    const turns = floor(value / 360.0);
+    const degrees = round((value - turns * 360.0) * 1000000.0) / 1000000.0;
+    return degrees == 360.0 || degrees == 0.0 ? "0" : toString(degrees);
+}
+
+struct GroupingKeys {detector: string; cfa: string; flat: string; reference: string; group: string; session: string;}
+
+fn groupingKeys(frame: &BatchFrame): Result<GroupingKeys, string> {
+    const source = &frame.source;
+    let cfa = frame.cfa;
+    if cfa != "" && !source.topDown && source.height % 2 == 0 {
+        cfa = bayerPatternName(shiftBayerPattern(parseBayerPattern(cfa)?, 0, 1));
+    }
+    const geometry = joined([toString(source.width), toString(source.height), toString(source.channels),
+        normalized(frame.camera), toString(frame.binX), toString(frame.binY),
+        toString(frame.originX), toString(frame.originY), frame.sensorSection, frame.dataSection]);
+    const recordedKind = frame.gainKind == "" ? "gain" : frame.gainKind;
+    const gainKind = frame.gain == null ? "" : recordedKind;
+    const detector = joined([geometry, normalized(frame.readMode), gainKind, numeric(frame.gain), numeric(frame.offset)]);
+    const filter = normalized(frame.filter);
+    const target = normalized(frame.target);
+    const targetKey = target == "" ? joined(["unlabeled", source.path, toString(source.index)]) : joined(["target", target]);
+    const reference = joined([targetKey, geometry, cfa, frame.optics]);
+    return Ok(new GroupingKeys {detector: detector, cfa: cfa, flat: joined([detector, cfa, filter, frame.optics, rotationKey(frame.rotation)]),
+        reference: reference, group: joined([reference, filter]), session: normalized(frame.session)});
+}
+
+fn stableId(title: &string, key: &string): Result<string, string> {
+    const alias = documentId(title, []);
+    const digest = encodeHex(sha256(utf8(key)?));
+    return Ok(alias + "_" + slice(digest, 0, 20));
+}
+
+struct OrderedFrame {index: int; key: string;}
+
+fn orderedIndices(frames: &BatchFrame[]): int[] {
+    let entries: OrderedFrame[] = [];
+    for (let i = 0; i < frames.length; i += 1) {
+        const source = &frames[i].source;
+        entries.pushMove(new OrderedFrame {index: i, key: source.path + "\u0000" + padStart(toString(source.index), 10, "0")});
+    }
+    sortBy(entries, item => item.key);
+    let result: int[] = [];
+    for (let i = 0; i < entries.length; i += 1) { result.push(entries[i].index); }
+    return result;
+}
+
+struct CatalogueIndex {
+    keys: GroupingKeys[];
+    lights: int[] = [];
+    biases: int[] = [];
+    darks: int[] = [];
+    flats: int[] = [];
+}
+
+fn classifyCatalogue(frames: &BatchFrame[]): Result<CatalogueIndex, string> {
+    let keys: GroupingKeys[] = [];
+    for (let i = 0; i < frames.length; i += 1) { keys.pushMove(groupingKeys(frames[i])?); }
+    const indices = orderedIndices(frames);
+    let index = new CatalogueIndex {keys: keys};
+    for (let i = 0; i < indices.length; i += 1) {
+        const item = indices[i];
+        match frames[item].role {
+            "light" => { index.lights.push(item); },
+            "bias" => { index.biases.push(item); },
+            "dark" => { index.darks.push(item); },
+            "darkflat" => { index.darks.push(item); },
+            "flat" => { index.flats.push(item); },
+            _ => {},
+        };
+    }
+    return Ok(index);
+}
+
+fn rawCompatible(frame: &GroupingKeys, candidate: &GroupingKeys): bool =>
+    frame.detector == candidate.detector && (candidate.cfa == "" || frame.cfa == candidate.cfa);
+
+fn biasFrames(catalogue: &CatalogueIndex, target: int, options: &BatchGroupingOptions): int[] {
+    let matches: int[] = [];
+    if options.bias == "off" { return matches; }
+    for (let i = 0; i < catalogue.biases.length; i += 1) {
+        const candidate = catalogue.biases[i];
+        if rawCompatible(catalogue.keys[target], catalogue.keys[candidate]) {
+            matches.push(candidate);
+        }
+    }
+    return matches;
+}
+
+fn temperatureDistance(a: float | null, b: float | null): float | null {
+    if a == null { return b == null ? 0.0 : null; }
+    if b == null { return null; }
+    return absFloat(a - b);
+}
+
+fn darkEligible(frames: &BatchFrame[], catalogue: &CatalogueIndex, target: int, candidate: int, forFlat: bool,
+    options: &BatchGroupingOptions): bool {
+    const light = &frames[target];
+    const dark = &frames[candidate];
+    if (dark.role == "darkflat" && !forFlat) || dark.exposure <= 0.0 || light.exposure <= 0.0
+        || absFloat(dark.exposure - light.exposure) > options.exposureTolerance
+        || !rawCompatible(catalogue.keys[target], catalogue.keys[candidate]) {
+        return false;
+    }
+    const distance = temperatureDistance(light.temperature, dark.temperature);
+    return distance != null && distance <= options.temperatureTolerance;
+}
+
+fn darkFrames(frames: &BatchFrame[], catalogue: &CatalogueIndex, target: int, forFlat: bool,
+    options: &BatchGroupingOptions): int[] {
+    let matches: int[] = [];
+    if options.dark == "off" { return matches; }
+    let best = -1;
+    let nearestExposure = 0.0;
+    let nearestTemperature = 0.0;
+    let priority = 2;
+    for (let i = 0; i < catalogue.darks.length; i += 1) {
+        const candidate = catalogue.darks[i];
+        if !darkEligible(frames, catalogue, target, candidate, forFlat, options) { continue; }
+        const dark = &frames[candidate];
+        const exposure = absFloat(dark.exposure - frames[target].exposure);
+        const temperature = temperatureDistance(dark.temperature, frames[target].temperature) ?? 0.0;
+        const level = forFlat && dark.role == "darkflat" ? 0 : 1;
+        if best < 0 || level < priority || (level == priority
+            && (exposure < nearestExposure || (exposure == nearestExposure && temperature < nearestTemperature))) {
+            best = candidate;
+            nearestExposure = exposure;
+            nearestTemperature = temperature;
+            priority = level;
+        }
+    }
+    if best < 0 { return matches; }
+    const selected = &frames[best];
+    const exposureSpread = min(options.exposureTolerance, 0.001);
+    for (let i = 0; i < catalogue.darks.length; i += 1) {
+        const candidate = catalogue.darks[i];
+        const dark = &frames[candidate];
+        const temperature = temperatureDistance(dark.temperature, selected.temperature);
+        if dark.role == selected.role && absFloat(dark.exposure - selected.exposure) <= exposureSpread
+            && temperature != null && temperature <= options.temperatureTolerance
+            && darkEligible(frames, catalogue, target, candidate, forFlat, options) {
+            matches.push(candidate);
+        }
+    }
+    return matches;
+}
+
+fn sharedSessionRank(requested: &string, candidate: &string): i64 {
+    if candidate == "shared" { return i64(0); }
+    if candidate == "" { return i64(1); }
+    const unknown = i64(1000000000);
+    const first = match PlainDate.fromISO(requested) { Ok(value) => value, Err(_) => { return unknown; }, };
+    const second = match PlainDate.fromISO(candidate) { Ok(value) => value, Err(_) => { return unknown; }, };
+    const days = first.until(second);
+    return i64(2) + (days < i64(0) ? -days : days);
+}
+
+struct FlatSet {indices: int[]; shared: bool = false;}
+
+fn flatFrames(catalogue: &CatalogueIndex, target: int, options: &BatchGroupingOptions): FlatSet {
+    let result = new FlatSet {indices: []};
+    if options.flat == "off" { return result; }
+    const requested = &catalogue.keys[target];
+    let fallback = -1;
+    let priority = i64(1000000001);
+    for (let i = 0; i < catalogue.flats.length; i += 1) {
+        const candidate = catalogue.flats[i];
+        const key = &catalogue.keys[candidate];
+        if requested.flat != key.flat { continue; }
+        if requested.session != "" && requested.session == key.session { result.indices.push(candidate); }
+        else if options.sharedFlats {
+            const score = sharedSessionRank(requested.session, key.session);
+            if score < priority { priority = score; fallback = candidate; }
+        }
+    }
+    if result.indices.length > 0 || fallback < 0 { return result; }
+    const session = catalogue.keys[fallback].session;
+    for (let i = 0; i < catalogue.flats.length; i += 1) {
+        const candidate = catalogue.flats[i];
+        const key = &catalogue.keys[candidate];
+        if key.flat == requested.flat && key.session == session { result.indices.push(candidate); }
+    }
+    result.shared = true;
+    return result;
+}
+
+struct PreparedFlat {route: BatchFlatRoute; note: string = ""; complete: bool = true;}
+
+fn prepareFlat(frames: &BatchFrame[], catalogue: &CatalogueIndex, index: int, options: &BatchGroupingOptions): PreparedFlat {
+    const dark = darkFrames(frames, catalogue, index, true, options);
+    const bias = dark.length == 0 ? biasFrames(catalogue, index, options) : [];
+    const label = frameName(frames[index]);
+    const noCorrection = dark.length == 0 && bias.length == 0;
+    let note = "";
+    if dark.length == 0 && bias.length > 0 && options.dark != "off" {
+        note = "No matching dark flat. Applied bias fallback for " + label;
+    } else if noCorrection && (options.bias != "off" || options.dark != "off") {
+        note = "No matching dark flat or bias for " + label;
+    }
+    return new PreparedFlat {route: new BatchFlatRoute {frame: index, bias: bias, dark: dark}, note: note,
+        complete: !noCorrection || options.bias != "required"};
+}
+
+fn noteMissing(diagnostics: &mut string[], mode: &string, label: &string, name: &string, kind: &string): bool {
+    if mode == "off" { return true; }
+    const required = mode == "required";
+    diagnostics.push((required ? "ERROR " : "WARNING ") + label + ": no compatible " + kind + " for " + name);
+    return !required;
+}
+
+fn charge(links: &mut int, amount: int): Result<null, string> {
+    if amount > maximumCalibrationLinks - links { return Err("Batch plan exceeds one million calibration links"); }
+    links += amount;
+    return Ok(null);
+}
+
+export fn planBatchLayout(frames: &BatchFrame[], options: &BatchGroupingOptions): Result<BatchLayout, string> {
+    validateBatchGroupingOptions(options)?;
+    validateBatchCatalogue(frames)?;
+    const catalogue = classifyCatalogue(frames)?;
+    if catalogue.lights.length == 0 { return Err("Batch catalogue has no light frames"); }
+    let groups = Map<string, int>.make();
+    let flatCache = Map<int, PreparedFlat>.make();
+    let notes = Map<string, bool>.make();
+    let result = new BatchLayout {groups: [], routes: [], diagnostics: []};
+    let links = 0;
+    for (let i = 0; i < catalogue.lights.length; i += 1) {
+        const index = catalogue.lights[i];
+        const light = &frames[index];
+        const key = &catalogue.keys[index];
+        const name = frameName(light);
+        let group = groups.get(key.group) ?? -1;
+        if group < 0 {
+            const target = trim(light.target) == "" ? "Unlabeled" : light.target;
+            const filter = trim(light.filter) == "" ? "Unfiltered" : light.filter;
+            const id = stableId("Group_" + target + "_" + filter, key.group)?;
+            const reference = stableId("Reference_" + target, key.reference)?;
+            group = result.groups.length;
+            groups.set(key.group, group);
+            result.groups.pushMove(new BatchGroup {id: id, target: light.target, filter: light.filter, referenceSet: reference, routes: []});
+            if trim(light.target) == "" {
+                result.diagnostics.push("WARNING " + id + ": no OBJECT for " + name + ". Assign a target to combine this light with others");
+            }
+        }
+        const label = result.groups[group].id;
+        const bias = biasFrames(catalogue, index, options);
+        const dark = darkFrames(frames, catalogue, index, false, options);
+        const selected = flatFrames(catalogue, index, options);
+        let complete = true;
+        if bias.length == 0 && !noteMissing(result.diagnostics, options.bias, label, name, "bias") { complete = false; }
+        if dark.length == 0 && !noteMissing(result.diagnostics, options.dark, label, name, "dark") { complete = false; }
+        if selected.indices.length == 0 && !noteMissing(result.diagnostics, options.flat, label, name,
+            light.session == "" ? "flat from a known matching night" : "flat in the selected night and optical setup") {
+            complete = false;
+        }
+        if selected.shared {
+            result.diagnostics.push("WARNING " + label + ": shared flats selected for " + name + " from "
+                + frameName(frames[selected.indices[0]]));
+        }
+        charge(links, bias.length + dark.length + selected.indices.length)?;
+        let flats: BatchFlatRoute[] = [];
+        for (let p = 0; p < selected.indices.length; p += 1) {
+            const flat = selected.indices[p];
+            const prepared = match flatCache.get(flat) {
+                existing: PreparedFlat => existing,
+                null => {
+                    const computed = prepareFlat(frames, catalogue, flat, options);
+                    flatCache.set(flat, clone(computed));
+                    computed
+                },
+            };
+            charge(links, prepared.route.bias.length + prepared.route.dark.length)?;
+            flats.pushMove(clone(prepared.route));
+            if !prepared.complete { complete = false; }
+            const flag = label + ":" + toString(flat);
+            if prepared.note != "" && !notes.has(flag) {
+                result.diagnostics.push((prepared.complete ? "WARNING " : "ERROR ") + label + ": " + prepared.note);
+                notes.set(flag, true);
+            }
+        }
+        const route = result.routes.length;
+        result.routes.pushMove(new BatchRoute {light: index, bias: bias, dark: dark, flats: flats});
+        result.groups[group].routes.push(route);
+        if !complete { result.groups[group].complete = false; }
+    }
+    return Ok(result);
+}

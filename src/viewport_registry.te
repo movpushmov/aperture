@@ -1,0 +1,56 @@
+import {reportFailure} from "./diagnostics";
+import {splice} from "std/collections";
+import {clone, read, share, write} from "std/memory";
+import {ViewportSurface, closeViewportSurface, newViewportSurface} from "./viewport";
+
+struct Entry { document: string; key: u64; used: bool; surface: ViewportSurface; }
+export struct ViewportRegistry { private entries: Shared<Entry[]>; private focused: Shared<u64>; }
+
+export fn viewportRegistry(): ViewportRegistry {
+    let entries: Entry[] = [];
+    return new ViewportRegistry {entries: share(entries), focused: share(u64(0))};
+}
+
+// One drawing surface per mounted preview. A replacement workspace may show several
+// previews at different dimensions or remove one at any time.
+export fn acquireViewport(registry: &ViewportRegistry, document: &string, key: u64): ViewportSurface {
+    return write(registry.entries, entries => {
+        for (let i = 0; i < entries.length; i += 1) {
+            if entries[i].key == key && entries[i].document == document {
+                entries[i].used = true;
+                return clone(entries[i].surface);
+            }
+        }
+        const surface = newViewportSurface();
+        entries.pushMove(new Entry {document: document, key: key, used: true, surface: clone(surface)});
+        return surface;
+    });
+}
+
+export fn displayedViewport(registry: &ViewportRegistry, document: &string): ViewportSurface | null {
+    const focus = read(registry.focused, key => key);
+    return read(registry.entries, entries => {
+        let first: ViewportSurface | null = null;
+        for (let i = 0; i < entries.length; i += 1) {
+            if entries[i].document != document { continue; }
+            if entries[i].key == focus { return clone(entries[i].surface); }
+            if first == null { first = clone(entries[i].surface); }
+        }
+        return first;
+    });
+}
+
+export fn focusViewport(registry: &ViewportRegistry, key: u64) { write(registry.focused, focus => { focus = key; }); }
+
+export fn sweepViewports(registry: &ViewportRegistry, closeAll: bool) {
+    write(registry.entries, entries => {
+        let i = entries.length;
+        while i > 0 {
+            i -= 1;
+            if closeAll || !entries[i].used {
+                reportFailure(closeViewportSurface(entries[i].surface));
+                splice(entries, i, 1);
+            } else { entries[i].used = false; }
+        }
+    });
+}

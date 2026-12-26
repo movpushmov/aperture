@@ -1,0 +1,93 @@
+import {clone, share} from "std/memory";
+import {expect} from "std/testing";
+import {UiRect} from "std/ui";
+import {Image, missingSample} from "../src/image";
+import {ImageNavigation, PreviewRect} from "../src/image_view_state";
+import {DisplayRange, reducePreview} from "../src/tone";
+import {viewportGeometry} from "../src/viewport_geometry";
+import {ViewportFrame, ViewportMask, renderViewport, viewportTiles} from "../src/viewport_pixels";
+
+test "At 1:1 the renderer retains an original one-pixel signal removed by the 1024 preview" {
+    const width = 2049;
+    let samples: f32[] = [];
+    for (let i = 0; i < width * 2; i += 1) { samples.push(i == 1024 ? f32(1.0) : f32(0.0)); }
+    const science = new Image {width: width, height: 2, channels: 1, samples: samples, cards: ["ROWORDER= 'TOP-DOWN'"]};
+    const thumbnail = reducePreview(science, 1024)?;
+    expect(float(thumbnail.samples[1024 / 3]) < 0.2).toBe(true);
+    const frame = new ViewportFrame {source: share(science), range: new DisplayRange {black: 0.0, white: 1.0}, midtone: 0.5};
+    const rectangle = new PreviewRect {x: 1022, y: 0, width: 5, height: 2};
+    const bounds = new UiRect {x: 36.0, y: 85.0, width: 5.0, height: 1.0};
+    const view = viewportGeometry(rectangle, new ImageNavigation {zoom: 1.0, centerY: 0.0}, bounds)?;
+    const images = renderViewport(frame, view)?;
+    expect(images.length).toBe(1);
+    expect(images[0].width).toBe(5);
+    expect(images[0].height).toBe(1);
+    expect(images[0].bounds.x).toBe(36.0);
+    expect(images[0].rgba).toBe([u8(0),u8(0),u8(0),u8(255), u8(0),u8(0),u8(0),u8(255),
+        u8(255),u8(255),u8(255),u8(255), u8(0),u8(0),u8(0),u8(255), u8(0),u8(0),u8(0),u8(255)]);
+}
+
+test "RGB display maps independent row directions, missing channels and mean mask protection" {
+    const missing = missingSample();
+    const science = share(new Image {width: 2, height: 2, channels: 3,
+        samples: [f32(0.0), f32(0.25), f32(0.75), missing,
+            f32(1.0), f32(0.0), f32(0.5), f32(0.1), f32(0.25), f32(0.5), f32(0.875), f32(1.0)],
+        cards: ["ROWORDER= 'BOTTOM-UP'"]});
+    const weights = share(new Image {width: 2, height: 2, channels: 3,
+        samples: [f32(0.0), f32(1.0), f32(1.0), f32(0.0),
+            f32(1.0), f32(1.0), f32(1.0), f32(0.0), missing, f32(1.0), f32(1.0), f32(0.0)],
+        cards: ["ROWORDER= 'TOP-DOWN'"]});
+    const frame = new ViewportFrame {source: science, mask: new ViewportMask {source: weights},
+        range: new DisplayRange {black: 0.0, white: 1.0}, midtone: 0.5};
+    const region = new PreviewRect {x: 0, y: 0, width: 2, height: 2};
+    const view = viewportGeometry(region, new ImageNavigation {zoom: 1.0},
+        new UiRect {x: 0.0, y: 0.0, width: 2.0, height: 2.0})?;
+    const images = renderViewport(frame, view)?;
+    expect(images[0].rgba).toBe([u8(218),u8(75),u8(130),u8(255), u8(0),u8(26),u8(255),u8(255),
+        u8(0),u8(255),u8(64),u8(255), u8(183),u8(0),u8(48),u8(255)]);
+}
+
+test "Aliased mono mask reads once and keeps nonlinear midtones and inverted coverage" {
+    const science = share(new Image {width: 2, height: 1, channels: 1, samples: [f32(0.5), missingSample()]});
+    const frame = new ViewportFrame {source: clone(science), mask: new ViewportMask {source: science, inverted: true},
+        range: new DisplayRange {black: 0.0, white: 1.0}, midtone: 0.25};
+    const region = new PreviewRect {x: 0, y: 0, width: 2, height: 1};
+    const view = viewportGeometry(region, new ImageNavigation {}, new UiRect {x: 0.0, y: 0.0, width: 2.0, height: 1.0})?;
+    const images = renderViewport(frame, view)?;
+    expect(images[0].rgba).toBe([u8(211),u8(131),u8(131),u8(255), u8(159),u8(0),u8(0),u8(255)]);
+}
+
+test "Tiling limits work to visible source intersections and preserves unity sampling beyond one native image" {
+    const region = new PreviewRect {x: 400, y: 200, width: 5000, height: 3000};
+    const viewport = new UiRect {x: 30.0, y: 43.0, width: 1300.0, height: 950.0};
+    const geometry = viewportGeometry(region, new ImageNavigation {zoom: 1.0}, viewport)?;
+    const tiles = viewportTiles(geometry, viewport);
+    let area = 0;
+    for (let i = 0; i < tiles.length; i += 1) {
+        const tile = &tiles[i];
+        expect(tile.width <= 512 && tile.height <= 512).toBe(true);
+        expect(tile.width).toBe(tile.region.width);
+        expect(tile.height).toBe(tile.region.height);
+        area += tile.width * tile.height;
+    }
+    expect(tiles.length > 1).toBe(true);
+    expect(area).toBe(1300 * 950);
+    const clip = new UiRect {x: 94.0, y: 69.0, width: 144.0, height: 91.0};
+    const clipped = viewportTiles(geometry, clip);
+    let clippedArea = 0;
+    for (let i = 0; i < clipped.length; i += 1) { clippedArea += clipped[i].width * clipped[i].height; }
+    expect(clippedArea).toBe(144 * 91);
+}
+
+test "Fractional draft reductions keep the requested size and include the last sample" {
+    const image = new Image {width: 8, height: 1, channels: 1,
+        samples: [f32(1), f32(2), f32(3), f32(4), f32(5), f32(6), missingSample(), f32(8)], cards: []};
+    const draft = reducePreview(image, 6, true)?;
+    expect(draft.width).toBe(6);
+    expect(draft.height).toBe(1);
+    expect(float(draft.samples[2])).toBe(3.5);
+    expect(float(draft.samples[5])).toBe(8.0);
+    expect(reducePreview(image, 4, true)?.width).toBe(4);
+    expect(reducePreview(image, 8, true)?.width).toBe(8);
+    expect(reducePreview(image, 16, true)?.width).toBe(8);
+}

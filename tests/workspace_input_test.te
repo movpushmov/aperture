@@ -1,0 +1,122 @@
+import {clone, read, share, write} from "std/memory";
+import {expect} from "std/testing";
+import {Event, EventKind, Modifier, textInputSession} from "std/ui";
+import {ownsWorkspaceInput, syncWorkspaceInputs, takeWorkspaceTextUndo, workspaceInputs,
+    workspaceTextInput} from "../src/plugins/workspace_input";
+
+fn event(kind: int, key: u64, code: int, value: &string, flags: int): Event {
+    return new Event {kind: kind, key: key, code: code, text: value, flags: flags,
+        x: 0.0, y: 0.0, width: 0.0, height: 0.0, scale: 1.0, seconds: 0.0, selectionAnchor: 0, selectionFocus: 0};
+}
+
+fn record(values: &Shared<string[]>): fn(string): void {
+    const log = clone(values);
+    return value => { write(log, messages => { messages.push(value); }); };
+}
+
+fn emptyLog(): Shared<string[]> { const entries: string[] = []; return share(entries); }
+
+test "native plugin input keeps Unicode draft selection and composition across workspace rerenders" {
+    const cache = workspaceInputs();
+    const key = u64(700);
+    const log = emptyLog();
+    const first = workspaceTextInput(cache, key, "Объект", "М31", "Имя объекта", record(log));
+    const session = textInputSession();
+    expect(first.label).toBe("Объект");
+    expect(first.placeholder).toBe("Имя объекта");
+    expect(first.model.get().text()).toBe("М31");
+    expect(session.dispatch(first, event(EventKind.Text, key, 0, " — Андромеда 🔭", 0))?).toBe(true);
+    first.model.update(editor => { editor.moveStart(false); editor.moveRight(false); })?;
+    syncWorkspaceInputs(cache, [key]);
+    const again = workspaceTextInput(cache, key, "Цель", "М31", "Поиск…", record(log));
+    expect(again.model.get().text()).toBe("М31 — Андромеда 🔭");
+    expect(again.model.get().cursor()).toBe(1);
+    expect(session.dispatch(again, event(EventKind.Preedit, key, 0, "зв", 0))?).toBe(true);
+    const unchanged = workspaceTextInput(cache, key, "Цель", "М31", "", record(log));
+    expect(unchanged.model.get().preeditText()).toBe("зв");
+    expect(session.dispatch(unchanged, event(EventKind.KeyDown, key, 13, "", Modifier.Composing))?).toBe(false);
+    expect(read(log, lines => lines.length)).toBe(0);
+    const remote = workspaceTextInput(cache, key, "Цель", "NGC 224", "", record(log));
+    expect(remote.model.get().text()).toBe("NGC 224");
+    expect(remote.model.get().preeditText()).toBe("");
+    expect(remote.model.get().cursor()).toBe(7);
+    const rendered = clone(remote).render();
+}
+
+test "single-line native Return submits once per keypress and a WASM echo retains the selection" {
+    const key = u64(701);
+    const cache = workspaceInputs();
+    const log = emptyLog();
+    const field = workspaceTextInput(cache, key, "Объект", "", "", record(log));
+    const session = textInputSession();
+    session.dispatch(field, event(EventKind.Focus, key, 1, "", 0))?;
+    session.dispatch(field, event(EventKind.Text, key, 0, "звёзды 🌌", 0))?;
+    expect(read(log, lines => lines.length)).toBe(0);
+    session.dispatch(field, event(EventKind.Focus, key, 0, "", 0))?;
+    expect(read(log, lines => lines.length)).toBe(0);
+    session.dispatch(field, event(EventKind.Focus, key, 1, "", 0))?;
+    expect(session.dispatch(field, event(EventKind.KeyDown, key, 13, "", 0))?).toBe(true);
+    const again = workspaceTextInput(cache, key, "Объект", "", "", record(log));
+    expect(session.dispatch(again, event(EventKind.KeyDown, key, 13, "", 0))?).toBe(true);
+    expect(read(log, lines => clone(lines))).toBe(["звёзды 🌌"]);
+    again.model.update(editor => { editor.moveStart(false); })?;
+    const echo = workspaceTextInput(cache, key, "Объект", "звёзды 🌌", "", record(log));
+    expect(echo.model.get().cursor()).toBe(0);
+    session.dispatch(echo, event(EventKind.KeyUp, key, 13, "", 0))?;
+    session.dispatch(echo, event(EventKind.KeyDown, key, 13, "", 0))?;
+    expect(read(log, lines => clone(lines))).toBe(["звёзды 🌌", "звёзды 🌌"]);
+}
+
+test "removed and replaced controls cannot submit retained drafts into a new plugin session" {
+    const cache = workspaceInputs();
+    const log = emptyLog();
+    const session = textInputSession();
+    const a = u64(71);
+    const b = u64(72);
+    const old = workspaceTextInput(cache, a, "Один", "A", "", record(log));
+    const keep = workspaceTextInput(cache, b, "Два", "A", "", record(log));
+    session.dispatch(old, event(EventKind.Text, a, 0, "1", 0))?;
+    session.dispatch(keep, event(EventKind.Text, b, 0, "2", 0))?;
+    expect(ownsWorkspaceInput(cache, a)).toBe(true);
+    syncWorkspaceInputs(cache, [b]);
+    expect(ownsWorkspaceInput(cache, a)).toBe(false);
+    expect(ownsWorkspaceInput(cache, b)).toBe(true);
+    const newer = workspaceTextInput(cache, a, "Новое", "A", "", record(log));
+    expect(newer.model.get().text()).toBe("A");
+    session.dispatch(old, event(EventKind.KeyDown, a, 13, "", 0))?;
+    expect(read(log, lines => lines.length)).toBe(0);
+    session.dispatch(old, event(EventKind.KeyUp, a, 13, "", 0))?;
+    const changed = workspaceTextInput(cache, a, "Новое", "B", "", record(log));
+    session.dispatch(newer, event(EventKind.KeyDown, a, 13, "", 0))?;
+    expect(read(log, lines => lines.length)).toBe(0);
+    session.dispatch(changed, event(EventKind.KeyUp, a, 13, "", 0))?;
+    session.dispatch(changed, event(EventKind.KeyDown, a, 13, "", 0))?;
+    session.dispatch(keep, event(EventKind.KeyDown, b, 13, "", 0))?;
+    expect(read(log, lines => clone(lines))).toBe(["B", "A2"]);
+    syncWorkspaceInputs(cache, []);
+    expect(ownsWorkspaceInput(cache, a)).toBe(false);
+    expect(ownsWorkspaceInput(cache, b)).toBe(false);
+}
+
+test "Command-Z marks text undo and redo while preserving the native editor behavior" {
+    const cache = workspaceInputs();
+    const key = u64(809);
+    const input = workspaceTextInput(cache, key, "Описание", "Фон", "", record(emptyLog()));
+    const session = textInputSession();
+    expect(takeWorkspaceTextUndo(cache)).toBe(false);
+    session.dispatch(input, event(EventKind.KeyDown, key, 90, "", Modifier.Meta))?;
+    expect(takeWorkspaceTextUndo(cache)).toBe(true);
+    expect(takeWorkspaceTextUndo(cache)).toBe(false);
+    session.dispatch(input, event(EventKind.Text, key, 0, " неба", 0))?;
+    session.dispatch(input, event(EventKind.KeyDown, key, 90, "", Modifier.Meta))?;
+    expect(takeWorkspaceTextUndo(cache)).toBe(true);
+    expect(input.model.get().text()).toBe("Фон");
+    session.dispatch(input, event(EventKind.KeyDown, key, 90, "", Modifier.Meta | Modifier.Shift))?;
+    expect(takeWorkspaceTextUndo(cache)).toBe(true);
+    expect(input.model.get().text()).toBe("Фон неба");
+    session.dispatch(input, event(EventKind.KeyDown, key, 90, "", Modifier.Meta))?;
+    syncWorkspaceInputs(cache, []);
+    expect(takeWorkspaceTextUndo(cache)).toBe(false);
+    session.dispatch(input, event(EventKind.KeyDown, key, 90, "", Modifier.Meta))?;
+    expect(takeWorkspaceTextUndo(cache)).toBe(false);
+}

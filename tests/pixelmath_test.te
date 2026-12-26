@@ -1,0 +1,252 @@
+import {absFloat, isFinite, isNaN} from "std/math";
+import {expect} from "std/testing";
+import {indexOf} from "std/text";
+import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
+import {NamedImage} from "../src/image_views";
+import {applyPixelMath, parsePixelMath, pixelMathViewIds} from "../src/pixelmath";
+import {PMOp, PMQuery} from "../src/pixelmath_ops";
+import {PMStatValue, pmStatistic} from "../src/pixelmath_stats";
+
+fn scalar(expression: &string): Result<float, string> {
+    const target = new Image {width: 1, height: 1, channels: 1, samples: [f32(0.25)]};
+    const settings = parsePixelMath([expression], 0)?;
+    const image = applyPixelMath(target, settings, [])?;
+    return Ok(float(image.samples[0]));
+}
+
+fn close(actual: float, wanted: float) { expect(absFloat(actual - wanted) < 1.0e-6).toBe(true); }
+
+fn malformed(expression: &string, where: &string) {
+    match parsePixelMath([expression], 0) {
+        Err(message) => { expect(indexOf(message, where, 0) >= 0).toBe(true); },
+        Ok(_) => { panic("Expected a PixelMath parse error"); }
+    }
+}
+
+test "PixelMath matches the operator table including left-associative power and prefix precedence" {
+    expect(scalar("2^3^2")?).toBe(64.0);
+    expect(scalar("-2^2")?).toBe(4.0);
+    expect(scalar("2^-2")?).toBe(0.25);
+    expect(scalar("20 / 5 / 2")?).toBe(2.0);
+    expect(scalar("2 + 3 * 4 ^ 2")?).toBe(50.0);
+    expect(scalar("3--8")?).toBe(5.0);
+    expect(scalar("~.75")?).toBe(0.25);
+    expect(scalar("~0.25 + .25e1 - 1.E+0")?).toBe(2.25);
+    expect(scalar("5.9 & 3")?).toBe(1.0);
+    expect(scalar("6 &| 3")?).toBe(5.0);
+    expect(scalar("1 !& 3")?).toBe(-2.0);
+    expect(scalar("1 !| 3")?).toBe(-4.0);
+    expect(scalar("6 !&| 3")?).toBe(-6.0);
+    expect(scalar("0 || 2 < 3 && 4 >= 4")?).toBe(1.0);
+    expect(scalar("8 % 3")?).toBe(2.0);
+}
+
+test "PixelMath evaluates scientific scalar functions, reductions and nested conditionals" {
+    expect(scalar("sqrt(16)+abs(-2)+sign(-10)")?).toBe(5.0);
+    expect(scalar("round(1.23456,3) * 1000")?).toBe(1235.0);
+    close(scalar("sin(pi()/2)+ln(e())+log(100)+log2(8)")?, 7.0);
+    close(scalar("atan(1,0)")?, 1.5707963268);
+    expect(scalar("range(-1,0,1) + rescale(4,6,2)")?).toBe(0.5);
+    expect(scalar("mtf(0.5,.5)")?).toBe(0.5);
+    expect(scalar("med(9,1,6,2) + mean(2,4,6) + max(-3,5) + min(0,-1)")?).toBe(12.0);
+    expect(scalar("sum(1,2,3)+mod(-1,-2)")?).toBe(9.0);
+    expect(scalar("3+iif(0,99,iif(1,$T,sqrt(-1)))*4")?).toBe(4.0);
+    expect(scalar("0 && sqrt(-1)")?).toBe(0.0);
+    expect(scalar("1 || sqrt(-1)")?).toBe(1.0);
+}
+
+test "PixelMath names registered RGB and mono views across different row orders" {
+    const target = new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(10), f32(11), f32(12), f32(13)], cards: ["ROWORDER= 'TOP-DOWN'", "CRVAL1  =                 42.0"]};
+    const views = [new NamedImage {id: "Ha", image: new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(3), f32(4), f32(1), f32(2)]}},
+        new NamedImage {id: "OIII", image: new Image {width: 2, height: 2, channels: 1,
+        samples: [f32(6), f32(8), f32(2), f32(4)]}}];
+    const settings = parsePixelMath(["prefix", "Ha", "0.8*OIII+0.2*Ha", "OIII", "rgb", "preserve"], 1)?;
+    const ids = pixelMathViewIds(settings);
+    expect(ids.length).toBe(2);
+    expect(ids[0]).toBe("Ha");
+    expect(ids[1]).toBe("OIII");
+    const result = applyPixelMath(target, settings, views)?;
+    expect(result.channels).toBe(3);
+    const expected = [1.0, 2.0, 3.0, 4.0, 1.8, 3.6, 5.4, 7.2, 2.0, 4.0, 6.0, 8.0];
+    for (let i = 0; i < expected.length; i += 1) { close(float(result.samples[i]), expected[i]); }
+    expect(result.cards[1]).toBe("CRVAL1  =                 42.0");
+}
+
+test "PixelMath active view alias always resolves to the current chain target" {
+    const target = new Image {width: 1, height: 1, channels: 3, samples: [f32(1), f32(2), f32(3)]};
+    const stale = [new NamedImage {id: "M31", image: new Image {width: 1, height: 1, channels: 1, samples: [f32(99)]}}];
+    const mix = parsePixelMath(["M31[2] + $T[1] + M31"], 0)?;
+    const output = applyPixelMath(target, mix, stale, "M31")?;
+    expect(pixelMathViewIds(mix).length).toBe(1);
+    expect(float(output.samples[0])).toBe(6.0);
+    expect(float(output.samples[1])).toBe(7.0);
+    expect(float(output.samples[2])).toBe(8.0);
+    const again = applyPixelMath(output, mix, stale, "M31")?;
+    expect(float(again.samples[2])).toBe(23.0);
+    const gray = applyPixelMath(target, parsePixelMath(["0.2*$T[0]+0.7*$T[1]+0.1*$T[2]", "mono"], 0)?, [])?;
+    expect(gray.channels).toBe(1);
+    close(float(gray.samples[0]), 1.9);
+    const missingPlanes = applyPixelMath(target, parsePixelMath(["$T*2", "", "9", "rgb", "preserve"], 0)?, [])?;
+    expect(float(missingPlanes.samples[1])).toBe(2.0);
+}
+
+test "PixelMath coordinate functions use zero-based visual top left, even in bottom-up FITS" {
+    const target = new Image {width: 3, height: 2, channels: 1,
+        samples: [f32(1),f32(2),f32(3),f32(4),f32(5),f32(6)]};
+    const expr = parsePixelMath(["x() + 10*y() + X() + 10*Y() + width() + height() + area() + channels()"], 0)?;
+    const image = applyPixelMath(target, expr, [])?;
+    const expected = [32.0,33.5,35.0,12.0,13.5,15.0];
+    for (let i = 0; i < expected.length; i += 1) { expect(float(image.samples[i])).toBe(expected[i]); }
+    expect(scalar("X()+Y()")?).toBe(0.0);
+}
+
+test "PixelMath keeps native Float32 identity samples including HDR and missing payloads" {
+    const source = new Image {width: 5, height: 1, channels: 1, samples: [f32(-2), f32(1.5),
+        float32FromBits(u32(0x80000000)), float32FromBits(u32(0x7fc12345)), float32FromBits(u32(0x7f800000))]};
+    const image = applyPixelMath(source, parsePixelMath([], 0)?, [])?;
+    for (let i = 0; i < source.samples.length; i += 1) {
+        expect(float32Bits(image.samples[i])).toBe(float32Bits(source.samples[i]));
+    }
+    const guarded = applyPixelMath(source, parsePixelMath(["iif(isfinite($T),$T,-5)"], 0)?, [])?;
+    expect(float(guarded.samples[3])).toBe(-5.0);
+    expect(float(guarded.samples[4])).toBe(-5.0);
+    expect(isNaN(scalar("iif(sqrt(-1),7,9)")?)).toBe(true);
+    expect(isNaN(scalar("3+sqrt(-1)")?)).toBe(true);
+    expect(isFinite(scalar("1/0")?)).toBe(false);
+}
+
+test "PixelMath truncate and global RGB rescale handle constant data, missing samples and finite doubles beyond Float32" {
+    const source = new Image {width: 2, height: 1, channels: 3,
+        samples: [f32(-2), f32(0), f32(2), f32(4), missingSample(), f32(6)]};
+    const clipped = applyPixelMath(source, parsePixelMath(["$T", "truncate"], 0)?, [])?;
+    expect(float(clipped.samples[0])).toBe(0.0);
+    expect(float(clipped.samples[5])).toBe(1.0);
+    expect(isNaN(float(clipped.samples[4]))).toBe(true);
+    const scaled = applyPixelMath(source, parsePixelMath(["$T*1e100", "rescale"], 0)?, [])?;
+    expect(float(scaled.samples[0])).toBe(0.0);
+    expect(float(scaled.samples[1])).toBe(0.25);
+    expect(float(scaled.samples[2])).toBe(0.5);
+    expect(float(scaled.samples[3])).toBe(0.75);
+    expect(isNaN(float(scaled.samples[4]))).toBe(true);
+    expect(float(scaled.samples[5])).toBe(1.0);
+    const fixed = applyPixelMath(source, parsePixelMath(["0.4", "rescale"], 0)?, [])?;
+    close(float(fixed.samples[0]), 0.4);
+}
+
+test "PixelMath errors point to invalid input and validate referenced frames only" {
+    malformed("1 + * 2", "[5]");
+    malformed("$T[3]", "[4]");
+    malformed("min(1)", "[1]");
+    malformed("cos(0,1)", "[7]");
+    malformed("random(5)", "[1]");
+    malformed("(1 + 2", "[7]");
+    malformed("1e+", "[4]");
+    malformed("$Other", "[1]");
+    const target = new Image {width: 1, height: 1, channels: 1, samples: [f32(1)]};
+    const images = [new NamedImage {id: "Big", image: new Image {width: 2, height: 1, channels: 1, samples: [f32(2), f32(3)]}}];
+    expect(applyPixelMath(target, parsePixelMath(["1"], 0)?, images)).toBeOk();
+    expect(applyPixelMath(target, parsePixelMath(["1+Big"], 0)?, images)).toBeErr();
+    match applyPixelMath(target, parsePixelMath(["2 + Lost"], 0)?, images) {
+        Err(message) => { expect(indexOf(message, "[5]", 0) >= 0).toBe(true); },
+        Ok(_) => { panic("Expected an unknown view error"); }
+    }
+    expect(applyPixelMath(target, parsePixelMath(["$T[1]"], 0)?, [])).toBeErr();
+    expect(applyPixelMath(target, parsePixelMath(["$T", "1", "2"], 0)?, [])).toBeErr();
+    expect(parsePixelMath(["$T","1","2","mono","preserve"], 0)).toBeErr();
+    expect(parsePixelMath(["$T","","","rgb","invalid"], 0)).toBeErr();
+    let nested = "1";
+    for (let i = 0; i < 70; i += 1) { nested = "(" + nested + ")"; }
+    expect(parsePixelMath([nested], 0)).toBeErr();
+}
+
+test "PixelMath retains spatial WCS and removes incompatible CFA and channel metadata" {
+    const target = new Image {width: 1, height: 1, channels: 1, samples: [f32(0.5)],
+        cards: ["CTYPE1  = 'RA---TAN'", "CTYPE2  = 'DEC--TAN'", "CTYPE3  = 'WAVE'", "BAYERPAT= 'RGGB'",
+            "FILTER  = 'Ha'", "XBAYROFF=                    0", "PC1_3   =                  1.0",
+            "OBJECT  = 'Orion'"]};
+    const image = applyPixelMath(target, parsePixelMath(["$T", "rgb"], 0)?, [])?;
+    expect(image.channels).toBe(3);
+    expect(image.cards.length).toBe(4);
+    expect(image.cards[0]).toBe(target.cards[0]);
+    expect(image.cards[1]).toBe(target.cards[1]);
+    expect(image.cards[2]).toBe(target.cards[7]);
+    const same = applyPixelMath(target, parsePixelMath(["$T*2"], 0)?, [])?;
+    expect(same.cards.length).toBe(target.cards.length + 1);
+}
+
+test "PixelMath image statistics are finite-only per band with Gaussian MAD and sample standard deviation" {
+    const target = new Image {width: 3, height: 2, channels: 1,
+        samples: [f32(0),f32(0),f32(0),f32(0),f32(0),f32(0)], cards: ["ROWORDER= 'TOP-DOWN'"]};
+    const views = [new NamedImage {id: "Ha", image: new Image {width: 3, height: 2, channels: 1,
+        samples: [f32(4),f32(5),f32(9),f32(1),f32(2),missingSample()]}}];
+    const settings = parsePixelMath(["median(Ha[0]) + mean(Ha)", "minimum(Ha) + maximum(Ha)",
+        "mdev(Ha) + sdev(Ha) + var(Ha)", "rgb", "preserve"], 0)?;
+    const result = applyPixelMath(target, settings, views)?;
+    expect(pixelMathViewIds(settings).length).toBe(1);
+    close(float(result.samples[0]), 8.2);
+    close(float(result.samples[6]), 10.0);
+    close(float(result.samples[12]), 2.9652 + 3.1144823005 + 9.7);
+    const roi = parsePixelMath(["median(Ha[0], x0, 0, 1+1, 1)", "median(Ha,0,1,3,1)", "sum(Ha,-2,0,3,2)",
+        "rgb", "preserve", "x0=1"], 0)?;
+    const sampled = applyPixelMath(target, roi, views)?;
+    expect(float(sampled.samples[0])).toBe(2.0);
+    expect(float(sampled.samples[6])).toBe(5.0);
+    expect(float(sampled.samples[12])).toBe(5.0);
+    const full = applyPixelMath(target, parsePixelMath(["median(Ha,0,0,iif(w()>1,w(),1),h())"], 0)?, views)?;
+    expect(float(full.samples[3])).toBe(4.0);
+    const subset = applyPixelMath(target, parsePixelMath(["mean(Ha,iif(1,0,1),0,w()/2,h()-1)"], 0)?, views)?;
+    expect(float(subset.samples[2])).toBe(1.0);
+    const outside = applyPixelMath(target, parsePixelMath(["mean(Ha,2,2,100,100)"], 0)?, views)?;
+    expect(isNaN(float(outside.samples[0]))).toBe(true);
+    expect(parsePixelMath(["median(Ha,0,0,0,2)"], 0)).toBeErr();
+    const rgb = applyPixelMath(result, parsePixelMath(["median($T)-$T"], 0)?, [])?;
+    for (let i = 0; i < rgb.samples.length; i += 1) { expect(float(rgb.samples[i])).toBe(0.0); }
+    const blank = new Image {width: 2, height: 1, channels: 1, samples: [missingSample(),float32FromBits(u32(0x7f800000))]};
+    const missing = applyPixelMath(blank, parsePixelMath(["median($T)"], 0)?, [])?;
+    expect(isNaN(float(missing.samples[1]))).toBe(true);
+    expect(scalar("sdev($T)")?).toBe(0.0);
+    close(scalar("stdDev(1,2,3) + MAD(1,2,3)")?, 2.4826);
+}
+
+test "PixelMath statistic cache canonicalizes full bounds and separates planes, images and estimators" {
+    const image = new Image {width: 2, height: 1, channels: 3, samples: [f32(2),f32(4), f32(3),f32(9), f32(6),f32(10)]};
+    let cache: PMStatValue[] = [];
+    const full = new PMQuery {op: PMOp.Median};
+    expect(pmStatistic(full, -1, 0, image, true, cache)).toBe(3.0);
+    const covers = new PMQuery {op: PMOp.Median, region: true, x: -500, y: 0, width: 1000, height: 2};
+    expect(pmStatistic(covers, -1, 0, image, true, cache)).toBe(3.0);
+    expect(cache.length).toBe(1);
+    expect(pmStatistic(full, -1, 1, image, true, cache)).toBe(6.0);
+    expect(pmStatistic(full, 2, 0, image, true, cache)).toBe(3.0);
+    expect(pmStatistic(new PMQuery {op: PMOp.Minimum}, -1, 0, image, true, cache)).toBe(2.0);
+    expect(cache.length).toBe(4);
+}
+
+test "PixelMath symbols support scalar and RGB numeric literals, precedence over views and dependency filtering" {
+    const target = new Image {width: 1, height: 1, channels: 1, samples: [f32(0.5)]};
+    const views = [new NamedImage {id: "Ha", image: new Image {width: 1, height: 1, channels: 1, samples: [f32(4)]}},
+        new NamedImage {id: "OIII", image: new Image {width: 1, height: 1, channels: 1, samples: [f32(8)]}},
+        new NamedImage {id: "h", image: new Image {width: 1, height: 1, channels: 1, samples: [f32(-99)]}}];
+    const settings = parsePixelMath(["wb*(h*Ha+o*OIII)+wb[1]+h()", "", "", "rgb", "preserve",
+        "h=.25; o=+7.5e-1, wb=1:2:4;"], 0)?;
+    const ids = pixelMathViewIds(settings);
+    expect(ids.length).toBe(2);
+    expect(ids[0]).toBe("Ha");
+    expect(ids[1]).toBe("OIII");
+    const image = applyPixelMath(target, settings, views, "Target")?;
+    expect(float(image.samples[0])).toBe(10.0);
+    expect(float(image.samples[1])).toBe(17.0);
+    expect(float(image.samples[2])).toBe(31.0);
+    const local = parsePixelMath(["h", "", "", "same", "preserve", "h=-2"], 0)?;
+    expect(float(applyPixelMath(target, local, [])?.samples[0])).toBe(-2.0);
+    expect(float(applyPixelMath(target, local, views)?.samples[0])).toBe(-2.0);
+    expect(applyPixelMath(target, local, views, "h")).toBeErr();
+    expect(parsePixelMath(["$T","","","same","preserve","h=1,h=2"], 0)).toBeErr();
+    expect(parsePixelMath(["$T","","","same","preserve","$T=2"], 0)).toBeErr();
+    expect(parsePixelMath(["$T","","","same","preserve","wb=1:2"], 0)).toBeErr();
+    expect(parsePixelMath(["$T","","","same","preserve","v=1+2"], 0)).toBeErr();
+    expect(parsePixelMath(["v[1]","","","same","preserve","v=1"], 0)).toBeErr();
+    expect(parsePixelMath(["median(v)","","","same","preserve","v=5"], 0)).toBeErr();
+}

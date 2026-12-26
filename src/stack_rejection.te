@@ -1,0 +1,239 @@
+import {absFloat, isFinite, trunc} from "std/math";
+import {toLowerCase, trim} from "std/text";
+
+@cfg(os == "windows") {
+    import native fn rejectionSqrt(x: float): float from "ucrtbase" as "sqrt";
+} else {
+    import native fn rejectionSqrt(x: float): float from "m" as "sqrt";
+}
+
+export enum RejectionMethod { Sigma, Winsorized, Percentile, MinMax }
+
+export struct RejectionSettings {
+    method: RejectionMethod;
+    low: float;
+    high: float;
+}
+
+export fn rejectionMethodName(method: RejectionMethod): string => match method {
+    RejectionMethod.Sigma => "sigma", RejectionMethod.Winsorized => "winsorized",
+    RejectionMethod.Percentile => "percentile", RejectionMethod.MinMax => "minmax"
+};
+
+export fn parseRejectionMethod(value: &string): Result<RejectionMethod,string> => match toLowerCase(trim(value)) {
+    "sigma" => Ok(RejectionMethod.Sigma), "winsorized" => Ok(RejectionMethod.Winsorized),
+    "percentile" => Ok(RejectionMethod.Percentile), "minmax" => Ok(RejectionMethod.MinMax),
+    _ => Err("Rejection method must be sigma, winsorized, percentile or minmax")
+};
+
+export fn defaultRejection(method: RejectionMethod): RejectionSettings {
+    if method == RejectionMethod.Percentile { return new RejectionSettings {method:method, low:0.2, high:0.1}; }
+    if method == RejectionMethod.MinMax { return new RejectionSettings {method:method, low:1.0, high:1.0}; }
+    return new RejectionSettings {method:method, low:3.0, high:3.0};
+}
+
+export fn validateRejection(settings: &RejectionSettings, frames: int): Result<null,string> {
+    if !isFinite(settings.low) || !isFinite(settings.high) || settings.low < 0.0 || settings.high < 0.0 {
+        return Err("Low and high rejection thresholds must be finite and nonnegative");
+    }
+    if frames < 2 { return Err("Rejection requires at least two input frames"); }
+    if settings.method == RejectionMethod.MinMax {
+        if settings.low != trunc(settings.low) || settings.high != trunc(settings.high) {
+            return Err("Min/max rejection requires integer sample counts");
+        }
+        if settings.low + settings.high >= float(frames) { return Err("Min/max rejection must leave at least one input frame"); }
+    } else {
+        if frames < 3 && (settings.low > 0.0 || settings.high > 0.0) {
+            return Err("Statistical rejection requires at least three input frames");
+        }
+        if settings.method == RejectionMethod.Percentile && (settings.low > 1.0 || settings.high > 1.0) {
+            return Err("Percentile rejection takes low/high fractions of the median magnitude in [0,1]");
+        }
+    }
+    return Ok(null);
+}
+
+export struct RejectionWorkspace { order: int[]; merge: int[]; }
+export struct RetainedRanks { first: int; end: int; }
+
+export fn rejectionWorkspace(capacity: int): RejectionWorkspace {
+    let order: int[] = [];
+    let merge: int[] = [];
+    order.reserve(capacity);
+    merge.reserve(capacity);
+    for (let i = 0; i < capacity; i += 1) { order.push(0); merge.push(0); }
+    return new RejectionWorkspace {order: order, merge: merge};
+}
+
+// Only the finite prefix belongs to this pixel. Sorting indices keeps frame
+// weights attached and breaks equal-value ties by their original frame order.
+fn sortRanks(values: &float[], count: int, work: &mut RejectionWorkspace) {
+    for (let i = 0; i < count; i += 1) { work.order[i] = i; }
+    if count <= 24 {
+        for (let i = 1; i < count; i += 1) {
+            let position = i;
+            while position > 0 && values[work.order[position - 1]] > values[i] {
+                work.order[position] = work.order[position - 1];
+                position -= 1;
+            }
+            work.order[position] = i;
+        }
+        return;
+    }
+    let width = 1;
+    while width < count {
+        let begin = 0;
+        while begin < count {
+            const mid = begin + (width < count - begin ? width : count - begin);
+            const end = mid + (width < count - mid ? width : count - mid);
+            let left = begin;
+            let right = mid;
+            for (let out = begin; out < end; out += 1) {
+                if left < mid && (right >= end || values[work.order[left]] <= values[work.order[right]]) {
+                    work.merge[out] = work.order[left];
+                    left += 1;
+                } else {
+                    work.merge[out] = work.order[right];
+                    right += 1;
+                }
+            }
+            begin = end;
+        }
+        for (let i = 0; i < count; i += 1) { work.order[i] = work.merge[i]; }
+        width = width >= count - width ? count : width * 2;
+    }
+}
+
+export fn retainedMedian(values: &float[], order: &int[], span: &RetainedRanks): float {
+    const n = span.end - span.first;
+    const mid = span.first + n / 2;
+    return n % 2 == 1 ? values[order[mid]] : 0.5 * (values[order[mid - 1]] + values[order[mid]]);
+}
+
+// Merge the two ordered sequences of distances from the median. No extra
+// sort or deviation array is needed for each winsorization pass.
+fn absoluteDeviation(values: &float[], order: &int[], span: &RetainedRanks, center: float): float {
+    const n = span.end - span.first;
+    const middle = n / 2;
+    let right = span.first + middle;
+    let left = right - 1;
+    let previous = 0.0;
+    let current = 0.0;
+    for (let i = 0; i <= middle; i += 1) {
+        previous = current;
+        if left >= span.first && (right >= span.end || center - values[order[left]] <= values[order[right]] - center) {
+            current = center - values[order[left]];
+            left -= 1;
+        } else {
+            current = values[order[right]] - center;
+            right += 1;
+        }
+    }
+    return n % 2 == 1 ? current : (previous + current) * 0.5;
+}
+
+struct Moments { center: float; scale: float; }
+
+// All samples come from Float32 planes. Centered differences stay in the
+// binary64 exponent range even with the full supported HDR signal range.
+fn moments(values: &float[], order: &int[], span: &RetainedRanks, winsorize: bool, low: float, high: float): Moments {
+    let mean = 0.0;
+    let m2 = 0.0;
+    for (let i = span.first; i < span.end; i += 1) {
+        let value = values[order[i]];
+        if winsorize { value = value < low ? low : (value > high ? high : value); }
+        const delta = value - mean;
+        mean += delta / float(i - span.first + 1);
+        m2 += delta * (value - mean);
+    }
+    const n = span.end - span.first;
+    const variance = n > 1 && m2 > 0.0 ? m2 / float(n - 1) : 0.0;
+    return new Moments {center: mean, scale: unsafe rejectionSqrt(variance)};
+}
+
+fn winsorizedScale(values: &float[], order: &int[], span: &RetainedRanks, median: float): float {
+    let center = median;
+    let scale = 1.4826022185 * absoluteDeviation(values, order, span, median);
+    // A majority of exactly equal detector levels can give zero MAD even in
+    // the presence of strong impulses. Its zero-width interval is meaningful.
+    for (let i = 0; i < 32 && scale > 0.0; i += 1) {
+        const fit = moments(values, order, span, true, center - 1.5 * scale, center + 1.5 * scale);
+        const next = 1.134 * fit.scale;
+        const converged = absFloat(next - scale) <= 0.0005 * scale && absFloat(fit.center - center) <= 0.0005 * scale;
+        scale = next;
+        center = fit.center;
+        if converged { break; }
+    }
+    return scale;
+}
+
+fn clippedRange(values: &float[], order: &int[], span: &RetainedRanks, settings: &RejectionSettings,
+    center: float, scale: float): RetainedRanks {
+    let first = span.first;
+    let end = span.end;
+    if settings.low > 0.0 {
+        const low = center - settings.low * scale;
+        while first < end && values[order[first]] < low { first += 1; }
+    }
+    if settings.high > 0.0 {
+        const high = center + settings.high * scale;
+        while end > first && values[order[end - 1]] > high { end -= 1; }
+    }
+    return new RetainedRanks {first: first, end: end};
+}
+
+export fn rejectSamples(values: &float[], count: int, settings: &RejectionSettings,
+    work: &mut RejectionWorkspace): RetainedRanks {
+    sortRanks(values, count, work);
+    let span = new RetainedRanks {first: 0, end: count};
+    if settings.low == 0.0 && settings.high == 0.0 { return span; }
+    if settings.method == RejectionMethod.MinMax {
+        if settings.low + settings.high < float(count) {
+            span.first = int(settings.low);
+            span.end -= int(settings.high);
+        }
+        return span;
+    }
+    if count < 3 { return span; }
+    if settings.method == RejectionMethod.Percentile {
+        const center = retainedMedian(values, work.order, span);
+        if center == 0.0 { return span; }
+        const next = clippedRange(values, work.order, span, settings, center, absFloat(center));
+        return next.end > next.first ? next : span;
+    }
+    for (let pass = 0; pass < 32 && span.end - span.first >= 3; pass += 1) {
+        const center = retainedMedian(values, work.order, span);
+        const scale = settings.method == RejectionMethod.Sigma ?
+            moments(values, work.order, span, false, 0.0, 0.0).scale : winsorizedScale(values, work.order, span, center);
+        const next = clippedRange(values, work.order, span, settings, center, scale);
+        // Do not accept an iteration that would discard all estimates of
+        // dispersion. Two remaining samples can still be validly combined.
+        if next.end - next.first < 2 || next.first == span.first && next.end == span.end { break; }
+        span = next;
+    }
+    return span;
+}
+
+export fn retainedWeightedMean(values: &float[], weights: &float[], order: &int[], span: &RetainedRanks): float {
+    if span.end == span.first + 1 { return values[order[span.first]]; }
+    // 2^512 scales weights exactly, including subnormals. With finite
+    // Float32 samples, weights <= 1e6 and the stack budget, both total
+    // weight and weighted sum stay inside binary64's exponent range.
+    const weightScale = 1.3407807929942597e154;
+    let sum = 0.0;
+    let correction = 0.0;
+    let sumWeight = 0.0;
+    let weightCorrection = 0.0;
+    for (let i = span.first; i < span.end; i += 1) {
+        const index = order[i];
+        const weight = weights[index] * weightScale;
+        const term = values[index] * weight;
+        const next = sum + term;
+        correction += absFloat(sum) >= absFloat(term) ? (sum - next) + term : (term - next) + sum;
+        sum = next;
+        const nextWeight = sumWeight + weight;
+        weightCorrection += sumWeight >= weight ? (sumWeight - nextWeight) + weight : (weight - nextWeight) + sumWeight;
+        sumWeight = nextWeight;
+    }
+    return (sum + correction) / (sumWeight + weightCorrection);
+}

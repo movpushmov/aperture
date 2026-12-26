@@ -1,0 +1,243 @@
+import {tr} from "./localization";
+import {sort} from "std/collections";
+import {isFinite, max, min} from "std/math";
+import {clone} from "std/memory";
+import {FrameMetrics} from "./frame_analysis";
+import {QualityFrame, QualityReport, QualityThresholds} from "./quality_report_types";
+export {QualityThresholds} from "./quality_report_types";
+
+struct QualityMedians {fwhm: float | null = null; noise: float | null = null;}
+
+struct ReferenceRank {
+    starFit: int;
+    score: float;
+    fwhm: float | null;
+    eccentricity: float;
+    stars: int;
+}
+
+fn optionalFinite(value: float | null): bool => match value {number: float => isFinite(number), null => true};
+
+fn optionalNonnegative(value: float | null): bool =>
+    match value {number: float => isFinite(number) && number >= 0.0, null => true};
+
+export fn validateQualityThresholds(thresholds: &QualityThresholds): Result<null, string> {
+    if thresholds.minStars < 0 { return Err(tr("Минимальное число звёзд должно быть неотрицательным")); }
+    const fwhm = thresholds.maxFwhm ?? 1.0;
+    if !isFinite(fwhm) || fwhm <= 0.0 { return Err(tr("Предел FWHM должен быть положительным числом")); }
+    const eccentricity = thresholds.maxEccentricity ?? 0.0;
+    if !isFinite(eccentricity) || eccentricity < 0.0 || eccentricity > 1.0 {
+        return Err(tr("Предел эксцентриситета должен быть от 0 до 1"));
+    }
+    if !optionalNonnegative(thresholds.maxNoise) { return Err(tr("Предел шума должен быть неотрицательным числом")); }
+    if !optionalFinite(thresholds.maxBackground) { return Err(tr("Предел фона должен быть конечным числом")); }
+    if !optionalNonnegative(thresholds.maxGradient) { return Err(tr("Предел градиента должен быть неотрицательным числом")); }
+    if !optionalNonnegative(thresholds.minSnr) { return Err(tr("Минимальное SNR должно быть неотрицательным числом")); }
+    return Ok(null);
+}
+
+export fn qualityFrameUsable(frame: &QualityFrame): bool => frame.error == "" && frame.metrics != null;
+
+fn upperBound(value: float | null, limit: float | null, name: &string): string {
+    if limit == null { return ""; }
+    if value == null || !isFinite(value) { return name + tr(" не измерен"); }
+    return value > limit ? name + tr(" выше порога") : "";
+}
+
+fn thresholdReason(metrics: &FrameMetrics, thresholds: &QualityThresholds): string {
+    if metrics.stars < thresholds.minStars { return tr("Мало звёзд"); }
+    const fwhm = upperBound(metrics.fwhm, thresholds.maxFwhm, "FWHM");
+    if fwhm != "" { return fwhm; }
+    const eccentricity = upperBound(metrics.eccentricity, thresholds.maxEccentricity, tr("Эксцентриситет"));
+    if eccentricity != "" { return eccentricity; }
+    const noise = upperBound(metrics.noise, thresholds.maxNoise, tr("Шум"));
+    if noise != "" { return noise; }
+    const background = upperBound(metrics.background, thresholds.maxBackground, tr("Фон"));
+    if background != "" { return background; }
+    const gradient = upperBound(metrics.gradient, thresholds.maxGradient, tr("Градиент"));
+    if gradient != "" { return gradient; }
+    const minSnr = thresholds.minSnr;
+    if minSnr != null {
+        const snr = metrics.snr;
+        if snr == null || !isFinite(snr) { return tr("SNR не измерено"); }
+        if snr < minSnr { return tr("SNR ниже порога"); }
+    }
+    return "";
+}
+
+export fn qualityRejectionReason(frame: &QualityFrame, thresholds: &QualityThresholds): string {
+    if frame.error != "" { return frame.error; }
+    return match &frame.metrics {
+        metrics: FrameMetrics => thresholdReason(metrics, thresholds),
+        null => tr("Кадр не измерен"),
+    };
+}
+
+fn positiveMetric(value: float | null): float | null {
+    return match value {
+        number: float => isFinite(number) && number > 0.0 ? number : null,
+        null => null,
+    };
+}
+
+fn medianOrMissing(values: &mut float[]): float | null {
+    if values.length == 0 { return null; }
+    sort(values);
+    const middle = values.length / 2;
+    if values.length % 2 != 0 { return values[middle]; }
+    const lower = values[middle - 1];
+    return lower + (values[middle] - lower) * 0.5;
+}
+
+fn medians(report: &QualityReport): QualityMedians {
+    let fwhm: float[] = [];
+    let noise: float[] = [];
+    for (let i = 0; i < report.frames.length; i += 1) {
+        const frame = &report.frames[i];
+        if !frame.accepted || frame.error != "" { continue; }
+        match &frame.metrics {
+            metrics: FrameMetrics => {
+                const width = positiveMetric(metrics.fwhm);
+                const scatter = positiveMetric(metrics.noise);
+                if width != null { fwhm.push(width); }
+                if scatter != null { noise.push(scatter); }
+            }, null => {},
+        };
+    }
+    return new QualityMedians {fwhm: medianOrMissing(fwhm), noise: medianOrMissing(noise)};
+}
+
+fn inverseRatio(value: float | null, center: float | null): float {
+    const measured = positiveMetric(value);
+    if measured == null || center == null { return 1.0; }
+    return min(2.0, max(0.5, center / measured));
+}
+
+// Sharper frames and lower noise contribute more. Both ratios are bounded
+// against the accepted population, so zero noise and missing fits are neutral.
+fn relativeWeight(metrics: &FrameMetrics, accepted: &QualityMedians): float {
+    const width = inverseRatio(metrics.fwhm, accepted.fwhm);
+    const noise = inverseRatio(metrics.noise, accepted.noise);
+    return width * noise * noise;
+}
+
+fn assignWeights(report: &mut QualityReport, weighted: bool, accepted: &QualityMedians): void {
+    for (let i = 0; i < report.frames.length; i += 1) {
+        let weight = 1.0;
+        if weighted && report.frames[i].accepted && report.frames[i].error == "" {
+            match &report.frames[i].metrics {
+                metrics: FrameMetrics => { weight = relativeWeight(metrics, accepted); },
+                null => {},
+            };
+        }
+        report.frames[i].weight = weight;
+    }
+}
+
+export fn qualityWeights(report: &QualityReport, weighted: bool): QualityReport {
+    let result = clone(report);
+    const accepted = medians(report);
+    assignWeights(result, weighted, accepted);
+    return result;
+}
+
+fn rank(metrics: &FrameMetrics, accepted: &QualityMedians): ReferenceRank {
+    const fwhm = positiveMetric(metrics.fwhm);
+    const starFit = metrics.stars < 4 ? 0 : fwhm == null ? 1 : 2;
+    let eccentricity = metrics.eccentricity ?? 2.0;
+    if !isFinite(eccentricity) || eccentricity < 0.0 || eccentricity > 1.0 { eccentricity = 2.0; }
+    return new ReferenceRank {starFit: starFit, score: relativeWeight(metrics, accepted), fwhm: fwhm,
+        eccentricity: eccentricity, stars: metrics.stars};
+}
+
+fn betterReference(next: &ReferenceRank, current: &ReferenceRank): bool {
+    if next.starFit != current.starFit { return next.starFit > current.starFit; }
+    const nextWidth = next.fwhm;
+    const currentWidth = current.fwhm;
+    if nextWidth != null {
+        if currentWidth == null { return true; }
+        if nextWidth != currentWidth { return nextWidth < currentWidth; }
+    } else if currentWidth != null { return false; }
+    if next.score != current.score { return next.score > current.score; }
+    if next.eccentricity != current.eccentricity { return next.eccentricity < current.eccentricity; }
+    return next.stars > current.stars;
+}
+
+fn bestReference(report: &QualityReport, accepted: &QualityMedians): int {
+    let index = -1;
+    let best: ReferenceRank | null = null;
+    for (let i = 0; i < report.frames.length; i += 1) {
+        const frame = &report.frames[i];
+        if !frame.accepted || frame.error != "" { continue; }
+        match &frame.metrics {
+            metrics: FrameMetrics => {
+                const candidate = rank(metrics, accepted);
+                const chosen = match &best {
+                    current: ReferenceRank => betterReference(candidate, current),
+                    null => true,
+                };
+                if chosen { best = candidate; index = i; }
+            }, null => {},
+        };
+    }
+    return index;
+}
+
+export fn autoQualityReference(report: &QualityReport): int => bestReference(report, medians(report));
+
+fn referenceAvailable(report: &QualityReport, index: int): bool =>
+    index >= 0 && index < report.frames.length && report.frames[index].accepted && qualityFrameUsable(report.frames[index]);
+
+fn finishSelection(report: &mut QualityReport, weighted: bool): void {
+    const accepted = medians(report);
+    assignWeights(report, weighted, accepted);
+    if !referenceAvailable(report, report.reference) { report.reference = bestReference(report, accepted); }
+}
+
+export fn selectQuality(report: &QualityReport, thresholds: &QualityThresholds): Result<QualityReport, string> {
+    validateQualityThresholds(thresholds)?;
+    let result = clone(report);
+    for (let i = 0; i < result.frames.length; i += 1) {
+        if report.frames[i].locked {
+            if !report.frames[i].accepted { result.frames[i].reason = tr("Отбор зафиксирован"); }
+            continue;
+        }
+        const reason = qualityRejectionReason(report.frames[i], thresholds);
+        result.frames[i].accepted = reason == "";
+        result.frames[i].reason = qualityFrameUsable(report.frames[i]) ? reason : "";
+    }
+    finishSelection(result, thresholds.weighted);
+    return Ok(result);
+}
+
+export fn setQualityAccepted(report: &QualityReport, index: int, accepted: bool, weighted: bool | null): Result<QualityReport, string> {
+    if index < 0 || index >= report.frames.length { return Err(tr("Кадр для отбора не найден")); }
+    if accepted && !qualityFrameUsable(report.frames[index]) { return Err(tr("Кадр с ошибкой измерения нельзя добавить в стек")); }
+    if accepted && report.frames[index].weight == 0.0 && weighted == null {
+        return Err(tr("У кадра нулевой вес. Измените формулу веса перед включением кадра."));
+    }
+    let result = clone(report);
+    result.frames[index].accepted = accepted;
+    result.frames[index].reason = "";
+    match weighted {
+        automatic: bool => { finishSelection(result, automatic); },
+        null => { if !referenceAvailable(result, result.reference) { result.reference = autoQualityReference(result); } },
+    };
+    return Ok(result);
+}
+
+export fn setQualityLocked(report: &QualityReport, index: int): Result<QualityReport, string> {
+    if index < 0 || index >= report.frames.length || !qualityFrameUsable(report.frames[index]) {
+        return Err(tr("Закрепить отбор можно у измеренного кадра"));
+    }
+    let result = clone(report);
+    result.frames[index].locked = !report.frames[index].locked;
+    return Ok(result);
+}
+
+export fn setQualityReference(report: &QualityReport, index: int): Result<QualityReport, string> {
+    if !referenceAvailable(report, index) { return Err(tr("Опорный кадр должен быть измерен и принят")); }
+    let result = clone(report);
+    result.reference = index;
+    return Ok(result);
+}

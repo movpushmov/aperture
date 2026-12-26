@@ -1,0 +1,172 @@
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+import {store} from "std/reactivity";
+import {expect} from "std/testing";
+import {Node, WindowSize} from "std/ui";
+import {DrizzleOptions} from "../src/drizzle";
+import {NormalizationMode, NormalizationOptions} from "../src/local_normalization";
+import {StackProduct} from "../src/processing";
+import {FrameMetrics, QualityFrame, QualityReport, QualitySource} from "../src/quality_report_types";
+import {RejectionMethod, RejectionSettings} from "../src/stack_rejection";
+import {StackMaster, StackMode, StackSensor, newStackForm} from "../src/stack_form";
+import {StackPanelActions, stackPanel} from "../src/stack_panel";
+
+fn noopActions(): StackPanelActions => new StackPanelActions {
+    inputs: () => {}, plan: () => {}, master: _kind => {}, run: () => {}, cancel: () => {}, close: () => {},
+};
+
+fn pressIn(children: &Node[], title: &string): bool {
+    for (let i = 0; i < children.length; i += 1) {
+        if press(children[i], title) { return true; }
+    }
+    return false;
+}
+
+fn press(node: &Node, title: &string): bool => match &node {
+    Node.Button(button) => {
+        if button.value != title { return false; }
+        button.onClick();
+        true
+    },
+    Node.Dialog(dialog) => pressIn(dialog.children, title),
+    Node.Row(row) => pressIn(row.children, title),
+    Node.Column(column) => pressIn(column.children, title),
+    Node.Scroll(scroll) => pressIn(scroll.children, title),
+    _ => false,
+};
+
+test "the native Drizzle controls survive selection of the source images and configure the worker" {
+    const form = newStackForm(store(false));
+    const size = new WindowSize {width: 1024.0, height: 768.0};
+    const callbacks = noopActions();
+    expect(press(stackPanel(form, size, false, callbacks), "Drizzle")).toBe(true);
+    expect(form.mode.get() == StackMode.Drizzle).toBe(true);
+    expect(press(stackPanel(form, size, false, callbacks), "Карта покрытия")).toBe(true);
+    form.setInputs(["/tmp/first.fits", "/tmp/second.fits"]);
+    expect(form.coverage.get()).toBe(true);
+    expect(form.mode.get() == StackMode.Drizzle).toBe(true);
+    const panel = stackPanel(form, size, false, callbacks);
+    expect(press(panel, "CFA Drizzle")).toBe(true);
+    expect(form.sensor.get() == StackSensor.Cfa).toBe(true);
+    const work = form.config()?;
+    expect(work.job.paths.length).toBe(2);
+    match &work.job.request.drizzle {
+        options: DrizzleOptions => {
+            expect(options.scale).toBe(2);
+            expect(options.cfa).toBe(true);
+            expect(options.coverage).toBe(true);
+        }, null => { return Err("The form lost Drizzle when selecting files"); },
+    };
+}
+
+test "the native stack validates partial master sets and uses a saved registration plan independently" {
+    const form = newStackForm(store(false));
+    form.setInputs(["/tmp/first.fits", "/tmp/second.fits"]);
+    form.setMaster(StackMaster.Bias, "/tmp/bias.fits");
+    expect(form.config()).toBeErr();
+    form.mode.set(StackMode.Drizzle)?;
+    form.plan.set("/tmp/night.json")?;
+    const work = form.config()?;
+    expect(work.plan).toBe("/tmp/night.json");
+    expect(work.job.paths.length).toBe(0);
+    expect(work.job.request.drizzle != null).toBe(true);
+}
+
+test "stack controls keep normalization settings and permit a saved plan with a separate rejection map" {
+    const form = newStackForm(store(false));
+    const size = new WindowSize {width: 1024.0, height: 768.0};
+    const callbacks = noopActions();
+    form.setInputs(["/tmp/ref.fits", "/tmp/second.fits", "/tmp/third.fits"]);
+    expect(press(stackPanel(form, size, false, callbacks), "Фон и масштаб")).toBe(true);
+    expect(press(stackPanel(form, size, false, callbacks), "Winsorized")).toBe(true);
+    expect(press(stackPanel(form, size, false, callbacks), "Нижние")).toBe(true);
+    form.normSpacing.input.value = "32";
+    form.rejectLow.input.value = "2.5";
+    const input = form.config()?;
+    expect(input.job.request.options.product == StackProduct.LowRejectedSamples).toBe(true);
+    match &input.job.request.normalization {
+        options: NormalizationOptions => {
+            expect(options.mode == NormalizationMode.Affine).toBe(true);
+            expect(options.spacing).toBe(32);
+        }, null => { return Err("Missing selected local normalization"); },
+    };
+    match &input.job.request.options.rejection {
+        options: RejectionSettings => {
+            expect(options.method == RejectionMethod.Winsorized).toBe(true);
+            expect(options.low).toBe(2.5);
+            expect(options.high).toBe(3.0);
+        }, null => { return Err("Missing selected outlier rejection"); },
+    };
+    form.plan.set("/tmp/night.yasip-normalization")?;
+    form.normalizedPlan.set(true)?;
+    const saved = form.config()?;
+    expect(saved.normalizedPlan).toBe(true);
+    expect(saved.job.request.normalization == null).toBe(true);
+    expect(saved.job.request.options.product == StackProduct.LowRejectedSamples).toBe(true);
+    expect(saved.job.paths.length).toBe(0);
+}
+
+fn checkChildKeys(children: &Node[], keys: &mut Map<u64,bool>): Result<null,string> {
+    for (let i = 0; i < children.length; i += 1) { checkButtonKeys(children[i], keys)?; }
+    return Ok(null);
+}
+
+fn checkButtonKeys(node: &Node, keys: &mut Map<u64,bool>): Result<null,string> => match &node {
+    Node.Button(button) => {
+        if button.key == 0 || keys.get(button.key) != null { return Err("Duplicate stack button key for " + button.value); }
+        keys.set(button.key, true);
+        Ok(null)
+    },
+    Node.Dialog(dialog) => checkChildKeys(dialog.children, keys),
+    Node.Row(row) => checkChildKeys(row.children, keys),
+    Node.Column(column) => checkChildKeys(column.children, keys),
+    Node.Scroll(scroll) => checkChildKeys(scroll.children, keys),
+    _ => Ok(null),
+};
+
+test "quality review buttons coexist with rejection settings before and after report attachment" {
+    const form = newStackForm(store(false));
+    const size = new WindowSize {width: 1180.0, height: 760.0};
+    const callbacks = noopActions();
+    form.setInputs(["/tmp/night.fits"]);
+    const selecting = stackPanel(form, size, false, callbacks);
+    let selectionKeys = Map<u64,bool>.make();
+    checkButtonKeys(selecting, selectionKeys)?;
+    expect(press(selecting, "Оценить все изображения в файлах")).toBe(true);
+    expect(form.allImages.get()).toBe(true);
+
+    let source = new QualitySource {path: "/tmp/night.fits", index: 1, format: "FITS",
+        byteCount: 11520, sha256: "", width: 8, height: 8, channels: 1, topDown: true};
+    const first = new QualityFrame {source: clone(source), metrics: new FrameMetrics {stars: 12}, weight: 1.2};
+    source.index = 2;
+    const second = new QualityFrame {source: source, metrics: new FrameMetrics {stars: 12}, weight: 0.8};
+    form.quality.set(new QualityReport {frames: [first, second], reference: 1})?;
+    const attached = stackPanel(form, size, false, callbacks);
+    let attachedKeys = Map<u64,bool>.make();
+    checkButtonKeys(attached, attachedKeys)?;
+    const work = form.config()?;
+    expect(work.job.paths.length).toBe(0);
+    expect(work.quality != null).toBe(true);
+    expect(press(attached, "Снять отчёт")).toBe(true);
+    expect(form.quality.get() == null).toBe(true);
+    expect(form.config()).toBeErr();
+}
+
+test "a single weighted XISF container can drive the native stack worker" {
+    const form = newStackForm(store(false));
+    const size = new WindowSize {width: 1180.0, height: 760.0};
+    const callbacks = noopActions();
+    form.setInputs(["/tmp/selected.xisf"]);
+    expect(form.config()).toBeErr();
+    expect(press(stackPanel(form, size, false, callbacks), "Сложить все изображения в файлах")).toBe(true);
+    expect(press(stackPanel(form, size, false, callbacks), "Веса из XISF")).toBe(true);
+    const work = form.config()?;
+    expect(work.job.paths.length).toBe(1);
+    expect(work.job.request.allImages).toBe(true);
+    expect(work.job.request.xisfWeights).toBe(true);
+    expect(work.job.request.weights.length).toBe(0);
+    expect(work.job.request.reference).toBe(0);
+    expect(press(stackPanel(form, size, false, callbacks), "Вес из ключа FITS")).toBe(true);
+    expect(form.config()?.job.request.weightKeyword).toBe("SSWEIGHT");
+    expect(form.config()?.job.request.xisfWeights).toBe(false);
+}

@@ -1,0 +1,28 @@
+import {tr} from "../localization";
+import {Pointer, bytes, free, fromAddress, utf16} from "std/ffi";
+import {join} from "std/path";
+import {appContents} from "./resources";
+
+import native fn encode(dest: Pointer, data: Pointer, size: int, w: int, h: int, depth: int,
+    jpeg: int, profileSize: int): int from "aperture_export.dll" as "ap_export";
+
+export fn colorProfile(space: &string): Result<string, string> {
+    const file = match space {
+        "Display P3" => "P3.icc",
+        "Adobe RGB (1998)" => "RGB1998.icc",
+        "sRGB" => "sRGB.icc",
+        _ => { return Err(tr("Неизвестный цветовой профиль")); },
+    };
+    return join(appContents()?, "Resources/Profiles/" + file);
+}
+
+export fn encodeRgb(root: &string, output: &string, format: &string, data: &u8[], w: int, h: int,
+    depth: int, profileSize: int): Result<null, string> {
+    const file = utf16(output)?.address();
+    defer { unsafe free(unsafe fromAddress(file)); }
+    const input = bytes(data).address();
+    defer { unsafe free(unsafe fromAddress(input)); }
+    if unsafe encode(unsafe fromAddress(file), unsafe fromAddress(input), data.length, w, h, depth,
+        format == "JPEG" ? 1 : 0, profileSize) != 1 { return Err(tr("Не удалось записать ") + format); }
+    return Ok(null);
+}

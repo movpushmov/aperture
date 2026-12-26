@@ -1,0 +1,148 @@
+import {canonicalize, readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {clone} from "std/memory";
+import {Map} from "std/maps";
+import {toString, utf8} from "std/text";
+import {BayerPattern, debayerImage, parseBayerPattern} from "./debayer";
+import {astroFormatName} from "./formats";
+import {Image, rowsTopDown, sampleCount} from "./image";
+import {StackFrame, maximumStackSamples} from "./processing";
+import {Registration, RegistrationReference, prepareReference, registerAgainst} from "./registration";
+import {ImageAsset, loadImageAsset, readAssetImage, requireImageAsset, resolveAssetIndex, verifyFingerprints}
+    from "./registration_plan_assets";
+import {RegistrationInput, RegistrationPlan, RegistrationPlanFrame, decodeRegistrationPlan, encodeRegistrationPlan,
+    maximumRegistrationPlanBytes, normalizeRegistrationCfa, validateRegistrationPlan, validateRegistrationWeight} from "./registration_plan_json";
+import {alignRegistrationFrame} from "./registration_plan_render";
+import {Interpolation} from "./spatial";
+
+export {RegistrationInput, RegistrationPlan, RegistrationPlanFrame, decodeRegistrationPlan, encodeRegistrationPlan,
+    validateRegistrationPlan} from "./registration_plan_json";
+
+fn registerRecord(asset: &ImageAsset, index: int, image: &Image, weight: float, result: &Registration): RegistrationPlanFrame {
+    return new RegistrationPlanFrame {path: asset.source.path, index: index, byteCount: int(asset.stamp.size),
+        format: astroFormatName(asset.source.format), sha256: asset.sha256, width: image.width, height: image.height,
+        channels: image.channels, topDown: rowsTopDown(image), weight: weight, mapping: clone(result.mapping),
+        matched: result.matched, meanSquareError: result.meanSquareError};
+}
+
+struct RegistrationGuide { enabled: bool; pattern: BayerPattern | null = null; }
+
+fn prepareRegistrationGuide(image: &Image, guide: &RegistrationGuide): Result<RegistrationReference, string> {
+    if guide.enabled { return prepareReference(debayerImage(image, guide.pattern)?); }
+    return prepareReference(image);
+}
+
+fn registerWithGuide(reference: &RegistrationReference, image: &Image, guide: &RegistrationGuide): Result<Registration, string> {
+    if guide.enabled { return registerAgainst(reference, debayerImage(image, guide.pattern)?); }
+    return registerAgainst(reference, image);
+}
+
+export fn createRegistrationPlan(inputs: &RegistrationInput[], cfa: string | null = null): Result<RegistrationPlan, string> {
+    if inputs.length == 0 { return Err("A registration plan requires a reference frame"); }
+    const pattern: string | null = cfa == null ? null : normalizeRegistrationCfa(cfa)?;
+    const guide = new RegistrationGuide {enabled: pattern != null,
+        pattern: pattern == null ? null : pattern == "auto" ? null : parseBayerPattern(pattern)?};
+    let cache = Map<string, ImageAsset>.make();
+    let assets: ImageAsset[] = [];
+    for (let i = 0; i < inputs.length; i += 1) {
+        validateRegistrationWeight(inputs[i].weight)?;
+        assets.pushMove(loadImageAsset(inputs[i].path, cache)?);
+    }
+
+    const referenceIndex = resolveAssetIndex(assets[0], inputs[0].index)?;
+    const referenceImage = readAssetImage(assets[0], referenceIndex)?;
+    let frames = [registerRecord(assets[0], referenceIndex, referenceImage, inputs[0].weight, new Registration {})];
+    if inputs.length > 1 {
+        const reference = prepareRegistrationGuide(referenceImage, guide)?;
+        for (let i = 1; i < inputs.length; i += 1) {
+            const asset = &assets[i];
+            const index = resolveAssetIndex(asset, inputs[i].index)?;
+            const pixels = readAssetImage(asset, index)?;
+            const result = match registerWithGuide(reference, pixels, guide) {
+                Ok(value) => value,
+                Err(error) => { return Err("Registering " + asset.source.path + " [" + toString(index) + "]: " + error); },
+            };
+            frames.pushMove(registerRecord(asset, index, pixels, inputs[i].weight, result));
+        }
+    }
+    verifyFingerprints(cache)?;
+    const plan = new RegistrationPlan {frames: frames, cfa: pattern};
+    validateRegistrationPlan(plan)?;
+    return Ok(plan);
+}
+
+export fn loadRegistrationPlan(path: &string): Result<RegistrationPlan, string> =>
+    decodeRegistrationPlan(readFileTextBounded(canonicalize(path)?, maximumRegistrationPlanBytes)?);
+
+export fn saveRegistrationPlan(path: &string, plan: &RegistrationPlan, mode: AtomicWriteMode): Result<null, string> {
+    const bytes = utf8(encodeRegistrationPlan(plan)? + "\n")?;
+    if bytes.length > maximumRegistrationPlanBytes { return Err("Registration plan exceeds 16 MiB"); }
+    writeBytesAtomic(path, bytes, mode)?;
+    return Ok(null);
+}
+
+fn verifyAsset(frame: &RegistrationPlanFrame, cache: &mut Map<string, ImageAsset>): Result<ImageAsset, string> =>
+    requireImageAsset(frame.path, frame.byteCount, frame.sha256, frame.format, cache);
+
+fn readRegisteredPixels(asset: &ImageAsset, frame: &RegistrationPlanFrame): Result<Image, string> {
+    const image = readAssetImage(asset, frame.index)?;
+    if image.width != frame.width || image.height != frame.height || image.channels != frame.channels
+        || rowsTopDown(image) != frame.topDown {
+        return Err("Registration asset shape or ROWORDER differs from the plan: " + frame.path + " [" + toString(frame.index) + "]");
+    }
+    return Ok(image);
+}
+
+fn loadRegisteredRange(plan: &RegistrationPlan, first: int, count: int): Result<StackFrame[], string> {
+    if first < 0 || count < 1 || first >= plan.frames.length || count > plan.frames.length - first {
+        return Err("Registration plan frame index is out of range");
+    }
+    const reference = &plan.frames[0];
+    const samples = sampleCount(reference.width, reference.height, reference.channels)?;
+    if i64(samples) * i64(count) > i64(maximumStackSamples) { return Err("Registration stack exceeds the in-memory sample budget"); }
+    let cache = Map<string, ImageAsset>.make();
+    let assets: ImageAsset[] = [];
+    for (let i = 0; i < count; i += 1) { assets.pushMove(verifyAsset(plan.frames[first + i], cache)?); }
+
+    let result: StackFrame[] = [];
+    for (let i = 0; i < count; i += 1) {
+        const record = &plan.frames[first + i];
+        const image = readRegisteredPixels(assets[i], record)?;
+        result.pushMove(new StackFrame {image: image, mapping: clone(record.mapping), weight: record.weight});
+    }
+    verifyFingerprints(cache)?;
+    return Ok(result);
+}
+
+export fn loadRegisteredFramesFrom(plan: &RegistrationPlan): Result<StackFrame[], string> {
+    validateRegistrationPlan(plan)?;
+    return loadRegisteredRange(plan, 0, plan.frames.length);
+}
+
+export fn loadRegistrationFrames(path: &string): Result<StackFrame[], string> =>
+    loadRegisteredFramesFrom(loadRegistrationPlan(path)?);
+
+export fn loadRegisteredFrameFrom(plan: &RegistrationPlan, index: int): Result<StackFrame, string> {
+    validateRegistrationPlan(plan)?;
+    let frames = loadRegisteredRange(plan, index, 1)?;
+    return match frames.pop() { frame: StackFrame => Ok(frame), null => Err("Registration frame is missing"), };
+}
+
+fn referenceHeader(asset: &ImageAsset, frame: &RegistrationPlanFrame): Result<string[], string> {
+    const image = readRegisteredPixels(asset, frame)?;
+    return Ok(clone(image.cards));
+}
+
+export fn exportRegistrationImage(plan: &RegistrationPlan, index: int, interpolation: Interpolation): Result<Image, string> {
+    validateRegistrationPlan(plan)?;
+    if index < 0 || index >= plan.frames.length { return Err("Registration plan frame index is out of range"); }
+    const reference = &plan.frames[0];
+    const moving = &plan.frames[index];
+    let cache = Map<string, ImageAsset>.make();
+    const source = verifyAsset(reference, cache)?;
+    const target = verifyAsset(moving, cache)?;
+    const image = readRegisteredPixels(target, moving)?;
+    const cards = index == 0 ? clone(image.cards) : referenceHeader(source, reference)?;
+    verifyFingerprints(cache)?;
+    return alignRegistrationFrame(new StackFrame {image: image, mapping: clone(moving.mapping), weight: moving.weight}, cards, interpolation);
+}

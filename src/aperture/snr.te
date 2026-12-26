@@ -1,0 +1,305 @@
+import {tr} from "../localization";
+import {sort} from "std/collections";
+import {isFinite, max, min, round} from "std/math";
+import {clone} from "std/memory";
+import {toString, startsWith, trim, slice} from "std/text";
+import {Image, missingSample, rowsTopDown, validateImage} from "../image";
+import {Similarity} from "../geometry";
+import {StackFrame, sampleAt, sortedMedian} from "../processing";
+import {RegistrationReference, prepareReference, registerAgainst} from "../registration";
+
+@cfg(os == "windows") {
+    import native fn squareRoot(x: float): float from "ucrtbase" as "sqrt";
+    import native fn log10Native(x: float): float from "ucrtbase" as "log10";
+} else {
+    import native fn squareRoot(x: float): float from "m" as "sqrt";
+    import native fn log10Native(x: float): float from "m" as "log10";
+}
+
+// Normalized coordinates in the reference preview, with origin at top left.
+export struct SnrArea {x: float; y: float; w: float; h: float;}
+export struct SnrOptions {
+    align: bool = true;
+    reference: int = 0;
+    medianSignal: bool = false;
+    threshold: float = 0.7;
+    adaptive: bool = true;
+    background: SnrArea | null = null;
+    signal: SnrArea | null = null;
+}
+struct Box {x: int; y: int; w: int; h: int;}
+struct Stats {mean: float; median: float; sigma: float;}
+struct Candidate {
+    area: Box;
+    worstBackground: float = 0.0;
+    weakestSignal: float = 0.0;
+    usable: bool = true;
+    data: Stats[];
+}
+struct SnrMeasure {ratio: float; db: float; weight: float;}
+struct Selection {background: Box; signal: Box; adaptive: bool;}
+struct Plan {
+    width: int;
+    height: int;
+    channels: int;
+    topDown: bool;
+    cards: string[];
+    transforms: Similarity[];
+    selection: Selection;
+}
+
+fn validArea(r: &SnrArea): bool => isFinite(r.x) && isFinite(r.y) && isFinite(r.w) && isFinite(r.h) &&
+    r.x >= 0.0 && r.y >= 0.0 && r.w > 0.0 && r.h > 0.0 && r.x + r.w <= 1.0000001 && r.y + r.h <= 1.0000001;
+
+export fn validSnr(s: &SnrOptions): bool {
+    if s.reference < 0 || s.reference >= 512 || !isFinite(s.threshold) || s.threshold < 0.0 || s.threshold > 2.0 { return false; }
+    const bg = clone(s.background);
+    const signal = clone(s.signal);
+    if bg == null || signal == null { return bg == null && signal == null; }
+    return validArea(bg) && validArea(signal) && (bg.x + bg.w <= signal.x || signal.x + signal.w <= bg.x ||
+        bg.y + bg.h <= signal.y || signal.y + signal.h <= bg.y);
+}
+
+fn pixelArea(r: &SnrArea, width: int, height: int): Box {
+    const x = int(round(r.x * float(width)));
+    const y = int(round(r.y * float(height)));
+    return new Box {x: x, y: y, w: min(width, int(round((r.x + r.w) * float(width)))) - x,
+        h: min(height, int(round((r.y + r.h) * float(height)))) - y};
+}
+
+fn candidateAreas(options: &SnrOptions, w: int, h: int): Result<Candidate[],string> {
+    const bg = clone(options.background);
+    const sig = clone(options.signal);
+    if bg != null && sig != null {
+        const a = pixelArea(bg, w, h);
+        const b = pixelArea(sig, w, h);
+        if a.w * a.h < 2 || b.w * b.h < 1 { return Err(tr("Увеличьте области фона и сигнала")); }
+        return Ok([new Candidate {area: a, data: []}, new Candidate {area: b, data: []}]);
+    }
+    const cols = max(1, min(24, w / 6));
+    const rows = max(1, min(24, h / 6));
+    let result: Candidate[] = [];
+    if cols * rows < 2 {
+        if w * h < 4 { return Err(tr("Кадр слишком мал для оценки SNR")); }
+        const horizontal = w >= h;
+        const dx = horizontal ? w / 2 : w;
+        const dy = horizontal ? h : h / 2;
+        for (let k = 0; k < 2; k += 1) {
+            result.pushMove(new Candidate {area: new Box {x: k * (w - dx), y: k * (h - dy), w: dx, h: dy}, data: []});
+        }
+        return Ok(result);
+    }
+    for (let y = 0; y < rows; y += 1) {
+        for (let x = 0; x < cols; x += 1) {
+            const left = x * w / cols;
+            const top = y * h / rows;
+            result.pushMove(new Candidate {area: new Box {x: left, y: top, w: (x + 1) * w / cols - left,
+                h: (y + 1) * h / rows - top}, data: []});
+        }
+    }
+    return Ok(result);
+}
+
+// Measure exactly the same reference pixels in every exposure. Automatic
+// screening samples at most 32 x 32 positions per tile. Final weights use
+// every pixel. Reject tiles intersecting invalid registration borders.
+fn measure(frame: &StackFrame, box: &Box, identity: bool, topDown: bool, exact: bool, median: bool = true): Stats | null {
+    const nx = exact ? box.w : min(box.w, 32);
+    const ny = exact ? box.h : min(box.h, 32);
+    const plane = frame.image.width * frame.image.height;
+    let values: float[] = [];
+    if median { values.reserve(nx * ny); }
+    let count = 0;
+    let mean = 0.0;
+    let m2 = 0.0;
+    for (let j = 0; j < ny; j += 1) {
+        const row = box.y + (exact ? j : int((float(j) + 0.5) * float(box.h) / float(ny)));
+        const y = topDown ? row : frame.image.height - row - 1;
+        for (let i = 0; i < nx; i += 1) {
+            const x = box.x + (exact ? i : int((float(i) + 0.5) * float(box.w) / float(nx)));
+            let v = sampleAt(frame, 0, x, y, identity);
+            if frame.image.channels == 3 {
+                v = 0.2126 * v + 0.7152 * sampleAt(frame, plane, x, y, identity) + 0.0722 * sampleAt(frame, 2 * plane, x, y, identity);
+            }
+            if !isFinite(v) { return null; }
+            if median { values.push(v); }
+            count += 1;
+            const delta = v - mean;
+            mean += delta / float(count);
+            m2 += delta * (v - mean);
+        }
+    }
+    if count == 0 { return null; }
+    if median { sort(values); }
+    const variance = count > 1 ? max(0.0, m2 / float(count - 1)) : 0.0;
+    return new Stats {mean: mean, median: median ? sortedMedian(values) : mean, sigma: unsafe squareRoot(variance)};
+}
+
+fn record(frame: &StackFrame, areas: &mut Candidate[], identity: bool) {
+    const topDown = rowsTopDown(frame.image);
+    for (let i = 0; i < areas.length; i += 1) {
+        if !areas[i].usable { continue; }
+        const s = measure(frame, areas[i].area, identity, topDown, false);
+        if s == null { areas[i].usable = false; continue; }
+        const bg = s.mean + s.median + 2.0 * s.sigma;
+        const intensity = s.mean + s.median;
+        const initial = areas[i].data.length == 0;
+        if initial || areas[i].worstBackground < bg { areas[i].worstBackground = bg; }
+        if initial || areas[i].weakestSignal > intensity { areas[i].weakestSignal = intensity; }
+        areas[i].data.pushMove(s);
+    }
+}
+
+fn choose(areas: &Candidate[], options: &SnrOptions): Result<Selection,string> {
+    if options.background != null {
+        return Ok(new Selection {background: clone(areas[0].area), signal: clone(areas[1].area), adaptive: false});
+    }
+    let bg = -1;
+    for (let i = 0; i < areas.length; i += 1) {
+        if !areas[i].usable { continue; }
+        let noisy = true;
+        for (let j = 0; j < areas[i].data.length; j += 1) {
+            if areas[i].data[j].sigma <= 0.0 { noisy = false; break; }
+        }
+        if noisy && (bg < 0 || areas[i].worstBackground < areas[bg].worstBackground) { bg = i; }
+    }
+    if bg < 0 { return Err(tr("Не найден общий фон с ненулевым шумом. Выберите другую область")); }
+    let sig = -1;
+    let best = -1.0;
+    let adaptive = false;
+    for (let pass = 0; pass < 2; pass += 1) {
+        if pass == 1 && (sig >= 0 || !options.adaptive) { break; }
+        for (let i = 0; i < areas.length; i += 1) {
+            if i == bg || !areas[i].usable { continue; }
+            if pass == 0 && areas[i].weakestSignal < options.threshold { continue; }
+            let contrast = 0.0;
+            for (let j = 0; j < areas[i].data.length; j += 1) {
+                const a = &areas[i].data[j];
+                const diff = (options.medianSignal ? a.median : a.mean) - areas[bg].data[j].mean;
+                if j == 0 || diff < contrast { contrast = diff; }
+            }
+            if contrast > 0.0 && contrast > best { best = contrast; sig = i; adaptive = pass == 1; }
+        }
+    }
+    if sig < 0 { return Err(tr("Общая область сигнала не найдена. Снизьте порог или укажите фон и сигнал вручную")); }
+    return Ok(new Selection {background: clone(areas[bg].area), signal: clone(areas[sig].area), adaptive: adaptive});
+}
+
+fn planStack(count: int, options: &SnrOptions, load: &fn(int):Result<Image,string>): Result<Plan,string> {
+    if count < 2 || count > 512 { return Err(tr("Для усреднения SNR² подключите минимум два кадра")); }
+    if !validSnr(options) || options.reference >= count { return Err(tr("Проверьте опорный кадр и области SNR")); }
+    const first = load(options.reference)?;
+    validateImage(first)?;
+    const w = first.width;
+    const h = first.height;
+    const channels = first.channels;
+    const topDown = rowsTopDown(first);
+    const cards = clone(first.cards);
+    const reference: RegistrationReference | null = options.align ? prepareReference(first)? : null;
+    let areas = candidateAreas(options, w, h)?;
+    let transforms: Similarity[] = [];
+    for (let i = 0; i < count; i += 1) {
+        if !options.align && options.background != null {
+            // Manually registered boxes need no search or star detection.
+            transforms.pushMove(new Similarity {});
+            continue;
+        }
+        const image = i == options.reference ? clone(first) : load(i)?;
+        validateImage(image)?;
+        if image.width != w || image.height != h || image.channels != channels || rowsTopDown(image) != topDown {
+            return Err(tr("Размер, число каналов и порядок строк должны совпадать у всех кадров SNR"));
+        }
+        let mapping = new Similarity {};
+        const identity = i == options.reference || !options.align;
+        if !identity && reference != null {
+            const fit = match registerAgainst(reference, image) {
+                Ok(found) => found,
+                Err(reason) => { return Err(tr("Не удалось совместить кадр ") + toString(i + 1) + ". " + reason); },
+            };
+            mapping = clone(fit.mapping);
+        }
+        transforms.pushMove(clone(mapping));
+        if options.background == null {
+            record(new StackFrame {image: image, mapping: mapping}, areas, identity);
+        }
+    }
+    return Ok(new Plan {width: w, height: h, channels: channels, topDown: topDown,
+        cards: cards, transforms: transforms, selection: choose(areas, options)?});
+}
+
+fn boxText(box: &Box): string => toString(box.x) + "," + toString(box.y) + " " + toString(box.w) + "x" + toString(box.h);
+import {numberText} from "./values";
+fn shortNumber(x: float): string => numberText(round(x * 100000.0) / 100000.0);
+
+export fn snrSummary(cards: &string[]): string {
+    let result = "";
+    for (let i = 0; i < cards.length; i += 1) {
+        if !startsWith(cards[i], "HISTORY AP-SNR ") { continue; }
+        const line = trim(slice(cards[i], 15, cards[i].length));
+        if startsWith(line, "BG ") { result = ""; }
+        if result.length < 32000 { result += (result == "" ? "" : "\n") + line; }
+    }
+    return result;
+}
+
+// Two passes bound resident image data independently of the number of inputs.
+// The second pass reopens verified artifacts and reuses the first pass transforms.
+export fn integrateSnr(count: int, options: &SnrOptions, load: &fn(int):Result<Image,string>): Result<Image,string> {
+    const plan = planStack(count, options, load)?;
+    const plane = plan.width * plan.height;
+    const size = plane * plan.channels;
+    let sum: float[] = [];
+    let total: float[] = [];
+    sum.reserve(size);
+    total.reserve(size);
+    for (let i = 0; i < size; i += 1) { sum.push(0.0); total.push(0.0); }
+    let cards = clone(plan.cards);
+    const selection = &plan.selection;
+    let adaptive = selection.adaptive;
+    let metrics: SnrMeasure[] = [];
+    let weightSum = 0.0;
+    for (let i = 0; i < count; i += 1) {
+        const image = load(i)?;
+        validateImage(image)?;
+        if image.width != plan.width || image.height != plan.height || image.channels != plan.channels || rowsTopDown(image) != plan.topDown {
+            return Err(tr("Вход SNR изменился во время расчёта"));
+        }
+        const frame = new StackFrame {image: image, mapping: clone(plan.transforms[i])};
+        const identity = !options.align || i == options.reference;
+        // The sparse search only chooses boxes. Measure every reference
+        // pixel in those boxes before accumulating the full-size frame.
+        const dark = measure(frame, selection.background, identity, plan.topDown, true, false);
+        const light = measure(frame, selection.signal, identity, plan.topDown, true, options.medianSignal || options.background == null);
+        if dark == null || light == null { return Err(tr("В выделенных областях нет общих данных. Сместите их от края кадра")); }
+        if dark.sigma <= 0.0 { return Err(tr("Шум фона равен нулю. Выберите другую область")); }
+        if options.background == null && light.mean + light.median < options.threshold {
+            if !options.adaptive { return Err(tr("Сигнал ниже порога. Выберите области вручную или уменьшите порог")); }
+            adaptive = true;
+        }
+        const ratio = ((options.medianSignal ? light.median : light.mean) - dark.mean) / dark.sigma;
+        const weight = ratio * ratio;
+        weightSum += weight;
+        if !isFinite(weightSum) || ratio <= 0.0 || weight == 0.0 { return Err(tr("Некорректное отношение сигнал/шум")); }
+        metrics.pushMove(new SnrMeasure {ratio: ratio, db: 20.0 * unsafe log10Native(ratio), weight: weight});
+        for (let k = 0; k < size; k += 1) {
+            const offset = k % plane;
+            const sample = identity ? float(frame.image.samples[k]) :
+                sampleAt(frame, k - offset, offset % plan.width, offset / plan.width, false);
+            if !isFinite(sample) { continue; }
+            sum[k] += sample * weight;
+            total[k] += weight;
+        }
+    }
+    cards.push("HISTORY AP-SNR BG " + boxText(selection.background) + " SIG " + boxText(selection.signal));
+    cards.push("HISTORY AP-SNR " + (adaptive ? "adaptive" : options.background != null ? "manual" : "threshold") +
+        " REF " + toString(options.reference + 1) + (options.align ? " aligned" : " registered input"));
+    for (let i = 0; i < count; i += 1) {
+        const m = &metrics[i];
+        cards.push("HISTORY AP-SNR #" + toString(i + 1) + " SNR " + shortNumber(m.ratio) + " " + shortNumber(m.db) +
+            " dB " + shortNumber(100.0 * (m.weight / weightSum)) + "%");
+    }
+    let output: f32[] = [];
+    output.reserve(size);
+    for (let i = 0; i < size; i += 1) { output.push(total[i] > 0.0 ? f32(sum[i] / total[i]) : missingSample()); }
+    return Ok(new Image {width: plan.width, height: plan.height, channels: plan.channels, cards: cards, samples: output});
+}

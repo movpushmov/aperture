@@ -1,0 +1,67 @@
+import {Map} from "std/maps";
+import {ProcessingGraph} from "./graph";
+
+// Coordinates animate without invalidating connectivity. A tab or undo can
+// replace nodes without changing counts, so verify both endpoints and IDs.
+export struct CanvasIndex {
+    ids: int[] = [];
+    sources: int[] = [];
+    targets: int[] = [];
+    previous: int[] = [];
+    heads: int[] = [];
+    used: bool[] = [];
+    highlighted: int = 0;
+}
+
+fn matches(index: &CanvasIndex, graph: &ProcessingGraph): bool {
+    if graph.nodes.length != index.ids.length || graph.edges.length != index.sources.length { return false; }
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if graph.nodes[i].id != index.ids[i] { return false; }
+    }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const a = index.sources[i];
+        const b = index.targets[i];
+        if a < 0 || b < 0 || index.ids[a] != graph.edges[i].from || index.ids[b] != graph.edges[i].to { return false; }
+    }
+    return true;
+}
+
+export fn updateCanvasIndex(index: &mut CanvasIndex, graph: &ProcessingGraph, highlighted: int) {
+    if !matches(index, graph) {
+        index = new CanvasIndex {};
+        let positions = Map<int, int>.make();
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            const id = graph.nodes[i].id;
+            positions.set(id, i);
+            index.ids.push(id);
+            index.heads.push(-1);
+            index.used.push(false);
+        }
+        for (let i = 0; i < graph.edges.length; i += 1) {
+            const target = positions.get(graph.edges[i].to) ?? -1;
+            index.sources.push(positions.get(graph.edges[i].from) ?? -1);
+            index.targets.push(target);
+            const prior = target < 0 ? -1 : index.heads[target];
+            index.previous.push(prior);
+            if target >= 0 { index.heads[target] = i; }
+        }
+    }
+    if highlighted == index.highlighted { return; }
+    index.highlighted = highlighted;
+    let queue: int[] = [];
+    for (let i = 0; i < index.ids.length; i += 1) {
+        index.used[i] = highlighted != 0 && highlighted == index.ids[i];
+        if index.used[i] { queue.push(i); }
+    }
+    for (let i = 0; i < queue.length; i += 1) {
+        let edge = index.heads[queue[i]];
+        while edge >= 0 {
+            const source = index.sources[edge];
+            if source >= 0 && !index.used[source] {
+                index.used[source] = true;
+                queue.push(source);
+            }
+            edge = index.previous[edge];
+        }
+    }
+}

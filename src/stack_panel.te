@@ -1,0 +1,250 @@
+import {tr} from "./localization";
+import {control, ink, label, muted, panel, primary, processInput} from "./classic_widgets";
+import {min, max} from "std/math";
+import {clone} from "std/memory";
+import {fileName} from "std/path";
+import {toString} from "std/text";
+import {Align, Button, Column, Dialog, Node, Row, Scroll, Text, WindowSize} from "std/ui";
+import {ProcessField} from "./process_field";
+import {StackForm, StackMaster, StackMode, StackSensor, acceptedQualityCount, stackPageSize} from "./stack_form";
+
+
+export struct StackPanelActions {
+    inputs: fn(): void;
+    plan: fn(): void;
+    normalizationPlan: fn(): void = () => {};
+    analyze: fn(): void = () => {};
+    openQuality: fn(): void = () => {};
+    master: fn(StackMaster): void;
+    run: fn(): void;
+    cancel: fn(): void;
+    close: fn(): void;
+}
+
+fn button(key: u64, text: &string, width: float, selected: bool, press: fn(): void): Node =>
+    (new Button {key: key, value: text, width: width, size: 13.0, padding: 9.0, radius: 6.0, align: Align.Center,
+        background: selected ? primary : control, color: selected ? u32(0xff131920) : ink, onClick: press}).render();
+
+fn row(children: Node[]): Node => (new Row {gap: 6.0, children: children}).render();
+
+fn valueLabel(value: &string): string => match value {
+    "auto" => tr("Авто"), "bilinear" => tr("Билинейная"), "vng" => "VNG", "off" => tr("Выкл."),
+    "affine" => tr("Фон и масштаб"), "offset" => tr("Только фон"), "scale" => tr("Только масштаб"),
+    "sigma" => "Sigma", "winsorized" => "Winsorized", "percentile" => "Percentile", "minmax" => "MinMax",
+    "image" => tr("Стек"), "rejected" => tr("Все выбросы"), "low" => tr("Нижние"), "high" => tr("Верхние"),
+    _ => value,
+};
+
+fn frameName(path: &string): string => match fileName(path) { Ok(name) => name ?? path, Err(_) => path, };
+
+fn choices(key: u64, field: &ProcessField, width: float, perRow: int = 8): Node {
+    const input = clone(field.input);
+    const selected = input.value;
+    let buttons: Node[] = [];
+    let rows: Node[] = [label(field.name, 12.0, muted)];
+    for (let i = 0; i < field.choices.length; i += 1) {
+        if i > 0 && i % perRow == 0 {
+            rows.pushMove(row(buttons));
+            buttons = [];
+        }
+        const value = field.choices[i];
+        buttons.pushMove(button(key + u64(i), valueLabel(value), width, selected == value, () => { input.value = value; }));
+    }
+    rows.pushMove(row(buttons));
+    return (new Column {gap: 4.0, children: rows}).render();
+}
+
+fn setMode(form: &StackForm, mode: StackMode) {
+    if mode != StackMode.Drizzle && form.planBayer.value != "" {
+        form.error.value = tr("План для сырых кадров Bayer использует CFA Drizzle");
+        return;
+    }
+    if mode != StackMode.Drizzle && form.sensor.value == StackSensor.Cfa { form.sensor.value = StackSensor.Native; }
+    form.mode.value = mode;
+    form.error.value = "";
+}
+
+fn frameRows(form: &StackForm, width: float, change: fn(): void): Node[] {
+    const target = clone(form);
+    const paths = form.inputs.value;
+    let result: Node[] = [button(7007, tr("Выбрать кадры…"), 139.0, paths.length == 0, change)];
+    if paths.length == 0 { return result; }
+    const expand = form.allStackImages.value;
+    result.pushMove(label(expand ? tr("Файлов ") + toString(paths.length) + tr(" · Опора — первое изображение серии") :
+        tr("Кадров ") + toString(paths.length) + tr(" · Выберите опорный"), 13.0, ink));
+    const start = form.page.value * stackPageSize;
+    const active = form.reference.value;
+    for (let i = start; i < paths.length && i < start + stackPageSize; i += 1) {
+        const index = i;
+        const name = toString(i + 1) + "   " + frameName(paths[i]) + (!expand && i == active ? tr("   ·   Опорный") : "");
+        if expand { result.pushMove(label(name, 13.0, ink)); }
+        else { result.pushMove(button(u64(7100 + i), name, width - 8.0, i == active, () => { target.reference.value = index; })); }
+    }
+    if paths.length > stackPageSize {
+        let pager: Node[] = [];
+        if start > 0 { pager.pushMove(button(7034, tr("Предыдущие"), 126.0, false, () => { target.page.value -= 1; })); }
+        if start + stackPageSize < paths.length {
+            pager.pushMove(button(7035, tr("Следующие"), 126.0, false, () => { target.page.value += 1; }));
+        }
+        result.pushMove(row(pager));
+    }
+    return result;
+}
+
+fn masterRows(form: &StackForm, pick: fn(StackMaster): void): Node[] {
+    const target = clone(form);
+    const select = clone(pick);
+    const masters = form.masters.value;
+    let rows: Node[] = [label(tr("Калибровочные кадры"), 14.0, ink), row([
+        button(7040, "Bias…", 86.0, masters.bias != "", () => select(StackMaster.Bias)),
+        button(7041, "Dark…", 86.0, masters.dark != "", () => select(StackMaster.Dark)),
+        button(7042, "Flat…", 86.0, masters.flat != "", () => select(StackMaster.Flat)),
+    ])];
+    if masters.bias != "" || masters.dark != "" || masters.flat != "" {
+        rows.pushMove(label("Bias  " + (masters.bias == "" ? "—" : frameName(masters.bias)), 12.0, muted));
+        rows.pushMove(label("Dark  " + (masters.dark == "" ? "—" : frameName(masters.dark)), 12.0, muted));
+        rows.pushMove(label("Flat  " + (masters.flat == "" ? "—" : frameName(masters.flat)), 12.0, muted));
+        rows.pushMove(processInput(7043, form.darkScale, 200.0));
+        rows.pushMove(button(7044, tr("Убрать калибровку"), 161.0, false, () => {
+            target.setMaster(StackMaster.Bias, "");
+            target.setMaster(StackMaster.Dark, "");
+            target.setMaster(StackMaster.Flat, "");
+        }));
+    }
+    return rows;
+}
+
+fn rejectionRows(form: &StackForm, mode: StackMode, inside: float): Node[] {
+    const target = clone(form);
+    const algorithm = form.rejection.input.value;
+    const useMad = mode == StackMode.Mean && form.sigma.value;
+    let rows: Node[] = [choices(7086, form.rejection, min(133.0, (inside - 13.0) / 3.0), 3)];
+    if algorithm == "off" && mode == StackMode.Mean {
+        rows.pushMove(button(7006, tr("Отбраковка 3σ MAD"), 160.0, useMad, () => { target.sigma.value = !target.sigma.value; }));
+    }
+    if algorithm != "off" {
+        const unit = match algorithm { "minmax" => tr("Число крайних отсчётов"), "percentile" => tr("Доля от модуля медианы"), _ => tr("Пороги в σ"), };
+        rows.pushMove(label(unit, 13.0, ink));
+        const width = min(219.0, (inside - 7.0) * 0.5);
+        rows.pushMove(row([processInput(7092, form.rejectLow, width), processInput(7093, form.rejectHigh, width)]));
+    }
+    if algorithm != "off" || useMad {
+        rows.pushMove(choices(7096, form.product, min(125.0, (inside - 7.0) / 2.0), 2));
+    }
+    return rows;
+}
+
+export fn stackPanel(form: &StackForm, size: &WindowSize, running: bool, actions: &StackPanelActions): Node {
+    const target = clone(form);
+    const width = min(660.0, size.width - 24.0);
+    const inside = max(160.0, width - 44.0);
+    let body: Node[] = [label(tr("Сложение кадров"), 21.0, ink)];
+    if running {
+        body.pushMove(label(tr("Регистрация и интеграция кадров…"), 14.0, muted));
+        body.pushMove(button(7002, tr("Отменить расчёт"), 162.0, false, clone(actions.cancel)));
+    } else {
+        const mode = form.mode.value;
+        const sensor = form.sensor.value;
+        const plan = form.plan.value;
+        const normalized = plan != "" && form.normalizedPlan.value;
+        const quality = form.quality.value;
+        let settings: Node[] = [row([
+            button(7003, tr("Среднее"), 92.0, mode == StackMode.Mean, () => setMode(target, StackMode.Mean)),
+            button(7004, tr("Медиана"), 92.0, mode == StackMode.Median, () => setMode(target, StackMode.Median)),
+            button(7005, "Drizzle", 92.0, mode == StackMode.Drizzle, () => setMode(target, StackMode.Drizzle)),
+        ])];
+        if mode == StackMode.Drizzle {
+            settings.pushMove(choices(7050, form.scale, 46.0));
+            settings.pushMove(processInput(7055, form.drop, min(inside, 260.0)));
+            const cover = form.coverage.value;
+            settings.pushMove(button(7056, tr("Карта покрытия"), 150.0, cover, () => { target.coverage.value = !target.coverage.value; }));
+        }
+        settings.pushMove(row([
+            button(7057, tr("План регистрации…"), 154.0, plan != "" && !normalized, clone(actions.plan)),
+            button(7083, tr("План нормализации…"), 167.0, normalized, clone(actions.normalizationPlan)),
+        ]));
+        if plan != "" {
+            settings.pushMove(label(frameName(plan), 13.0, ink));
+            settings.pushMove(button(7058, tr("Использовать файлы"), 177.0, false, () => {
+                target.plan.value = ""; target.normalizedPlan.value = false; target.planBayer.value = ""; target.error.value = "";
+            }));
+        }
+        if plan == "" {
+            let review: Node[] = [button(82000, tr("Открыть отчёт…"), 147.0, false, clone(actions.openQuality))];
+            if quality != null || form.inputs.value.length > 0 {
+                review.pushMove(button(82001, quality == null ? tr("Оценить кадры") : tr("Проверить отбор"), 147.0, true, clone(actions.analyze)));
+            }
+            settings.pushMove(row(review));
+            if quality == null {
+                if form.inputs.value.length > 0 {
+                    settings.pushMove(button(82002, tr("Оценить все изображения в файлах"), 250.0, form.allImages.value,
+                        () => { target.allImages.value = !target.allImages.value; }));
+                }
+                settings.pushAll(frameRows(form, inside, clone(actions.inputs)));
+                settings.pushMove(button(82004, tr("Сложить все изображения в файлах"), 250.0, form.allStackImages.value,
+                    () => { target.allStackImages.value = !target.allStackImages.value; }));
+            } else {
+                settings.pushMove(label(tr("Отобрано ") + toString(acceptedQualityCount(quality)) + tr(" из ") +
+                    toString(quality.frames.length), 13.0, ink));
+                if quality.reference >= 0 {
+                    settings.pushMove(label(tr("Опорный · ") + frameName(quality.frames[quality.reference].source.path) + " #" +
+                        toString(quality.frames[quality.reference].source.index), 13.0, muted));
+                }
+                settings.pushMove(button(82003, tr("Снять отчёт"), 126.0, false, () => { target.quality.value = null; target.error.value = ""; }));
+            }
+        }
+        const fixedBayer = form.planBayer.value;
+        if fixedBayer != "" {
+            settings.pushMove(label("CFA Drizzle · " + valueLabel(fixedBayer), 13.0, ink));
+        } else {
+            let methods: Node[] = [button(7025, tr("Моно / RGB"), 113.0, sensor == StackSensor.Native, () => { target.sensor.value = StackSensor.Native; })];
+            if plan == "" {
+                methods.pushMove(button(7026, tr("Дебайеризация"), 135.0, sensor == StackSensor.Debayer, () => { target.sensor.value = StackSensor.Debayer; }));
+            }
+            if mode == StackMode.Drizzle {
+                methods.pushMove(button(7027, "CFA Drizzle", 113.0, sensor == StackSensor.Cfa, () => { target.sensor.value = StackSensor.Cfa; }));
+            }
+            settings.pushMove(row(methods));
+            if sensor != StackSensor.Native && !(plan != "" && sensor == StackSensor.Debayer) {
+                settings.pushMove(choices(7060, form.pattern, 59.0));
+            }
+        }
+        if !normalized {
+            settings.pushMove(choices(7076, form.normalization, min(144.0, (inside - 7.0) * 0.5), 2));
+            if form.normalization.input.value != "off" { settings.pushMove(processInput(7074, form.normSpacing, min(inside, 260.0))); }
+        }
+        if mode != StackMode.Drizzle { settings.pushAll(rejectionRows(form, mode, inside)); }
+        if plan == "" {
+            if sensor == StackSensor.Debayer { settings.pushMove(choices(7070, form.method, 112.0)); }
+            settings.pushMove(button(7023, tr("Регистрация по звёздам"), 206.0, form.align.value, () => { target.align.value = !target.align.value; }));
+            settings.pushMove(button(7024, tr("Косметическая коррекция"), 212.0, form.cosmetic.value,
+                () => { target.cosmetic.value = !target.cosmetic.value; }));
+            if quality == null {
+                const embedded = mode != StackMode.Median && form.xisfWeights.value;
+                const keyword = mode != StackMode.Median && form.fitsWeights.value;
+                if mode != StackMode.Median {
+                    settings.pushMove(row([
+                        button(82005, tr("Веса из XISF"), 147.0, embedded, () => {
+                            target.fitsWeights.value = false; target.xisfWeights.value = !target.xisfWeights.value;
+                        }),
+                        button(82006, tr("Вес из ключа FITS"), 150.0, keyword, () => {
+                            target.xisfWeights.value = false; target.fitsWeights.value = !target.fitsWeights.value;
+                        }),
+                    ]));
+                }
+                if keyword { settings.pushMove(processInput(82007, form.weightKeyword, min(inside, 250.0))); }
+                else if !embedded { settings.pushMove(processInput(7033, form.weights, min(inside, 320.0))); }
+            }
+            settings.pushAll(masterRows(form, clone(actions.master)));
+        }
+        const height: float = max(70.0, min(501.0, size.height - 186.0));
+        body.pushMove((new Scroll {key: 7008, height: height, gap: 8.0, children: settings}).render());
+        const error = form.error.value;
+        if error != "" { body.pushMove((new Text {value: error, size: 13.0, color: ink, maxLines: 3}).render()); }
+        const submitKey: u64 = mode == StackMode.Drizzle ? 7081 : mode == StackMode.Median ? 7082 : 7009;
+        body.pushMove(row([button(submitKey, tr("Собрать"), 120.0, true, clone(actions.run)),
+            button(7010, tr("Закрыть"), 90.0, false, clone(actions.close))]));
+    }
+    return (new Dialog {key: 7001, open: true, width: width, padding: 16.0, gap: 9.0, radius: 10.0,
+        background: panel, children: body, onDismiss: running ? clone(actions.cancel) : clone(actions.close)}).render();
+}

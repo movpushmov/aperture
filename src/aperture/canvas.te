@@ -1,0 +1,1285 @@
+import {tr} from "../localization";
+import {nodeLabel} from "./graph";
+import {CanvasIndex, updateCanvasIndex} from "./canvas-index";
+import {Preferences} from "./studio_state";
+import {wire} from "./graph-wire";
+import {reportFailure} from "../diagnostics";
+import {signalValue} from "./signal_tools";
+import {numberText} from "./values";
+import {openAuthor} from "./author";
+import {absFloat, floor, isFinite, max, min, pow, round} from "std/math";
+import {clone, read, write} from "std/memory";
+import {toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {Align, path, Canvas, Custom, Event, EventKind, Modifier, Node, UiPoint, UiRect, line, rect, requestRedraw, strokeRect, styledText, withClip} from "std/ui";
+import {ViewportPointer, viewportPointerLocation} from "../viewport_geometry";
+import {portTint, activeWire, accent, amber, fault, field, green, ink, muted, outline, paper, purple, surface} from "./appearance";
+import {iconPath, roundPhoto} from "./widgets";
+import {GraphReport, graphResult} from "./evaluate";
+import {Socket, Link, linkEdge, linkProblem, portX, portY, sameSocket, socketAt, socketName} from "./wiring";
+import {sourceDisplay} from "./sources";
+import {expandedCard, inputPorts, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, multiInput, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
+import {CameraPose, FoldOffset, focusMember, projectFocus, projectRows, GraphAppearance, advanceCamera, edgeAppearance, nodeAppearance, updateGraphAppearance} from "./graph_motion";
+import {elapsedMillis, nodeSelectMillis, processingWave, smoothStep, translucent} from "./motion";
+import {selectLane, cutGraphInput, GraphCompare, GraphDrag, GraphNavigation, GraphWorkspace, activeGraph, fromGraph, GraphThumbnail, PreviewSlot, cachedThumbnail, previewAnchor, assignCompare, moveGraphNode, rewireGraph, selectGraphNode} from "./session";
+
+const cardWidth = 174.0;
+const cardHeight = 108.0;
+const centerInsetX = 32.0;
+const centerInsetY = -8.0;
+
+struct ViewGeometry {
+    focusId: int = 0;
+    fold: float = 0.0;
+    scale: float;
+    originX: float;
+    originY: float;
+    bounds: UiRect;
+}
+
+fn graphBounds(graph: &ProcessingGraph): UiRect {
+    if graph.nodes.length == 0 { return new UiRect {x: 0.0, y: 0.0, width: cardWidth, height: cardHeight}; }
+    let left = graph.nodes[0].x;
+    let top = graph.nodes[0].y + 99.0 - 0.5 * cardHeightFor(graph.nodes[0]);
+    let right = left + cardWidth;
+    let bottom = graph.nodes[0].y + 9.0 + 0.5 * cardHeightFor(graph.nodes[0]);
+    for (let i = 1; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        left = min(left, node.x);
+        top = min(top, node.y + 99.0 - 0.5 * cardHeightFor(node));
+        right = max(right, node.x + cardWidth);
+        bottom = max(bottom, node.y + 9.0 + 0.5 * cardHeightFor(node));
+    }
+    return new UiRect {x: left, y: top, width: right - left, height: bottom - top};
+}
+
+fn targetLayout(session: &GraphWorkspace, graph: &mut ProcessingGraph, nav: &GraphNavigation, width: float, height: float): float {
+    if nav.fold == 0.0 { return 0.0; }
+    const requested = nav.fold < 0.0 ? 1.0 : nav.fold;
+    if nav.fold < 0.0 {
+        if width >= 808.0 || height < 475.0 { return 0.0; }
+        const original = graphBounds(graph);
+        // Keep a custom vertical or already wrapped layout as drawn.
+        if original.width < 760.0 || original.height > 0.72 * original.width { return 0.0; }
+        const factor = (width - min(128.0, width * 0.18)) / (original.width + 16.0);
+        if factor >= (height - 192.0) / 580.0 { return 0.0; }
+    }
+    return projectRows(graph, requested, session.foldOffsets.value) ? requested : 0.0;
+}
+
+fn cameraTarget(graph: &ProcessingGraph, nav: &GraphNavigation, picture: &UiRect, width: float, height: float, fold: float): CameraPose {
+    const innerWidth = min(fold > 0.0 ? 544.0 : 1180.0, max(1.0, width - min(128.0, width * 0.18)));
+    const innerHeight = max(1.0, height - 192.0);
+    const automatic = min(1.0, min(innerWidth / (picture.width + 16.0), innerHeight / (picture.height + 88.0)));
+    const scale = max(0.001, nav.focus ? max(0.7, automatic) * nav.zoom : nav.zoom > 0.0 ? nav.zoom : automatic);
+    const manual = nav.zoom > 0.0 && !nav.focus;
+    let x = manual ? nav.centerX : picture.x + picture.width * 0.5;
+    let y = manual ? nav.centerY : picture.y + picture.height * 0.5;
+    const focused = nav.focus ? nodeIndex(graph, graph.selected) : -1;
+    if focused >= 0 { x = graph.nodes[focused].x + cardWidth * 0.5; y = graph.nodes[focused].y + cardHeight * 0.5; }
+    return new CameraPose {focusId: focused < 0 ? 0 : graph.selected, focus: focused < 0 ? 0.0 : 1.0, zoom: scale, x: -x * scale, y: -y * scale, fold: fold};
+}
+
+fn geometry(pose: &CameraPose, bounds: &UiRect, canvas: &Canvas): ViewGeometry =>
+    new ViewGeometry {focusId: pose.focus > 0.5 ? pose.focusId : 0, fold: pose.fold, scale: pose.zoom, originX: canvas.x + canvas.width * 0.5 + centerInsetX + pose.x,
+        originY: canvas.y + canvas.height * 0.5 + centerInsetY + pose.y, bounds: clone(bounds)};
+
+fn presentedCamera(session: &GraphWorkspace, graph: &mut ProcessingGraph, canvas: &Canvas): ViewGeometry {
+    const shown = read(session.camera, motion => clone(motion.shown));
+    if shown != null {
+        if shown.fold > 0.0 { projectRows(graph, shown.fold, session.foldOffsets.value); }
+        const bounds = graphBounds(graph);
+        projectFocus(graph, shown.focusId, shown.focus);
+        return geometry(shown, bounds, canvas);
+    }
+    const nav = session.nav.peek();
+    const fold = targetLayout(session, graph, nav, canvas.width, canvas.height);
+    const bounds = graphBounds(graph);
+    const target = cameraTarget(graph, nav, bounds, canvas.width, canvas.height, fold);
+    projectFocus(graph, target.focusId, target.focus);
+    return geometry(target, bounds, canvas);
+}
+
+fn relativeZoom(graph: &ProcessingGraph, nav: &GraphNavigation, width: float, height: float, fold: float): string {
+    const bounds = graphBounds(graph);
+    const target = cameraTarget(graph, nav, bounds, width, height, fold);
+    const fit = cameraTarget(graph, new GraphNavigation {}, bounds, width, height, fold);
+    return toString(int(round(100.0 * target.zoom / fit.zoom))) + "%";
+}
+
+export fn zoomLabel(session: &GraphWorkspace, width: float, height: float): string {
+    const nav = session.nav.peek();
+    if nav.zoom <= 0.0 && !nav.focus { return "100%"; }
+    if nav.fold == 0.0 || (nav.fold < 0.0 && (width >= 808.0 || height < 475.0)) {
+        return fromGraph<string>(session, graph => relativeZoom(graph, nav, width, height, 0.0));
+    }
+    let graph = activeGraph(session);
+    const fold = targetLayout(session, graph, nav, width, height);
+    return relativeZoom(graph, nav, width, height, fold);
+}
+
+// Moving the camera changes the canvas and its zoom readout. Only focus
+// changes affect the layout of the surrounding controls.
+export fn navigateGraph(session: &GraphWorkspace, nav: GraphNavigation) {
+    session.nav.value = nav;
+    requestRedraw();
+}
+
+export fn changeGraphZoom(session: &GraphWorkspace, width: float, height: float, factor: float) {
+    let graph = activeGraph(session);
+    let nav = session.nav.peek();
+    const fold = targetLayout(session, graph, nav, width, height);
+    const target = cameraTarget(graph, nav, graphBounds(graph), width, height, fold);
+    nav.focus = false;
+    nav.fold = fold;
+    nav.zoom = max(0.06, min(3.0, target.zoom * factor));
+    nav.centerX = -target.x / target.zoom;
+    nav.centerY = -target.y / target.zoom;
+    navigateGraph(session, nav);
+}
+
+fn card(view: &ViewGeometry, node: &GraphNode): UiRect {
+    const photo = isImage(node);
+    return new UiRect {x: view.originX + view.scale * (node.x + (photo ? 3.0 : 0.0)),
+        y: view.originY + view.scale * (node.y + (cardHeight - cardHeightFor(node)) * 0.5),
+        width: view.scale * (photo ? cardWidth - 6.0 : cardWidth), height: view.scale * cardHeightFor(node)};
+}
+
+fn includes(area: &UiRect, x: float, y: float): bool =>
+    x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height;
+
+@cfg(os == "windows") {
+    // The desktop renderer caches a path as one reusable texture. Keep
+    // the 22-pixel spacing, including the centred origin on resize.
+    fn makeGridTile(): string {
+        let result = "";
+        for (let y = 0; y < 176; y += 22) {
+            for (let x = 0; x < 176; x += 22) {
+                result += "M" + toString(x) + " " + toString(y) + "h2v2h-2z";
+            }
+        }
+        return result;
+    }
+
+    const gridTile = makeGridTile();
+
+    fn tiledDots(canvas: &Canvas, ox: float, oy: float): bool {
+        for (let y = oy; y < canvas.height; y += 176.0) {
+            for (let x = ox; x < canvas.width; x += 176.0) {
+                if !path(gridTile, round(canvas.x + x) - 1.0, round(canvas.y + y) - 1.0, 1.0, 0xff2a2c32, u32(0), 0.0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+} else {
+    fn tiledDots(canvas: &Canvas, ox: float, oy: float): bool => false;
+}
+
+export fn grid(canvas: &Canvas, style: int) {
+    rect(canvas.x, canvas.y, canvas.width, canvas.height, 0.0, paper);
+    if style == 0 { return; }
+    const ox = canvas.width * 0.5 - floor(canvas.width / 44.0) * 22.0;
+    const oy = canvas.height * 0.5 - floor(canvas.height / 44.0) * 22.0;
+    if style == 1 && tiledDots(canvas, ox, oy) { return; }
+    for (let y = oy; y < canvas.height; y += 22.0) {
+        if style == 2 { line(canvas.x, canvas.y + y, canvas.x + canvas.width, canvas.y + y, 0.6, 0xff24262b); }
+        else {
+            for (let x = ox; x < canvas.width; x += 22.0) {
+                rect(round(canvas.x + x) - 1.0, round(canvas.y + y) - 1.0, 2.0, 2.0, 0.0, 0xff2a2c32);
+            }
+        }
+    }
+    if style == 2 {
+        for (let x = ox; x < canvas.width; x += 22.0) {
+            line(canvas.x + x, canvas.y, canvas.x + x, canvas.y + canvas.height, 0.6, 0xff24262b);
+        }
+    }
+}
+
+
+// In the return row of a long chain the input is on the right. Share
+// the orientation between rendering, pointer hit testing and thumbnails.
+fn reversedPorts(graph: &ProcessingGraph, index: &CanvasIndex | null): bool[] {
+    let result: bool[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) { result.push(false); }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        const a = index != null ? index.sources[i] : nodeIndex(graph, edge.from);
+        const b = index != null ? index.targets[i] : nodeIndex(graph, edge.to);
+        if a < 0 || b < 0 || edge.port == "mask" { continue; }
+        if graph.nodes[b].x + cardWidth < graph.nodes[a].x && absFloat(graph.nodes[b].y - graph.nodes[a].y) < cardHeight {
+            result[a] = true;
+            result[b] = true;
+        }
+    }
+    return result;
+}
+
+export fn nodeSummary(node: &GraphNode): string {
+    if node.kind == "source" { return sourceDisplay(node); }
+    if node.kind == "image" { return tr("Обработанный снимок"); }
+    if node.settings.tones != null { return node.kind == "stretch" ? tr("Уровни каналов") : tr("Кривые каналов"); }
+    if node.kind == "snr" { return tr("Веса SNR²"); }
+    if node.kind == "ghs" { return tr("Гиперболическое"); }
+    if node.kind == "align" { return tr("По звёздам"); }
+    if node.kind == "rgb-combine" { return "R · G · B"; }
+    if node.kind == "lrgb-combine" { return "L · R · G · B"; }
+    if node.kind == "mix" { return tr("Доля B · ") + signalValue(node.kind, node.settings.value); }
+    if node.kind == "deconvolution" { return toString(node.settings.iterations) + tr(" итераций"); }
+    if node.kind == "soften-mask" { return tr("Растушёвка · ") + numberText(node.settings.radius) + " px"; }
+    if node.kind == "builtin" { return node.command; }
+    if node.kind == "custom" || node.kind == "plugin" {
+        const definition = clone(node.definition);
+        if definition != null && definition.kind == "group" && definition.exposed < 0 { return tr("Параметры внутри ноды"); }
+        return (definition == null ? tr("Значение") : definition.parameter) + " · " + numberText(node.settings.value);
+    }
+    const caption = node.kind == "background" ? tr("Сила коррекции") : stepLabel(node.kind);
+    return caption + " · " + signalValue(node.kind, node.settings.value);
+}
+
+fn dot(x: float, y: float, color: u32, radius: float) {
+    rect(x - radius, y - radius, radius * 2.0, radius * 2.0, radius, color);
+}
+
+fn port(x: float, y: float, color: u32, opacity: float, mask: bool) {
+    if mask {
+        const shape = "M6 0 L12 6 L6 12 L0 6 Z";
+        path(shape, x - 6.0, y - 6.0, 1.0, translucent(color, opacity), translucent(paper, opacity), 1.6);
+    } else {
+        dot(x, y, translucent(paper, opacity), 5.3);
+        dot(x, y, translucent(color, opacity), 3.9);
+    }
+}
+
+fn readout(node: &GraphNode): string {
+    if node.kind == "deconvolution" { return toString(node.settings.iterations) + tr(" ит."); }
+    if node.kind == "soften-mask" { return numberText(node.settings.radius) + " px"; }
+    if node.kind == "plugin" || (node.kind == "custom" && (node.settings.value < -1.0 || node.settings.value > 1.0)) {
+        return numberText(node.settings.value);
+    }
+    if node.kind == "builtin" { return ""; }
+    const definition = clone(node.definition);
+    if definition != null && definition.kind == "group" {
+        const steps = clone(definition.steps) ?? [];
+        if definition.exposed < 0 || definition.exposed >= steps.length { return ""; }
+        return signalValue(steps[definition.exposed].kind, node.settings.value);
+    }
+    return signalValue(node.kind, node.settings.value);
+}
+
+fn lift(area: &UiRect, radius: float, opacity: float) {
+    // A contact shadow and a wider soft edge on the graph paper.
+    const alpha = [0.105, 0.089, 0.064, 0.040, 0.021, 0.010, 0.004];
+    for (let i = 0; i < alpha.length; i += 1) {
+        const d = float(i) * 3.0 - 5.5;
+        if radius + d <= 0.0 || area.height + d * 2.0 <= 0.0 { continue; }
+        strokeRect(area.x - d, area.y + 4.0 - d, area.width + d * 2.0, area.height + d * 2.0,
+            radius + d, 3.0, translucent(u32(0), opacity * alpha[i]));
+    }
+    strokeRect(area.x, area.y + 1.0, area.width, area.height, radius, 2.0, translucent(u32(0), opacity * 0.066));
+}
+
+fn markSocket(socket: &Socket, link: &Link, x: float, y: float, color: u32, opacity: float, mask: bool, hollow: bool) {
+    const hot = sameSocket(socket, link.hot);
+    const on = sameSocket(socket, link.start);
+    const tint = hot && link.error != "" ? fault : hot || on ? ink : color;
+    if hot || on { dot(x, y, translucent(hot && link.error != "" ? fault : color, 0.32 * opacity), 11.0); }
+    port(x, y, tint, opacity, mask);
+    if hollow && !on && !hot { dot(x, y, translucent(paper, opacity), 2.1); }
+}
+
+fn drawSockets(graph: &ProcessingGraph, node: &GraphNode, area: &UiRect, reverse: bool, link: &Link,
+    opacity: float, scale: float, dependency: bool) {
+    const input = portX(area, reverse, false);
+    const output = portX(area, reverse, true);
+    const normal = dependency ? activeWire : u32(0xffa6b6cd);
+    // Small fixed endpoints mark ownership. Large sockets accept gestures.
+    if isImage(node) {
+        const mask = producesMask(node);
+        const y = area.y + area.height * 0.5;
+        if node.kind == "image" { dot(input, y, translucent(accent, opacity), 2.5); }
+        markSocket(new Socket {id: node.id}, link, output, y, mask ? purple : accent, opacity, mask, false);
+        return;
+    }
+    const names = inputPorts(node);
+    for (let j = 0; j < names.length; j += 1) {
+        const name = names[j];
+        const py = area.y + area.height * portY(node, 0, name);
+        const branch = name == "mask";
+        const tint = branch || multiInput(node.kind) ? portTint(name) : normal;
+        const empty = graphInput(graph, node.id, name) == 0;
+        markSocket(new Socket {id: node.id, port: name}, link, input, py, tint, opacity, branch, empty);
+        if multiInput(node.kind) {
+            const x = reverse ? input - 58.0 * scale : input + 16.0 * scale;
+            styledText(portLabel(name), x, py - 7.5 * scale, 42.0 * scale, 12.5 * scale, translucent(tint, opacity),
+                1, 1, reverse ? Align.End : Align.Start);
+        }
+    }
+    const count = outputCount(node);
+    for (let i = 0; i < count; i += 1) {
+        const y = area.y + area.height * portY(node, i, "");
+        const chosen = i == shownLane(node);
+        if expandedCard(node) {
+            const title = count > 1 ? outputName(node, i) : node.kind == "mix" ? signalValue(node.kind, node.settings.value) : (node.kind == "align" || node.kind == "snr") ? tr("Кадр") : "RGB";
+            if chosen && count > 1 {
+                rect(area.x + 12.0 * scale, y - 13.0 * scale, area.width - 24.0 * scale, 26.0 * scale,
+                    7.0 * scale, translucent(0xff713b46, opacity * 0.78));
+            }
+            styledText(title, area.x + (reverse ? 20.0 : 38.0) * scale, y - 8.0 * scale, area.width - 58.0 * scale,
+                13.0 * scale, translucent(chosen ? ink : muted, opacity), 1, 1, reverse ? Align.Start : Align.End);
+        }
+        dot(output, y, translucent(maskAt(node, i) ? purple : u32(0xfff59899), opacity), 2.8);
+    }
+}
+
+fn drawLink(graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, reverse: &bool[], link: &Link) {
+    const active = link.start.id != 0;
+    if !active && link.hot.id == 0 { return; }
+    let text = "";
+    let color = accent;
+    if !active {
+        const site = &link.hot;
+        text = socketName(graph, site) + (site.port == "" ? tr("  ·  тяните ко входу") : tr("  ·  тяните к выходу"));
+        if site.port != "" && graphInput(graph, site.id, site.port, site.lane) != 0 {
+            text = socketName(graph, site) + tr("  ·  правая кнопка для отключения");
+        }
+    } else {
+        const at = nodeIndex(graph, link.start.id);
+        if at < 0 { return; }
+        const anchor = &graph.nodes[at];
+        const first = card(view, anchor);
+        const firstY = portY(anchor, link.start.lane, link.start.port);
+        const forward = link.start.port == "";
+        const end = link.hot.id == link.start.id ? -1 : nodeIndex(graph, link.hot.id);
+        let last = new UiRect {x: link.x, y: link.y, width: 0.0, height: 0.0};
+        let lastY = 0.0;
+        let flipped = reverse[at];
+        text = forward ? tr("Выберите вход  ·  Esc отменить") : tr("Выберите выход  ·  Esc отменить");
+        if end >= 0 {
+            const destination = &graph.nodes[end];
+            last = card(view, destination);
+            lastY = portY(destination, link.hot.lane, link.hot.port);
+            flipped = reverse[end];
+            const input = forward ? clone(link.hot) : clone(link.start);
+            color = link.error != "" ? fault : green;
+            text = link.error != "" ? link.error : tr("Подключить · ") + socketName(graph, input);
+        }
+        if forward { wire(first, last, firstY, lastY, false, true, 1.0, reverse[at], flipped, 1.0, color); }
+        else { wire(last, first, lastY, firstY, false, true, 1.0, flipped, reverse[at], 1.0, color); }
+    }
+    const width = min(canvas.width - 20.0, max(172.0, float(text.length) * 7.25 + 36.0));
+    const x = max(canvas.x + 10.0, min(canvas.x + canvas.width - width - 10.0, link.x - width * 0.5));
+    const y = link.y < canvas.y + 60.0 ? link.y + 25.0 : min(canvas.y + canvas.height - 40.0, link.y - 49.0);
+    rect(x, y, width, 30.0, 11.0, surface);
+    strokeRect(x, y, width, 30.0, 11.0, 1.0, outline);
+    styledText(text, x + 6.0, y + 7.0, width - 12.0, 12.5, color, 0, 1, Align.Center);
+}
+
+struct CanvasResults {
+    previews: PreviewSlot[];
+    report: GraphReport | null;
+    loading: bool;
+    processing: bool;
+    moving: bool;
+}
+
+fn drawCard(results: &CanvasResults, area: &UiRect, node: &GraphNode, graph: &ProcessingGraph,
+    compare: &GraphCompare, link: &Link, inRange: bool, scale: float, glow: float, pulse: float, opacity: float, dependency: bool, reverse: bool) {
+    const comparing = compare.mode != "off";
+    const firstSide = comparing && compare.a == node.id;
+    const selection = inRange || (comparing ? compare.b == node.id : node.id == graph.selected) || node.id == link.start.id;
+    const mask = producesMask(node);
+    const photo = isImage(node);
+    const row = graphResult(results.report, node.id, shownLane(node));
+    const phase = row?.state ?? "idle";
+    const border = phase == "failed" ? fault : phase == "running" ? amber : firstSide ? purple :
+        photo ? (selection ? u32(0xff91c5ff) : u32(0xff437ac2)) : (selection ? u32(0xffffa2aa) : u32(0xffb95862));
+    const fill = photo ? (selection ? u32(0xff203f67) : u32(0xff182d49)) :
+        (selection ? u32(0xff562b36) : u32(0xff3c222b));
+    const radius = (photo ? 18.0 : 14.0) * scale;
+    if scale > 0.28 {
+        if results.moving {
+            // The two visible shadow bands suffice during a wheel gesture.
+            // Do not build eight rounded meshes per card at each new scale.
+            strokeRect(area.x, area.y + 3.0, area.width, area.height, radius, 4.0, translucent(u32(0), opacity * 0.062));
+            strokeRect(area.x - 3.0, area.y + 1.0, area.width + 6.0, area.height + 6.0,
+                radius + 3.0, 3.0, translucent(u32(0), opacity * 0.030));
+        } else { lift(area, radius, opacity); }
+    }
+    if selection || phase == "running" {
+        const expand = (3.0 + 3.5 * (selection ? glow : pulse)) * scale;
+        rect(area.x - expand, area.y - expand, area.width + expand * 2.0, area.height + expand * 2.0,
+            radius + expand, translucent(border, opacity * (0.08 + 0.16 * (selection ? glow : pulse))));
+    }
+    rect(area.x, area.y, area.width, area.height, radius, translucent(fill, opacity));
+    strokeRect(area.x, area.y, area.width, area.height, radius, selection ? 1.65 : 1.0, translucent(border, opacity));
+    if scale < 0.28 { return; }
+    const x = area.x + 16.5 * scale;
+    const width = area.width - 33.0 * scale;
+    const color = translucent(photo ? accent : u32(0xffffabad), opacity);
+    const text = translucent(ink, opacity);
+    if photo {
+        const digest = row?.artifact?.sha256;
+        const thumb: GraphThumbnail | null = digest == null ? null : cachedThumbnail(results.previews, digest, mask, previewAnchor(graph, results.report, compare, node.id, mask));
+        const size = 150.0 * scale;
+        rect(area.x + 9.0 * scale, area.y + 9.0 * scale, size, 144.0 * scale, 10.0 * scale, translucent(paper, opacity));
+        if thumb != null && opacity > 0.05 {
+            const ratio = float(thumb.info.sourceWidth) / float(thumb.info.sourceHeight);
+            const w = min(size, 144.0 * scale * ratio);
+            const h = w / ratio;
+            match thumb.raster.draw(new Canvas {x: area.x + (area.width - w) * 0.5, y: area.y + 82.0 * scale - h * 0.5,
+                width: w, height: h, focused: false}) { Ok(_) => {}, Err(_) => {}, };
+            // Dim only the source stamp, never the inspector or exported pixels.
+            const brightness = node.kind == "source" && !selection ? 0.68 : 1.0;
+            if brightness * opacity < 1.0 {
+                rect(area.x + (area.width - w) * 0.5, area.y + 82.0 * scale - h * 0.5, w, h, 0.0,
+                    translucent(u32(0), 1.0 - brightness * opacity));
+            }
+        } else {
+            const waiting = phase == "running" || phase == "queued" || (results.loading && phase != "failed");
+            const symbol = waiting ? "clock" : node.kind;
+            path(iconPath(symbol), area.x + (area.width - 28.0 * scale) * 0.5, area.y + 68.0 * scale,
+                scale * 1.16, u32(0), translucent(phase == "failed" ? fault : muted, opacity), 1.5);
+        }
+        if thumb != null || !results.moving {
+            roundPhoto(area.x + 9.0 * scale, area.y + 9.0 * scale, size, 144.0 * scale, 11.0 * scale, translucent(fill, opacity));
+        }
+        path(iconPath(node.kind), x, area.y + 165.0 * scale, 0.8 * scale, u32(0), color, 1.55);
+        let named = false;
+        if node.kind == "source" {
+            for (let i = 0; i < graph.nodes.length; i += 1) {
+                if graph.nodes[i].kind == "source" && graph.nodes[i].id != node.id { named = true; break; }
+            }
+        }
+        const label = named ? sourceDisplay(node) : nodeLabel(node);
+        styledText(label, x + 26.0 * scale, area.y + 164.0 * scale, width - 26.0 * scale, (label.length >= 14 ? 11.4 : named || label.length > 11 ? 13.0 : 15.0) * scale, text, 0, 1);
+    } else if expandedCard(node) {
+        path(iconPath(node.kind), x, area.y + 9.0 * scale, 0.8 * scale, u32(0), color, 1.45);
+        styledText(nodeLabel(node), x + 24.0 * scale, area.y + 9.0 * scale, width - 20.0 * scale, 14.0 * scale, text, 0, 1);
+    } else {
+        path(iconPath(node.kind), x, area.y + 16.0 * scale, 1.16 * scale, u32(0), color, 1.45);
+        styledText(readout(node), x + 30.0 * scale, area.y + 20.0 * scale, width - 30.0 * scale, 15.6 * scale, color, 0, 1, Align.End);
+        styledText(nodeLabel(node), x, area.y + 69.0 * scale, width, (nodeLabel(node).length >= 14 ? 14.4 : 16.5) * scale, text, 0, 1);
+    }
+    if phase == "failed" || phase == "running" || phase == "queued" || (phase == "cached" && results.processing) {
+        const label = phase == "failed" ? tr("Ошибка") : phase == "running" ? tr("Пересчёт") : phase == "cached" ? tr("Из кэша") : tr("В очереди");
+        const status = phase == "running" ? amber : phase == "failed" ? fault : phase == "cached" ? green : muted;
+        dot(x, area.y + area.height + 15.0, translucent(status, opacity), phase == "running" ? 2.5 + 2.0 * pulse : 2.5);
+        styledText(label, x + 9.0, area.y + area.height + 7.0, area.width - 10.0, 12.0, translucent(status, opacity), 0, 1);
+    }
+    drawSockets(graph, node, area, reverse, link, opacity, scale, dependency);
+    if compare.a == node.id || compare.b == node.id {
+        const first = compare.a == node.id;
+        const tag = min(26.0, max(16.0, 30.0 * scale));
+        const tx = area.x + 11.0 * scale;
+        const ty = area.y - tag - 7.0 * scale;
+        rect(tx, ty, tag, tag, tag * 0.29, translucent(first ? u32(0xff3c344b) : u32(0xff29384f), opacity));
+        styledText(first ? "A" : "B", tx, ty + tag * 0.14, tag, tag * 0.57,
+            translucent(first ? u32(0xffd8c6fc) : accent, opacity), 1, 1, Align.Center);
+    }
+}
+
+fn miniBounds(canvas: &Canvas): UiRect =>
+    new UiRect {x: canvas.x + max(0.0, canvas.width - 152.0), y: canvas.y + max(0.0, canvas.height - 94.0),
+        width: 132.0, height: 74.0};
+
+fn minimap(canvas: &Canvas, graph: &ProcessingGraph, index: &CanvasIndex, view: &ViewGeometry,
+    appearance: &GraphAppearance, now: u64, reduced: bool, revision: u64 = 0) {
+    if canvas.width < 280.0 || canvas.height < 220.0 { return; }
+    const box = miniBounds(canvas);
+    const bounds = &view.bounds;
+    const scale = min((box.width - 18.0) / bounds.width, 50.0 / bounds.height);
+    const x = box.x + (box.width - bounds.width * scale) * 0.5;
+    const y = box.y + 37.0 - bounds.height * scale * 0.5;
+    const layer = revision == 0 ? 0 : beginMapLayer(revision, box);
+    let presented = layer == 1;
+    if layer == 2 {
+        const local = localMap(box);
+        paintMap(graph, index, bounds, appearance, now, reduced, local, scale, x + (local.x - box.x), y + (local.y - box.y));
+        presented = endLayer();
+    }
+    if !presented { paintMap(graph, index, bounds, appearance, now, reduced, box, scale, x, y); }
+    // The viewport follows the cursor on every frame.
+    const left = max(x, x + ((canvas.x - view.originX) / view.scale - bounds.x) * scale);
+    const top = max(y, y + ((canvas.y - view.originY) / view.scale - bounds.y) * scale);
+    const right = min(x + bounds.width * scale, x + ((canvas.x + canvas.width - view.originX) / view.scale - bounds.x) * scale);
+    const bottom = min(y + bounds.height * scale, y + ((canvas.y + canvas.height - view.originY) / view.scale - bounds.y) * scale);
+    if right > left && bottom > top { strokeRect(left, top, right - left, bottom - top, 3.0, 1.0, 0x697faefa); }
+}
+
+fn paintMap(graph: &ProcessingGraph, index: &CanvasIndex, bounds: &UiRect,
+    appearance: &GraphAppearance, now: u64, reduced: bool, box: &UiRect, scale: float, x: float, y: float) {
+    rect(box.x, box.y, box.width, box.height, 14.0, u32(0xff191a1e));
+    strokeRect(box.x, box.y, box.width, box.height, 14.0, 1.0, outline);
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        const start = index.sources[i];
+        const end = index.targets[i];
+        if start < 0 || end < 0 { continue; }
+        const a = &graph.nodes[start];
+        const b = &graph.nodes[end];
+        const ax = x + (a.x + cardWidth - bounds.x) * scale;
+        const ay = y + (a.y + cardHeight * 0.5 - bounds.y) * scale;
+        const bx = x + (b.x - bounds.x) * scale;
+        const by = y + (b.y + cardHeight * 0.5 - bounds.y) * scale;
+        const color = translucent(u32(0xff717986), reduced ? 1.0 : edgeAppearance(appearance, edge, now));
+        const mid = (ax + bx) * 0.5;
+        rect(min(ax, mid), ay - 0.5, absFloat(ax - mid), 1.0, 0.0, color);
+        rect(mid - 0.5, min(ay, by), 1.0, absFloat(ay - by), 0.0, color);
+        rect(min(mid, bx), by - 0.5, absFloat(bx - mid), 1.0, 0.0, color);
+    }
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        const color = isImage(node) ? accent : u32(0xffed7984);
+        const opacity = reduced ? 1.0 : nodeAppearance(appearance, node.id, now);
+        rect(x + (node.x - bounds.x) * scale, y + (node.y - bounds.y) * scale,
+            max(1.0, cardWidth * scale), max(1.0, cardHeight * scale), 2.0, translucent(color, opacity));
+    }
+}
+
+fn selectedBranch(graph: &ProcessingGraph, first: int): int[] {
+    if first == 0 || first == graph.selected { return []; }
+    return match groupMembers(graph, first, graph.selected) {
+        Ok(items) => items,
+        Err(_) => [],
+    };
+}
+
+fn memberIndex(items: &int[], index: int): bool {
+    for (let i = 0; i < items.length; i += 1) { if items[i] == index { return true; } }
+    return false;
+}
+
+fn rangeBox(view: &ViewGeometry, graph: &ProcessingGraph, items: &int[]): UiRect {
+    const head = card(view, graph.nodes[items[0]]);
+    let left = head.x;
+    let right = head.x + head.width;
+    let top = head.y;
+    let bottom = head.y + head.height;
+    for (let i = 1; i < items.length; i += 1) {
+        const box = card(view, graph.nodes[items[i]]);
+        left = min(left, box.x);
+        right = max(right, box.x + box.width);
+        top = min(top, box.y);
+        bottom = max(bottom, box.y + box.height);
+    }
+    const margin = max(5.0, min(16.0, view.scale * 18.0));
+    return new UiRect {x: left - margin, y: top - margin, width: right - left + 2.0 * margin,
+        height: bottom - top + 2.0 * margin};
+}
+
+fn rangeLabel(canvas: &Canvas, bounds: &UiRect): UiRect =>
+    new UiRect {x: max(canvas.x + 4.0, min(canvas.x + canvas.width - 108.0, bounds.x + 6.0)),
+        y: max(canvas.y + 4.0, min(canvas.y + canvas.height - 30.0, bounds.y - 32.0)), width: 104.0, height: 28.0};
+
+fn paintRange(view: &ViewGeometry, graph: &ProcessingGraph, items: &int[], canvas: &Canvas) {
+    if items.length < 2 { return; }
+    const bounds = rangeBox(view, graph, items);
+    if bounds.x + bounds.width < canvas.x || bounds.y + bounds.height < canvas.y ||
+        bounds.x > canvas.x + canvas.width || bounds.y > canvas.y + canvas.height { return; }
+    // Parallel branches and wrapped chains must never look like part of a group.
+    let isolated = true;
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if memberIndex(items, i) { continue; }
+        const box = card(view, graph.nodes[i]);
+        if box.x < bounds.x + bounds.width && box.y < bounds.y + bounds.height &&
+            box.x + box.width > bounds.x && box.y + box.height > bounds.y { isolated = false; break; }
+    }
+    if isolated {
+        rect(bounds.x, bounds.y, bounds.width, bounds.height, 20.0, 0x102966ca);
+        strokeRect(bounds.x, bounds.y, bounds.width, bounds.height, 20.0, 1.0, 0x9987b5fd);
+    }
+    const size = items.length;
+    const digit = size % 10;
+    const suffix = size % 100 >= 11 && size % 100 <= 14 ? tr(" нод") :
+        digit == 1 ? tr(" нода") : digit >= 2 && digit <= 4 ? tr(" ноды") : tr(" нод");
+    const label = rangeLabel(canvas, bounds);
+    styledText(toString(size) + suffix + "   ···", label.x + 2.0, label.y + 4.0, label.width - 4.0, 13.0, accent, 0, 1);
+}
+
+fn drawGraph(session: &GraphWorkspace, canvas: &Canvas): Result<null, string> {
+    write(session.lastCanvas, last => { last = clone(canvas); });
+    const nav = session.nav.peek();
+    const prefs = session.studio.prefs.value;
+    const reduced = session.reducedMotion.value || !prefs.motion;
+    const now = monotonicNanos();
+    const drag = read(session.drag, current => clone(current));
+    const snap = reduced || drag.active;
+    // The normal pan / zoom path can borrow the book. A private projection is
+    // needed only while a gesture or layout animation modifies node positions.
+    const flat = nav.fold == 0.0 || (nav.fold < 0.0 && (canvas.width >= 808.0 || canvas.height < 475.0));
+    if flat && !nav.focus && !(drag.active && drag.mode == "node") &&
+        read(session.camera, current => (current.shown?.focus ?? 0.0) == 0.0 &&
+            (current.shown?.fold ?? 0.0) == 0.0 && current.target.focus == 0.0 && current.target.fold == 0.0) {
+        return fromGraph<Result<null, string>>(session, graph => {
+            const bounds = graphBounds(graph);
+            const target = cameraTarget(graph, nav, bounds, canvas.width, canvas.height, 0.0);
+            const pose = write(session.camera, current => advanceCamera(current, target, now, snap));
+            return paintGraph(session, canvas, graph, null, pose, geometry(pose, bounds, canvas), prefs, reduced, now);
+        });
+    }
+    let graph = activeGraph(session);
+    const fold = targetLayout(session, graph, nav, canvas.width, canvas.height);
+    const target = cameraTarget(graph, nav, graphBounds(graph), canvas.width, canvas.height, fold);
+    const pose = write(session.camera, current => advanceCamera(current, target, now, snap));
+    if pose.fold != fold {
+        graph = activeGraph(session);
+        if pose.fold > 0.0 { projectRows(graph, pose.fold, session.foldOffsets.value); }
+    }
+    // Preview the position in the projected copy. Publishing the book here
+    // would rebuild the inspector, tabs and toolbar for every pointer sample.
+    if drag.active && drag.mode == "node" {
+        const at = nodeIndex(graph, drag.id);
+        if at >= 0 {
+            graph.nodes[at].x = drag.x;
+            graph.nodes[at].y = drag.y;
+        }
+    }
+    const view = geometry(pose, graphBounds(graph), canvas);
+    const minimapGraph: ProcessingGraph | null = prefs.minimap && pose.focus > 0.0 ? clone(graph) : null;
+    projectFocus(graph, pose.focusId, pose.focus);
+    return paintGraph(session, canvas, graph, minimapGraph, pose, view, prefs, reduced, now);
+}
+
+@cfg(os == "windows") {
+    import native fn setZoomTiles(enabled: int): int from "teyra_ui_native.dll" as "ap_ui_graph_zoom";
+
+    import native fn layerBegin(revision: u64, ox: float, oy: float, zoom: float,
+        x: float, y: float, w: float, h: float, moving: int): int from "teyra_ui_native.dll" as "ap_ui_layer_begin";
+    import native fn layerOffset(axis: int): float from "teyra_ui_native.dll" as "ap_ui_layer_offset";
+    import native fn layerFinish(): int from "teyra_ui_native.dll" as "ap_ui_layer_finish";
+
+    fn beginLayer(session: &GraphWorkspace, view: &ViewGeometry, canvas: &Canvas, moving: bool): int {
+        const revision = session.sceneRevision.peek();
+        return unsafe layerBegin(revision, view.originX, view.originY, view.scale, canvas.x, canvas.y,
+            canvas.width, canvas.height, moving ? 1 : 0);
+    }
+
+    fn beginMapLayer(revision: u64, box: &UiRect): int =>
+        unsafe layerBegin(revision, box.x, box.y, 1.0, box.x - 1.0, box.y - 1.0,
+            box.width + 2.0, box.height + 2.0, 2);
+
+    fn localMap(box: &UiRect): UiRect => new UiRect {x: box.x - unsafe layerOffset(0),
+        y: box.y - unsafe layerOffset(1), width: box.width, height: box.height};
+
+    fn layerCanvas(): Canvas => new Canvas {x: 0.0, y: 0.0, width: unsafe layerOffset(2),
+        height: unsafe layerOffset(3), focused: false};
+
+    fn layerView(view: &ViewGeometry): ViewGeometry {
+        let local = clone(view);
+        local.originX -= unsafe layerOffset(0);
+        local.originY -= unsafe layerOffset(1);
+        return local;
+    }
+
+    fn endLayer(): bool => unsafe layerFinish() == 1;
+
+    fn beginZoomTiles(session: &GraphWorkspace, view: &ViewGeometry): bool {
+        const changing = write(session.camera, camera => {
+            const changed = camera.paintedZoom > 0.0 && (camera.paintedZoom != view.scale ||
+                camera.paintedX != view.originX || camera.paintedY != view.originY);
+            camera.paintedZoom = view.scale;
+            camera.paintedX = view.originX;
+            camera.paintedY = view.originY;
+            return changed;
+        });
+        // Only extend the settle deadline when the camera actually moved.
+        // Other redraws during the gesture must not restart the timer.
+        return unsafe setZoomTiles(changing ? 1 : 2) != 0;
+    }
+
+    fn endZoomTiles() { unsafe setZoomTiles(0); }
+} else {
+    fn beginLayer(session: &GraphWorkspace, view: &ViewGeometry, canvas: &Canvas, moving: bool): int => 0;
+    fn beginMapLayer(revision: u64, box: &UiRect): int => 0;
+    fn localMap(box: &UiRect): UiRect => clone(box);
+    fn layerCanvas(): Canvas => new Canvas {x: 0.0, y: 0.0, width: 0.0, height: 0.0, focused: false};
+    fn endLayer(): bool => false;
+    fn layerView(view: &ViewGeometry): ViewGeometry => clone(view);
+    fn beginZoomTiles(session: &GraphWorkspace, view: &ViewGeometry): bool => false;
+    fn endZoomTiles() {}
+}
+
+fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph, minimapGraph: &ProcessingGraph | null,
+    pose: &CameraPose, view: &ViewGeometry, prefs: &Preferences, reduced: bool, now: u64): Result<null, string> {
+    const topology = read(session.topology, current => current);
+    write(session.appearance, current => { updateGraphAppearance(current, graph, topology, now, reduced); });
+    const compare = session.compare.value;
+    const link = session.link.value;
+    const start = read(session.selectionStart, value => value);
+    const glow = reduced || start == 0 ? 0.0 : 1.0 - smoothStep(elapsedMillis(start, now) / nodeSelectMillis);
+
+    const highlighted = prefs.highlight ? (compare.mode == "off" ? graph.selected : compare.b) : 0;
+    const index = write(session.canvasIndex, current => {
+        updateCanvasIndex(current, graph, highlighted);
+        return clone(current);
+    });
+    const branch = selectedBranch(graph, session.studio.rangeStart.value);
+    grid(canvas, prefs.grid);
+    paintRange(view, graph, branch, canvas);
+    const moving = beginZoomTiles(session, view);
+    // Only rigid, fully settled content can be reprojected. Draw dynamic
+    // overlays, the minimap and grid at the live camera position.
+    const stable = pose.fold == 0.0 && pose.focus == 0.0 && pose.focusId == 0 &&
+        link.start.id == 0 && link.hot.id == 0 && glow == 0.0 && session.currentTask.value == null &&
+        !read(session.drag, drag => drag.mode == "node") &&
+        (reduced || read(session.appearance, appearance => now >= appearance.until));
+    const layer = stable ? beginLayer(session, view, canvas, moving) : 0;
+    let presented = layer == 1;
+    if layer == 2 {
+        const local = layerView(view);
+        const area = layerCanvas();
+        paintNodes(session, area, graph, pose, local, compare, link, index, branch, reduced, glow, now, moving);
+        presented = endLayer();
+    }
+    if !presented {
+        paintNodes(session, canvas, graph, pose, view, compare, link, index, branch, reduced, glow, now, moving);
+    }
+    if moving { endZoomTiles(); }
+    read(session.appearance, appearance => {
+        if prefs.minimap {
+            if minimapGraph != null { minimap(canvas, minimapGraph, index, view, appearance, now, reduced); }
+            else { minimap(canvas, graph, index, view, appearance, now, reduced,
+                presented ? session.sceneRevision.peek() : u64(0)); }
+        }
+    });
+    return Ok(null);
+}
+
+fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph, pose: &CameraPose,
+    view: &ViewGeometry, compare: &GraphCompare, link: &Link, index: &CanvasIndex, branch: &int[],
+    reduced: bool, glow: float, now: u64, moving: bool) {
+    const results = new CanvasResults {
+        moving: moving,
+        previews: session.previews.value,
+        report: session.report.value,
+        loading: session.previewTask.value != null,
+        processing: session.currentTask.value != null
+    };
+    const pulse = reduced || !results.processing ? 0.0 : processingWave(elapsedMillis(0, now));
+    const reverse = reversedPorts(graph, index);
+    read(session.appearance, appearance => {
+        for (let i = 0; i < graph.edges.length; i += 1) {
+            const edge = &graph.edges[i];
+            const source = index.sources[i];
+            const end = index.targets[i];
+            if source < 0 || end < 0 { continue; }
+            const progress = reduced ? 1.0 : edgeAppearance(appearance, edge, now);
+            const visible = pose.focusId == 0 || edge.from == pose.focusId || edge.to == pose.focusId;
+            const selected = index.used[end] || (memberIndex(branch, source) && memberIndex(branch, end));
+            const replacing = (link.start.id == edge.to && link.start.port == edge.port && link.start.lane == edgeInput(edge)) ||
+                (link.start.id != 0 && link.hot.id == edge.to && link.hot.port == edge.port && link.hot.lane == edgeInput(edge));
+            const tint = multiInput(graph.nodes[end].kind) ? portTint(edge.port) : u32(0);
+            wire(card(view, graph.nodes[source]), card(view, graph.nodes[end]),
+                portY(graph.nodes[source], edgeOutput(edge), ""), portY(graph.nodes[end], edgeInput(edge), edge.port),
+                edge.port == "mask" || (graph.nodes[end].kind == "image" && producesMask(graph.nodes[end])), selected, progress, reverse[source], reverse[end],
+                (visible ? 1.0 : 1.0 - pose.focus) * (replacing ? 0.25 : 1.0), tint);
+        }
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            const node = &graph.nodes[i];
+            const area = card(view, node);
+            if area.x + area.width < canvas.x || area.x > canvas.x + canvas.width ||
+                area.y + area.height < canvas.y || area.y > canvas.y + canvas.height { continue; }
+            const visible = focusMember(graph, pose.focusId, node.id);
+            const opacity = (reduced ? 1.0 : nodeAppearance(appearance, node.id, now)) * (visible ? 1.0 : 1.0 - pose.focus);
+            if opacity > 0.0 { drawCard(results, area, node, graph, compare, link, memberIndex(branch, i), view.scale, glow, pulse, opacity, index.used[i], reverse[i]); }
+        }
+        drawLink(graph, view, canvas, reverse, link);
+    });
+}
+
+fn findSocket(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event, start: &Socket): Socket {
+    for (let i = graph.nodes.length - 1; i >= 0; i -= 1) {
+        const node = &graph.nodes[i];
+        if !focusMember(graph, view.focusId, node.id) { continue; }
+        const area = card(view, node);
+        const site = socketAt(graph, node, area, reverse[i], event.x, event.y, start);
+        if site.id != 0 { return site; }
+        if includes(area, event.x, event.y) { break; }
+    }
+    return new Socket {};
+}
+
+export fn cancelLink(session: &GraphWorkspace) {
+    const link = session.link.value;
+    if link.start.id != 0 || link.hot.id != 0 { session.link.value = new Link {}; requestRedraw(); }
+}
+
+fn finishLink(session: &GraphWorkspace, from: &Socket, to: &Socket) {
+    cancelLink(session);
+    if to.id == 0 || sameSocket(from, to) { return; }
+    match linkEdge(from, to) {
+        Ok(edge) => rewireGraph(session, edge.from, edge.to, edge.port, edgeOutput(edge), edgeInput(edge)),
+        Err(reason) => { session.notice.value = reason; },
+    }
+}
+
+fn pressSocket(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event): bool {
+    const link = session.link.value;
+    const site = findSocket(graph, view, reverse, event, link.start);
+    const contextual = event.code != 0 || (event.flags & Modifier.Control) != 0;
+    if link.start.id != 0 {
+        if contextual { cancelLink(session); }
+        else { finishLink(session, link.start, site); }
+        return true;
+    }
+    cancelLink(session);
+    if site.id == 0 { return false; }
+    if contextual {
+        if site.port != "" { cutGraphInput(session, site.id, site.port, site.lane); }
+        return true;
+    }
+    session.link.value = new Link {start: clone(site), hot: site, x: event.x, y: event.y,
+        downX: event.x, downY: event.y, pressed: true};
+    requestRedraw();
+    return true;
+}
+
+fn trackSockets(session: &GraphWorkspace, event: &Event, canvas: &Canvas) {
+    let link = session.link.value;
+    if link.pressed && (absFloat(event.x - link.downX) > 4.0 || absFloat(event.y - link.downY) > 4.0) { link.moved = true; }
+    if event.kind == EventKind.PointerUp && !link.pressed { return; }
+    let graph = activeGraph(session);
+    const view = presentedCamera(session, graph, canvas);
+    const site = findSocket(graph, view, reversedPorts(graph, null), event, link.start);
+    if event.kind == EventKind.PointerUp {
+        if link.moved { finishLink(session, link.start, site); return; }
+        link.pressed = false;
+    }
+    const active = link.start.id != 0;
+    const changed = !sameSocket(site, link.hot);
+    if !active && !changed { return; }
+    if changed {
+        link.error = active && site.id != 0 && site.id != link.start.id ? linkProblem(graph, link.start, site) : "";
+        link.hot = site;
+    }
+    link.x = event.x;
+    link.y = event.y;
+    session.link.value = link;
+    requestRedraw();
+}
+
+// The renderer sends captured drag events to Custom and unpressed motion
+// to the window. Use the same projected card bounds in both paths.
+export fn trackGraphSockets(session: &GraphWorkspace, event: &Event, overGraph: bool) {
+    if (event.kind == EventKind.Focus && event.key == 0 && event.code == 0) ||
+        event.kind == EventKind.Resized || event.kind == EventKind.PointerCancel ||
+        (event.kind == EventKind.PointerDown && !overGraph) {
+        cancelLink(session);
+        return;
+    }
+    if event.kind != EventKind.PointerMove || event.key != 0 { return; }
+    if !overGraph {
+        const state = session.link.value;
+        if state.hot.id != 0 { reportFailure(session.link.update(value => { value.hot = new Socket {}; value.error = ""; })); requestRedraw(); }
+        return;
+    }
+    const canvas = read(session.lastCanvas, last => clone(last));
+    if canvas != null { trackSockets(session, event, canvas); }
+}
+
+fn clickGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, event: &Event): bool {
+    const reverse = reversedPorts(graph, null);
+    if session.studio.prefs.value.minimap && canvas.width >= 280.0 && canvas.height >= 220.0 && includes(miniBounds(canvas), event.x, event.y) {
+        const mini = miniBounds(canvas);
+        const x = max(0.0, min(1.0, (event.x - mini.x - 8.0) / (mini.width - 16.0)));
+        const y = max(0.0, min(1.0, (event.y - mini.y - 8.0) / (mini.height - 16.0)));
+        navigateGraph(session, new GraphNavigation {fold: view.fold, zoom: max(0.48, view.scale),
+            centerX: view.bounds.x + x * view.bounds.width, centerY: view.bounds.y + y * view.bounds.height});
+        return true;
+    }
+    const reduced = session.reducedMotion.value || !session.studio.prefs.value.motion;
+    const now = monotonicNanos();
+    if pressSocket(session, graph, view, reverse, event) { return true; }
+    const first = session.studio.rangeStart.value;
+    const branch = selectedBranch(graph, first);
+    if branch.length > 1 {
+        const label = rangeLabel(canvas, rangeBox(view, graph, branch));
+        if includes(label, event.x, event.y) {
+            session.studio.menuX.value = label.x;
+            session.studio.menuY.value = label.y + label.height;
+            session.modal.value = "selection";
+            return true;
+        }
+    }
+    for (let i = graph.nodes.length - 1; i >= 0; i -= 1) {
+        const node = &graph.nodes[i];
+        if !focusMember(graph, view.focusId, node.id) { continue; }
+        if !reduced && read(session.appearance, appearance => nodeAppearance(appearance, node.id, now)) < 0.06 { continue; }
+        const box = card(view, node);
+        if !includes(box, event.x, event.y) { continue; }
+        session.studio.menuX.value = event.x;
+        session.studio.menuY.value = event.y + 8.0;
+        const contextual = event.code != 0 || (event.flags & Modifier.Control) != 0;
+        if !contextual && outputCount(node) > 1 && absFloat(event.x - (box.x + box.width * 0.5)) < box.width * 0.38 {
+            for (let k = 0; k < outputCount(node); k += 1) {
+                if absFloat(event.y - box.y - box.height * portY(node, k, "")) < 11.0 * view.scale {
+                    selectLane(session, node.id, k);
+                    return true;
+                }
+            }
+        }
+        if contextual && memberIndex(branch, i) {
+            session.modal.value = "selection";
+            return true;
+        }
+        if (event.flags & Modifier.Shift) != 0 && graph.selected != 0 && graph.selected != node.id {
+            const anchor = first != 0 ? first : graph.selected;
+            if anchor != node.id {
+                match groupMembers(graph, anchor, node.id) {
+                    Ok(indices) => {
+                        if indices.length > 1 {
+                            selectGraphNode(session, node.id);
+                            session.studio.rangeStart.value = anchor;
+                            session.notice.value = "";
+                            return true;
+                        }
+                    },
+                    Err(error) => { session.notice.value = error; return true; },
+                };
+            }
+        }
+        session.studio.rangeStart.value = 0;
+        selectGraphNode(session, node.id);
+        if contextual {
+            session.modal.value = node.kind == "image" ? "result" : "selection";
+            return true;
+        }
+        if (node.definition?.kind ?? "") == "group" || (node.definition?.teyra ?? "") != "" {
+            if session.studio.lastCard.value == node.id && elapsedMillis(session.studio.lastClick.value, now) < 380.0 {
+                session.studio.lastCard.value = 0;
+                openAuthor(session, 0, true);
+                return true;
+            }
+            session.studio.lastCard.value = node.id;
+            session.studio.lastClick.value = now;
+        } else { session.studio.lastCard.value = 0; }
+        write(session.drag, drag => { drag = new GraphDrag {mode: "node", id: node.id, startX: event.x,
+            startY: event.y, anchorX: (event.x - view.originX) / view.scale - node.x,
+            anchorY: (event.y - view.originY) / view.scale - node.y}; });
+        return true;
+    }
+    session.studio.rangeStart.value = 0;
+    write(session.drag, drag => { drag = new GraphDrag {mode: "pan", startX: event.x, startY: event.y}; });
+    return true;
+}
+
+fn scrollGraphZoom(session: &GraphWorkspace, pointer: &ViewportPointer, canvas: &Canvas, factor: float) {
+    const shown = read(session.camera, camera => clone(camera.shown));
+    const view = match shown {
+        pose: CameraPose => geometry(pose, new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0}, canvas),
+        null => {
+            let graph = activeGraph(session);
+            presentedCamera(session, graph, canvas)
+        },
+    };
+    const nav = session.nav.peek();
+    const previous = nav.zoom > 0.0 && !nav.focus ? nav.zoom : view.scale;
+    const zoom = max(0.06, min(3.0, previous * factor));
+    if zoom == previous { return; }
+    const middleX = canvas.x + canvas.width * 0.5 + centerInsetX;
+    const middleY = canvas.y + canvas.height * 0.5 + centerInsetY;
+    const mouse = viewportPointerLocation(pointer);
+    let x = middleX;
+    let y = middleY;
+    if mouse != null && mouse.x >= canvas.x && mouse.x < canvas.x + canvas.width &&
+        mouse.y >= canvas.y && mouse.y < canvas.y + canvas.height {
+        x = mouse.x;
+        y = mouse.y;
+    }
+    const centerX = (x - view.originX) / view.scale - (x - middleX) / zoom;
+    const centerY = (y - view.originY) / view.scale - (y - middleY) / zoom;
+    // Consecutive wheel events often arrive before the next draw. Anchor
+    // each one to the preceding event, without restarting the fit animation.
+    const pose = new CameraPose {zoom: zoom, fold: view.fold, x: -centerX * zoom, y: -centerY * zoom};
+    write(session.camera, motion => { advanceCamera(motion, pose, monotonicNanos(), true); });
+    navigateGraph(session, new GraphNavigation {zoom: zoom, fold: view.fold, centerX: centerX, centerY: centerY});
+}
+
+// Apply the pointer delta to the one edited card. A resize, fit or zoom
+// alone must not rewrite any graph position or mark the project dirty.
+fn moveDisplayedNode(session: &GraphWorkspace, id: int, fold: float, x: float, y: float) {
+    let graph = activeGraph(session);
+    const at = nodeIndex(graph, id);
+    if at < 0 { return; }
+    const originalX = graph.nodes[at].x;
+    const originalY = graph.nodes[at].y;
+    let offsets = session.foldOffsets.value;
+    if fold > 0.0 { projectRows(graph, fold, offsets); }
+    const dx = max(-90000.0, min(90000.0, originalX + x - graph.nodes[at].x)) - originalX;
+    const dy = max(-90000.0, min(90000.0, originalY + y - graph.nodes[at].y)) - originalY;
+    let found = false;
+    for (let i = 0; i < offsets.length; i += 1) {
+        if offsets[i].id == id {
+            offsets[i].x += dx;
+            offsets[i].y += dy;
+            found = true;
+            break;
+        }
+    }
+    if !found { offsets.pushMove(new FoldOffset {id: id, x: dx, y: dy}); }
+    session.foldOffsets.value = offsets;
+    moveGraphNode(session, id, originalX + dx, originalY + dy);
+}
+
+export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event: &Event, canvas: &Canvas): bool {
+    if event.kind == EventKind.PointerCancel {
+        cancelLink(session);
+        write(session.drag, drag => { drag = new GraphDrag {}; });
+        requestRedraw();
+        return true;
+    }
+    if event.kind == EventKind.Scroll && isFinite(event.y) && event.y != 0.0 {
+        if read(session.drag, drag => drag.mode != "") { return true; }
+        const factor = 1.0 + min(360.0, absFloat(event.y)) / 150.0;
+        scrollGraphZoom(session, pointer, canvas, event.y > 0.0 ? factor : 1.0 / factor);
+        return true;
+    }
+    if event.kind == EventKind.PointerDown {
+        let graph = activeGraph(session);
+        const view = presentedCamera(session, graph, canvas);
+        return clickGraph(session, graph, view, canvas, event);
+    }
+    if event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp { return false; }
+    if session.link.value.start.id != 0 {
+        trackSockets(session, event, canvas);
+        return true;
+    }
+    let movement = read(session.drag, drag => clone(drag));
+    if movement.mode == "" { return false; }
+    const dx = event.x - movement.startX;
+    const dy = event.y - movement.startY;
+    if isFinite(dx) && isFinite(dy) && (movement.active || absFloat(dx) > 1.0 || absFloat(dy) > 1.0) {
+        const middleX = canvas.x + canvas.width * 0.5 + centerInsetX;
+        const middleY = canvas.y + canvas.height * 0.5 + centerInsetY;
+        let nav = session.nav.peek();
+        if !movement.active {
+            let graph = activeGraph(session);
+            const view = presentedCamera(session, graph, canvas);
+            nav = new GraphNavigation {zoom: view.scale, fold: view.fold, centerX: (middleX - view.originX) / view.scale,
+                centerY: (middleY - view.originY) / view.scale};
+            if movement.mode == "pan" {
+                movement.anchorX = (movement.startX - view.originX) / view.scale;
+                movement.anchorY = (movement.startY - view.originY) / view.scale;
+            }
+            movement.active = true;
+            write(session.drag, drag => { drag = clone(movement); });
+            navigateGraph(session, clone(nav));
+        }
+        const offsetX = (event.x - middleX) / nav.zoom;
+        const offsetY = (event.y - middleY) / nav.zoom;
+        if movement.mode == "node" {
+            const x = nav.centerX + offsetX - movement.anchorX;
+            const y = nav.centerY + offsetY - movement.anchorY;
+            if event.kind == EventKind.PointerUp {
+                moveDisplayedNode(session, movement.id, nav.fold, x, y);
+            } else {
+                write(session.drag, drag => { drag.x = x; drag.y = y; });
+                requestRedraw();
+            }
+        } else {
+            nav.centerX = movement.anchorX - offsetX;
+            nav.centerY = movement.anchorY - offsetY;
+            navigateGraph(session, nav);
+        }
+    }
+    if event.kind == EventKind.PointerUp { write(session.drag, drag => { drag = new GraphDrag {}; }); }
+    return true;
+}
+
+export fn graphCanvas(session: &GraphWorkspace, pointer: &ViewportPointer, width: float, height: float): Node {
+    const target = clone(session);
+    const trackedPointer = clone(pointer);
+    // Track changes for the custom canvas without cloning its input data.
+    reportFailure(session.previews.inspect(_ => {}));
+    reportFailure(session.studio.prefs.inspect(_ => {}));
+    reportFailure(session.book.inspect(_ => {}));
+    reportFailure(session.report.inspect(_ => {}));
+    reportFailure(session.compare.inspect(_ => {}));
+    reportFailure(session.studio.rangeStart.inspect(_ => {}));
+    reportFailure(session.foldOffsets.inspect(_ => {}));
+    return (new Custom {key: 610100, label: tr("Граф обработки"), width: width, height: height,
+        capturePointer: true, drawResult: canvas => withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => drawGraph(target, canvas)),
+        handle: (event, canvas) => handleGraph(target, trackedPointer, event, canvas)}).render();
+}
+
+export fn drawGraphStamp(graph: &ProcessingGraph, x: float, y: float, w: float, h: float) {
+    const bounds = graphBounds(graph);
+    const kx = (w - 12.0) / bounds.width;
+    const ky = (h - 12.0) / bounds.height;
+    const ox = x + 6.0 + (cardWidth * 0.5 - bounds.x) * kx;
+    const oy = y + 6.0 + (cardHeight * 0.5 - bounds.y) * ky;
+    rect(x, y, w, h, 9.0, paper);
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        const a = nodeIndex(graph, edge.from);
+        const b = nodeIndex(graph, edge.to);
+        if a < 0 || b < 0 { continue; }
+        line(ox + graph.nodes[a].x * kx, oy + graph.nodes[a].y * ky,
+            ox + graph.nodes[b].x * kx, oy + graph.nodes[b].y * ky, 1.0, edge.port == "mask" ? purple : 0xff64748c);
+    }
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        rect(ox + node.x * kx - 4.0, oy + node.y * ky - 3.0, 8.0, 6.0, 2.0,
+            isImage(node) ? accent : 0xffed7984);
+    }
+}
+
+// Small file sheets show ports and operation symbols at readable sizes.
+// Keep the editable graph's geometry and the full-size shelf preview intact.
+fn flowMap(canvas: &Canvas, graph: &ProcessingGraph, reverse: &bool[]) {
+    if graph.nodes.length == 0 { return; }
+    const bounds = graphBounds(graph);
+    const dx = max(0.0, bounds.width - cardWidth);
+    const dy = max(0.0, bounds.height - cardHeight);
+    const k = min(1.0, min((canvas.width - 4.0) / (dx * 0.36 + 66.0), canvas.height / (dy * 0.24 + 42.0)));
+    const sx = max(0.0, canvas.width - 68.0 * k) / max(1.0, dx);
+    const sy = max(0.0, canvas.height - 44.0 * k) / max(1.0, dy);
+    let cells: UiRect[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        const terminal = isImage(node);
+        const w = (terminal ? 64.0 : 44.0) * k;
+        const h = (terminal ? 36.0 : 42.0) * k;
+        cells.pushMove(new UiRect {x: canvas.x + (canvas.width - w) * 0.5 + (node.x - bounds.x - dx * 0.5) * sx,
+            y: canvas.y + (canvas.height - h) * 0.5 + (node.y - bounds.y - dy * 0.5) * sy, width: w, height: h});
+    }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        const a = nodeIndex(graph, edge.from);
+        const b = nodeIndex(graph, edge.to);
+        if a < 0 || b < 0 { continue; }
+        wire(cells[a], cells[b], portY(graph.nodes[a], edgeOutput(edge), ""), portY(graph.nodes[b], edgeInput(edge), edge.port),
+            edge.port == "mask" || (graph.nodes[b].kind == "image" && producesMask(graph.nodes[b])), true, 1.0, reverse[a], reverse[b], 1.0, u32(0));
+    }
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        const area = &cells[i];
+        const terminal = isImage(node);
+        const selected = graph.selected == node.id;
+        const mask = producesMask(node);
+        const color = terminal ? accent : u32(0xffffabad);
+        rect(area.x, area.y, area.width, area.height, k * 10.0, terminal ? u32(0xff203f67) : u32(0xff562b36));
+        if selected || node.kind == "source" {
+            strokeRect(area.x, area.y, area.width, area.height, k * 10.0, 1.0, color);
+        }
+        if k < 0.28 { continue; }
+        if terminal {
+            styledText(node.kind == "source" ? tr("Вход") : tr("Выход"), area.x, area.y + 9.0 * k, area.width,
+                13.0 * k, ink, 0, 1, Align.Center);
+        } else {
+            path(iconPath(node.kind), area.x + 11.0 * k, area.y + 10.0 * k, 0.92 * k, u32(0), color, 1.6);
+        }
+    }
+}
+
+export fn templateCanvas(input: &ProcessingGraph, width: float, height: float, key: u64): Node {
+    const graph = clone(input);
+    const reverse = reversedPorts(graph, null);
+    return (new Custom {key: key, label: tr("Схема графа"), width: width, height: height, drawResult: canvas => {
+        flowMap(canvas, graph, reverse);
+        return Ok(null);
+    }}).render();
+}
+
+// Keep saved node coordinates. Give the two terminal ports a smaller footprint
+// than image cards and center their connections on the operations' midline.
+fn storedGraph(canvas: &Canvas, graph: &ProcessingGraph, reverse: &bool[], zoom: float, center: &UiPoint): Result<null, string> {
+    const bounds = graphBounds(graph);
+    const dx = max(0.0, bounds.width - cardWidth);
+    const dy = max(0.0, bounds.height - cardHeight);
+    const virtualWidth = max(280.0, dx * 0.95 + 122.0);
+    const virtualHeight = max(162.0, dy * 0.806 + 104.0);
+    const k = min(1.119, min(canvas.width / virtualWidth, canvas.height / virtualHeight)) * zoom;
+    const cx = canvas.x + canvas.width * 0.5 + center.x;
+    const cy = canvas.y + canvas.height * 0.5 + center.y;
+    let cells: UiRect[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        const terminal = isImage(node);
+        const w = (terminal ? (node.kind == "source" ? 108.0 : 90.0) : 180.0) * k;
+        const h = (terminal ? 48.0 : 96.0) * k;
+        const localX = node.x - bounds.x - dx * 0.5;
+        const x = terminal ? localX * 0.95 : localX * 1.04 + 14.0;
+        const y = node.y - bounds.y - dy * 0.5;
+        cells.pushMove(new UiRect {x: cx + x * k - w * 0.5,
+            y: cy + y * 0.806 * k - h * 0.5, width: w, height: h});
+    }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        const a = nodeIndex(graph, edge.from);
+        const b = nodeIndex(graph, edge.to);
+        if a < 0 || b < 0 { continue; }
+        wire(cells[a], cells[b], portY(graph.nodes[a], edgeOutput(edge), ""), portY(graph.nodes[b], edgeInput(edge), edge.port),
+            edge.port == "mask" || (graph.nodes[b].kind == "image" && producesMask(graph.nodes[b])), true, 1.0, reverse[a], reverse[b], 1.0, u32(0));
+    }
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        const a = &cells[i];
+        const input = node.kind == "source";
+        const terminal = input || node.kind == "image";
+        const mask = producesMask(node);
+        const color = terminal ? accent : u32(0xffffabad);
+        const radius = (terminal ? 24.0 : 16.0) * k;
+        if k > 0.28 { lift(a, radius, 1.0); }
+        rect(a.x, a.y, a.width, a.height, radius, terminal ? u32(0xff182d49) : u32(0xff3c222b));
+        strokeRect(a.x + 0.5, a.y + 0.5, max(1.0, a.width - 1.0), max(1.0, a.height - 1.0),
+            max(0.0, radius - 0.5), 1.0, terminal ? u32(0xff437ac2) : u32(0xffb95862));
+        if k < 0.24 { continue; }
+        const x = a.x + 14.0 * k;
+        const y = a.y + (terminal ? 14.0 : 16.0) * k;
+        path(iconPath(node.kind), x, y, (terminal ? 0.78 : 0.86) * k, u32(0), terminal ? muted : color, 1.55);
+        styledText(terminal ? (input ? tr("Вход") : tr("Выход")) : nodeLabel(node), x + 28.0 * k, y,
+            a.width - (terminal ? 42.0 : 46.0) * k, (terminal ? 13.8 : 15.5) * k, ink, 0, 1);
+        if !terminal {
+            const amount = readout(node);
+            const label = node.kind == "star-mask" ? tr("Порог") : node.kind == "deconvolution" ? tr("Итерации") :
+                node.kind == "custom" ? node.definition?.parameter ?? "" : stepLabel(node.kind);
+            const sw = (amount.length > 4 ? 65.0 : 42.0) * k;
+            const lineY = a.y + 61.0 * k;
+            if amount != "" { styledText(label, x, lineY, 149.0 * k - sw, 13.0 * k, muted, 0, 1); }
+            styledText(amount, a.x + a.width - 14.0 * k - sw, lineY, sw, 13.4 * k, ink, 0, 1, Align.End);
+        }
+        const left = a.x + (reverse[i] ? a.width : 0.0);
+        const right = a.x + (reverse[i] ? 0.0 : a.width);
+        for (let slot = 0; slot < outputCount(node); slot += 1) {
+            port(right, a.y + a.height * portY(node, slot, ""), maskAt(node, slot) ? purple : color, 1.0, maskAt(node, slot));
+            if slot > 0 { continue; }
+            const names = inputPorts(node);
+            for (let j = 0; j < names.length; j += 1) {
+                port(left, a.y + a.height * portY(node, slot, names[j]), portTint(names[j]), 1.0, names[j] == "mask");
+            }
+        }
+    }
+    return Ok(null);
+}
+
+export fn shelfCanvas(session: &GraphWorkspace, input: &ProcessingGraph, width: float, height: float): Node {
+    const graph = clone(input);
+    const reverse = reversedPorts(graph, null);
+    const studio = clone(session.studio);
+    const zoom = studio.shelfZoom.value;
+    const center = studio.shelfCenter.value;
+    return (new Custom {key: 660045, label: tr("Схема графа"), width: width, height: height, capturePointer: true,
+        handle: (event, canvas) => {
+            if event.kind == EventKind.PointerCancel { studio.shelfDrag.value = null; return true; }
+            if event.kind == EventKind.PointerDown && event.code == 0 {
+                studio.shelfDrag.value = new UiPoint {x: event.x - center.x, y: event.y - center.y};
+                return true;
+            }
+            const grab = studio.shelfDrag.value;
+            if grab == null || (event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp) { return false; }
+            const limitX = canvas.width * max(1.0, zoom) * 0.5;
+            const limitY = canvas.height * max(1.0, zoom) * 0.5;
+            studio.shelfCenter.value = new UiPoint {x: max(-limitX, min(limitX, event.x - grab.x)),
+                y: max(-limitY, min(limitY, event.y - grab.y))};
+            if event.kind == EventKind.PointerUp { studio.shelfDrag.value = null; }
+            return true;
+        },
+        drawResult: canvas => {
+            withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => storedGraph(canvas, graph, reverse, zoom, center))?;
+            return Ok(null);
+        }}).render();
+}

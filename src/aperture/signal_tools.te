@@ -1,0 +1,87 @@
+import {round} from "std/math";
+import {toString} from "std/text";
+import {intensityText, numberText} from "./values";
+
+export struct SignalTool {
+    kind: string;
+    title: string;
+    category: string;
+    parameter: string;
+    note: string;
+    search: string;
+    initial: float;
+    mask: bool = false;
+    radius: bool = false;
+}
+
+export const signalTools = [
+    new SignalTool {kind: "exposure", title: "Экспозиция", category: "Тон", parameter: "Экспокоррекция",
+        note: "Множитель 2 в степени EV. Отрицательные пиксели сохраняются.", search: "ev gain", initial: 0.625},
+    new SignalTool {kind: "pedestal", title: "Смещение нуля", category: "Тон", parameter: "Смещение",
+        note: "Добавляет одинаковое смещение ко всем каналам без отсечения.", search: "bias offset pedestal", initial: 0.51},
+    new SignalTool {kind: "asinh", title: "Растяжение Asinh", category: "Тон", parameter: "Сила растяжения",
+        note: "Поднимает слабый сигнал по кривой asinh. Сохраняет знак, ноль и единицу.", search: "arcsinh", initial: 0.32},
+    new SignalTool {kind: "compress", title: "Сжатие светов", category: "Тон", parameter: "Сила сжатия",
+        note: "Плавно сжимает яркие области, не обрезая значения выше единицы.", search: "hdr highlights", initial: 0.24},
+    new SignalTool {kind: "negative", title: "Негатив", category: "Тон", parameter: "Доля негатива",
+        note: "Смешивает исходник с инверсией 1 − x без ограничения диапазона.", search: "invert инверсия", initial: 1.0},
+    new SignalTool {kind: "saturation", title: "Насыщенность", category: "Цвет", parameter: "Насыщенность",
+        note: "Меняет насыщенность по яркости или исходной насыщенности RGB.", search: "saturation rgb", initial: 0.6},
+    new SignalTool {kind: "green-cast", title: "Подавление зелёного", category: "Цвет", parameter: "Сила коррекции",
+        note: "Ослабляет избыток зелёного над средним красного и синего. Для RGB.", search: "green cast rgb", initial: 0.75},
+    new SignalTool {kind: "red-blue", title: "Цветовой баланс", category: "Цвет", parameter: "Красный / синий",
+        note: "Меняет баланс красного и синего, зелёного и пурпурного по яркости RGB.", search: "warmth цвет баланс rgb", initial: 0.55},
+    new SignalTool {kind: "chroma-denoise", title: "Цветовой шум", category: "Цвет", parameter: "Шумоподавление",
+        note: "Сглаживает цветовые разности, оставляя яркость пикселя прежней. Для RGB.", search: "chroma color noise rgb", initial: 0.65, radius: true},
+    new SignalTool {kind: "red-plane", title: "Красный канал R", category: "Каналы", parameter: "Усиление",
+        note: "Извлекает красную плоскость RGB в моно. При 0 EV значения сохраняются точно.", search: "red channel extraction rgb", initial: 0.5},
+    new SignalTool {kind: "green-plane", title: "Зелёный канал G", category: "Каналы", parameter: "Усиление",
+        note: "Извлекает зелёную плоскость RGB в моно. При 0 EV значения сохраняются точно.", search: "green channel extraction rgb", initial: 0.5},
+    new SignalTool {kind: "blue-plane", title: "Синий канал B", category: "Каналы", parameter: "Усиление",
+        note: "Извлекает синюю плоскость RGB в моно. При 0 EV значения сохраняются точно.", search: "blue channel extraction rgb", initial: 0.5},
+    new SignalTool {kind: "luminance", title: "Яркость L", category: "Каналы", parameter: "Усиление",
+        note: "Вычисляет монохромную яркость с весами Rec. 709 для линейного RGB. Не ограничивает диапазон.", search: "luminance lrgb channel", initial: 0.5},
+    new SignalTool {kind: "red-excess", title: "Избыток красного", category: "Каналы", parameter: "Вычесть фон G/B",
+        note: "Из красного канала вычитает долю среднего G и B. Отрицательная часть разности сохраняется.", search: "red excess continuum rgb разность", initial: 1.0},
+    new SignalTool {kind: "median", title: "Медиана 3×3", category: "Структура", parameter: "Сила фильтра",
+        note: "Подавляет одиночные выбросы медианой соседей в каждом канале.", search: "median горячие пиксели", initial: 1.0},
+    new SignalTool {kind: "high-pass", title: "Высокие частоты", category: "Структура", parameter: "Вычесть размытие",
+        note: "Вычитает размытую копию кадра. Сохраняет отрицательную часть разности.", search: "high pass детали", initial: 1.0, radius: true},
+    new SignalTool {kind: "bright-impulses", title: "Светлые выбросы", category: "Структура", parameter: "Сила коррекции",
+        note: "Ослабляет локальные максимумы до уровня ближайшего по яркости соседа в окне 3 × 3. Звёзды можно защитить маской.", search: "hot pixels cosmetic горячие пиксели", initial: 0.75},
+    new SignalTool {kind: "lights-mask", title: "Маска светов", category: "Маски", parameter: "Нижний порог",
+        note: "Плавно выделяет яркие области выше порога. Выход от 0 до 1.", search: "luminance lights яркость", initial: 0.45, mask: true},
+    new SignalTool {kind: "darks-mask", title: "Маска теней", category: "Маски", parameter: "Верхний порог",
+        note: "Защищает яркие области, выделяя слабый сигнал ниже порога.", search: "luminance darks тени", initial: 0.35, mask: true},
+    new SignalTool {kind: "midtones-mask", title: "Маска полутонов", category: "Маски", parameter: "Ширина",
+        note: "Выделяет средние тона вокруг 0,5. Плавный спад сохраняет тени и света защищёнными.", search: "midtones яркость", initial: 0.8, mask: true},
+    new SignalTool {kind: "saturation-mask", title: "Маска насыщенности", category: "Маски", parameter: "Нижний порог",
+        note: "Выделяет насыщенные цвета по отношению размаха RGB к максимуму. Нейтральные участки защищены.", search: "color saturation chroma hsv rgb", initial: 0.2, mask: true},
+    new SignalTool {kind: "dilate-mask", title: "Расширение маски", category: "Маски", parameter: "Сила расширения",
+        note: "Расширяет светлые области по максимуму в окне 3 × 3.", search: "dilate dilation морфология", initial: 1.0, mask: true},
+    new SignalTool {kind: "erode-mask", title: "Сужение маски", category: "Маски", parameter: "Сила сужения",
+        note: "Сокращает светлые области по минимуму в окне 3 × 3.", search: "erode erosion морфология", initial: 1.0, mask: true},
+    new SignalTool {kind: "invert-mask", title: "Инверсия маски", category: "Маски", parameter: "Доля инверсии",
+        note: "Меняет местами защищённые и открытые области маски.", search: "invert mask", initial: 1.0, mask: true},
+];
+
+export fn signalIndex(kind: &string): int {
+    const tools = signalTools;
+    for (let i = 0; i < tools.length; i += 1) {
+        if tools[i].kind == kind { return i; }
+    }
+    return -1;
+}
+
+export fn channelTool(kind: &string): bool =>
+    kind == "red-plane" || kind == "green-plane" || kind == "blue-plane" || kind == "luminance" || kind == "red-excess";
+
+// Graph steps and saved packs share the normalized control. Always display
+// physical units in the editor, inspector and graph where appropriate.
+export fn signalValue(kind: &string, amount: float): string {
+    if kind == "exposure" || (channelTool(kind) && kind != "red-excess") { return numberText(round((amount - 0.5) * 800.0) / 100.0) + " EV"; }
+    if kind == "red-blue" { return numberText(round((amount - 0.5) * 200.0) / 100.0) + " EV"; }
+    if kind == "pedestal" { return numberText(round((amount - 0.5) * 200.0) / 1000.0); }
+    if kind == "saturation" { return toString(int(round(amount * 200.0))) + "%"; }
+    return intensityText(amount);
+}

@@ -1,0 +1,144 @@
+import {AtomicWriteMode} from "std/fs/atomic";
+import {print} from "std/io";
+import {clone, share} from "std/memory";
+import {parse} from "std/schema";
+import {startsWith, toString} from "std/text";
+import {embeddedViewId} from "./documents_ids";
+import {FitsChecksumStatus, verifyFitsFile} from "./fits_checksum";
+import {writeExportFrames, writeExportImage} from "./format_export";
+import {ExportParameters, settingsFor} from "./export_parameters";
+import {AstroSource, astroSource} from "./formats";
+import {LiveImage} from "./image_views";
+import {loadFrameAt} from "./jobs";
+import {closeProject, loadProject} from "./project";
+import {parseViewOptions} from "./view_bindings";
+
+export const formatUsage =
+    "  yasip-cli convert [OPTIONS] OUTPUT INPUT [INDEX]\n" +
+    "  yasip-cli convert --all [OPTIONS] OUTPUT INPUT\n" +
+    "  yasip-cli pack [OPTIONS] OUTPUT --view ID FILE [--view-frame ID FILE INDEX ...]\n" +
+    "  yasip-cli project export [OPTIONS] OUTPUT PROJECT [ID ...]\n" +
+    "  yasip-cli verify-fits [--require] INPUT\n" +
+    "  FITS: --compression gzip1|gzip2, --tile WxH, --level 0..9, --checksum fits|none. A .fz output defaults to gzip2.\n" +
+    "  XISF: --compression none|zlib|lz4|lz4hc|zstd, --level 1..100, --shuffle|--no-shuffle, --checksum ALGORITHM|none.";
+
+struct Options {
+    first: int;
+    all: bool = false;
+    output: ExportParameters = new ExportParameters {};
+}
+
+fn integer(text: &string, description: &string): Result<int,string> {
+    return match parse<int>(text) { Ok(value) => Ok(value), Err(_) => Err("Invalid " + description + ": " + text) };
+}
+
+fn optionsAt(args: &string[], start: int, canUseAll: bool): Result<Options,string> {
+    let options = new Options {first:start};
+    while options.first < args.length && startsWith(args[options.first],"--") {
+        const flag = args[options.first]; options.first += 1;
+        if flag == "--" { break; }
+        if flag == "--all" && canUseAll && !options.all { options.all = true; }
+        else if flag == "--zlib" && options.output.codec == null { options.output.codec = "zlib"; }
+        else if (flag == "--shuffle" || flag == "--no-shuffle") && options.output.shuffle == null { options.output.shuffle = flag == "--shuffle"; }
+        else {
+            if options.first >= args.length { return Err("Missing value or unknown export option " + flag); }
+            const value = args[options.first]; options.first += 1;
+            if flag == "--compression" && options.output.codec == null { options.output.codec = value; }
+            else if flag == "--checksum" && options.output.checksum == null { options.output.checksum = value; }
+            else if flag == "--level" && options.output.level == null { options.output.level = integer(value,"compression level")?; }
+            else if flag == "--tile" && options.output.tile == null { options.output.tile = value; }
+            else { return Err("Unknown, repeated or inapplicable export option " + flag); }
+        }
+    }
+    return Ok(options);
+}
+
+
+fn allFrames(source: &AstroSource): Result<LiveImage[],string> {
+    const stamp = source.snapshot()?;
+    const available = source.imagesForSet()?;
+    let names: string[] = []; let frames: LiveImage[] = [];
+    for (let i = 0; i < available.length; i += 1) {
+        const info = &available[i];
+        const id = embeddedViewId(info.name,names);
+        names.push(id);
+        frames.pushMove(new LiveImage {id:id, image:share(source.loadFrame(info)?)});
+    }
+    source.verifySnapshot(stamp)?;
+    return Ok(frames);
+}
+
+export fn convertImages(args: &string[]): Result<null,string> {
+    const options = optionsAt(args,1,true)?;
+    const count = args.length - options.first;
+    if count != 2 && (count != 3 || options.all) { return Err(formatUsage); }
+    const path = args[options.first];
+    const settings = settingsFor(path,options.output)?;
+    const source = astroSource(args[options.first+1])?;
+    if options.all { writeExportFrames(path,allFrames(source)?,AtomicWriteMode.CreateNew,settings)?; }
+    else {
+        let index: int | null = null;
+        if count == 3 { index = integer(args[options.first+2],"image index")?; }
+        writeExportImage(path,source.load(index)?,AtomicWriteMode.CreateNew,settings)?;
+    }
+    print("Saved " + path); return Ok(null);
+}
+
+export fn packImages(args: &string[]): Result<null,string> {
+    const options = optionsAt(args,1,false)?;
+    if options.first >= args.length { return Err(formatUsage); }
+    const path = args[options.first]; const settings = settingsFor(path,options.output)?;
+    const views = parseViewOptions(args,options.first+1)?;
+    if views.start != args.length || views.bindings.length == 0 || views.targetId != "" || views.mask != null { return Err(formatUsage); }
+    let frames: LiveImage[] = [];
+    for (let i = 0; i < views.bindings.length; i += 1) {
+        const binding = &views.bindings[i];
+        frames.pushMove(new LiveImage {id:binding.id, image:share(loadFrameAt(binding.path,binding.index)?)});
+    }
+    writeExportFrames(path,frames,AtomicWriteMode.CreateNew,settings)?;
+    print("Saved " + path); return Ok(null);
+}
+
+export fn exportProject(args: &string[]): Result<null,string> {
+    const options = optionsAt(args,2,false)?;
+    if args.length < options.first+2 { return Err(formatUsage); }
+    const output = args[options.first]; const settings = settingsFor(output,options.output)?;
+    const project = loadProject(args[options.first+1])?;
+    defer { closeProject(project); }
+    let frames: LiveImage[] = [];
+    if args.length == options.first+2 {
+        for (let i = 0; i < project.documents.length; i += 1) {
+            const doc = &project.documents[i];
+            frames.pushMove(new LiveImage {id:doc.id,image:clone(doc.image)});
+        }
+    } else {
+        for (let i = options.first+2; i < args.length; i += 1) {
+            let found = false;
+            for (let j = 0; j < project.documents.length; j += 1) {
+                const doc = &project.documents[j];
+                if doc.id == args[i] {
+                    frames.pushMove(new LiveImage {id:doc.id,image:clone(doc.image)}); found = true; break;
+                }
+            }
+            if !found { return Err("Unknown project image " + args[i]); }
+        }
+    }
+    writeExportFrames(output,frames,AtomicWriteMode.CreateNew,settings)?;
+    print("Saved " + output); return Ok(null);
+}
+
+fn status(s: FitsChecksumStatus): string => s == FitsChecksumStatus.Valid ? "valid" : "missing";
+
+export fn verifyFitsCommand(args: &string[]): Result<null,string> {
+    const required = args.length == 3 && args[1] == "--require";
+    if !required && args.length != 2 { return Err(formatUsage); }
+    const reports = verifyFitsFile(args[args.length-1])?;
+    let missing = false;
+    for (let i = 0; i < reports.length; i += 1) {
+        const h = &reports[i];
+        print(toString(h.index) + "\t" + h.name + "\tDATASUM " + status(h.data) + "\tCHECKSUM " + status(h.header));
+        if h.data == FitsChecksumStatus.Missing || h.header == FitsChecksumStatus.Missing { missing = true; }
+    }
+    if required && missing { return Err("One or more FITS HDUs omit a required checksum"); }
+    return Ok(null);
+}

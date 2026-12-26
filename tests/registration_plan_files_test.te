@@ -1,0 +1,124 @@
+import {canonicalize, readBytes, writeBytes} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {absFloat, isFinite} from "std/math";
+import {clone, share} from "std/memory";
+import {join} from "std/path";
+import {expect} from "std/testing";
+import {indexOf, padEnd} from "std/text";
+import {registrationCommand} from "../src/cli_registration";
+import {cardKey, loadFits} from "../src/fits";
+import {saveFitsSet} from "../src/fits_write";
+import {Image} from "../src/image";
+import {LiveImage} from "../src/image_views";
+import {RegistrationInput, createRegistrationPlan, loadRegistrationFrames, loadRegistrationPlan, saveRegistrationPlan} from "../src/registration_plan";
+import {XisfWriteOptions, saveXisfSetWithOptions} from "../src/xisf_write";
+
+const width = 96;
+const height = 80;
+
+fn metadata(key: &string, value: &string): string => padEnd(key, 8) + "= " + value;
+
+fn value(image: &Image, key: &string): string {
+    for (let i = 0; i < image.cards.length; i += 1) {
+        if cardKey(image.cards[i]) == key { return image.cards[i]; }
+    }
+    return "";
+}
+
+fn hasError<T>(result: Result<T, string>, part: &string): bool =>
+    match result { Err(error) => indexOf(error, part, 0) >= 0, Ok(_) => false };
+
+fn exposure(dx: int, dy: int, moving: bool): Image {
+    // Independent compact stellar field with known displacements in storage order.
+    const columns = [12.2, 19.4, 65.8, 83.1, 34.9, 54.2, 44.7, 72.3, 29.1, 78.2];
+    const rows = [15.4, 41.5, 63.2, 47.4, 57.6, 28.5, 16.2, 18.2, 28.3, 70.0];
+    let samples: f32[] = [];
+    for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            let sample = 2.0 + float((x * 19 + y * 7) % 11) * 0.003;
+            for (let i = 0; i < columns.length; i += 1) {
+                const a = float(x - dx) - columns[i];
+                const b = float(y - dy) - rows[i];
+                const mound = 1.0 - (a * a + b * b) / 14.0;
+                if mound > 0.0 { sample += (15.0 + 2.25 * float(i)) * mound * mound * mound; }
+            }
+            samples.push(f32(sample));
+        }
+    }
+    return new Image {width: width, height: height, channels: 1, samples: samples,
+        cards: [metadata("ROWORDER", "'TOP-DOWN'"), metadata("BAYERPAT", "'RGGB'"),
+            metadata("CRPIX1", moving ? "901.25" : "47.75"),
+            metadata("CRVAL1", moving ? "83.0" : "84.0"),
+            metadata("EXPTIME", moving ? "42.5" : "17.0"),
+            metadata("DATE-OBS", moving ? "'2026-02-02'" : "'2026-01-01'")]};
+}
+
+test "Plan binds selected physical FITS and XISF frames, supports CFA guidance and rejects changed assets" {
+    const directory = createDirectory(new TempOptions {prefix: "yasip-registration-plan-"})?;
+    defer { const _ = directory.cleanup(); }
+    const root = canonicalize(directory.path())?;
+    const fits = join(root, "reference.fits")?;
+    const xisf = join(root, "moving.xisf")?;
+    const planPath = join(root, "registered.json")?;
+    const movedPath = join(root, "copied-plan.json")?;
+    const wrong = join(root, "wrong-order.json")?;
+    const exported = join(root, "registered.fits")?;
+    let blank: f32[] = [];
+    for (let i = 0; i < width * height; i += 1) { blank.push(f32(0.0)); }
+    const decoy = share(new Image {width: width, height: height, channels: 1, samples: blank,
+        cards: [metadata("ROWORDER", "'TOP-DOWN'"), metadata("BAYERPAT", "'RGGB'")]});
+    const reference = share(exposure(0, 0, false));
+    const moving = exposure(4, -2, true);
+    const shifted = share(clone(moving));
+    saveFitsSet(fits, [new LiveImage {id: "Decoy", image: clone(decoy)}, new LiveImage {id: "Ref", image: clone(reference)}],
+        AtomicWriteMode.CreateNew, true)?;
+    saveXisfSetWithOptions(xisf, [new LiveImage {id: "Decoy", image: clone(decoy)}, new LiveImage {id: "Source", image: clone(shifted)}],
+        AtomicWriteMode.CreateNew, new XisfWriteOptions {})?;
+
+    const defaultPlan = createRegistrationPlan([new RegistrationInput {path: fits}])?;
+    expect(defaultPlan.frames[0].index).toBe(1);
+
+    registrationCommand(["registration", "create", planPath, "--cfa", "RGGB", "--frame", fits, "--index", "2",
+        "--weight", "1.75", "--frame", xisf, "--index", "1", "--weight", "2.5"])?;
+    const plan = loadRegistrationPlan(planPath)?;
+    expect(plan.cfa ?? "").toBe("RGGB");
+    expect(plan.frames[0].index).toBe(2);
+    expect(plan.frames[1].index).toBe(1);
+    expect(plan.frames[1].matched >= 8).toBe(true);
+    expect(plan.frames[1].meanSquareError < 0.03).toBe(true);
+    expect(absFloat(plan.frames[1].mapping.offsetX - 4.0) < 0.12).toBe(true);
+    expect(absFloat(plan.frames[1].mapping.offsetY + 2.0) < 0.12).toBe(true);
+    expect(plan.frames[1].channels).toBe(1);
+    expect(plan.frames[1].topDown).toBe(true);
+
+    writeBytes(movedPath, readBytes(planPath)?)?;
+    const frames = loadRegistrationFrames(movedPath)?;
+    expect(frames[0].weight).toBe(1.75);
+    expect(frames[1].weight).toBe(2.5);
+    expect(frames[1].image.channels).toBe(1);
+    expect(frames[1].image.samples[700]).toBe(moving.samples[700]);
+    registrationCommand(["registration", "export", exported, movedPath, "1", "nearest"])?;
+    const output = loadFits(exported)?;
+    expect(output.samples[30 * width + 25]).toBe(moving.samples[28 * width + 29]);
+    expect(isFinite(output.samples[0])).toBe(false);
+    expect(indexOf(value(output, "CRPIX1"), "47.75", 0) >= 0).toBe(true);
+    expect(indexOf(value(output, "EXPTIME"), "42.5", 0) >= 0).toBe(true);
+    expect(indexOf(value(output, "DATE-OBS"), "2026-02-02", 0) >= 0).toBe(true);
+    expect(value(output, "BAYERPAT")).toBe("");
+
+    let wrongOrder = clone(plan);
+    wrongOrder.frames[0].topDown = false;
+    wrongOrder.frames[1].topDown = false;
+    saveRegistrationPlan(wrong, wrongOrder, AtomicWriteMode.CreateNew)?;
+    expect(hasError(loadRegistrationFrames(wrong), "ROWORDER differs")).toBe(true);
+
+    const saved = readBytes(planPath)?;
+    expect(saveRegistrationPlan(planPath, plan, AtomicWriteMode.CreateNew)).toBeErr();
+    expect(readBytes(planPath)?).toBe(saved);
+    let changed = readBytes(xisf)?;
+    const last = changed.length - 1;
+    changed[last] ^= u8(1);
+    writeBytes(xisf, changed)?;
+    expect(hasError(loadRegistrationFrames(planPath), "SHA-256 differs")).toBe(true);
+}
