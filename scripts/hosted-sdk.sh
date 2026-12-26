@@ -24,15 +24,15 @@ fetch_sdk() {
 }
 
 case "$target" in
-    macOS-arm64) ;;
-    Linux-x64|Windows-x64) fetch_sdk "$target" ;;
+    macOS-arm64) host=macOS-arm64; app="$sdk/Aperture.app"; resources="$app/Contents/Resources" ;;
+    Linux-x64|Windows-x64) host=Linux-x64; app="$sdk/Aperture"; resources="$app/Resources" ;;
     *) echo 'Unknown release platform' >&2; exit 1 ;;
 esac
-fetch_sdk macOS-arm64
-unzip -qo "Aperture-$version-macOS-arm64.zip"
-app="$sdk/Aperture.app"
-compiler="$app/Contents/Resources/NodeSDK/bin/teyra"
-test "$(cat "$app/Contents/Resources/Aperture.version")" = "$version"
+fetch_sdk "$host"
+if [[ "$host" != "$target" ]]; then fetch_sdk "$target"; fi
+unzip -qo "Aperture-$version-$host.zip"
+compiler="$resources/NodeSDK/bin/teyra"
+test "$(cat "$resources/Aperture.version")" = "$version"
 "$compiler" --version | grep -F '0.106.0'
 test -s "$(dirname "$compiler")/std/.teyra-standard-bundle.json"
 {

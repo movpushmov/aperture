@@ -4,9 +4,11 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 
+tar = shutil.which('bsdtar') or 'tar'
 packages = json.loads(Path(__file__).with_name('debian.json').read_text())
 cache = Path(os.getenv("APERTURE_LINUX_CACHE", ".cache/linux")).resolve()
 cache.mkdir(parents=True, exist_ok=True)
@@ -35,13 +37,13 @@ def extract(root, name, file):
     if name == 'wasmtime':
         dest = root / 'wasmtime'
         dest.mkdir(exist_ok=True)
-        subprocess.run(['tar', 'xf', file, '-C', dest, '--strip-components=1'], check=True)
+        subprocess.run([tar, 'xf', file, '-C', dest, '--strip-components=1'], check=True)
         return
     # bsdtar reads the ar wrapper as well as xz/zstd compressed tar files.
-    member = next(s for s in subprocess.check_output(['tar', 'tf', file], text=True).splitlines()
+    member = next(s for s in subprocess.check_output([tar, 'tf', file], text=True).splitlines()
                   if s.startswith('data.tar.'))
-    with subprocess.Popen(['tar', '-xOf', file, member], stdout=subprocess.PIPE) as ar:
-        subprocess.run(['tar', '-xf', '-', '-C', root, './usr'], stdin=ar.stdout, check=True)
+    with subprocess.Popen([tar, '-xOf', file, member], stdout=subprocess.PIPE) as ar:
+        subprocess.run([tar, '-xf', '-', '-C', root, './usr'], stdin=ar.stdout, check=True)
         if ar.wait():
             raise SystemExit(f'Cannot open {name}')
 

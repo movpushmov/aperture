@@ -4,7 +4,12 @@ if [ -n "${APERTURE_SDK_APP:-}" ]; then
     APERTURE_SDK_APP="$(cd "$APERTURE_SDK_APP" && pwd)"
     APERTURE_SDK_ARCHIVES="$(cd "$APERTURE_SDK_ARCHIVES" && pwd)"
     export APERTURE_SDK_APP APERTURE_SDK_ARCHIVES
-    compiler="$APERTURE_SDK_APP/Contents/Resources/NodeSDK/bin/teyra"
+    APERTURE_SDK_RESOURCES="$APERTURE_SDK_APP/Resources"
+    if [ -d "$APERTURE_SDK_APP/Contents" ]; then
+        APERTURE_SDK_RESOURCES="$APERTURE_SDK_APP/Contents/Resources"
+    fi
+    export APERTURE_SDK_RESOURCES
+    compiler="$APERTURE_SDK_RESOURCES/NodeSDK/bin/teyra"
     "$compiler" --version | grep -Fq '0.106.0'
 else
     teyra="${TEYRA_ROOT:?Set TEYRA_ROOT or use the public SDK from an existing release}"

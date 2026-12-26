@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Resolve the transitive PE dependency set separately for the app and SDK."""
-import re, shutil, subprocess, json, sys
+import os, re, shutil, subprocess, json, sys, zipfile
 from pathlib import Path
 
 assets = Path('out/Resources')
@@ -49,7 +49,19 @@ if missing - system:
     sys.exit("Unresolved Windows dependencies " + str(sorted(missing - system)))
 for name in ('libidn2','libgit2-winhttp'):
     dest = licenses/name
-    if not dest.exists():
+    if not dest.exists() and os.getenv('APERTURE_SDK_RESOURCES'):
+        # Some MinGW packages omit their upstream COPYING files. The SDK
+        # archive was verified before reuse. Only take an exact package match.
+        version = (Path(os.environ['APERTURE_SDK_RESOURCES'])/'Aperture.version').read_text().strip()
+        archive = Path(os.environ['APERTURE_SDK_ARCHIVES'])/f'Aperture-{version}-Windows-x64.zip'
+        with zipfile.ZipFile(archive) as seed:
+            base = 'Aperture/Resources/Licenses/'
+            if json.loads(seed.read(base+'MSYS2.json')).get(name) == index[name]:
+                for file in seed.namelist():
+                    if file.startswith(base+name+'/COPYING'):
+                        dest.mkdir(exist_ok=True)
+                        (dest/Path(file).name).write_bytes(seed.read(file))
+    if not dest.exists() and sys.platform == 'darwin':
         brew = 'libgit2' if name=='libgit2-winhttp' else name
         base = Path(subprocess.check_output(['brew','--prefix',brew],text=True).strip())
         dest.mkdir()

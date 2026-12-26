@@ -9,7 +9,7 @@ import zipfile
 
 target, destination = sys.argv[1:]
 dest = Path(destination)
-host = Path(os.environ['APERTURE_SDK_APP'])/'Contents/Resources'
+host = Path(os.environ['APERTURE_SDK_RESOURCES'])
 assets = Path(os.environ['APERTURE_SDK_ARCHIVES'])
 tag = (host/'Aperture.version').read_text().strip()
 if target not in ('Linux-x64', 'Windows-x64') or not re.fullmatch(r'\d+\.\d+\.\d+',tag):

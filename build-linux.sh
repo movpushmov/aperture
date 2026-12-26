@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cross-compile on the same Apple Silicon host as the macOS and Windows builds.
+# Build for x86_64 Linux on an Apple Silicon or Linux host.
 set -euo pipefail
 cd "$(dirname "$0")"
 project="$PWD"
@@ -9,8 +9,14 @@ version=$(python3 scripts/version.py)
 work=$(mktemp -d "${TMPDIR:-/tmp}/aperture-linux.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 out="$work/out"
-export LLVM_PREFIX="$(brew --prefix llvm)"
-export PATH="$(brew --prefix lld)/bin:$PATH"
+if [ "$(uname -s)" = Linux ]; then
+    export LLVM_PREFIX="${LLVM_PREFIX:-/usr}"
+    cms=/usr
+else
+    export LLVM_PREFIX="$(brew --prefix llvm)"
+    export PATH="$(brew --prefix lld)/bin:$PATH"
+    cms="$(brew --prefix little-cms2)"
+fi
 export APERTURE_SYSROOT="$work/sysroot"
 export TEYRA_CLANG="$project/linux/cross-clang"
 unset APERTURE_GUI TEYRA_UI_LIBRARY
@@ -27,7 +33,6 @@ cc="$TEYRA_CLANG"
 "$cc" -O2 -shared -fPIC windows/export.c -o "$runtime/libaperture_export.so" -lpng16 -ljpeg -lz
 "$cc" -O2 -shared -fPIC windows/wasm.c -I"$wasm/include" -L"$wasm/lib" -lwasmtime -o "$runtime/libaperture_wasm.so"
 "$cc" -O2 macos/git-reader.c -o "$sdk/git-reader" -lgit2
-cms="$(brew --prefix little-cms2)"
 clang windows/profiles.c -I"$cms/include" -L"$cms/lib" -llcms2 -o "$work/profiles"
 (cd "$out/Resources/Profiles" && "$work/profiles")
 scripts/build-updater.sh Linux-x64 "$out/aperture-update"

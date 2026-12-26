@@ -9,4 +9,4 @@ case " $* " in
        fi ;;
 
 esac
-exec "${LLVM_PREFIX}/bin/clang" --target=x86_64-w64-windows-gnu --sysroot="${MINGW_PREFIX}/toolchain-x86_64" -L"$gccpath" -fuse-ld=lld -static-libgcc -Wno-unused-command-line-argument "$@"
+exec "${LLVM_PREFIX}/bin/clang" --target=x86_64-w64-windows-gnu --sysroot="$MINGW_SYSROOT" -L"$gccpath" -fuse-ld=lld -static-libgcc -Wno-unused-command-line-argument "$@"

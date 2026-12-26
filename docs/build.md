@@ -76,7 +76,7 @@ On Windows, run `python windows/verify.py` followed by the Windows archive path.
 
 All jobs use GitHub-hosted machines. The [SDK setup](../scripts/hosted-sdk.sh) downloads Teyra from the pinned v0.3.10 assets and checks their SHA-256 digests before extraction. Keep that release available. To upgrade the compiler, update the SDK version and hashes together, then test with **Publish** cleared.
 
-The [workflow](../.github/workflows/release.yml) builds the three desktop ZIPs in parallel on Apple Silicon. It runs Teyra tests, exercises the Windows build on Windows and opens the Linux build on Debian 13. The `aperture-release` artifact contains all three ZIPs, source and `SHA256SUMS` for 14 days.
+The [workflow](../.github/workflows/release.yml) uses Apple Silicon for the macOS build and Ubuntu for the Windows and Linux builds. It runs Teyra tests, exercises the Windows build on Windows and opens the Linux build on Debian 13. The `aperture-release` artifact contains all three ZIPs, source and `SHA256SUMS` for 14 days.
 
 Only a manual run with **Publish** checked can update the branch or create a release. After the checks pass, the publishing job confirms that the branch still points to the tested commit. It commits the version files if necessary, uploads the five files to a draft, verifies their sizes and GitHub digests, then marks the release as latest. If the branch moved, start a fresh run. A failed upload leaves the draft available for inspection.
 

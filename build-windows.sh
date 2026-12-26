@@ -1,5 +1,5 @@
 #!/bin/bash
-# macOS -> x86_64 Windows, with a matched Teyra compiler, UI service and node SDK.
+# Cross-build x86_64 Windows, with a matched Teyra compiler, UI service and node SDK.
 set -euo pipefail
 cd "$(dirname "$0")"
 project="$PWD"
@@ -10,9 +10,18 @@ mkdir -p dist
 # Keep the SDK compiler and DLL entry outside the application's profile.
 work=$(mktemp -d "${TMPDIR:-/tmp}/aperture-windows.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-export LLVM_PREFIX="$(brew --prefix llvm)"
-export MINGW_PREFIX="$(brew --prefix mingw-w64)"
-export PATH="$(brew --prefix lld)/bin:$PATH"
+if [ "$(uname -s)" = Linux ]; then
+    export LLVM_PREFIX="${LLVM_PREFIX:-/usr}"
+    cms=/usr
+    export MINGW_SYSROOT=/usr/x86_64-w64-mingw32
+    cairo=/usr
+else
+    export LLVM_PREFIX="$(brew --prefix llvm)"
+    export MINGW_SYSROOT="$(brew --prefix mingw-w64)/toolchain-x86_64"
+    export PATH="$(brew --prefix lld)/bin:$PATH"
+    cairo="$(brew --prefix cairo)"
+    cms="$(brew --prefix little-cms2)"
+fi
 export TEYRA_CLANG="$work/cross-clang"
 unset TEYRA_UI_LIBRARY APERTURE_GUI
 scripts="$project/windows"
@@ -36,8 +45,6 @@ fi
 
 cp source/examples/*/*.yasip-plugin source/examples/*/*.aplugin out/Resources/Examples/
 cp source/src/aperture/assets/LICENSE-M42.txt out/Resources/
-cairo="$(brew --prefix cairo)"
-cms="$(brew --prefix little-cms2)"
 clang source/windows/icon.c -I"$cairo/include/cairo" -L"$cairo/lib" -lcairo -o assets/icon
 (cd assets && ./icon && x86_64-w64-mingw32-windres -i ../source/windows/app.rc -O coff -o app.res)
 clang source/windows/profiles.c -I"$cms/include" -L"$cms/lib" -llcms2 -o assets/profiles
