@@ -2,6 +2,8 @@
 
 End users can download a [desktop release](https://github.com/movpushmov/aperture/releases/latest). All three builds contain a Teyra compiler, its standard library and the WebAssembly tools used by the node editor.
 
+To publish through GitHub Actions, go directly to [Publish a stable release](#publish-a-stable-release). The instructions below cover local builds.
+
 ## Build the macOS app
 
 Use an Apple Silicon Mac with macOS 27.2 or later and Xcode command line tools. Install Homebrew packages for the native libraries, build tools and the Go updater. Use Python 3.10+ and Go 1.23+.
@@ -23,7 +25,7 @@ The script builds CFITSIO from a pinned source archive. It validates the example
 
 ## Build all three targets
 
-The release host is an Apple Silicon Mac. Choose one SDK source.
+For local builds, use an Apple Silicon Mac. Choose one SDK source.
 
 - **Public release**. Use the matching macOS application, Windows and Linux ZIPs, and `SHA256SUMS` from the same trusted release. Set `APERTURE_SDK_APP` as above and point `APERTURE_SDK_ARCHIVES` at the directory containing the two ZIPs and the checksum file. Each cross-build verifies its archive, reuses the Teyra UI library, compiler and matching standard modules, then rebuilds Aperture itself. This path works for changes to the editor and the processing code. To change the native Teyra UI adapter, use the source SDK.
 - **Source SDK**. For a first release or an SDK upgrade, unset `APERTURE_SDK_APP` and point `TEYRA_ROOT` at a matching **Teyra 0.106.0 Release Preview** source checkout with `bin/teyra`, `bin/std` and `bin/libteyra_ui_native.dylib`. The Teyra source repository is currently private. Keep it outside this checkout.
@@ -68,9 +70,14 @@ On Windows, run `python windows/verify.py` followed by the Windows archive path.
 
 ## Publish a stable release
 
-1. Configure an isolated, disposable ARM64 macOS runner with the label `aperture`, the full build toolchain above and the variables for either SDK source in the runner environment. Limit the runner to trusted release code. Keep credentials and personal data off this machine.
-2. Set the stable version in [project.json](../project.json), [version.te](../src/aperture/version.te), [Info.plist](../macos/Info.plist), [app.rc](../windows/app.rc) and [the Windows readme](../windows/README.txt). Increment the numeric build number in both platform resources. Run `python3 scripts/version.py` to check consistency.
-3. From the default branch, choose **Actions → Release → Run workflow**. Leave **publish** off for a test run. The [workflow](../.github/workflows/release.yml) builds four ZIP files and `SHA256SUMS`. Separate hosted jobs exercise the Windows and Debian packages.
-4. Enable **publish** to ship a new version. Only the hosted publishing job has write access. It refuses duplicate tags or older versions, creates a draft for the exact commit and compares every uploaded asset with its [GitHub SHA-256 digest](https://docs.github.com/en/rest/releases/assets). If all match, it marks the release as latest. An interrupted upload can leave a draft for manual review.
+1. Open [Actions → Release](https://github.com/movpushmov/aperture/actions/workflows/release.yml), select **Run workflow** and keep the default branch selected.
+2. Leave **Version** blank to use the next patch number. If the checkout already declares a newer version, that number wins. To select a minor or major release, enter a stable version such as `0.4.0`.
+3. Leave **Publish** checked to release. Clear it for a read-only rehearsal. Click **Run workflow**.
+
+All jobs use GitHub-hosted machines. The [SDK setup](../scripts/hosted-sdk.sh) downloads Teyra from the pinned v0.3.10 assets and checks their SHA-256 digests before extraction. Keep that release available. To upgrade the compiler, update the SDK version and hashes together, then test with **Publish** cleared.
+
+The [workflow](../.github/workflows/release.yml) builds the three desktop ZIPs in parallel on Apple Silicon. It runs Teyra tests, exercises the Windows build on Windows and opens the Linux build on Debian 13. The `aperture-release` artifact contains all three ZIPs, source and `SHA256SUMS` for 14 days.
+
+Only a manual run with **Publish** checked can update the branch or create a release. After the checks pass, the publishing job confirms that the branch still points to the tested commit. It commits the version files if necessary, uploads the five files to a draft, verifies their sizes and GitHub digests, then marks the release as latest. If the branch moved, start a fresh run. A failed upload leaves the draft available for inspection.
 
 Local builds use `movpushmov/aperture` by default. Set `APERTURE_REPOSITORY=owner/repository` at build time to select another public repository. Actions uses the current repository. The updater reads [the latest stable release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) and expects a tag like `v1.2.3` and an exact platform ZIP name. A checksum guards against download corruption. The current builds rely on the publishing repository for authenticity.
