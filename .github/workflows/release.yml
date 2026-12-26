@@ -1,77 +1,132 @@
 name: Release
+run-name: ${{ github.event_name == 'push' && 'Check release workflow' || (inputs.publish && 'Publish Aperture' || 'Test release') }} ${{ inputs.version }}
 
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Version (x.y.z). Leave blank for the next patch.'
+        type: string
+        required: false
       publish:
-        description: Publish the verified archives as the latest stable GitHub release
+        description: Publish verified builds as the latest stable release
         type: boolean
         required: true
-        default: false
+        default: true
+  # Editing this workflow runs only the offline checks.
+  push:
+    paths: ['.github/workflows/release.yml']
 
 permissions:
   contents: read
 
 concurrency:
-  group: aperture-release
+  group: aperture-release-${{ github.event_name }}
   cancel-in-progress: false
 
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
 jobs:
-  build:
+  prepare:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: [self-hosted, macOS, ARM64, aperture]
-    timeout-minutes: 120
-    env:
-      APERTURE_REPOSITORY: ${{ github.repository }}
-      PYTHONDONTWRITEBYTECODE: '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify the source tree and toolchain
+      - name: Verify sources and release scripts
         run: |
-          set -euo pipefail
-          echo "::add-mask::$HOME"
-          test "$(uname -m)" = arm64
-          if [ -n "${APERTURE_SDK_APP:-}" ]; then
-            : "${APERTURE_SDK_ARCHIVES:?Provide the matching ZIP files and SHA256SUMS}"
-            echo "::add-mask::$APERTURE_SDK_APP"
-            echo "::add-mask::$APERTURE_SDK_ARCHIVES"
-            compiler="$APERTURE_SDK_APP/Contents/Resources/NodeSDK/bin/teyra"
-          else
-            : "${TEYRA_ROOT:?Set TEYRA_ROOT or configure the public release SDK}"
-            echo "::add-mask::$TEYRA_ROOT"
-            compiler="$TEYRA_ROOT/bin/teyra"
-          fi
-          "$compiler" --version | grep -F '0.106.0'
-          echo "APERTURE_COMPILER=$compiler" >> "$GITHUB_ENV"
           python3 scripts/version.py
           python3 scripts/release.py --check-source
           python3 -m unittest discover -s scripts
           (cd updater && go vet ./... && go test ./...)
-      - name: Build and test macOS arm64
+      - name: Select a new release version
+        id: plan
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_version.py plan
+
+  build:
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [macOS-arm64, Windows-x64, Linux-x64]
+    env:
+      APERTURE_REPOSITORY: ${{ github.repository }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned compiler and desktop SDK
+        run: scripts/hosted-sdk.sh "$TARGET"
+      - name: Build ${{ matrix.target }}
         run: |
-          set -euo pipefail
-          ./build-macos.sh
-          export YASIP_CFITSIO_LIBRARY="$PWD/dist/libcfitsio.dylib"
-          export TEYRA_UI_LIBRARY="$PWD/dist/Aperture.app/Contents/MacOS/libteyra_ui_native.dylib"
+          python3 scripts/release_version.py apply "$RELEASE_VERSION"
+          scripts/hosted-build.sh "$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/Aperture-${{ env.RELEASE_VERSION }}-${{ matrix.target }}.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+  tests:
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/hosted-sdk.sh macOS-arm64
+      - name: Check all targets and run Teyra tests
+        run: |
+          python3 scripts/release_version.py apply "$RELEASE_VERSION"
+          export YASIP_CFITSIO_LIBRARY="$APERTURE_SDK_APP/Contents/MacOS/libcfitsio.dylib"
+          export TEYRA_UI_LIBRARY="$APERTURE_SDK_APP/Contents/MacOS/libteyra_ui_native.dylib"
           "$APERTURE_COMPILER" check . --all-targets
           "$APERTURE_COMPILER" check src/cli.te --all-targets
           "$APERTURE_COMPILER" test tests --jobs 1 --memory-check
-          python3 scripts/package.py dist/Aperture.app Aperture.app "dist/Aperture-$(python3 scripts/version.py)-macOS-arm64.zip"
-      - name: Build Windows x64
-        run: ./build-windows.sh
-      - name: Build Linux x64
-        run: ./build-linux.sh
-      - name: Verify all archives using the updater and scan release contents
+
+  package:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      APERTURE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
+      - name: Test updater, scan packages and assemble checksums
         run: |
-          set -euo pipefail
+          python3 scripts/release_version.py apply "$APERTURE_VERSION"
           export APERTURE_RELEASE_DIR="$PWD/dist"
-          APERTURE_VERSION="$(python3 scripts/version.py)"
-          export APERTURE_VERSION
           (cd updater && go test -count=1 ./...)
           python3 scripts/release.py
-          (cd dist/release && shasum -a 256 -c SHA256SUMS)
+          (cd dist/release && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aperture-release
@@ -90,7 +145,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: aperture-release
+          name: binary-Windows-x64
           path: dist/release
       - name: Exercise the packaged CLI, WASM runtime and compiler on Windows
         shell: pwsh
@@ -110,7 +165,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: aperture-release
+          name: binary-Linux-x64
           path: dist/release
       - name: Open the demo and compile a node on Debian 13
         run: |
@@ -122,8 +177,8 @@ jobs:
           '
 
   publish:
-    if: inputs.publish
-    needs: [windows, linux]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: [prepare, tests, package, windows, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -136,7 +191,11 @@ jobs:
         with:
           name: aperture-release
           path: dist/release
-      - name: Check the GitHub asset digests before publishing
+      - name: Prepare the tested version
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: python3 scripts/release_version.py apply "$RELEASE_VERSION"
+      - name: Publish the tested commit and verify GitHub asset digests
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
