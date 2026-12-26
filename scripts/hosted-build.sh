@@ -6,10 +6,6 @@ test "$(uname -m)" = arm64
 version=$(python3 scripts/version.py)
 test "$version" = "$RELEASE_VERSION"
 sw_vers
-# Prefer the same SDK as the pinned macOS compiler on the Xcode 27 image.
-if [[ -d /Applications/Xcode_27.2.app/Contents/Developer ]]; then
-    export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
-fi
 xcodebuild -version
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
 deps=(go llvm lld)

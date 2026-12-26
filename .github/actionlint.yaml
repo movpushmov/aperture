@@ -1,6 +1,0 @@
-# GitHub's hosted macOS 27 image is newer than actionlint's built-in list.
-# https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md
-paths:
-  .github/workflows/release.yml:
-    ignore:
-      - 'label "xcode-27" is unknown'
