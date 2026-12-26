@@ -33,7 +33,7 @@ def verify(zip_path):
             command = (["wine"] if wine else []) + [str(cli), *args]
             result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=100)
             if result.returncode:
-                raise RuntimeError(f"{args} failed: {result.stdout!r} {result.stderr!r}")
+                raise RuntimeError(f"{args} failed (exit 0x{result.returncode & 0xffffffff:08x}): {result.stdout!r} {result.stderr!r}")
             return result.stdout
 
         # Probe the packaged filter and its DLL dependencies, not the SDL window.

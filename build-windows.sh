@@ -49,11 +49,11 @@ clang source/windows/icon.c -I"$cairo/include/cairo" -L"$cairo/lib" -lcairo -o a
 (cd assets && ./icon && x86_64-w64-mingw32-windres -i ../source/windows/app.rc -O coff -o app.res)
 clang source/windows/profiles.c -I"$cms/include" -L"$cms/lib" -llcms2 -o assets/profiles
 (cd out/Resources/Profiles && "$work/assets/profiles")
-x86_64-w64-mingw32-gcc -municode -Wall -O2 -s source/macos/git-reader.c -Ideps/libgit2-winhttp/ucrt64/include -Ldeps/libgit2-winhttp/ucrt64/lib -lgit2 -o out/Resources/NodeSDK/bin/git-reader.exe
+"${APERTURE_MINGW_CC:-x86_64-w64-mingw32-gcc}" -municode -Wall -O2 -s source/macos/git-reader.c -Ideps/libgit2-winhttp/ucrt64/include -Ldeps/libgit2-winhttp/ucrt64/lib -lgit2 -o out/Resources/NodeSDK/bin/git-reader.exe
 bash "$scripts/build-compute.sh"
-x86_64-w64-mingw32-gcc -O2 -Wall -shared -s source/windows/desktop.c source/windows/dialog.c -o out/aperture_desktop.dll -luser32 -lcomctl32 -lole32 -lshell32 -luuid
-x86_64-w64-mingw32-gcc -O2 -Wall -shared -s source/windows/export.c -Ideps/libpng/ucrt64/include -Ideps/zlib/ucrt64/include -Ideps/libjpeg-turbo/ucrt64/include -Ldeps/libpng/ucrt64/lib -Ldeps/libjpeg-turbo/ucrt64/lib -lpng16 -ljpeg -o out/aperture_export.dll
-x86_64-w64-mingw32-gcc -Wall -O2 -s -shared source/windows/wasm.c \
+"${APERTURE_MINGW_CC:-x86_64-w64-mingw32-gcc}" -O2 -Wall -shared -s source/windows/desktop.c source/windows/dialog.c -o out/aperture_desktop.dll -luser32 -lcomctl32 -lole32 -lshell32 -luuid
+"${APERTURE_MINGW_CC:-x86_64-w64-mingw32-gcc}" -O2 -Wall -shared -s source/windows/export.c -Ideps/libpng/ucrt64/include -Ideps/zlib/ucrt64/include -Ideps/libjpeg-turbo/ucrt64/include -Ldeps/libpng/ucrt64/lib -Ldeps/libjpeg-turbo/ucrt64/lib -lpng16 -ljpeg -o out/aperture_export.dll
+"${APERTURE_MINGW_CC:-x86_64-w64-mingw32-gcc}" -Wall -O2 -s -shared source/windows/wasm.c \
     -Ideps/libwasmtime/ucrt64/include -Ldeps/libwasmtime/ucrt64/lib -lwasmtime -o out/aperture_wasm.dll
 compile() {
     "$compiler" build "$1" --target "$target" --prod -o "$work/out/$2" "${@:3}"

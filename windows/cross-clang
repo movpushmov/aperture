@@ -1,6 +1,5 @@
 #!/bin/sh
 set -eu
-gccpath=$(dirname "$(x86_64-w64-mingw32-gcc -print-libgcc-file-name)")
 case " $* " in
     *" -c "*) ;;
     *) set -- "$@" -Wl,--stack,67108864
@@ -9,4 +8,8 @@ case " $* " in
        fi ;;
 
 esac
+if [ -n "${APERTURE_MINGW_CC:-}" ]; then
+    exec "$APERTURE_MINGW_CC" -Wno-unused-command-line-argument "$@"
+fi
+gccpath=$(dirname "$(x86_64-w64-mingw32-gcc -print-libgcc-file-name)")
 exec "${LLVM_PREFIX}/bin/clang" --target=x86_64-w64-windows-gnu --sysroot="$MINGW_SYSROOT" -L"$gccpath" -fuse-ld=lld -static-libgcc -Wno-unused-command-line-argument "$@"

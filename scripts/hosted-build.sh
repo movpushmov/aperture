@@ -26,7 +26,22 @@ case "$target" in
         sudo apt-get install -y --no-install-recommends "${deps[@]}"
         export LLVM_PREFIX=/usr/lib/llvm-18
         export PATH="$LLVM_PREFIX/bin:$PATH"
-        if [[ "$target" = Windows-x64 ]]; then ./build-windows.sh; else ./build-linux.sh; fi
+        if [[ "$target" = Windows-x64 ]]; then
+            # The SDK and MSYS2 libraries use the Universal CRT. Use the same
+            # runtime for all newly compiled Windows modules.
+            toolchain="$RUNNER_TEMP/llvm-mingw"
+            mkdir -p "$toolchain"
+            archive=llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 --max-time 480 \
+                "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$archive" -o "$toolchain.tar.xz"
+            echo "7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be  $toolchain.tar.xz" | sha256sum -c -
+            tar -xf "$toolchain.tar.xz" --strip-components=1 -C "$toolchain"
+            export APERTURE_MINGW_CC="$toolchain/bin/x86_64-w64-mingw32-clang"
+            "$APERTURE_MINGW_CC" --version
+            ./build-windows.sh
+        else
+            ./build-linux.sh
+        fi
         ;;
     *) exit 1 ;;
 esac
