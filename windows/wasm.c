@@ -37,8 +37,37 @@ static int success(wasmtime_error_t *error) {
     return 0;
 }
 
+#ifdef _WIN32
+// Teyra releases its FFI handles before ExitProcess. Keep this bridge and
+// its imported Wasmtime DLL mapped while runtime thread callbacks can run.
+static INIT_ONCE runtime_pin = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK pin_runtime(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)param;
+    (void)context;
+    HMODULE module;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                              (LPCWSTR)once, &module);
+}
+#endif
+
+static wasm_engine_t *new_engine(void) {
+#ifdef _WIN32
+    if (!InitOnceExecuteOnce(&runtime_pin,pin_runtime,NULL,NULL)) return NULL;
+#endif
+    wasm_config_t *config = wasm_config_new();
+    if (!config) return NULL;
+    wasmtime_config_consume_fuel_set(config,true);
+    // Validation must not install process-wide trap handlers either.
+    wasmtime_config_signals_based_traps_set(config,false);
+#if defined(_WIN32) && defined(WASMTIME_FEATURE_PARALLEL_COMPILATION)
+    // Small plug-ins do not need a persistent compiler worker pool.
+    wasmtime_config_parallel_compilation_set(config,false);
+#endif
+    return wasm_engine_new_with_config(config);
+}
+
 API int ap_validate(const uint8_t *wasm, int size) {
-    wasm_engine_t *engine = wasm_engine_new();
+    wasm_engine_t *engine = new_engine();
     if (!engine) return 0;
     int ok = success(wasmtime_module_validate(engine, wasm, size));
     wasm_engine_delete(engine);
@@ -93,10 +122,7 @@ API Host *ap_open(const uint8_t *wasm, int size, int mode, int capacity, double 
     s->mode = mode; s->capacity = capacity; s->params = 1+extra;
     s->amount = amount; s->param[0] = (float)amount;
     if (extra) memcpy(s->param+1,args,extra*sizeof(float));
-    wasm_config_t *config = wasm_config_new();
-    wasmtime_config_consume_fuel_set(config,true);
-    wasmtime_config_signals_based_traps_set(config,false);
-    s->engine = wasm_engine_new_with_config(config);
+    s->engine = new_engine();
     wasmtime_module_t *module = NULL;
     if (!s->engine || !success(wasmtime_module_new(s->engine,wasm,size,&module))) goto fail;
     s->store = wasmtime_store_new(s->engine,NULL,NULL);

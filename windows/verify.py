@@ -256,7 +256,11 @@ def verify(zip_path):
         for plugin in sorted((root/examples).iterdir()):
             run("plugin","validate",str(examples/plugin.name))
         run("pack","create","mixed.apack","gain.anode",str(examples/"linear-gain.yasip-plugin"))
-        run("pack","validate","mixed.apack")
+        # Exercise shutdown in a fresh process on every pass. The CLI can
+        # print the expected result before a WASM DLL teardown failure.
+        for _ in range(24):
+            if b"2 " not in run("pack","validate","mixed.apack"):
+                raise RuntimeError("Expected two extensions in the mixed pack")
         run("pack","install","mixed.apack")
         run("plugin","apply","yasip.linear-gain","frame.fit","gain.fit","1.5")
         if b"1.494140625" not in run("inspect","gain.fit"):
