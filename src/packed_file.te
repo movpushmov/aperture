@@ -200,8 +200,10 @@ export unsafe fn fitsBlock(frame: &Image, address: u64, first: int, end: int) {
     }
 }
 
-// One bounded block per synchronous call. Start small and grow only
-// while the measured cost leaves room for another block in a 1.5 ms slice.
+// Limit work on the event loop to roughly a quarter of a 120 Hz interval.
+// The last block can overrun by its measured cost. Keep individual blocks
+// smaller to respond to slow disks and changes in memory throughput.
+export const frameSliceNanos = u64(2200000);
 export fn transferBlock(previous: int, elapsed: u64): int {
     if elapsed > 1500000 { return max(4096, previous / 2); }
     if elapsed < 450000 { return min(131072, previous * 2); }
@@ -267,7 +269,7 @@ async fn sendPrivatePixels(path: string, source: Shared<Image>, header: u8[], ra
         start = end;
         const now = monotonicNanos();
         block = min(capacity, transferBlock(block, now - before));
-        if end < count && now - started >= 1500000 {
+        if end < count && now - started >= frameSliceNanos {
             await sleep(1);
             started = monotonicNanos();
         }

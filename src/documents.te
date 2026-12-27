@@ -3,15 +3,16 @@ import {splice} from "std/collections";
 import {max, min} from "std/math";
 import {clone, read, readWith, replace, share, write, writeWith} from "std/memory";
 import {Store, store} from "std/reactivity";
-import {Future, sleep} from "std/tasks";
+import {Future, ownFuture, sleep} from "std/tasks";
 import {monotonicNanos} from "std/time";
+import {frameSliceNanos} from "./packed_file";
 import {documentId} from "./documents_ids";
 export {documentId, fileStem} from "./documents_ids";
 import {ImageView} from "std/ui/image";
 import {PreviewRaster, displayRaster, tryPackedSurface} from "./aperture/preview-raster";
 import {packedRgbaReady, renderPackedRgba} from "./packed_rgba";
 import {PreviewRect} from "./image_view_state";
-import {EditHistory, closeHistory} from "./edit_history";
+import {Checkpoint, EditHistory, closeHistory, readRevision} from "./edit_history";
 import {Image, ImageStats, SampleStats, accumulateStats, finishStats, rowsTopDown, validateImage} from "./image";
 import {maskCoverage, overlayRaster} from "./documents_overlay";
 import {LiveImage, maskCompatible} from "./image_views";
@@ -91,6 +92,31 @@ export struct DocumentPixels {
     range: DisplayRange;
 }
 
+// A viewer keeps one previous thumbnail. Never keep the old full-size
+// source or a native handle here. A checkpoint file is immutable and gets
+// a unique name even when a new edit replaces the entire redo branch.
+export struct RevisionPreview {
+    private file: string;
+    private reduced: Shared<Image>;
+    private stats: ImageStats;
+    private range: DisplayRange;
+}
+
+export fn previousPreview(document: &Document, revision: &Checkpoint): RevisionPreview =>
+    new RevisionPreview {file: revision.file.path(), reduced: clone(document.reduced),
+        stats: clone(document.stats), range: clone(document.range)};
+
+export async fn revisionPixels(revision: Checkpoint, cached: RevisionPreview | null): Result<DocumentPixels, string> {
+    const source = (await ownFuture(readRevision(clone(revision))))?;
+    // Restore the raw samples from disk even on a hit. The raster is
+    // generated later using the most recent screen stretch and overlay.
+    if cached != null && cached.file == revision.file.path() {
+        return Ok(new DocumentPixels {source: source, reduced: clone(cached.reduced),
+            stats: clone(cached.stats), range: clone(cached.range)});
+    }
+    return await ownFuture(preparePixels(source));
+}
+
 fn imageRange(source: &Shared<Image>, stats: &ImageStats): Result<DisplayRange, string> {
     if stats.valid == 0 { return Ok(new DisplayRange {black: 0.0, white: 1.0}); }
     return read(source, image => autoRange(image, clone(stats)));
@@ -114,7 +140,7 @@ export async fn preparePixels(source: Shared<Image>): Result<DocumentPixels, str
         const end = min(from + 65536, count);
         const previous = acc;
         acc = read(source, image => accumulateStats(image, previous, from, end));
-        if monotonicNanos() - started >= 1500000 {
+        if monotonicNanos() - started >= frameSliceNanos {
             await sleep(1);
             started = monotonicNanos();
         }
@@ -130,7 +156,7 @@ export async fn preparePixels(source: Shared<Image>): Result<DocumentPixels, str
     // incomplete, especially for long, single-row astronomical spectra.
     const block = max(1, min(16384, 65536 / max(1, count / pixels)));
     for (let first = 0; first < pixels; first += block) {
-        if monotonicNanos() - started >= 1500000 {
+        if monotonicNanos() - started >= frameSliceNanos {
             await sleep(1);
             started = monotonicNanos();
         }
@@ -140,7 +166,7 @@ export async fn preparePixels(source: Shared<Image>): Result<DocumentPixels, str
             appendPreview(full, size, small.samples, from, end);
         }));
     }
-    if monotonicNanos() - started >= 1500000 { await sleep(1); }
+    if monotonicNanos() - started >= frameSliceNanos { await sleep(1); }
     return Ok(new DocumentPixels {source: source, reduced: reduced, stats: stats, range: range});
 }
 

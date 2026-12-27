@@ -9,7 +9,7 @@ import {addressOf, allocate, loadF32, loadU8, sizeOf} from "std/raw";
 import {sleep} from "std/tasks";
 import {monotonicNanos} from "std/time";
 import {Image, float32FromBits, missingSample, sampleCount} from "./image";
-import {transferBlock} from "./packed_file";
+import {frameSliceNanos, transferBlock} from "./packed_file";
 
 @cfg(os == "windows") {
     import {Pointer, utf16 as nativePath} from "std/ffi";
@@ -95,7 +95,7 @@ export async fn readPrivateFrame(path: string, size: int, offset: int, shape: Im
         first += n;
         const now = monotonicNanos();
         block = min(capacity, transferBlock(block, now - tick));
-        if first < count && now - started >= 1500000 {
+        if first < count && now - started >= frameSliceNanos {
             await sleep(1);
             started = monotonicNanos();
         }

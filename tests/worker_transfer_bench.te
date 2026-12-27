@@ -5,7 +5,7 @@ import {canonicalize, metadata, removeFile} from "std/fs";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {join} from "std/path";
 import {eprint} from "std/io";
-import {clone, read, readWith, share, write} from "std/memory";
+import {clone, read, readWith, same as sharedOwner, share, write} from "std/memory";
 import {ownFuture, sleep} from "std/tasks";
 import {toString} from "std/text";
 import {monotonicNanos} from "std/time";
@@ -13,7 +13,7 @@ import {configureRuntime} from "../src/aperture/resources";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {loadFits, loadWorkerFits, saveFits, stageWorkerFits} from "../src/fits";
 import {EditHistory, acceptEdit, beginEdit, closeHistory, readRevision, releaseEdit, writeEdit} from "../src/edit_history";
-import {defaultMidtone, finishImage, preparePixels} from "../src/documents";
+import {Document, defaultMidtone, finishImage, prepareImage, preparePixels, previousPreview, revisionPixels} from "../src/documents";
 import {float32Bits, float32FromBits, Image} from "../src/image";
 import {WorkerLane, liveFlag, newWorkerPool, stopWorkers} from "../src/aperture/live-worker";
 import {runGraphWorker} from "../src/aperture/worker";
@@ -187,7 +187,8 @@ fn equalWords(a: &Image, b: &Image): bool {
     return true;
 }
 
-async fn checkpointRoundtrip(input: Shared<Image>, frame: Shared<Image>): Result<Shared<Image>, string> {
+async fn checkpointRoundtrip(initial: Document, frame: Shared<Image>): Result<Shared<Image>, string> {
+    const input = clone(initial.source);
     const start = monotonicNanos();
     const document = finishImage((await ownFuture(preparePixels(clone(frame))))?, "Edit", false, defaultMidtone)?;
     defer { const _ = document.raster.close(); }
@@ -199,9 +200,12 @@ async fn checkpointRoundtrip(input: Shared<Image>, frame: Shared<Image>): Result
     acceptEdit(history, draft)?;
     defer { closeHistory(history); }
     const saved = monotonicNanos();
-    const original = (await ownFuture(readRevision(clone(history.entries[0]))))?;
+    const cached = previousPreview(initial, history.entries[0]);
+    const pixels = (await ownFuture(revisionPixels(clone(history.entries[0]), cached)))?;
+    if !sharedOwner(pixels.reduced, initial.reduced) { return Err("Undo missed its preview"); }
+    const original = clone(pixels.source);
     const loaded = monotonicNanos();
-    const undone = finishImage((await ownFuture(preparePixels(clone(original))))?, "Undo", false, defaultMidtone)?;
+    const undone = finishImage(pixels, "Undo", false, defaultMidtone)?;
     defer { const _ = undone.raster.close(); }
     const finished = monotonicNanos();
     eprint("prepareUs " + toString((ready - start) / 1000) + " recordUs " + toString((saved - ready) / 1000) +
@@ -214,6 +218,8 @@ async fn measure(path: string, document: bool): Result<null, string> {
     defer { stopWorkers(pool); }
     const input = share(loadFits(path)?);
     if !document { (await ownFuture(transfer(clone(input))))?; }
+    const opened: Document | null = document ? prepareImage(clone(input), "Original", false, defaultMidtone)? : null;
+    defer { match &opened { frame: Document => { const _ = frame.raster.close(); }, null => {} } }
     for (let i = 0; i < 2; i += 1) {
         const start = monotonicNanos();
         const clock = share(new Ticks {last: start});
@@ -221,13 +227,27 @@ async fn measure(path: string, document: bool): Result<null, string> {
         const frame = (await ownFuture(runImageProcess("flip-x", [], clone(input), clone(pool.editor))))?;
         // Compare pixels after stopping the clock. The UI never performs
         // the extra full-frame verification pass during an undo.
-        const original = document ? (await ownFuture(checkpointRoundtrip(clone(input), clone(frame))))? : clone(input);
+        const original = opened != null ? (await ownFuture(checkpointRoundtrip(clone(opened), clone(frame))))? : clone(input);
         const _ = task.cancel();
         result(clock, document ? "edit+undo" : "flip-x", start);
         if !read(input, src => readWith(frame, src, (dst, original) => flipped(original, dst))) { return Err("Frame differs after transfer"); }
         if document && !read(input, src => readWith(original, src, (dst, input) => equalWords(input, dst))) { return Err("Undo changed input"); }
     }
     (await ownFuture(testHistory(clone(input))))?;
+    if opened != null {
+        const alternate = pair(0.1, 0.2);
+        let history = new EditHistory {};
+        const draft = beginEdit(history, input, alternate, "Other dimensions", [], false)?;
+        defer { releaseEdit(draft); }
+        (await ownFuture(writeEdit(clone(draft), clone(input), clone(alternate))))?;
+        acceptEdit(history, draft)?;
+        defer { closeHistory(history); }
+        const cached = previousPreview(opened, history.entries[0]);
+        const other = (await ownFuture(revisionPixels(clone(history.entries[1]), cached)))?;
+        if sharedOwner(other.reduced, opened.reduced) || read(other.reduced, img => img.width) != 2 {
+            return Err("Restored an unrelated preview");
+        }
+    }
     return await ownFuture(maskedEdits(clone(pool.editor)));
 }
 

@@ -39,9 +39,9 @@ import {ExportForm, newExportForm} from "./export_form";
 import {ProcessField, processParameter} from "./process_field";
 import {writeExportFrames} from "./format_export";
 import {Image} from "./image";
-import {Document, DocumentMask, DocumentPixels, Documents, OpenDocument, availableId, canMask, cancelDocumentJob, clearMaskOverlay, closeDocuments,
+import {Document, DocumentMask, Documents, OpenDocument, RevisionPreview, availableId, canMask, cancelDocumentJob, clearMaskOverlay, closeDocuments,
     closeOpenDocument, defaultMidtone, displayImage, fileStem, findDocument, finishImage, makeBackdrop, openImage, otherViews, prepareImage, preparePixels,
-    reconcileMasks, refreshMaskOverlay, removeDocument} from "./documents";
+    previousPreview, reconcileMasks, refreshMaskOverlay, removeDocument, revisionPixels} from "./documents";
 import {LiveImage, ViewMask} from "./image_views";
 import {ImageNavigation, PreviewRect, ViewState, activeNavigation, activePreviewRect, createPreview, extractPreview,
     reconcileViewState, removePreview, renamePreview, selectPreview} from "./image_view_state";
@@ -56,7 +56,7 @@ import {openProjectDocuments, snapshotProject} from "./documents_project";
 import {saveProject} from "./project";
 import {IntensityChannel, IntensityHistogram, intensityHistogram, parseIntensityChannel} from "./intensity";
 import {intensityPlot} from "./intensity_plot";
-import {Checkpoint, EditHistory, acceptEdit, appliedSteps, beginEdit, readRevision, releaseEdit, writeEdit} from "./edit_history";
+import {EditHistory, acceptEdit, appliedSteps, beginEdit, releaseEdit, writeEdit} from "./edit_history";
 import {PluginStep, ProcessStep, RecipeStep, defaultMask, loadRecipe, referencedViews, resolveProcess, saveRecipe} from "./recipe";
 import {RecipeResult, runRecipeInWindowWithViews} from "./recipe_runner";
 import {DrizzleResult} from "./drizzle";
@@ -105,6 +105,7 @@ struct Viewer {
     graph: GraphWorkspace;
     graphVisible: Store<bool>;
     documents: Store<Documents>;
+    lastPreview: Store<RevisionPreview | null>;
     documentsVisible: Store<bool>;
     exportForm: Store<ExportForm | null>;
     navigationForm: Store<NavigationForm | null>;
@@ -370,6 +371,7 @@ fn closeFrame(viewer: &Viewer, id: &string) {
     const owner = match findDocument(book, id) { doc: OpenDocument => doc, null => { return; } };
     const active = book.activeId == id;
     if !removeDocument(book, id) { return; }
+    viewer.lastPreview.value = null;
     closeOpenDocument(owner);
     const cleared = reconcileMasks(book);
     viewer.documents.value = book;
@@ -483,6 +485,7 @@ fn openSession(viewer: &Viewer, path: &string): Result<null, string> {
     const previous = viewer.documents.value;
     viewer.documents.value = book;
     viewer.documentsVisible.value = false;
+    viewer.lastPreview.value = null;
     closeDocuments(previous);
     notifySelection(viewer, tr("Проект открыт"));
     return Ok(null);
@@ -1388,6 +1391,7 @@ async fn commitEdit(viewer: Viewer, owner: OpenDocument, original: Shared<Image>
         setDocumentStatus(viewer, owner, tr("Создан кадр ") + id);
         registerDocument(viewer, openImage(id, document, history, new DocumentMask {}, caption), activate);
     } else {
+        viewer.lastPreview.value = previousPreview(previous, history.entries[history.cursor - 1]);
         owner.history.value = history;
         presentDocument(viewer, owner, document, caption);
     }
@@ -1466,11 +1470,6 @@ fn cancelPlugin(viewer: &Viewer) {
     };
 }
 
-async fn revisionPixels(revision: Checkpoint): Result<DocumentPixels, string> {
-    const source = (await ownFuture(readRevision(revision)))?;
-    return await ownFuture(preparePixels(source));
-}
-
 async fn restoreInViewer(viewer: Viewer, owner: OpenDocument, index: int, revision: int): null {
     await sleep(1);
     if owner.closed.value || owner.generation.value != revision { return null; }
@@ -1478,7 +1477,7 @@ async fn restoreInViewer(viewer: Viewer, owner: OpenDocument, index: int, revisi
     const backwards = index < history.cursor;
     const caption = backwards ? (history.entries[history.cursor].plugin ? tr("Действие плагина отменено") : tr("Обработка отменена"))
         : tr("Восстановлено · ") + history.entries[index].label;
-    const loaded = await ownFuture(revisionPixels(clone(history.entries[index])));
+    const loaded = await ownFuture(revisionPixels(clone(history.entries[index]), viewer.lastPreview.peek()));
     if owner.closed.value || owner.generation.value != revision { return null; }
     reportFailure(owner.task.set(null));
     owner.requestedRevision.value = -1;
@@ -1487,6 +1486,7 @@ async fn restoreInViewer(viewer: Viewer, owner: OpenDocument, index: int, revisi
             const active = owner.image.value;
             match finishImage(image, active.title, active.linear, active.midtone) {
                 Ok(document) => {
+                    viewer.lastPreview.value = previousPreview(active, history.entries[history.cursor]);
                     history.cursor = index;
                     owner.history.value = history;
                     presentDocument(viewer, owner, document, caption);
@@ -2864,6 +2864,7 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
 
 fn newViewer(): Viewer {
     return new Viewer {graph: newGraphWorkspace(), graphVisible: store(true),
+        lastPreview: store<RevisionPreview | null>(null),
         documents: store(new Documents {}), documentsVisible: store(false), choosingMask: store(false),
         exportForm: store<ExportForm | null>(null),
         navigationForm: store<NavigationForm | null>(null), viewports: viewportRegistry(),
