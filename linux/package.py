@@ -17,8 +17,8 @@ for binary in [out/"Aperture", out/"aperture-cli", out/"libteyra_ui_native.so",
                sdk/"bin/teyra", sdk/"bin/git-reader", *runtime.glob('libaperture_*.so')]:
     subprocess.run([strip, '--strip-debug', binary], check=True)
 
-for name in ['libcfitsio.so.10', 'libzstd.so.1', 'liblz4.so.1', 'libSDL3.so.0',
-             'libpng16.so.16', 'libjpeg.so.62', 'libz.so.1', 'libbz2.so.1.0']:
+for name in ['libzstd.so.1', 'liblz4.so.1', 'libSDL3.so.0',
+             'libpng16.so.16', 'libjpeg.so.62', 'libz.so.1']:
     shutil.copyfile(lib / name, runtime / name)
 shutil.copyfile(root/'wasmtime/lib/libwasmtime.so', runtime/'libwasmtime.so')
 shutil.copyfile(root/'wasmtime/LICENSE', licenses/'Wasmtime.txt')

@@ -3,10 +3,6 @@
     "pool/main/libb/libbsd/libbsd0_0.12.2-2_amd64.deb",
     "e5a85986fa6bec3307ab1bc860736b478b331882bc45e17675a7bdf88eecb43a"
   ],
-  "libbz2-1.0": [
-    "pool/main/b/bzip2/libbz2-1.0_1.0.8-6_amd64.deb",
-    "cba4cda04244b5e481bb15524bc3c983a7d1b6f330013b9b381706a2fcb65310"
-  ],
   "libc6": [
     "pool/main/g/glibc/libc6_2.41-12+deb13u5_amd64.deb",
     "b59b0625cd1a791375d40dab23a4d5d3d0641e3d0a773501becdc3725b7f99cf"
@@ -14,14 +10,6 @@
   "libc6-dev": [
     "pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_amd64.deb",
     "858f4d477cc39324f3c6582cdebcf38928fb385bb17b40518c77a7dccd296428"
-  ],
-  "libcfitsio10t64": [
-    "pool/main/c/cfitsio/libcfitsio10t64_4.6.2-2_amd64.deb",
-    "ed07091002482a67a873d347e570ae1b1f024fae7b775d1873439b68d71f8468"
-  ],
-  "libcurl3t64-gnutls": [
-    "pool/main/c/curl/libcurl3t64-gnutls_8.14.1-2+deb13u7_amd64.deb",
-    "9475c591b338b81859ee6d06bf2a9fbb01b52f184c235afa7f6e7f1652136e55"
   ],
   "libedit2": [
     "pool/main/libe/libedit/libedit2_3.1-20250104-1_amd64.deb",

@@ -14,6 +14,10 @@ cli="$PWD/Aperture/aperture-cli"
 ./Aperture/Resources/NodeSDK/bin/teyra --version
 "$cli" graph run "$project/examples/Aperture-Branches.aproj" rgb.fits > graph.json
 test -s rgb.fits
+"$cli" convert --checksum fits rgb.fits.fz rgb.fits
+"$cli" verify-fits --require rgb.fits.fz
+"$cli" convert restored.fits rgb.fits.fz
+"$cli" inspect restored.fits
 "$cli" node compile "$project/examples/teyra-gain/gain.te" example.gain Gain gain.anode 1.25
 "$cli" pack create mixed.apack gain.anode Aperture/Resources/Examples/linear-gain.yasip-plugin
 "$cli" pack install mixed.apack

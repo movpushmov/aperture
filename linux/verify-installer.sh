@@ -13,6 +13,8 @@ export HOME="$temp" APERTURE_HOME="$temp/data" APERTURE_NODE_DIR="$temp/nodes" Y
 mkdir -p "$APERTURE_HOME" "$APERTURE_NODE_DIR" "$YASIP_PLUGIN_DIR"
 aperture-cli graph run examples/Aperture-Branches.aproj "$temp/result.fits" > "$temp/graph.json"
 test -s "$temp/result.fits"
+aperture-cli convert "$temp/result.fits.fz" "$temp/result.fits"
+aperture-cli inspect "$temp/result.fits.fz"
 /opt/aperture/Resources/NodeSDK/bin/teyra --version
 dpkg --remove aperture
 test ! -e /usr/bin/aperture

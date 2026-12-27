@@ -86,7 +86,7 @@ Priority: optional
 Maintainer: Aperture contributors <49155506+movpushmov@users.noreply.github.com>
 Installed-Size: {size}
 Homepage: https://github.com/movpushmov/aperture
-Depends: ca-certificates, libc6, libstdc++6, libgcc-s1, zenity, libsdl3-0, libcurl3t64-gnutls, libcurl4t64, libpangocairo-1.0-0, libgssapi-krb5-2, xdg-utils
+Depends: ca-certificates, libc6, libstdc++6, libgcc-s1, zenity, libsdl3-0, libcurl4t64, libpangocairo-1.0-0, libgssapi-krb5-2, xdg-utils
 Description: Graph-based astrophotography editor
  Process FITS and XISF images in Float32, compare branches of a graph and
  create custom WebAssembly processing nodes with the included Teyra SDK.

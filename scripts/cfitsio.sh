@@ -2,6 +2,7 @@
 # CFITSIO's expression parser embeds __FILE__. Use a build-root-independent prefix.
 set -eu
 prefix="$1"
+shift
 cache="${APERTURE_CACHE:-$PWD/.cache}"
 mkdir -p "$cache" "$prefix"
 archive="$cache/cfitsio-4.7.0.tar.gz"
@@ -16,7 +17,7 @@ mkdir "$work/src"
 tar -xzf "$archive" --strip-components=1 -C "$work/src"
 cmake -S "$work/src" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
     -DCMAKE_C_FLAGS="-ffile-prefix-map=$work/src=cfitsio" -DBUILD_SHARED_LIBS=ON -DUSE_CURL=OFF -DUSE_BZIP2=OFF \
-    -DTESTS=OFF -DUTILS=OFF -DUSE_PTHREADS=ON
+    -DTESTS=OFF -DUTILS=OFF -DUSE_PTHREADS=ON "$@"
 cmake --build "$work/build" --parallel 4
 cmake --install "$work/build"
 cp "$work/src/licenses/License.txt" "$prefix/License.txt"

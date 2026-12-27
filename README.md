@@ -51,7 +51,7 @@
 The Windows build is unsigned. The macOS build is ad hoc signed and has no Apple notarization. Each release includes `SHA256SUMS`. The DEB pulls in the necessary system packages through apt. For the portable ZIP on Debian 13, install the desktop dependencies before starting Aperture.
 
 ```sh
-sudo apt install zenity libsdl3-0 libcurl3t64-gnutls libcurl4t64 libpangocairo-1.0-0 libgssapi-krb5-2
+sudo apt install zenity libsdl3-0 libcurl4t64 libpangocairo-1.0-0 libgssapi-krb5-2
 ```
 
 **Language** follows your system preferences at startup. Aperture uses the first supported language and falls back to English. Choose **System default**, **English** or **Русский** in **Settings → General → Interface language**. Changes take effect immediately and persist across launches.

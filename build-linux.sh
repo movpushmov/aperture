@@ -29,6 +29,19 @@ runtime="$out/Resources/Runtime"
 sdk="$out/Resources/NodeSDK/bin"
 wasm="$APERTURE_SYSROOT/wasmtime"
 cc="$TEYRA_CLANG"
+
+# Match the tiled FITS reader's minimum version on every platform.
+# Use target zlib and never link the build host's curl or compression libraries.
+scripts/cfitsio.sh "$work/cfitsio" \
+    -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+    -DCMAKE_SYSROOT="$APERTURE_SYSROOT" -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cc" \
+    -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+    -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
+    -DZLIB_INCLUDE_DIR="$APERTURE_SYSROOT/usr/include" \
+    -DZLIB_LIBRARY="$APERTURE_SYSROOT/usr/lib/x86_64-linux-gnu/libz.so.1"
+cp -L "$work/cfitsio/lib/libcfitsio.so.10" "$runtime/"
+cp "$work/cfitsio/License.txt" "$out/Resources/Licenses/CFITSIO.txt"
+
 "$cc" -O2 -shared -fPIC linux/desktop.c -o "$runtime/libaperture_desktop.so" -lSDL3
 "$cc" -O3 -shared -fPIC -ffp-contract=off src/native/posix-fits.c -o "$runtime/libaperture_fits.so" \
     -Wl,-rpath,'$ORIGIN/../NodeSDK/lib' -l:libmbedcrypto.so.16
