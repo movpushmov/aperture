@@ -1,14 +1,17 @@
 import {FileKind, FileMetadata, metadata, readFileBounded, readFileRange, readFileRangeSupported} from "std/fs";
 import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
 import {isFinite, max, min} from "std/math";
-import {clone} from "std/memory";
+import {clone, read, share, write, writeWith} from "std/memory";
+import {ownFuture, sleep} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {fitsBlock, fitsOutputWord, saveFloatFile, sendFitsPixels, transferBlock} from "./packed_file";
 import {parse} from "std/schema";
 import {endsWith, fromCodeUnits, padEnd, padStart, slice, toString, utf8} from "std/text";
 import {verifyFitsHduChecksums} from "./fits_checksum_core";
 import {FitsTiles, decodeFitsTiles, isSupportedTileCandidate, prepareFitsTiles, tileStorageCard, verifyFitsTileRows} from "./fits_tiles";
 import {fitsCardKey, logical, number, quotedValue} from "./fits_tiles_cards";
 import {restoreFitsName} from "./fits_write_names";
-import {Image, float32Bits, float32FromBits, float64FromBits, maximumSamples, missingSample, sampleCount, validateImage} from "./image";
+import {Image, float32FromBits, float64FromBits, maximumSamples, missingSample, sampleCount, validateImage} from "./image";
 
 import {previewSize} from "./tone";
 
@@ -602,6 +605,68 @@ export fn decodeFitsImage(bytes: &u8[], index: int): Result<Image, string> {
         return Ok(unpackImage(header, data, length, 0)?);
     }
 
+    // Only for an already closed, private worker output. Never hold a
+    // pointer into a managed array across a yield. One chunk is a flat
+    // span of samples and need not end at a row or channel boundary.
+    fn fillWorkerBlock(samples: &mut f32[], data: u64, n: int): Result<null, string> {
+        const start = samples.length;
+        for (let i = 0; i < n; i += 1) { samples.push(f32(0.0)); }
+        const first = (unsafe addressOf(samples[start])).address();
+        if (unsafe addressOf(samples[start + n - 1])).address() != first + u64(n - 1) * 8 ||
+            unsafe unpackPlane(unsafe fromAddress(first), n, unsafe fromAddress(data), n * 4, 0,
+                n, 1, 1, n, 1, 1) != 1 { return Err("Invalid FITS Float32 plane"); }
+        return Ok(null);
+    }
+
+    export async fn loadWorkerFits(path: string): Result<Shared<Image>, string> {
+        if !readFileRangeSupported() { return Ok(share(loadFits(path)?)); }
+        const before = fileSnapshot(path)?;
+        const size = validateFileSize(before.size)?;
+        const header = selectHdu([], path, size, firstSupportedHdu)?;
+        if !plainFloat(header) { return Ok(share(loadFits(path)?)); }
+        const count = sampleCount(header.frame.width, header.frame.height, header.frame.channels)?;
+        if count * 4 != header.dataBytes { return Err("FITS sample size does not match its dimensions"); }
+        const native = unsafe sizeOf<f32>() == 8 && packedReady();
+        const capacity = min(count, native ? 131072 : 32768);
+        const data = (unsafe allocate(u64(capacity * 4))).address();
+        defer { unsafe free(unsafe fromAddress(data)); }
+        const name = nativePath(path)?.address();
+        defer { unsafe free(unsafe fromAddress(name)); }
+        const destination = share(new Image {width: header.frame.width, height: header.frame.height,
+            channels: header.frame.channels, samples: [], cards: clone(header.cards)});
+        write(destination, image => { image.samples.reserve(count); });
+        let started = monotonicNanos();
+        let block = min(8192, capacity);
+        let first = 0;
+        while first < count {
+            const tick = monotonicNanos();
+            const n = min(block, count - first);
+            const offset = header.dataOffset + first * 4;
+            if native && unsafe readPacked(unsafe fromAddress(name), unsafe fromAddress(data), n * 4, size,
+                offset, nullPointer()) == 1 {
+                write(destination, image => fillWorkerBlock(image.samples, data, n))?;
+            } else {
+                const part = readFileRange(path, offset, n * 4)?;
+                if part.length != n * 4 { return Err("FITS image data is truncated"); }
+                writeWith(destination, part, (image, bytes) => {
+                    for (let i = 0; i < n; i += 1) {
+                        const raw = u32(readBigEndian(bytes, i * 4, 4));
+                        image.samples.push((raw & u32(0x7fffffff)) == u32(0x7f800000) ? missingSample() : float32FromBits(raw));
+                    }
+                });
+            }
+            first += n;
+            const now = monotonicNanos();
+            block = min(capacity, transferBlock(block, now - tick));
+            if first < count && now - started >= 1500000 {
+                await sleep(1);
+                started = monotonicNanos();
+            }
+        }
+        verifyFileSnapshot(path, before)?;
+        return Ok(destination);
+    }
+
     // Parse only the header bytes from the same buffer that passed the digest check.
     // Unusual HDUs and compressed or checksummed inputs keep their original readers.
     export fn verifiedFloatFits(path: &string, size: int, digest: &string, plan: &mut FitsReadPlan): Result<Image | null, string> {
@@ -628,6 +693,7 @@ export fn decodeFitsImage(bytes: &u8[], index: int): Result<Image, string> {
     }
 } else {
     fn fastPlane(path: &string, size: int, header: &Header): Result<Image | null, string> => Ok(null);
+    export async fn loadWorkerFits(path: string): Result<Shared<Image>, string> => Ok(share(loadFits(path)?));
     export fn verifiedFloatFits(path: &string, size: int, digest: &string, plan: &mut FitsReadPlan): Result<Image | null, string> => Ok(null);
 }
 
@@ -710,8 +776,7 @@ export fn encodeFits(image: &Image): Result<u8[], string> {
     const count = image.samples.length;
     let index = 0;
     while index < count {
-        const original = float32Bits(image.samples[index]);
-        const bits = (original & u32(0x7fffffff)) == u32(0x7f800000) ? u32(0x7fc00000) : original;
+        const bits = fitsOutputWord(image.samples[index]);
         output.push(u8((bits >> 24) & u32(255)));
         output.push(u8((bits >> 16) & u32(255)));
         output.push(u8((bits >> 8) & u32(255)));
@@ -722,7 +787,20 @@ export fn encodeFits(image: &Image): Result<u8[], string> {
     return Ok(output);
 }
 
-export fn saveFits(path: &string, image: &Image, mode: AtomicWriteMode): Result<null, string> {
+// A frame handed to an editor job is immutable. Edits replace the
+// document's Shared<Image> instead of mutating a transfer in progress.
+export async fn stageWorkerFits(path: string, source: Shared<Image>): Result<null, string> {
+    const header = read(source, image => fitsHeader(image))?;
+    return await ownFuture(sendFitsPixels(path, source, header));
+}
+
+export fn saveFits(path: &string, image: &Image, mode: AtomicWriteMode, scratch: string = ""): Result<null, string> {
+    if image.samples.length >= 65536 {
+        const header = fitsHeader(image)?;
+        const length = image.samples.length * 4;
+        return unsafe saveFloatFile(path, image, mode, scratch, header, paddedLength(length) - length,
+            (frame, address, first, end) => unsafe fitsBlock(frame, address, first, end));
+    }
     const bytes = encodeFits(image)?;
     writeBytesAtomic(path, bytes, mode)?;
     return Ok(null);

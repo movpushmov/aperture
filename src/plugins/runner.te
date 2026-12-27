@@ -2,19 +2,19 @@ import {tr} from "../localization";
 import {reportFailure} from "../diagnostics";
 import {sha256} from "std/crypto/sha256_stream";
 import {encodeHex} from "std/encoding";
-import {FileKind, FileMetadata, canonicalize, metadata, readFileBounded} from "std/fs";
+import {FileKind, FileMetadata, canonicalize, metadata, readFileBounded, removeFile} from "std/fs";
 import {AtomicWriteMode, copyFileAtomic, writeBytesAtomic} from "std/fs/atomic";
 import {TempEntry, TempOptions, createDirectory} from "std/fs/temp";
 import {eprint} from "std/io";
-import {read} from "std/memory";
-import {join} from "std/path";
+import {clone, read, readWith, replace, write} from "std/memory";
+import {join, parent} from "std/path";
 import {executablePath} from "std/platform";
 import {outputLimited} from "std/process";
 import {parse} from "std/schema";
 import {ownFuture} from "std/tasks";
 import {toString, trim} from "std/text";
 import {Image, sameShape} from "../image";
-import {loadFits, maximumFileBytes, saveFits} from "../fits";
+import {loadFits, loadWorkerFits, maximumFileBytes, saveFits, stageWorkerFits} from "../fits";
 import {AstroFormat, astroSource, outputFormat, saveAstroImage} from "../formats";
 import {captureWindowWorker} from "../worker_capture";
 import {ModuleProfile, supportsWorkspace, workspaceBufferBytes} from "./admission";
@@ -120,8 +120,10 @@ export fn runNodeFile(id: &string, input: &string, output: &string, value: float
     return Ok(null);
 }
 
-export async fn runPluginImage(id: string, source: Shared<Image>, value: float | null): Result<Image, string> =>
-    await ownFuture(runPluginImagePinned(id, source, value, null));
+export async fn runPluginImage(id: string, source: Shared<Image>, value: float | null): Result<Image, string> {
+    const result = (await ownFuture(runPluginImagePinned(id, source, value, null)))?;
+    return Ok(write(result, image => replace(image, new Image {width: 0, height: 0, channels: 1, samples: []})));
+}
 
 // Synchronous graph workers may execute multiple WASM steps inside a single group.
 export fn runGroupPlugin(id: &string, image: &Image, value: float | null, digest: &string, extra: float[] | null = null): Result<Image, string> {
@@ -129,7 +131,7 @@ export fn runGroupPlugin(id: &string, image: &Image, value: float | null, digest
     defer { reportFailure(tmp.cleanup()); }
     const job = paths(tmp)?;
     stageBundle(job, id, value, digest)?;
-    saveFits(job.input, image, AtomicWriteMode.CreateNew)?;
+    saveFits(job.input, image, AtomicWriteMode.CreateNew, job.directory)?;
     const result = outputLimited(executablePath()?, workerArgs(job.bundle, job.input, job.output, value, extra), job.directory,
         jobTimeout, workerOutputLimit)?;
     checkedExit(result.status, result.stderr, result.timedOut)?;
@@ -138,18 +140,21 @@ export fn runGroupPlugin(id: &string, image: &Image, value: float | null, digest
     return Ok(output);
 }
 
-export async fn runPluginImagePinned(id: string, source: Shared<Image>, value: float | null, digest: string | null): Result<Image, string> {
+export async fn runPluginImagePinned(id: string, source: Shared<Image>, value: float | null, digest: string | null): Result<Shared<Image>, string> {
     const worker = executablePath()?;
     const temporary = createDirectory(new TempOptions {prefix: "yasip-wasm-"})?;
     defer { reportFailure(temporary.cleanup()); }
     const job = paths(temporary)?;
     stageBundle(job, id, value, digest)?;
     const inputPath = job.input;
-    read(source, image => saveFits(inputPath, image, AtomicWriteMode.CreateNew))?;
+    (await ownFuture(stageWorkerFits(inputPath, clone(source))))?;
     const arguments = workerArgs(job.bundle, job.input, job.output, value);
     (await ownFuture(executeViewerWorker(worker, arguments, job.directory, jobTimeout)))?;
-    const result = loadFits(job.output)?;
-    if !read(source, image => sameShape(image, result)) { return Err("The WASM result has an unexpected shape"); }
+    const _ = removeFile(job.input);
+    const result = (await ownFuture(loadWorkerFits(job.output)))?;
+    if !read(source, image => readWith(result, image, (output, input) => sameShape(input, output))) {
+        return Err("The WASM result has an unexpected shape");
+    }
     return Ok(result);
 }
 
@@ -192,7 +197,7 @@ fn processWorker(arguments: &string[]): Result<null, string> {
     result.cards.push("HISTORY Plug-in version " + bundle.manifest.version);
     result.cards.push("HISTORY Plug-in value " + toString(value));
     result.cards.push("HISTORY SHA256 " + encodeHex(sha256(bundle.wasm)));
-    return saveFits(arguments[3], result, AtomicWriteMode.CreateNew);
+    return saveFits(arguments[3], result, AtomicWriteMode.CreateNew, parent(arguments[3])? ?? "");
 }
 
 fn processWorkspaceWorker(arguments: &string[]): Result<null, string> {
@@ -223,7 +228,7 @@ export async fn probeImage(bytes: u8[], value: float | null, image: Image, extra
     defer { reportFailure(temp.cleanup()); }
     const job = paths(temp)?;
     writeBytesAtomic(job.bundle, bytes, AtomicWriteMode.CreateNew)?;
-    saveFits(job.input, image, AtomicWriteMode.CreateNew)?;
+    saveFits(job.input, image, AtomicWriteMode.CreateNew, job.directory)?;
     (await ownFuture(executeViewerWorker(executablePath()?, workerArgs(job.bundle, job.input, job.output, value, extra), job.directory, jobTimeout)))?;
     return loadFits(job.output);
 }

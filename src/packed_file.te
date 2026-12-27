@@ -8,7 +8,10 @@ import {AtomicWriteMode} from "std/fs/atomic";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {join} from "std/path";
 import {storeU8} from "std/raw";
-import {Image, validateImage} from "./image";
+import {Image, float32Bits, validateImage} from "./image";
+import {read, share, write} from "std/memory";
+import {sleep} from "std/tasks";
+import {monotonicNanos} from "std/time";
 import {reportFailure} from "./diagnostics";
 import {publishPrepared} from "./atomic_publish";
 import native fn allocateBlock(count: u64): Pointer from "c" as "malloc";
@@ -23,18 +26,18 @@ import {tr} from "./localization";
     import native fn putFile(handle: Pointer, data: Pointer, count: u32, written: &mut u32,
         overlap: Pointer): int from "kernel32.dll" as "WriteFile";
 
-    unsafe fn openStage(path: &string, createNew: bool): Result<u64, string> {
+    unsafe fn openStage(path: &string, createNew: bool, transient: bool = false): Result<u64, string> {
         const wide = utf16(path)?.address();
         defer { free(fromAddress(wide)); }
         // GENERIC_WRITE, CREATE_NEW or OPEN_EXISTING, no reparse traversal.
-        const file = openFile(fromAddress(wide), u32(0x40000000), 0, nullPointer(),
+        const file = openFile(fromAddress(wide), u32(0x40000000), transient ? u32(4) : u32(0), nullPointer(),
             createNew ? u32(1) : u32(3), u32(0x00200080), nullPointer()).address();
         if file == 0 || file == u64(0xffffffffffffffff) { return Err(tr("Не удалось записать ") + path); }
         return Ok(file);
     }
 
-    unsafe fn closeStage(file: u64, complete: bool): bool {
-        const ok = complete && syncFile(fromAddress(file)) != 0;
+    unsafe fn closeStage(file: u64, complete: bool, durable: bool = true): bool {
+        const ok = complete && (!durable || syncFile(fromAddress(file)) != 0);
         return closeFile(fromAddress(file)) != 0 && ok;
     }
 
@@ -77,7 +80,7 @@ import {tr} from "./localization";
         return true;
     }
 
-    unsafe fn openStage(path: &string, createNew: bool): Result<u64, string> {
+    unsafe fn openStage(path: &string, createNew: bool, transient: bool = false): Result<u64, string> {
         const name = utf8(path)?.address();
         defer { free(fromAddress(name)); }
         const fd = openFile(fromAddress(name), createNew ? access | create : access, 384);
@@ -85,11 +88,11 @@ import {tr} from "./localization";
         return Ok(u64(fd));
     }
 
-    unsafe fn closeStage(file: u64, complete: bool): bool {
+    unsafe fn closeStage(file: u64, complete: bool, durable: bool = true): bool {
         const fd = int(file);
         // System encoders use the default umask. Match the 0600 mode
         // of files created with std/fs/atomic before linking into place.
-        const ok = complete && restrictFile(fd, 384) == 0 && flush(fd);
+        const ok = complete && (!durable || (restrictFile(fd, 384) == 0 && flush(fd)));
         return closeFile(fd) == 0 && ok;
     }
 
@@ -176,4 +179,76 @@ export unsafe fn saveFloatFile(path: &string, image: &Image, mode: AtomicWriteMo
     const count = image.samples.length;
     writeRaster(file, image, header, count, 4, padding, render)?;
     return publishPrepared(file, path, mode, header.length + count * 4 + padding);
+}
+
+// Worker transfers are unscaled, plane-major big-endian FITS. Retain the
+// existing representation of missing data and signed zero.
+export fn fitsOutputWord(sample: f32): u32 {
+    const bits = float32Bits(sample);
+    return (bits & u32(0x7fffffff)) == u32(0x7f800000) ? u32(0x7fc00000) : bits;
+}
+
+export unsafe fn fitsBlock(frame: &Image, address: u64, first: int, end: int) {
+    let out = address;
+    for (let i = first; i < end; i += 1) {
+        const bits = fitsOutputWord(frame.samples[i]);
+        storeU8(fromAddress(out), u8(bits >> 24));
+        storeU8(fromAddress(out + 1), u8((bits >> 16) & u32(255)));
+        storeU8(fromAddress(out + 2), u8((bits >> 8) & u32(255)));
+        storeU8(fromAddress(out + 3), u8(bits & u32(255)));
+        out += 4;
+    }
+}
+
+// One bounded block per synchronous call. Start small and grow only
+// while the measured cost leaves room for another block in a 1.5 ms slice.
+export fn transferBlock(previous: int, elapsed: u64): int {
+    if elapsed > 1500000 { return max(4096, previous / 2); }
+    if elapsed < 450000 { return min(131072, previous * 2); }
+    return previous;
+}
+
+// Only use this for a fresh file inside a private job directory. The
+// reader runs after close. Do not hold image borrows during a suspension.
+// The parent may cancel and remove the directory before child cleanup.
+export async fn sendFitsPixels(path: string, source: Shared<Image>, header: u8[]): Result<null, string> {
+    const count = read(source, image => validateImage(image))?;
+    const capacity = min(131072, count);
+    const buffer = (unsafe allocateBlock(u64(max(2880, capacity * 4)))).address();
+    if buffer == 0 { return Err(tr("Недостаточно памяти для экспорта")); }
+    defer { unsafe free(unsafe fromAddress(buffer)); }
+    if path.includes("\0") { return Err(tr("Проверьте название файла")); }
+    const file = unsafe openStage(path, true, true)?;
+    const pending = share(true);
+    defer { if read(pending, bit => bit) { const _ = unsafe closeStage(file, false); } }
+    const prefix = bytes(header).address();
+    defer { unsafe free(unsafe fromAddress(prefix)); }
+    unsafe appendPixels(file, prefix, header.length)?;
+    let started = monotonicNanos();
+    let block = min(8192, capacity);
+    let start = 0;
+    while start < count {
+        const before = monotonicNanos();
+        const end = min(count, start + block);
+        const offset = start;
+        read(source, image => { unsafe fitsBlock(image, buffer, offset, end); });
+        unsafe appendPixels(file, buffer, (end - start) * 4)?;
+        start = end;
+        const now = monotonicNanos();
+        block = min(capacity, transferBlock(block, now - before));
+        if end < count && now - started >= 1500000 {
+            await sleep(1);
+            started = monotonicNanos();
+        }
+    }
+    const padding = (2880 - count * 4 % 2880) % 2880;
+    if padding > 0 {
+        for (let i = 0; i < padding; i += 1) { unsafe storeU8(unsafe fromAddress(buffer + u64(i)), u8(0)); }
+        unsafe appendPixels(file, buffer, padding)?;
+    }
+    write(pending, bit => { bit = false; });
+    // These handoffs are consumed locally and deleted after each job.
+    // Closing suffices for visibility. Published files are still synced.
+    if !unsafe closeStage(file, true, false) { return Err(tr("Не удалось записать ") + path); }
+    return Ok(null);
 }

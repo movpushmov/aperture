@@ -1,4 +1,5 @@
 import {tr} from "../localization";
+import {isImageWorker, doImageWork} from "../process_worker";
 import {exportFlag, prepareExport} from "./export-worker";
 import {reportFailure} from "../diagnostics";
 import {InputActivity, inputWait, waitForInputPause} from "../interaction";
@@ -211,6 +212,7 @@ fn maintain(ledger: &Shared<CacheLedger>): Result<null, string> {
 }
 
 fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> {
+    if isImageWorker(args) { return doImageWork(args); }
     if args.length == 3 && args[0] == exportFlag { return prepareExport(args[1], args[2]); }
     if args.length == 2 && args[0] == scanFlag {
         const input = join(args[1], "sources.json")?;

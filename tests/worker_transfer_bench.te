@@ -1,0 +1,157 @@
+// Measure real frame-editor handoff, including the final read from disk.
+// Build in --prod alongside the app libraries, then supply a single FITS.
+import {args} from "std/process";
+import {canonicalize, metadata, removeFile} from "std/fs";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {join} from "std/path";
+import {eprint} from "std/io";
+import {clone, read, readWith, share, write} from "std/memory";
+import {ownFuture, sleep} from "std/tasks";
+import {toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {configureRuntime} from "../src/aperture/resources";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {loadFits, loadWorkerFits, saveFits, stageWorkerFits} from "../src/fits";
+import {float32Bits, Image} from "../src/image";
+import {WorkerLane, liveFlag, newWorkerPool, stopWorkers} from "../src/aperture/live-worker";
+import {runGraphWorker} from "../src/aperture/worker";
+import {LiveImage, ViewMask} from "../src/image_views";
+import {ProcessStep, RecipeStep, defaultMask} from "../src/recipe";
+import {runRecipeInWindowWithViews} from "../src/recipe_runner";
+import {isImageWorker, maskWindowResult, runImageWorker, runImageProcess} from "../src/process_worker";
+
+struct Ticks {last: u64; at: int = 0; first: u64 = 0; longest: u64 = 0; count: int = 0; over: int = 0;}
+
+fn note(clock: &Shared<Ticks>, now: u64) {
+    write(clock, state => {
+        const elapsed = now - state.last;
+        if state.count == 0 { state.first = elapsed; }
+        if elapsed > state.longest { state.longest = elapsed; state.at = state.count; }
+        if elapsed > 16666667 { state.over += 1; }
+        state.last = now;
+        state.count += 1;
+    });
+}
+
+async fn tick(clock: Shared<Ticks>): null {
+    while true {
+        await sleep(1);
+        note(clock, monotonicNanos());
+    }
+    return null;
+}
+
+fn flipped(src: &Image, dst: &Image): bool {
+    if src.width != dst.width || src.height != dst.height || src.channels != dst.channels { return false; }
+    for (let i = 0; i < src.samples.length; i += 1) {
+        const x = i % src.width;
+        if float32Bits(src.samples[i]) != float32Bits(dst.samples[i + src.width - 1 - 2 * x]) { return false; }
+    }
+    return true;
+}
+
+fn result(clock: &Shared<Ticks>, label: &string, started: u64) {
+    note(clock, monotonicNanos());
+    const t = read(clock, s => clone(s));
+    eprint(label + " firstUs " + toString(t.first / 1000) + " longestUs " + toString(t.longest / 1000) +
+        " elapsedUs " + toString((t.last - started) / 1000) + " ticks " + toString(t.count) + " worstTick " + toString(t.at) + " over16ms " + toString(t.over));
+}
+
+async fn transfer(input: Shared<Image>): Result<null, string> {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-transfer-test-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const root = canonicalize(tmp.path())?;
+    const path = join(root, "original.fit")?;
+    const start = monotonicNanos();
+    const clock = share(new Ticks {last: start});
+    const writer = ownFuture(tick(clone(clock)));
+    (await ownFuture(stageWorkerFits(path, clone(input))))?;
+    const _ = writer.cancel();
+    result(clock, "write", start);
+    const stamp = monotonicNanos();
+    const other = share(new Ticks {last: stamp});
+    const reader = ownFuture(tick(clone(other)));
+    const frame = (await ownFuture(loadWorkerFits(path)))?;
+    const _ = reader.cancel();
+    result(other, "read", stamp);
+    if !read(input, src => readWith(frame, src, (output, original) => output.samples.length == original.samples.length &&
+        original.width == output.width && original.height == output.height && original.channels == output.channels)) { return Err("Shape changed"); }
+    if read(frame, image => image.samples.length) > 1048576 {
+        const interrupted = join(root, "interrupted.fit")?;
+        const sending = ownFuture(stageWorkerFits(interrupted, clone(input)));
+        await sleep(2);
+        if !sending.cancel() { return Err("Transfer did not cancel"); }
+        await sleep(1);
+        const part = metadata(interrupted)?;
+        const whole = metadata(path)?;
+        if part == null || whole == null || part.size >= whole.size { return Err("Expected an interrupted write"); }
+        const receiving = ownFuture(loadWorkerFits(path));
+        await sleep(2);
+        if !receiving.cancel() { return Err("Read did not cancel"); }
+        await sleep(1);
+        eprint("Read and write cancellation passed");
+    }
+    // Separate APFS/NTFS cleanup cost from data transfer and decoding.
+    const output = join(root, "completed.fit")?;
+    read(frame, data => saveFits(output, data, AtomicWriteMode.CreateNew, root))?;
+    const a = monotonicNanos();
+    removeFile(path)?;
+    const b = monotonicNanos();
+    removeFile(output)?;
+    const c = monotonicNanos();
+    eprint("Remove inputUs " + toString((b - a) / 1000) + " outputUs " + toString((c - b) / 1000));
+    return Ok(null);
+}
+
+fn pair(first: f32, second: f32): Shared<Image> =>
+    share(new Image {width: 2, height: 1, channels: 1, samples: [first, second]});
+
+// Use the app's live router. Check a view, a mask and a plugin blend on
+// the same lane, including recovery after a rejected worker request.
+async fn maskedEdits(lane: WorkerLane): Result<null, string> {
+    const input = pair(0.125, 0.25);
+    const mask = new ViewMask {id: "M"};
+    const views = [new LiveImage {id: "M", image: pair(1.0, 0.5)}, new LiveImage {id: "Ha", image: pair(0.5, 1.0)}];
+    const steps = defaultMask([RecipeStep.Process(new ProcessStep {command: "pixelmath", parameters: ["Light*2"]}),
+        RecipeStep.Process(new ProcessStep {command: "pixelmath", parameters: ["Light+Ha"]})], mask);
+    const failed = await ownFuture(runImageProcess("missing", [], clone(input), clone(lane)));
+    match failed { Ok(_) => { return Err("Accepted an unknown process"); }, Err(_) => {} }
+    const output = (await ownFuture(runRecipeInWindowWithViews(steps, clone(input), clone(views), "Light", clone(lane))))?;
+    if output.steps.length != 2 || !read(output.image, image => image.samples[0] == f32(0.75) && image.samples[1] == f32(0.875)) {
+        return Err("Masked expression changed");
+    }
+    const mixed = (await ownFuture(maskWindowResult(clone(input), clone(output.image),
+        new ViewMask {id: "M", inverted: true}, views, "Light", lane)))?;
+    if !read(mixed, image => image.samples[0] == f32(0.125) && image.samples[1] == f32(0.5625)) ||
+        !read(input, image => image.samples[0] == f32(0.125) && image.samples[1] == f32(0.25)) {
+        return Err("Inverted mask or original pixels changed");
+    }
+    eprint("Named views and masks passed");
+    return Ok(null);
+}
+
+async fn measure(path: string): Result<null, string> {
+    const pool = newWorkerPool();
+    defer { stopWorkers(pool); }
+    const input = share(loadFits(path)?);
+    (await ownFuture(transfer(clone(input))))?;
+    for (let i = 0; i < 2; i += 1) {
+        const start = monotonicNanos();
+        const clock = share(new Ticks {last: start});
+        const task = ownFuture(tick(clone(clock)));
+        const frame = (await ownFuture(runImageProcess("flip-x", [], clone(input), clone(pool.editor))))?;
+        const _ = task.cancel();
+        result(clock, "flip-x", start);
+        if !read(input, src => readWith(frame, src, (dst, original) => flipped(original, dst))) { return Err("Frame differs after transfer"); }
+    }
+    return await ownFuture(maskedEdits(clone(pool.editor)));
+}
+
+async fn main(): int {
+    match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; } }
+    const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
+    if input.length == 1 && input[0] == liveFlag { return runGraphWorker(input); }
+    if isImageWorker(input) { return runImageWorker(input); }
+    if input.length != 1 { eprint("Supply one input FITS image"); return 1; }
+    return match await ownFuture(measure(input[0])) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+}

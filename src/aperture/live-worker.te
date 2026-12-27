@@ -32,16 +32,18 @@ export struct WorkerPool {
     draft: WorkerLane;
     preview: WorkerLane;
     files: WorkerLane;
+    editor: WorkerLane;
 }
 
 export fn newWorkerPool(): WorkerPool =>
-    new WorkerPool {graph: newLane(), draft: newLane(), preview: newLane(), files: newLane()};
+    new WorkerPool {graph: newLane(), draft: newLane(), preview: newLane(), files: newLane(), editor: newLane()};
 
 export fn stopWorkers(pool: &WorkerPool) {
     closeLane(pool.graph);
     closeLane(pool.draft);
     closeLane(pool.preview);
     closeLane(pool.files);
+    closeLane(pool.editor);
 }
 
 @cfg(os == "windows" || os == "macos" || os == "linux") {
@@ -121,7 +123,7 @@ export fn stopWorkers(pool: &WorkerPool) {
         };
     }
 
-    async fn exchange(lane: WorkerLane, child: Child, payload: u8[], watch: Shared<JobWatch> | null): Result<null, string> {
+    async fn exchange(lane: WorkerLane, child: Child, payload: u8[], watch: Shared<JobWatch> | null, limitMs: int): Result<null, string> {
         const returned = share(false);
         defer { if !read(returned, value => value) { reportFailure(stopGroup(child)); } }
         const start = monotonicNanos();
@@ -129,7 +131,7 @@ export fn stopWorkers(pool: &WorkerPool) {
         let data: u8[] = [];
         let diagnostic: u8[] = [];
         while true {
-            if monotonicNanos() - start > u64(1800000000000) { return Err(tr("Превышено время ожидания операции")); }
+            if monotonicNanos() - start > u64(limitMs) * 1000000 { return Err(tr("Превышено время ожидания операции")); }
             if watch != null && read(watch, job => stalled(job, monotonicNanos())) {
                 if read(watch, job => job.complete) { return Ok(null); }
                 return Err(tr("Рабочий процесс не сообщает о ходе расчёта"));
@@ -168,15 +170,15 @@ export fn stopWorkers(pool: &WorkerPool) {
         return Err(tr(failed));
     }
 
-    export async fn dispatchJob(lane: WorkerLane, args: string[], directory: string, watch: Shared<JobWatch> | null = null,
-        preview: bool = false): Result<null, string> {
+    export async fn dispatchJob(lane: WorkerLane | null, args: string[], directory: string, watch: Shared<JobWatch> | null = null,
+        reusable: bool = false, limitMs: int = timeout): Result<null, string> {
         const program = executablePath()?;
-        if reuseProcess(preview && watch == null) {
+        if lane != null && reuseProcess(reusable && watch == null) {
             const payload = utf8(batchJson(args)? + "\n")?;
             if payload.length <= 65535 {
                 const child = acquire(lane, program);
                 if child != null {
-                    const outcome = await ownFuture(exchange(lane, child, payload, clone(watch)));
+                    const outcome = await ownFuture(exchange(lane, child, payload, clone(watch), limitMs));
                     match outcome {
                         Ok(_) => { return Ok(null); },
                         Err(reason) => {
@@ -188,20 +190,20 @@ export fn stopWorkers(pool: &WorkerPool) {
                 }
             }
         }
-        return await ownFuture(standalone(program, args, directory));
+        return await ownFuture(standalone(program, args, directory, limitMs));
     }
 } else {
     export struct WorkerLane {enabled: bool = false;}
     fn newLane(): WorkerLane => new WorkerLane {};
     fn closeLane(lane: &WorkerLane) {}
     export fn serve(perform: fn(&string[]): Result<null, string>, afterReply: fn(): void): int => 1;
-    export async fn dispatchJob(lane: WorkerLane, args: string[], directory: string, watch: Shared<JobWatch> | null = null,
-        preview: bool = false): Result<null, string> =>
-        await ownFuture(standalone(executablePath()?, args, directory));
+    export async fn dispatchJob(lane: WorkerLane | null, args: string[], directory: string, watch: Shared<JobWatch> | null = null,
+        reusable: bool = false, limitMs: int = timeout): Result<null, string> =>
+        await ownFuture(standalone(executablePath()?, args, directory, limitMs));
 }
 
-async fn standalone(program: string, args: string[], directory: string): Result<null, string> {
-    const result = (await ownFuture(captureWindowWorker(program, args, directory, timeout, 65536)))?;
+async fn standalone(program: string, args: string[], directory: string, limitMs: int): Result<null, string> {
+    const result = (await ownFuture(captureWindowWorker(program, args, directory, limitMs, 65536)))?;
     if result.timedOut { return Err(tr("Превышено время ожидания операции")); }
     if result.status != 0 {
         const detail = trim(result.stderr);

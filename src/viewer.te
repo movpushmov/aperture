@@ -1391,7 +1391,7 @@ fn commitEdit(viewer: &Viewer, owner: &OpenDocument, original: &Shared<Image>, o
 async fn applyInViewer(viewer: Viewer, owner: OpenDocument, edit: ImageEdit, source: Shared<Image>, views: LiveImage[], revision: int): null {
     await sleep(1);
     const caption = edit.plugin ? tr("Плагин применён") : edit.label + tr(" · результат готов");
-    const result = await ownFuture(runRecipeInWindowWithViews(clone(edit.steps), clone(source), views, owner.id));
+    const result = await ownFuture(runRecipeInWindowWithViews(clone(edit.steps), clone(source), views, owner.id, clone(viewer.graph.workers.editor)));
     if owner.closed.value || owner.generation.value != revision { return null; }
     reportFailure(owner.task.set(null));
     match result {

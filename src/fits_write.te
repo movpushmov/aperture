@@ -1,6 +1,4 @@
-import {fromAddress} from "std/ffi";
-import {storeU8} from "std/raw";
-import {saveFloatFile} from "./packed_file";
+import {fitsBlock, fitsOutputWord, saveFloatFile} from "./packed_file";
 import {reportFailure} from "./diagnostics";
 import {sort} from "std/collections";
 import {appendBytes, canonicalize} from "std/fs";
@@ -11,7 +9,7 @@ import {padEnd, padStart, toLowerCase, toString, utf8} from "std/text";
 import {appendCard, cardKey, maximumFileBytes, replacedCard, saveFits} from "./fits";
 import {encodeFitsChecksum, fitsChecksum, foldFitsChecksum} from "./fits_checksum_core";
 import {appendFitsMetadata, fitsNameAlias, fitsNameCards} from "./fits_write_names";
-import {Image, float32Bits, validateImage} from "./image";
+import {Image, validateImage} from "./image";
 import {LiveImage} from "./image_views";
 
 export {fitsNameCards} from "./fits_write_names";
@@ -81,15 +79,10 @@ fn frameHeader(image: &Image, name: &string): Result<string[], string> {
     return Ok(cards);
 }
 
-fn outputWord(sample: f32): u32 {
-    const bits = float32Bits(sample);
-    return (bits & u32(0x7fffffff)) == u32(0x7f800000) ? u32(0x7fc00000) : bits;
-}
-
 fn sampleChecksum(image: &Image): u32 {
     let sum = u64(0);
     for (let index = 0; index < image.samples.length; index += 1) {
-        sum += u64(outputWord(image.samples[index]));
+        sum += u64(fitsOutputWord(image.samples[index]));
     }
     // Float32 words are already aligned. The following FITS record padding
     // consists only of zero words and has no effect on this sum.
@@ -100,7 +93,7 @@ fn rasterBlock(image: &Image, first: int, words: int): u8[] {
     let bytes: u8[] = [];
     bytes.reserve(padded(words * 4));
     for (let index = first; index < first + words; index += 1) {
-        const bits = outputWord(image.samples[index]);
+        const bits = fitsOutputWord(image.samples[index]);
         bytes.push(u8((bits >> 24) & u32(255)));
         bytes.push(u8((bits >> 16) & u32(255)));
         bytes.push(u8((bits >> 8) & u32(255)));
@@ -141,17 +134,8 @@ export fn saveFitsWithChecksums(path: &string, image: &Image, mode: AtomicWriteM
     if !checksums { return saveFits(path, image, mode); }
     const header = checkedHeader(image, "", true, maximumFileBytes)?;
     const length = image.samples.length * 4;
-    return unsafe saveFloatFile(path, image, mode, scratch, header, padded(length) - length, (frame, address, first, end) => {
-        let out = address;
-        for (let i = first; i < end; i += 1) {
-            const bits = outputWord(frame.samples[i]);
-            unsafe storeU8(unsafe fromAddress(out), u8(bits >> 24));
-            unsafe storeU8(unsafe fromAddress(out + 1), u8((bits >> 16) & u32(255)));
-            unsafe storeU8(unsafe fromAddress(out + 2), u8((bits >> 8) & u32(255)));
-            unsafe storeU8(unsafe fromAddress(out + 3), u8(bits & u32(255)));
-            out += 4;
-        }
-    });
+    return unsafe saveFloatFile(path, image, mode, scratch, header, padded(length) - length,
+        (frame, address, first, end) => unsafe fitsBlock(frame, address, first, end));
 }
 
 export fn validateFitsNames(frames: &LiveImage[]): Result<null, string> {

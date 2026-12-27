@@ -1,16 +1,14 @@
 import {tr} from "./localization";
 import {reportFailure} from "./diagnostics";
 import {canonicalize} from "std/fs";
-import {AtomicWriteMode} from "std/fs/atomic";
 import {TempOptions, createDirectory} from "std/fs/temp";
 import {eprint, print} from "std/io";
-import {read} from "std/memory";
 import {join} from "std/path";
 import {executablePath} from "std/platform";
 import {parse} from "std/schema";
 import {ownFuture} from "std/tasks";
 import {split, toString, trim} from "std/text";
-import {loadFits, saveFits} from "./fits";
+import {loadFits, stageWorkerFits} from "./fits";
 import {Image} from "./image";
 import {PreviewRect} from "./image_view_state";
 import {measureRegionLines} from "./navigation_measure";
@@ -41,7 +39,7 @@ export async fn regionReportAsync(source: Shared<Image>, rect: PreviewRect): Res
     defer { reportFailure(folder.cleanup()); }
     const directory = canonicalize(folder.path())?;
     const input = join(directory, "image.fits")?;
-    read(source, image => saveFits(input, image, AtomicWriteMode.CreateNew))?;
+    (await ownFuture(stageWorkerFits(input, source)))?;
     const args = [command, input, toString(rect.x), toString(rect.y), toString(rect.width), toString(rect.height)];
     const result = (await ownFuture(captureWindowWorker(executablePath()?, args, directory, 600000, 65536)))?;
     if result.status != 0 || result.timedOut { return Err(trim(result.stderr) == "" ? tr("Не удалось вычислить статистику кадра") : trim(result.stderr)); }
