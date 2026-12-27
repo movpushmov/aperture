@@ -1208,6 +1208,12 @@ fn documentsDialog(viewer: &Viewer, size: &WindowSize): Node {
             };
         }, null => {},
     };
+    return frameListDialog(viewer, size);
+}
+
+// Keep the frame list's controls off the stack when a navigation or
+// export dialog is active. Only the selected dialog builds its nodes.
+fn frameListDialog(viewer: &Viewer, size: &WindowSize): Node {
     const target = clone(viewer);
     const book = viewer.documents.value;
     const width = min(688.0, size.width - 32.0);
