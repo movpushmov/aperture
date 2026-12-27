@@ -2,7 +2,7 @@ import {InteractionDelay, postpone, remainingMillis, InputActivity, inputWait, n
 import {tr} from "../localization";
 import {PreviewNav} from "./preview-nav";
 import {ViewportPointer, newViewportPointer} from "../viewport_geometry";
-import {CanvasIndex} from "./canvas-index";
+import {CanvasIndex, sourceRow} from "./canvas-index";
 import {WorkerPool, newWorkerPool, stopWorkers} from "./live-worker";
 import {resetEditor, editor} from "std/ui/forms";
 import {Field, field} from "std/forms";
@@ -1556,20 +1556,10 @@ export fn openNameSheet(session: &GraphWorkspace, kind: &string) {
 }
 
 export fn startImageExport(session: &GraphWorkspace) {
-    const graph = activeGraph(session);
-    let current = graph.selected;
-    let source = "";
-    for (let i = 0; i < graph.nodes.length; i += 1) {
-        const at = nodeIndex(graph, current);
-        if at < 0 { break; }
-        if graph.nodes[at].kind == "source" { source = graph.nodes[at].path; break; }
-        const node = &graph.nodes[at];
-        const names = imagePorts(node.kind, node.slots);
-        let previous = 0;
-        for (let p = 0; p < names.length && previous == 0; p += 1) { previous = graphInput(graph, current, names[p]); }
-        if previous == 0 { break; }
-        current = previous;
-    }
+    const source = fromGraph<string>(session, graph => {
+        const row = sourceRow(graph, graph.selected, false);
+        return row < 0 ? "" : graph.nodes[row].path;
+    });
     const prefs = session.studio.prefs.value;
     session.studio.dropdown.value = u64(0);
     session.studio.destination.value = "";

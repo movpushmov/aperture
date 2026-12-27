@@ -16,7 +16,8 @@ import {Align, TextInput, Text, Button, Row, Canvas, Column, Custom, EventKind, 
 import {portTint, accent, amber, fault, field, ink, muted, outline, paper, secondary, surface} from "./appearance";
 import {Socket} from "./wiring";
 import {sourceDisplay} from "./sources";
-import {isImage, outputName, inputEdge, inputPorts, outputCount, multiInput, missingInputs, ProcessingGraph, portLabel, shownLane, GraphNode, NodeSettings, graphInput, producesMask, toolName, nodeIndex} from "./graph";
+import {sourceRow} from "./canvas-index";
+import {isImage, outputName, inputPorts, outputCount, multiInput, missingInputs, ProcessingGraph, portLabel, shownLane, GraphNode, NodeSettings, graphInput, producesMask, toolName, nodeIndex} from "./graph";
 import {panelMotion} from "./motion";
 import {toneControls, shownResult, selectLane, GraphCompare, GraphMenu, GraphThumbnail, GraphWorkspace, fromGraph, currentGraphNode, assignCompare, chooseGraphSource,
     selectGraphNode, commitGraphParameters, cutGraphInput, deleteGraphNode, nodePreview, restoreGraphParameters, setCompareMode,
@@ -205,28 +206,17 @@ fn sourceLabel(session: &GraphWorkspace, id: int): string =>
     fromGraph<string>(session, graph => graphSourceLabel(graph, id));
 
 fn graphSourceLabel(graph: &ProcessingGraph, id: int): string {
-    let current = id;
-    for (let i = 0; i < graph.nodes.length; i += 1) {
-        const pos = nodeIndex(graph, current);
-        if pos < 0 { break; }
-        if graph.nodes[pos].kind == "source" {
-            return sourceDisplay(graph.nodes[pos]);
-        }
-        const node = &graph.nodes[pos];
-        if node.kind == "snr" { return nodeLabel(node); }
-        if multiInput(node.kind) {
-            const names = inputPorts(node);
-            let used = "";
-            for (let j = 0; j < names.length; j += 1) {
-                if graphInput(graph, current, names[j]) != 0 { used += portLabel(names[j]); }
-            }
-            return used == "" ? nodeLabel(node) : nodeLabel(node) + " · " + used;
-        }
-        const cable = inputEdge(graph, current, "image", 0);
-        if cable == null { break; }
-        current = cable.from;
+    const row = sourceRow(graph, id, true);
+    if row < 0 { return ""; }
+    const node = &graph.nodes[row];
+    if node.kind == "source" { return sourceDisplay(node); }
+    if node.kind == "snr" { return nodeLabel(node); }
+    const names = inputPorts(node);
+    let used = "";
+    for (let j = 0; j < names.length; j += 1) {
+        if graphInput(graph, node.id, names[j]) != 0 { used += portLabel(names[j]); }
     }
-    return "";
+    return used == "" ? nodeLabel(node) : nodeLabel(node) + " · " + used;
 }
 
 fn previewAction(key: u64, label: &string, width: float, press: fn(): void, chosen: bool = false): Node =>

@@ -1,7 +1,8 @@
 import {GraphReport} from "./evaluate";
 import {UiRect} from "std/ui";
 import {Map} from "std/maps";
-import {ProcessingGraph, edgeInput, shownLane} from "./graph";
+import {ProcessingGraph, edgeInput, imagePorts, maximumGraphNodes, multiInput, nodeIndex, shownLane, stackSlot} from "./graph";
+import {max, min} from "std/math";
 
 // Coordinates animate without invalidating connectivity. A tab or undo can
 // replace nodes without changing counts, so verify both endpoints and IDs.
@@ -84,6 +85,46 @@ export fn occupiedPort(graph: &ProcessingGraph, index: &CanvasIndex, position: i
         edge = index.previous[edge];
     }
     return false;
+}
+
+// Follow the first occupied image port in recipe order, regardless of
+// cable order. The inspector describes a composite in place. Export names
+// continue back to its source. Never use the optional mask as provenance.
+export fn sourceRow(graph: &ProcessingGraph, id: int, stopAtMerge: bool): int {
+    let row = nodeIndex(graph, id);
+    let index = new CanvasIndex {};
+    for (let n = 0; n < graph.nodes.length && row >= 0; n += 1) {
+        const node = &graph.nodes[row];
+        if node.kind == "source" || (stopAtMerge && multiInput(node.kind)) { return row; }
+        if n == 0 { updateCanvasIndex(index, graph, 0); }
+        row = firstImageRow(graph, index, row);
+    }
+    return -1;
+}
+
+fn firstImageRow(graph: &ProcessingGraph, index: &CanvasIndex, row: int): int {
+    const node = &graph.nodes[row];
+    const stack = node.kind == "snr";
+    const ports = !stack && multiInput(node.kind) ? imagePorts(node.kind) : [];
+    let best = maximumGraphNodes + 1;
+    let result = -1;
+    let i = index.heads[row];
+    while i >= 0 {
+        const edge = &graph.edges[i];
+        if edgeInput(edge) == 0 {
+            let rank = 0;
+            if stack { rank = stackSlot(edge.port, min(maximumGraphNodes, max(2, node.slots))); }
+            else if ports.length == 0 { rank = edge.port == "image" ? 1 : 0; }
+            else {
+                for (let j = 0; j < ports.length; j += 1) {
+                    if ports[j] == edge.port { rank = j + 1; break; }
+                }
+            }
+            if rank > 0 && rank <= best { best = rank; result = index.sources[i]; }
+        }
+        i = index.previous[i];
+    }
+    return result;
 }
 
 // Reports need not be in node order and can include several output lanes.

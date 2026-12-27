@@ -1,6 +1,6 @@
 import {expect} from "std/testing";
 import {GraphEdge, GraphNode, NodeSettings, ProcessingGraph} from "../src/aperture/graph";
-import {CanvasIndex, updateCanvasIndex} from "../src/aperture/canvas-index";
+import {CanvasIndex, sourceRow, updateCanvasIndex} from "../src/aperture/canvas-index";
 
 test "Canvas indices track rewiring, undo and selection without depending on node positions" {
     let graph = new ProcessingGraph {
@@ -66,4 +66,38 @@ test "Culling keeps crossing wires and backward curves that can bend into the vi
     expect(wireVisible(area, a, b, false, false)).toBe(false);
     expect(wireVisible(area, a, c, false, false)).toBe(true);
     expect(wireVisible(area, a, b, false, true)).toBe(true);
+}
+
+test "Inspector stops at the merge while export follows the first occupied recipe slot" {
+    let graph = new ProcessingGraph {title: "Composite", nodes: [
+        new GraphNode {id: 51, title: "L", kind: "source", settings: new NodeSettings {}},
+        new GraphNode {id: 7, title: "G", kind: "source", settings: new NodeSettings {}},
+        new GraphNode {id: 95, title: "B", kind: "source", settings: new NodeSettings {}},
+        new GraphNode {id: 2, title: "Combine", kind: "lrgb-combine", settings: new NodeSettings {}},
+        new GraphNode {id: 63, title: "Output", kind: "image", settings: new NodeSettings {}},
+        new GraphNode {id: 74, title: "Masked", kind: "stretch", settings: new NodeSettings {}}
+    ], edges: [
+        new GraphEdge {from: 95, to: 2, port: "b"},
+        new GraphEdge {from: 7, to: 2, port: "g"},
+        new GraphEdge {from: 51, to: 2, port: "l"},
+        new GraphEdge {from: 2, to: 63}, new GraphEdge {from: 63, to: 74},
+        new GraphEdge {from: 51, to: 74, port: "mask"}
+    ]};
+    expect(sourceRow(graph, 74, true)).toBe(3);
+    expect(sourceRow(graph, 74, false)).toBe(1);
+    expect(sourceRow(graph, 95, true)).toBe(2);
+    graph.nodes[3].kind = "snr";
+    graph.nodes[3].slots = 510;
+    graph.edges[0].port = "F510";
+    graph.edges[1].port = "F10";
+    graph.edges[2].port = "F27";
+    expect(sourceRow(graph, 63, true)).toBe(3);
+    expect(sourceRow(graph, 63, false)).toBe(1);
+    graph.edges[1].input = 1;
+    expect(sourceRow(graph, 63, false)).toBe(0);
+    graph.edges[4].from = 999;
+    expect(sourceRow(graph, 74, false)).toBe(-1);
+    graph.edges[4].from = 74;
+    expect(sourceRow(graph, 74, false)).toBe(-1);
+    expect(sourceRow(graph, 999, false)).toBe(-1);
 }

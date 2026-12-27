@@ -17,7 +17,7 @@ import {toString} from "std/text";
 import {Canvas, Event, EventKind, UiRect, Node, UiRenderBackend, UiRenderDrawing, withUiRenderDrawing} from "std/ui";
 import {newViewportPointer} from "../src/viewport_geometry";
 import {graphCanvas, handleGraph, trackGraphSockets, zoomLabel} from "../src/aperture/canvas";
-import {GraphNavigation, activeGraph, newGraphWorkspace, publishGraph, stopGraphWorkspace, syncParameters, draftSources} from "../src/aperture/session";
+import {GraphNavigation, activeGraph, newGraphWorkspace, publishGraph, startImageExport, stopGraphWorkspace, syncParameters, draftSources} from "../src/aperture/session";
 import {Socket, inputChoices, linkProblem, socketAt} from "../src/aperture/wiring";
 import {GraphProject, ProcessingGraph, validateGraph, GraphEdge, GraphNode, NodeRevision, NodeSettings, cardHeightFor} from "../src/aperture/graph";
 import {GraphReport, GraphResult} from "../src/aperture/evaluate";
@@ -140,6 +140,18 @@ fn measure(count: int, revisions: int): Result<null, string> {
     }
     publishGraph(session, graph, false, true);
     session.report.value = report;
+    // Trace the end of a long operation chain when opening Export.
+    session.book.mutate(book => { book.projects[0].project.graphs[0].selected = count - 1; });
+    for (let trial = 0; trial < 3; trial += 1) {
+        const clock = monotonicNanos();
+        for (let i = 0; i < 24; i += 1) {
+            startImageExport(session);
+            if session.studio.saveName.peek().text() != "field_final" { return Err("Wrong input name for export"); }
+            session.modal.value = "";
+        }
+        record(name + "open-export", clock, 24);
+    }
+    session.book.mutate(book => { book.projects[0].project.graphs[0].selected = 1; });
     const node = graphCanvas(session, pointer, 900.0, 700.0);
     const prefix = toString(count) + "/" + toString(revisions) + "/";
     for (let trial = 0; trial < 3; trial += 1) {
