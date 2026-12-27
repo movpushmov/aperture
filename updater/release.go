@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -92,39 +92,48 @@ func allowed(req *http.Request) bool {
 	return false
 }
 
-var client = &http.Client{Timeout: 20 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+var errInvalidRedirect = errors.New("invalid redirect")
+
+var client = &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 	if len(via) > 5 || !allowed(req) {
-		return errors.New(localize("Недопустимое перенаправление", "Invalid redirect"))
+		return errInvalidRedirect
 	}
 	return nil
 }}
 
-func get(url string, metadata bool) (io.ReadCloser, error) {
-	request, err := http.NewRequest(http.MethodGet, url, nil)
+func githubRequest(ctx context.Context, url string) (*http.Request, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil || !allowed(request) {
 		return nil, errors.New(localize("Недопустимый адрес релиза", "Invalid release URL"))
 	}
 	request.Header.Set("User-Agent", "Aperture/"+version)
-	httpClient := *client
-	if metadata {
-		request.Header.Set("Accept", "application/vnd.github+json")
-		httpClient.Timeout = 25 * time.Second
+	return request, nil
+}
+
+func releaseMetadata(url string) (io.ReadCloser, error) {
+	request, err := githubRequest(context.Background(), url)
+	if err != nil {
+		return nil, err
 	}
+	request.Header.Set("Accept", "application/vnd.github+json")
+	httpClient := *client
+	httpClient.Timeout = 25 * time.Second
 	response, err := httpClient.Do(request)
 	if err != nil {
 		return nil, errors.New(localize("Не удалось связаться с GitHub. Проверьте подключение к сети.", "Could not reach GitHub. Check your network connection."))
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
-		if response.StatusCode == 404 && metadata {
+		if response.StatusCode == 404 {
 			return nil, errors.New(localize("Стабильный релиз на GitHub пока недоступен.", "No stable GitHub release is available yet."))
 		}
 		return nil, fmt.Errorf(localize("GitHub вернул HTTP %d", "GitHub returned HTTP %d"), response.StatusCode)
 	}
 	return response.Body, nil
 }
+
 func latest(kind string) (string, asset, error) {
-	body, err := get("https://api.github.com/repos/"+repository+"/releases/latest", true)
+	body, err := releaseMetadata("https://api.github.com/repos/" + repository + "/releases/latest")
 	if err != nil {
 		return "", asset{}, err
 	}
@@ -135,25 +144,4 @@ func latest(kind string) (string, asset, error) {
 		return "", asset{}, errors.New(localize("Не удалось прочитать описание релиза", "Could not read the release metadata"))
 	}
 	return selectAsset(info, kind)
-}
-func download(a asset, dest string) error {
-	body, err := get(a.URL, false)
-	if err != nil {
-		return err
-	}
-	defer body.Close()
-	file, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	sum := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(file, sum), io.LimitReader(body, a.Size+1))
-	err = file.Close()
-	if err != nil {
-		return err
-	}
-	if copyErr != nil || n != a.Size || a.Digest != "sha256:"+hex.EncodeToString(sum.Sum(nil)) {
-		return errors.New(localize("Размер или SHA-256 файла не совпадает с данными GitHub", "The file size or SHA-256 does not match GitHub"))
-	}
-	return nil
 }
