@@ -1,27 +1,26 @@
 import {tr} from "../localization";
 import {nodeLabel} from "./graph";
-import {CanvasIndex, updateCanvasIndex} from "./canvas-index";
+import {CanvasIndex, occupiedPort, visibleResultRows, updateCanvasIndex} from "./canvas-index";
 import {Preferences} from "./studio_state";
-import {wire} from "./graph-wire";
+import {wire, wireVisible} from "./graph-wire";
 import {reportFailure} from "../diagnostics";
 import {signalValue} from "./signal_tools";
 import {numberText} from "./values";
 import {openAuthor} from "./author";
 import {absFloat, floor, isFinite, max, min, pow, round} from "std/math";
-import {clone, read, write} from "std/memory";
+import {clone, read, share, write} from "std/memory";
 import {toString} from "std/text";
 import {monotonicNanos} from "std/time";
 import {Align, path, Canvas, Custom, Event, EventKind, Modifier, Node, UiPoint, UiRect, line, rect, requestRedraw, strokeRect, styledText, withClip} from "std/ui";
 import {ViewportPointer, viewportPointerLocation} from "../viewport_geometry";
 import {portTint, activeWire, accent, amber, fault, field, green, ink, muted, outline, paper, purple, surface} from "./appearance";
 import {iconPath, roundPhoto} from "./widgets";
-import {GraphReport, graphResult} from "./evaluate";
 import {Socket, Link, linkEdge, linkProblem, portX, portY, sameSocket, socketAt, socketName} from "./wiring";
 import {sourceDisplay} from "./sources";
 import {expandedCard, inputPorts, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, multiInput, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
 import {CameraPose, FoldOffset, focusMember, projectFocus, projectRows, GraphAppearance, advanceCamera, edgeAppearance, nodeAppearance, updateGraphAppearance} from "./graph_motion";
 import {elapsedMillis, nodeSelectMillis, processingWave, smoothStep, translucent} from "./motion";
-import {selectLane, cutGraphInput, GraphCompare, GraphDrag, GraphNavigation, GraphWorkspace, activeGraph, fromGraph, GraphThumbnail, PreviewSlot, cachedThumbnail, previewAnchor, assignCompare, moveGraphNode, rewireGraph, selectGraphNode} from "./session";
+import {CanvasScene, SceneCard, selectLane, cutGraphInput, GraphCompare, GraphDrag, GraphNavigation, GraphWorkspace, activeGraph, fromGraph, cachedThumbnail, previewAnchor, assignCompare, moveGraphNode, rewireGraph, selectGraphNode} from "./session";
 
 const cardWidth = 174.0;
 const cardHeight = 108.0;
@@ -290,7 +289,7 @@ fn markSocket(socket: &Socket, link: &Link, x: float, y: float, color: u32, opac
     if hollow && !on && !hot { dot(x, y, translucent(paper, opacity), 2.1); }
 }
 
-fn drawSockets(graph: &ProcessingGraph, node: &GraphNode, area: &UiRect, reverse: bool, link: &Link,
+fn drawSockets(graph: &ProcessingGraph, index: &CanvasIndex, position: int, node: &GraphNode, area: &UiRect, reverse: bool, link: &Link,
     opacity: float, scale: float, dependency: bool) {
     const input = portX(area, reverse, false);
     const output = portX(area, reverse, true);
@@ -309,7 +308,7 @@ fn drawSockets(graph: &ProcessingGraph, node: &GraphNode, area: &UiRect, reverse
         const py = area.y + area.height * portY(node, 0, name);
         const branch = name == "mask";
         const tint = branch || multiInput(node.kind) ? portTint(name) : normal;
-        const empty = graphInput(graph, node.id, name) == 0;
+        const empty = !occupiedPort(graph, index, position, name);
         markSocket(new Socket {id: node.id, port: name}, link, input, py, tint, opacity, branch, empty);
         if multiInput(node.kind) {
             const x = reverse ? input - 58.0 * scale : input + 16.0 * scale;
@@ -378,22 +377,19 @@ fn drawLink(graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, rever
 }
 
 struct CanvasResults {
-    previews: PreviewSlot[];
-    report: GraphReport | null;
+    sourceCount: int;
     loading: bool;
     processing: bool;
     moving: bool;
 }
 
-fn drawCard(results: &CanvasResults, area: &UiRect, node: &GraphNode, graph: &ProcessingGraph,
+fn drawCard(results: &CanvasResults, scene: &CanvasScene, position: int, area: &UiRect, node: &GraphNode, graph: &ProcessingGraph,
     compare: &GraphCompare, link: &Link, inRange: bool, scale: float, glow: float, pulse: float, opacity: float, dependency: bool, reverse: bool) {
     const comparing = compare.mode != "off";
     const firstSide = comparing && compare.a == node.id;
     const selection = inRange || (comparing ? compare.b == node.id : node.id == graph.selected) || node.id == link.start.id;
-    const mask = producesMask(node);
     const photo = isImage(node);
-    const row = graphResult(results.report, node.id, shownLane(node));
-    const phase = row?.state ?? "idle";
+    const phase = scene.cards[position].phase;
     const border = phase == "failed" ? fault : phase == "running" ? amber : firstSide ? purple :
         photo ? (selection ? u32(0xff91c5ff) : u32(0xff437ac2)) : (selection ? u32(0xffffa2aa) : u32(0xffb95862));
     const fill = photo ? (selection ? u32(0xff203f67) : u32(0xff182d49)) :
@@ -421,8 +417,7 @@ fn drawCard(results: &CanvasResults, area: &UiRect, node: &GraphNode, graph: &Pr
     const color = translucent(photo ? accent : u32(0xffffabad), opacity);
     const text = translucent(ink, opacity);
     if photo {
-        const digest = row?.artifact?.sha256;
-        const thumb: GraphThumbnail | null = digest == null ? null : cachedThumbnail(results.previews, digest, mask, previewAnchor(graph, results.report, compare, node.id, mask));
+        const thumb = clone(scene.cards[position].thumbnail);
         const size = 150.0 * scale;
         rect(area.x + 9.0 * scale, area.y + 9.0 * scale, size, 144.0 * scale, 10.0 * scale, translucent(paper, opacity));
         if thumb != null && opacity > 0.05 {
@@ -447,12 +442,7 @@ fn drawCard(results: &CanvasResults, area: &UiRect, node: &GraphNode, graph: &Pr
             roundPhoto(area.x + 9.0 * scale, area.y + 9.0 * scale, size, 144.0 * scale, 11.0 * scale, translucent(fill, opacity));
         }
         path(iconPath(node.kind), x, area.y + 165.0 * scale, 0.8 * scale, u32(0), color, 1.55);
-        let named = false;
-        if node.kind == "source" {
-            for (let i = 0; i < graph.nodes.length; i += 1) {
-                if graph.nodes[i].kind == "source" && graph.nodes[i].id != node.id { named = true; break; }
-            }
-        }
+        const named = node.kind == "source" && results.sourceCount > 1;
         const label = named ? sourceDisplay(node) : nodeLabel(node);
         styledText(label, x + 26.0 * scale, area.y + 164.0 * scale, width - 26.0 * scale, (label.length >= 14 ? 11.4 : named || label.length > 11 ? 13.0 : 15.0) * scale, text, 0, 1);
     } else if expandedCard(node) {
@@ -469,7 +459,7 @@ fn drawCard(results: &CanvasResults, area: &UiRect, node: &GraphNode, graph: &Pr
         dot(x, area.y + area.height + 15.0, translucent(status, opacity), phase == "running" ? 2.5 + 2.0 * pulse : 2.5);
         styledText(label, x + 9.0, area.y + area.height + 7.0, area.width - 10.0, 12.0, translucent(status, opacity), 0, 1);
     }
-    drawSockets(graph, node, area, reverse, link, opacity, scale, dependency);
+    drawSockets(graph, scene.index, position, node, area, reverse, link, opacity, scale, dependency);
     if compare.a == node.id || compare.b == node.id {
         const first = compare.a == node.id;
         const tag = min(26.0, max(16.0, 30.0 * scale));
@@ -613,8 +603,10 @@ fn drawGraph(session: &GraphWorkspace, canvas: &Canvas): Result<null, string> {
     if flat && !nav.focus && !(drag.active && drag.mode == "node") &&
         read(session.camera, current => (current.shown?.focus ?? 0.0) == 0.0 &&
             (current.shown?.fold ?? 0.0) == 0.0 && current.target.focus == 0.0 && current.target.fold == 0.0) {
+        const revision = session.sceneRevision.peek();
+        const cached = read(session.scene, current => current.revision == revision ? clone(current.bounds) : null);
         return fromGraph<Result<null, string>>(session, graph => {
-            const bounds = graphBounds(graph);
+            const bounds = cached ?? graphBounds(graph);
             const target = cameraTarget(graph, nav, bounds, canvas.width, canvas.height, 0.0);
             const pose = write(session.camera, current => advanceCamera(current, target, now, snap));
             return paintGraph(session, canvas, graph, null, pose, geometry(pose, bounds, canvas), prefs, reduced, now);
@@ -702,6 +694,53 @@ fn drawGraph(session: &GraphWorkspace, canvas: &Canvas): Result<null, string> {
     fn endZoomTiles() {}
 }
 
+// Content changes invalidate the scene. Camera changes only re-project
+// existing world-space boxes. Never retain a graph or a worker report here.
+fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &ProcessingGraph,
+    compare: &GraphCompare, highlighted: int, revision: u64, flat: bool) {
+    if scene.revision != revision {
+        updateCanvasIndex(scene.index, graph, highlighted);
+        scene.branch = selectedBranch(graph, session.studio.rangeStart.peek());
+        scene.cards = [];
+        scene.sourceCount = 0;
+        const report = session.report.peek();
+        const previews = session.previews.peek();
+        const rows = visibleResultRows(graph, report);
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            const node = &graph.nodes[i];
+            if node.kind == "source" { scene.sourceCount += 1; }
+            let item = new SceneCard {};
+            if report != null && rows[i] >= 0 {
+                const row = &report.results[rows[i]];
+                item.phase = row.state;
+                const digest = row.artifact?.sha256;
+                if digest != null && isImage(node) {
+                    const mask = producesMask(node);
+                    item.thumbnail = cachedThumbnail(previews, digest, mask, previewAnchor(graph, report, compare, node.id, mask));
+                }
+            }
+            scene.cards.pushMove(item);
+        }
+        for (let i = 0; i < scene.branch.length; i += 1) { scene.cards[scene.branch[i]].inRange = true; }
+        scene.flat = false;
+        scene.revision = revision;
+    }
+    if flat && scene.flat { return; }
+    scene.flat = flat;
+    scene.reverse = reversedPorts(graph, scene.index);
+    scene.boxes = [];
+    const bounds = graphBounds(graph);
+    const world = new ViewGeometry {originX: 0.0, originY: 0.0, scale: 1.0, bounds: clone(bounds)};
+    for (let i = 0; i < graph.nodes.length; i += 1) { scene.boxes.pushMove(card(world, graph.nodes[i])); }
+    scene.bounds = flat ? clone(bounds) : null;
+}
+
+fn screenCard(scene: &CanvasScene, i: int, view: &ViewGeometry): UiRect {
+    const box = &scene.boxes[i];
+    return new UiRect {x: view.originX + box.x * view.scale, y: view.originY + box.y * view.scale,
+        width: box.width * view.scale, height: box.height * view.scale};
+}
+
 fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph, minimapGraph: &ProcessingGraph | null,
     pose: &CameraPose, view: &ViewGeometry, prefs: &Preferences, reduced: bool, now: u64): Result<null, string> {
     const topology = read(session.topology, current => current);
@@ -712,54 +751,60 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
     const glow = reduced || start == 0 ? 0.0 : 1.0 - smoothStep(elapsedMillis(start, now) / nodeSelectMillis);
 
     const highlighted = prefs.highlight ? (compare.mode == "off" ? graph.selected : compare.b) : 0;
-    const index = write(session.canvasIndex, current => {
-        updateCanvasIndex(current, graph, highlighted);
-        return clone(current);
-    });
-    const branch = selectedBranch(graph, session.studio.rangeStart.value);
-    grid(canvas, prefs.grid);
-    paintRange(view, graph, branch, canvas);
-    const moving = beginZoomTiles(session, view);
-    // Only rigid, fully settled content can be reprojected. Draw dynamic
-    // overlays, the minimap and grid at the live camera position.
-    const stable = pose.fold == 0.0 && pose.focus == 0.0 && pose.focusId == 0 &&
-        link.start.id == 0 && link.hot.id == 0 && glow == 0.0 && session.currentTask.value == null &&
-        !read(session.drag, drag => drag.mode == "node") &&
-        (reduced || read(session.appearance, appearance => now >= appearance.until));
-    const layer = stable ? beginLayer(session, view, canvas, moving) : 0;
-    let presented = layer == 1;
-    if layer == 2 {
-        const local = layerView(view);
-        const area = layerCanvas();
-        paintNodes(session, area, graph, pose, local, compare, link, index, branch, reduced, glow, now, moving);
-        presented = endLayer();
+    const revision = session.sceneRevision.peek();
+    const flat = pose.fold == 0.0 && pose.focus == 0.0 && !read(session.drag, drag => drag.active && drag.mode == "node");
+    if !flat || !read(session.scene, current => current.flat && current.revision == revision) {
+        write(session.scene, current => {
+            refreshScene(current, session, graph, compare, highlighted, revision, flat);
+        });
     }
-    if !presented {
-        paintNodes(session, canvas, graph, pose, view, compare, link, index, branch, reduced, glow, now, moving);
-    }
-    if moving { endZoomTiles(); }
-    read(session.appearance, appearance => {
-        if prefs.minimap {
-            if minimapGraph != null { minimap(canvas, minimapGraph, index, view, appearance, now, reduced); }
-            else { minimap(canvas, graph, index, view, appearance, now, reduced,
-                presented ? session.sceneRevision.peek() : u64(0)); }
+    return read(session.scene, scene => {
+        const index = &scene.index;
+        const branch = &scene.branch;
+        grid(canvas, prefs.grid);
+        paintRange(view, graph, branch, canvas);
+        const moving = beginZoomTiles(session, view);
+        // Only rigid, fully settled content can be reprojected. Draw dynamic
+        // overlays, the minimap and grid at the live camera position.
+        const stable = pose.fold == 0.0 && pose.focus == 0.0 && pose.focusId == 0 &&
+            link.start.id == 0 && link.hot.id == 0 && glow == 0.0 && session.currentTask.value == null &&
+            !read(session.drag, drag => drag.mode == "node") &&
+            (reduced || read(session.appearance, appearance => now >= appearance.until));
+        const layer = stable ? beginLayer(session, view, canvas, moving) : 0;
+        let presented = layer == 1;
+        if layer == 2 {
+            const local = layerView(view);
+            const area = layerCanvas();
+            paintNodes(session, area, graph, pose, local, compare, link, scene, reduced, glow, now, moving);
+            presented = endLayer();
         }
+        if !presented {
+            paintNodes(session, canvas, graph, pose, view, compare, link, scene, reduced, glow, now, moving);
+        }
+        if moving { endZoomTiles(); }
+        read(session.appearance, appearance => {
+            if prefs.minimap {
+                if minimapGraph != null { minimap(canvas, minimapGraph, index, view, appearance, now, reduced); }
+                else { minimap(canvas, graph, index, view, appearance, now, reduced,
+                    presented ? session.sceneRevision.peek() : u64(0)); }
+            }
+        });
+        return Ok(null);
     });
-    return Ok(null);
 }
 
 fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph, pose: &CameraPose,
-    view: &ViewGeometry, compare: &GraphCompare, link: &Link, index: &CanvasIndex, branch: &int[],
+    view: &ViewGeometry, compare: &GraphCompare, link: &Link, scene: &CanvasScene,
     reduced: bool, glow: float, now: u64, moving: bool) {
     const results = new CanvasResults {
         moving: moving,
-        previews: session.previews.value,
-        report: session.report.value,
+        sourceCount: scene.sourceCount,
         loading: session.previewTask.value != null,
         processing: session.currentTask.value != null
     };
     const pulse = reduced || !results.processing ? 0.0 : processingWave(elapsedMillis(0, now));
-    const reverse = reversedPorts(graph, index);
+    const index = &scene.index;
+    const reverse = &scene.reverse;
     read(session.appearance, appearance => {
         for (let i = 0; i < graph.edges.length; i += 1) {
             const edge = &graph.edges[i];
@@ -768,33 +813,39 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
             if source < 0 || end < 0 { continue; }
             const progress = reduced ? 1.0 : edgeAppearance(appearance, edge, now);
             const visible = pose.focusId == 0 || edge.from == pose.focusId || edge.to == pose.focusId;
-            const selected = index.used[end] || (memberIndex(branch, source) && memberIndex(branch, end));
+            const selected = index.used[end] || (scene.cards[source].inRange && scene.cards[end].inRange);
             const replacing = (link.start.id == edge.to && link.start.port == edge.port && link.start.lane == edgeInput(edge)) ||
                 (link.start.id != 0 && link.hot.id == edge.to && link.hot.port == edge.port && link.hot.lane == edgeInput(edge));
             const tint = multiInput(graph.nodes[end].kind) ? portTint(edge.port) : u32(0);
-            wire(card(view, graph.nodes[source]), card(view, graph.nodes[end]),
+            const from = screenCard(scene, source, view);
+            const to = screenCard(scene, end, view);
+            if !wireVisible(canvas, from, to, reverse[source], reverse[end]) { continue; }
+            wire(from, to,
                 portY(graph.nodes[source], edgeOutput(edge), ""), portY(graph.nodes[end], edgeInput(edge), edge.port),
                 edge.port == "mask" || (graph.nodes[end].kind == "image" && producesMask(graph.nodes[end])), selected, progress, reverse[source], reverse[end],
                 (visible ? 1.0 : 1.0 - pose.focus) * (replacing ? 0.25 : 1.0), tint);
         }
         for (let i = 0; i < graph.nodes.length; i += 1) {
             const node = &graph.nodes[i];
-            const area = card(view, node);
+            const area = screenCard(scene, i, view);
             if area.x + area.width < canvas.x || area.x > canvas.x + canvas.width ||
                 area.y + area.height < canvas.y || area.y > canvas.y + canvas.height { continue; }
             const visible = focusMember(graph, pose.focusId, node.id);
             const opacity = (reduced ? 1.0 : nodeAppearance(appearance, node.id, now)) * (visible ? 1.0 : 1.0 - pose.focus);
-            if opacity > 0.0 { drawCard(results, area, node, graph, compare, link, memberIndex(branch, i), view.scale, glow, pulse, opacity, index.used[i], reverse[i]); }
+            if opacity > 0.0 { drawCard(results, scene, i, area, node, graph, compare, link, scene.cards[i].inRange, view.scale, glow, pulse, opacity, index.used[i], reverse[i]); }
         }
         drawLink(graph, view, canvas, reverse, link);
     });
 }
 
-fn findSocket(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event, start: &Socket): Socket {
+fn findSocket(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event, start: &Socket,
+    scene: &CanvasScene | null): Socket {
     for (let i = graph.nodes.length - 1; i >= 0; i -= 1) {
         const node = &graph.nodes[i];
+        const area = scene == null ? card(view, node) : screenCard(scene, i, view);
+        if event.x < area.x - 16.0 || event.x > area.x + area.width + 16.0 ||
+            event.y < area.y - 16.0 || event.y > area.y + area.height + 16.0 { continue; }
         if !focusMember(graph, view.focusId, node.id) { continue; }
-        const area = card(view, node);
         const site = socketAt(graph, node, area, reverse[i], event.x, event.y, start);
         if site.id != 0 { return site; }
         if includes(area, event.x, event.y) { break; }
@@ -818,7 +869,7 @@ fn finishLink(session: &GraphWorkspace, from: &Socket, to: &Socket) {
 
 fn pressSocket(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event): bool {
     const link = session.link.value;
-    const site = findSocket(graph, view, reverse, event, link.start);
+    const site = findSocket(graph, view, reverse, event, link.start, null);
     const contextual = event.code != 0 || (event.flags & Modifier.Control) != 0;
     if link.start.id != 0 {
         if contextual { cancelLink(session); }
@@ -837,13 +888,26 @@ fn pressSocket(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeo
     return true;
 }
 
+// Hit-test the exact geometry that was drawn. No graph clone, layout or
+// edge search on pointer motion, including folded and focused views.
+fn presentedSocket(session: &GraphWorkspace, event: &Event, canvas: &Canvas, start: &Socket): Socket {
+    const revision = session.sceneRevision.peek();
+    const shown = read(session.camera, camera => clone(camera.shown));
+    if shown != null && read(session.scene, scene => scene.revision == revision) {
+        const view = geometry(shown, new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0}, canvas);
+        return fromGraph<Socket>(session, graph => read(session.scene, scene =>
+            findSocket(graph, view, scene.reverse, event, start, scene)));
+    }
+    let graph = activeGraph(session);
+    const view = presentedCamera(session, graph, canvas);
+    return findSocket(graph, view, reversedPorts(graph, null), event, start, null);
+}
+
 fn trackSockets(session: &GraphWorkspace, event: &Event, canvas: &Canvas) {
     let link = session.link.value;
     if link.pressed && (absFloat(event.x - link.downX) > 4.0 || absFloat(event.y - link.downY) > 4.0) { link.moved = true; }
     if event.kind == EventKind.PointerUp && !link.pressed { return; }
-    let graph = activeGraph(session);
-    const view = presentedCamera(session, graph, canvas);
-    const site = findSocket(graph, view, reversedPorts(graph, null), event, link.start);
+    const site = presentedSocket(session, event, canvas, link.start);
     if event.kind == EventKind.PointerUp {
         if link.moved { finishLink(session, link.start, site); return; }
         link.pressed = false;
@@ -852,7 +916,9 @@ fn trackSockets(session: &GraphWorkspace, event: &Event, canvas: &Canvas) {
     const changed = !sameSocket(site, link.hot);
     if !active && !changed { return; }
     if changed {
-        link.error = active && site.id != 0 && site.id != link.start.id ? linkProblem(graph, link.start, site) : "";
+        const start = clone(link.start);
+        link.error = active && site.id != 0 && site.id != start.id ?
+            fromGraph<string>(session, graph => linkProblem(graph, start, site)) : "";
         link.hot = site;
     }
     link.x = event.x;
@@ -1105,8 +1171,29 @@ export fn graphCanvas(session: &GraphWorkspace, pointer: &ViewportPointer, width
         handle: (event, canvas) => handleGraph(target, trackedPointer, event, canvas)}).render();
 }
 
-export fn drawGraphStamp(graph: &ProcessingGraph, x: float, y: float, w: float, h: float) {
-    const bounds = graphBounds(graph);
+// Saved templates are immutable until the shelf selection changes.
+// Resolve graph topology once rather than on every scroll and pan.
+export struct Diagram {
+    graph: ProcessingGraph;
+    bounds: UiRect;
+    index: CanvasIndex;
+    reverse: bool[];
+}
+
+export fn prepareDiagram(graph: &ProcessingGraph): Shared<Diagram> {
+    let index = new CanvasIndex {};
+    updateCanvasIndex(index, graph, 0);
+    const reverse = reversedPorts(graph, index);
+    return share(new Diagram {graph: clone(graph), bounds: graphBounds(graph), index: index, reverse: reverse});
+}
+
+export fn drawGraphStamp(stamp: &Shared<Diagram>, x: float, y: float, w: float, h: float) {
+    read(stamp, diagram => paintStamp(diagram, x, y, w, h));
+}
+
+fn paintStamp(diagram: &Diagram, x: float, y: float, w: float, h: float) {
+    const graph = &diagram.graph;
+    const bounds = &diagram.bounds;
     const kx = (w - 12.0) / bounds.width;
     const ky = (h - 12.0) / bounds.height;
     const ox = x + 6.0 + (cardWidth * 0.5 - bounds.x) * kx;
@@ -1114,8 +1201,8 @@ export fn drawGraphStamp(graph: &ProcessingGraph, x: float, y: float, w: float, 
     rect(x, y, w, h, 9.0, paper);
     for (let i = 0; i < graph.edges.length; i += 1) {
         const edge = &graph.edges[i];
-        const a = nodeIndex(graph, edge.from);
-        const b = nodeIndex(graph, edge.to);
+        const a = diagram.index.sources[i];
+        const b = diagram.index.targets[i];
         if a < 0 || b < 0 { continue; }
         line(ox + graph.nodes[a].x * kx, oy + graph.nodes[a].y * ky,
             ox + graph.nodes[b].x * kx, oy + graph.nodes[b].y * ky, 1.0, edge.port == "mask" ? purple : 0xff64748c);
@@ -1129,9 +1216,11 @@ export fn drawGraphStamp(graph: &ProcessingGraph, x: float, y: float, w: float, 
 
 // Small file sheets show ports and operation symbols at readable sizes.
 // Keep the editable graph's geometry and the full-size shelf preview intact.
-fn flowMap(canvas: &Canvas, graph: &ProcessingGraph, reverse: &bool[]) {
-    if graph.nodes.length == 0 { return; }
-    const bounds = graphBounds(graph);
+fn flowMap(canvas: &Canvas, diagram: &Diagram) {
+    if diagram.graph.nodes.length == 0 { return; }
+    const reverse = &diagram.reverse;
+    const graph = &diagram.graph;
+    const bounds = &diagram.bounds;
     const dx = max(0.0, bounds.width - cardWidth);
     const dy = max(0.0, bounds.height - cardHeight);
     const k = min(1.0, min((canvas.width - 4.0) / (dx * 0.36 + 66.0), canvas.height / (dy * 0.24 + 42.0)));
@@ -1148,9 +1237,9 @@ fn flowMap(canvas: &Canvas, graph: &ProcessingGraph, reverse: &bool[]) {
     }
     for (let i = 0; i < graph.edges.length; i += 1) {
         const edge = &graph.edges[i];
-        const a = nodeIndex(graph, edge.from);
-        const b = nodeIndex(graph, edge.to);
-        if a < 0 || b < 0 { continue; }
+        const a = diagram.index.sources[i];
+        const b = diagram.index.targets[i];
+        if a < 0 || b < 0 || !wireVisible(canvas, cells[a], cells[b], reverse[a], reverse[b]) { continue; }
         wire(cells[a], cells[b], portY(graph.nodes[a], edgeOutput(edge), ""), portY(graph.nodes[b], edgeInput(edge), edge.port),
             edge.port == "mask" || (graph.nodes[b].kind == "image" && producesMask(graph.nodes[b])), true, 1.0, reverse[a], reverse[b], 1.0, u32(0));
     }
@@ -1176,18 +1265,19 @@ fn flowMap(canvas: &Canvas, graph: &ProcessingGraph, reverse: &bool[]) {
 }
 
 export fn templateCanvas(input: &ProcessingGraph, width: float, height: float, key: u64): Node {
-    const graph = clone(input);
-    const reverse = reversedPorts(graph, null);
+    const prepared = prepareDiagram(input);
     return (new Custom {key: key, label: tr("Схема графа"), width: width, height: height, drawResult: canvas => {
-        flowMap(canvas, graph, reverse);
+        read(prepared, diagram => flowMap(canvas, diagram));
         return Ok(null);
     }}).render();
 }
 
 // Keep saved node coordinates. Give the two terminal ports a smaller footprint
 // than image cards and center their connections on the operations' midline.
-fn storedGraph(canvas: &Canvas, graph: &ProcessingGraph, reverse: &bool[], zoom: float, center: &UiPoint): Result<null, string> {
-    const bounds = graphBounds(graph);
+fn storedGraph(canvas: &Canvas, diagram: &Diagram, zoom: float, center: &UiPoint): Result<null, string> {
+    const reverse = &diagram.reverse;
+    const graph = &diagram.graph;
+    const bounds = &diagram.bounds;
     const dx = max(0.0, bounds.width - cardWidth);
     const dy = max(0.0, bounds.height - cardHeight);
     const virtualWidth = max(280.0, dx * 0.95 + 122.0);
@@ -1209,9 +1299,9 @@ fn storedGraph(canvas: &Canvas, graph: &ProcessingGraph, reverse: &bool[], zoom:
     }
     for (let i = 0; i < graph.edges.length; i += 1) {
         const edge = &graph.edges[i];
-        const a = nodeIndex(graph, edge.from);
-        const b = nodeIndex(graph, edge.to);
-        if a < 0 || b < 0 { continue; }
+        const a = diagram.index.sources[i];
+        const b = diagram.index.targets[i];
+        if a < 0 || b < 0 || !wireVisible(canvas, cells[a], cells[b], reverse[a], reverse[b]) { continue; }
         wire(cells[a], cells[b], portY(graph.nodes[a], edgeOutput(edge), ""), portY(graph.nodes[b], edgeInput(edge), edge.port),
             edge.port == "mask" || (graph.nodes[b].kind == "image" && producesMask(graph.nodes[b])), true, 1.0, reverse[a], reverse[b], 1.0, u32(0));
     }
@@ -1257,15 +1347,14 @@ fn storedGraph(canvas: &Canvas, graph: &ProcessingGraph, reverse: &bool[], zoom:
 }
 
 export fn shelfCanvas(session: &GraphWorkspace, input: &ProcessingGraph, width: float, height: float): Node {
-    const graph = clone(input);
-    const reverse = reversedPorts(graph, null);
+    const prepared = prepareDiagram(input);
     const studio = clone(session.studio);
     const zoom = studio.shelfZoom.value;
-    const center = studio.shelfCenter.value;
     return (new Custom {key: 660045, label: tr("Схема графа"), width: width, height: height, capturePointer: true,
         handle: (event, canvas) => {
             if event.kind == EventKind.PointerCancel { studio.shelfDrag.value = null; return true; }
             if event.kind == EventKind.PointerDown && event.code == 0 {
+                const center = studio.shelfCenter.peek();
                 studio.shelfDrag.value = new UiPoint {x: event.x - center.x, y: event.y - center.y};
                 return true;
             }
@@ -1275,11 +1364,13 @@ export fn shelfCanvas(session: &GraphWorkspace, input: &ProcessingGraph, width: 
             const limitY = canvas.height * max(1.0, zoom) * 0.5;
             studio.shelfCenter.value = new UiPoint {x: max(-limitX, min(limitX, event.x - grab.x)),
                 y: max(-limitY, min(limitY, event.y - grab.y))};
+            requestRedraw();
             if event.kind == EventKind.PointerUp { studio.shelfDrag.value = null; }
             return true;
         },
         drawResult: canvas => {
-            withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => storedGraph(canvas, graph, reverse, zoom, center))?;
+            withClip(canvas.x, canvas.y, canvas.width, canvas.height, () =>
+                read(prepared, diagram => storedGraph(canvas, diagram, zoom, studio.shelfCenter.peek())))?;
             return Ok(null);
         }}).render();
 }

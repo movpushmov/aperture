@@ -96,11 +96,13 @@ export fn updateGraphAppearance(appearance: &mut GraphAppearance, graph: &Proces
 }
 
 export fn nodeAppearance(appearance: &GraphAppearance, id: int, now: u64): float {
+    if now >= appearance.until { return 1.0; }
     const start = appearance.nodes.get(id) ?? u64(0);
     return start == 0 ? 1.0 : smoothStep(elapsedMillis(start, now) / nodeMillis);
 }
 
 export fn edgeAppearance(appearance: &GraphAppearance, edge: &GraphEdge, now: u64): float {
+    if now >= appearance.until { return 1.0; }
     const start = appearance.edges.get(edgeKey(edge)) ?? u64(0);
     return start == 0 ? 1.0 : smoothStep(elapsedMillis(start, now) / wireMillis);
 }

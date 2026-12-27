@@ -1,5 +1,6 @@
+import {GraphReport} from "./evaluate";
 import {Map} from "std/maps";
-import {ProcessingGraph} from "./graph";
+import {ProcessingGraph, edgeInput, shownLane} from "./graph";
 
 // Coordinates animate without invalidating connectivity. A tab or undo can
 // replace nodes without changing counts, so verify both endpoints and IDs.
@@ -64,4 +65,33 @@ export fn updateCanvasIndex(index: &mut CanvasIndex, graph: &ProcessingGraph, hi
             edge = index.previous[edge];
         }
     }
+}
+
+// Use the existing incoming edge lists. Looking through every edge for
+// each socket is particularly costly for large stacks and LRGB graphs.
+export fn occupiedPort(graph: &ProcessingGraph, index: &CanvasIndex, position: int, port: &string): bool {
+    let edge = index.heads[position];
+    while edge >= 0 {
+        if graph.edges[edge].port == port && edgeInput(graph.edges[edge]) == 0 { return true; }
+        edge = index.previous[edge];
+    }
+    return false;
+}
+
+// Reports need not be in node order and can include several output lanes.
+export fn visibleResultRows(graph: &ProcessingGraph, report: &GraphReport | null): int[] {
+    let rows: int[] = [];
+    let byId = Map<int, int>.make();
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        byId.set(graph.nodes[i].id, i);
+        rows.push(-1);
+    }
+    if report != null {
+        for (let i = 0; i < report.results.length; i += 1) {
+            const row = &report.results[i];
+            const position = byId.get(row.id) ?? -1;
+            if position >= 0 && rows[position] < 0 && row.lane == shownLane(graph.nodes[position]) { rows[position] = i; }
+        }
+    }
+    return rows;
 }

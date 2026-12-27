@@ -15,26 +15,24 @@ import {Align, TextInput, Text, Button, Row, Canvas, Column, Custom, EventKind, 
 import {portTint, accent, amber, fault, field, ink, muted, outline, paper, secondary, surface} from "./appearance";
 import {Socket} from "./wiring";
 import {sourceDisplay} from "./sources";
-import {isImage, outputName, inputEdge, inputPorts, outputCount, multiInput, missingInputs, portLabel, shownLane, GraphNode, NodeSettings, graphInput, producesMask, toolName, nodeIndex} from "./graph";
+import {isImage, outputName, inputEdge, inputPorts, outputCount, multiInput, missingInputs, ProcessingGraph, portLabel, shownLane, GraphNode, NodeSettings, graphInput, producesMask, toolName, nodeIndex} from "./graph";
 import {panelMotion} from "./motion";
-import {toneControls, shownResult, selectLane, GraphCompare, GraphMenu, GraphThumbnail, GraphWorkspace, activeGraph, assignCompare, chooseGraphSource,
+import {toneControls, shownResult, selectLane, GraphCompare, GraphMenu, GraphThumbnail, GraphWorkspace, fromGraph, currentGraphNode, assignCompare, chooseGraphSource,
     selectGraphNode, commitGraphParameters, cutGraphInput, deleteGraphNode, nodePreview, restoreGraphParameters, setCompareMode,
     showCodeEditor, startImageExport, toggleGraphMenu} from "./session";
 import {glyph, roundPhoto, rule, iconButton, action, bar, caption, gap, menuItem, spacer} from "./widgets";
 
-import {Event} from "std/ui";
+import {Event, requestRedraw} from "std/ui";
 import {viewportPointerLocation} from "../viewport_geometry";
 import {navigatePreview, previewBounds, PreviewNav} from "./preview-nav";
-import {toggleStf, refreshGraphPreview} from "./session";
+import {toggleStf, setPreviewNavigation} from "./session";
 
 fn zoomGesture(session: &GraphWorkspace, image: &GraphThumbnail, event: &Event, canvas: &Canvas, pan: bool): bool {
-    let nav = session.previewNav.value;
-    const wasFit = nav.factor == 1.0;
+    let nav = session.previewNav.peek();
     const ratio = float(image.info.sourceWidth) / float(image.info.sourceHeight);
     if !navigatePreview(nav, canvas, ratio, event, viewportPointerLocation(session.pointer), pan) { return false; }
-    const start = wasFit && nav.factor > 1.0;
-    session.previewNav.value = nav;
-    if start { refreshGraphPreview(session); }
+    setPreviewNavigation(session, nav);
+    requestRedraw();
     return true;
 }
 
@@ -48,12 +46,11 @@ fn zoomed(image: &GraphThumbnail, canvas: &Canvas, nav: &PreviewNav): Result<nul
 fn interactivePreview(session: &GraphWorkspace, image: &GraphThumbnail, key: u64, width: float, height: float, title: &string): Node {
     const current = clone(image);
     const target = clone(session);
-    const nav = session.previewNav.value;
     return (new Column {width: width, height: height, radius: 14.0, overflow: Overflow.Hidden, background: paper,
         children: [(new Custom {key: key, label: title, width: width, height: height, capturePointer: true,
             handle: (event, canvas) => zoomGesture(target, current, event, canvas, true),
             drawResult: canvas => {
-                zoomed(current, canvas, nav)?;
+                zoomed(current, canvas, target.previewNav.peek())?;
                 roundPhoto(canvas.x, canvas.y, canvas.width, canvas.height, 14.0, surface);
                 return Ok(null);
             }}).render()]}).render();
@@ -61,13 +58,19 @@ fn interactivePreview(session: &GraphWorkspace, image: &GraphThumbnail, key: u64
 
 fn previewControls(session: &GraphWorkspace, width: float): Node {
     const target = clone(session);
-    const zoom = session.previewNav.value.factor;
-    const label = zoom == 1.0 ? tr("Ctrl + колесо") : numberText(round(zoom * 100.0) / 100.0) + "×";
     const compact = width < 280.0;
     const cell = compact ? 55.0 : 103.0;
     return bar([previewAction(692010, compact ? "STF" : "STF · Ctrl+A", cell, () => toggleStf(target), session.stf.value),
-        (new Text {value: label, width: width - cell - 84.0, align: Align.Center, size: 12.0, color: muted}).render(),
-        previewAction(692011, tr("Вписать"), 72.0, () => { target.previewNav.value = new PreviewNav {}; })]);
+        (new Custom {key: 692012, label: tr("Масштаб"), width: width - cell - 84.0, height: 18.0,
+            draw: c => {
+                const zoom = target.previewNav.peek().factor;
+                const label = zoom == 1.0 ? tr("Ctrl + колесо") : numberText(round(zoom * 100.0) / 100.0) + "×";
+                styledText(label, c.x, c.y + 1.0, c.width, 12.0, muted, 0, 1, Align.Center);
+            }}).render(),
+        previewAction(692011, tr("Вписать"), 72.0, () => {
+            setPreviewNavigation(target, new PreviewNav {});
+            requestRedraw();
+        })]);
 }
 
 fn paintThumbnail(image: &GraphThumbnail, canvas: &Canvas): Result<null, string> {
@@ -97,8 +100,6 @@ export fn framePreview(image: &GraphThumbnail, key: u64, width: float, height: f
 fn splitPreview(session: &GraphWorkspace, a: &GraphThumbnail, b: &GraphThumbnail, width: float, height: float): Node {
     const left = clone(a);
     const right = clone(b);
-    const at = session.compare.value.split;
-    const nav = session.previewNav.value;
     const owner = clone(session);
     return (new Column {width: width, height: height, radius: 14.0, overflow: Overflow.Hidden, background: paper, children: [
         (new Custom {key: 610210, label: tr("Разделитель сравнения"), width: width, height: height, capturePointer: true,
@@ -108,12 +109,14 @@ fn splitPreview(session: &GraphWorkspace, a: &GraphThumbnail, b: &GraphThumbnail
                 if event.kind == EventKind.PointerDown && event.code == 0 { owner.compareDrag.value = true; }
                 if !owner.compareDrag.value || (event.kind != EventKind.PointerDown &&
                     event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp) { return false; }
-                owner.compare.value.split = max(0.0, min(1.0, (event.x - canvas.x) / canvas.width));
+                owner.compareSplit.value = max(0.0, min(1.0, (event.x - canvas.x) / max(1.0, canvas.width)));
+                requestRedraw();
                 if event.kind == EventKind.PointerUp { owner.compareDrag.value = false; }
                 return true;
             },
             drawResult: canvas => {
-                const splitX = canvas.width * at;
+                const splitX = canvas.width * owner.compareSplit.peek();
+                const nav = owner.previewNav.peek();
                 zoomed(right, canvas, nav)?;
                 if splitX > 0.0 {
                     withClip(canvas.x, canvas.y, splitX, canvas.height, () => zoomed(left, canvas, nav))?;
@@ -135,9 +138,10 @@ fn splitPreview(session: &GraphWorkspace, a: &GraphThumbnail, b: &GraphThumbnail
 }
 
 fn nodeTitle(session: &GraphWorkspace, id: int): string {
-    const graph = activeGraph(session);
-    const at = nodeIndex(graph, id);
-    return at < 0 ? tr("Не выбрана") : nodeLabel(graph.nodes[at]);
+    return fromGraph<string>(session, graph => {
+        const at = nodeIndex(graph, id);
+        return at < 0 ? tr("Не выбрана") : nodeLabel(graph.nodes[at]);
+    });
 }
 
 fn compareKey(letter: &string, title: &string, name: &string, w: float, first: bool): Node =>
@@ -196,8 +200,10 @@ fn comparison(session: &GraphWorkspace, mode: &GraphCompare, width: float, heigh
     return panel;
 }
 
-fn sourceLabel(session: &GraphWorkspace, id: int): string {
-    const graph = activeGraph(session);
+fn sourceLabel(session: &GraphWorkspace, id: int): string =>
+    fromGraph<string>(session, graph => graphSourceLabel(graph, id));
+
+fn graphSourceLabel(graph: &ProcessingGraph, id: int): string {
     let current = id;
     for (let i = 0; i < graph.nodes.length; i += 1) {
         const pos = nodeIndex(graph, current);
@@ -238,7 +244,7 @@ fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, 
         (new Row {width: width, height: 26.0, gap: 10.0, align: Align.Start, children: [glyph(node.kind, 20.0), caption(nodeLabel(node), 16.0, ink)]}).render()];
     if output == null {
         const record = shownResult(session, id);
-        const needed = missingInputs(activeGraph(session), node, shownLane(node));
+        const needed = fromGraph<string>(session, graph => missingInputs(graph, node, shownLane(node)));
         const message = needed != "" ? tr("Подключите входы ") + needed :
             record != null && record.detail != "" ? record.detail : tr("Результат появится после пересчёта");
         rows.pushMove(emptyPreview(width, width * 0.96, message));
@@ -321,14 +327,14 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float)
         return rows;
     }
     if node.kind == "ghs" {
-        const id = graphInput(activeGraph(session), node.id, "image");
+        const id = fromGraph<int>(session, graph => graphInput(graph, node.id, "image"));
         const editor = toneControls(session);
         rows = ghsPanel(editor, width, histogram(nodePreview(session, id), currentGhs(editor).channel));
         rows.pushMove(action(610243, tr("Применить"), width, () => commitGraphParameters(target), true));
         return rows;
     }
     if toneTool(node.kind) {
-        const id = graphInput(activeGraph(session), node.id, "image");
+        const id = fromGraph<int>(session, graph => graphInput(graph, node.id, "image"));
         const editor = toneControls(session);
         const channel = editor.channel.value;
         const draftImage = session.draftImage.value;
@@ -458,9 +464,11 @@ fn laneSelector(session: &GraphWorkspace, node: &GraphNode, width: float): Node 
         iconButton(618225, tr("Следующий выход"), "right", 31.0, () => selectLane(target, id, (lane + 1) % count))]);
 }
 
-fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] =>
+    fromGraph<Node[]>(session, graph => portRows(session, graph, node, width));
+
+fn portRows(session: &GraphWorkspace, graph: &ProcessingGraph, node: &GraphNode, width: float): Node[] {
     const target = clone(session);
-    const graph = activeGraph(session);
     const ports = inputPorts(node);
     const lane = 0;
     const id = node.id;
@@ -492,7 +500,6 @@ fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
 fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
     const target = clone(session);
     const id = node.id;
-    const graph = activeGraph(session);
     let rows: Node[] = [];
     if node.kind == "snr" && node.slots > 5 {
         rows.pushMove((new Scroll {key: 696013, width: width, height: 165.0, padding: 0.0, children: [
@@ -503,10 +510,9 @@ fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float): Node
         rows.pushMove(action(618223, tr("Добавить исходники…"), width, () => chooseGraphSource(target, false, 0)));
         rows.pushMove(action(610244, tr("Заменить исходник…"), width, () => chooseGraphSource(target, false, id)));
     } else if node.kind == "image" {
-        const producer = graphInput(graph, id, "image");
-        const at = nodeIndex(graph, producer);
-        if at >= 0 {
-            rows.pushMove(caption(tr("Создано операцией «") + nodeLabel(graph.nodes[at]) + "»", 13.0, muted, false, 2));
+        const producer = fromGraph<int>(session, graph => graphInput(graph, id, "image"));
+        if producer > 0 {
+            rows.pushMove(caption(tr("Создано операцией «") + nodeTitle(session, producer) + "»", 13.0, muted, false, 2));
             rows.pushMove(action(618226, tr("К параметрам операции"), width, () => selectGraphNode(target, producer)));
         }
         rows.pushMove(caption(tr("Тяните связь от выхода изображения к каждой нужной операции."), 13.0, muted, false, 3));
@@ -575,7 +581,7 @@ fn sections(session: &GraphWorkspace, tab: int, width: float): Node {
 export fn inspectorPane(session: &GraphWorkspace, width: float, height: float, allowMenu: bool): Node {
     const content = max(1.0, width - 34.0);
     const tab = session.tab.value;
-    const node = current(session);
+    const node = currentGraphNode(session);
     let body: Node[] = [];
     if node != null && outputCount(node) > 1 && tab != 2 { body.pushMove(laneSelector(session, node, content)); }
     const offset = body.length > 0 ? 46.0 : 0.0;
@@ -610,10 +616,4 @@ export fn inspectorPane(session: &GraphWorkspace, width: float, height: float, a
         sections(session, tab, content), rule(content),
         (new Scroll {key: 610204, width: content, height: max(1.0, height - 58.0), padding: 0.0, children: [panel]}).render(),
     ]}).render();
-}
-
-fn current(session: &GraphWorkspace): GraphNode | null {
-    const graph = activeGraph(session);
-    const at = nodeIndex(graph, graph.selected);
-    return at < 0 ? null : clone(graph.nodes[at]);
 }

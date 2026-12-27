@@ -1,0 +1,22 @@
+// One wake-up per burst. Times come from the monotonic UI clock, in ns.
+// The quiet period absorbs jitter. A deadline still permits live feedback
+// during a long gesture, without starving the final sample.
+export struct InteractionDelay {
+    pending: bool = false;
+    first: u64 = 0;
+    latest: u64 = 0;
+}
+
+export fn postpone(delay: &mut InteractionDelay, now: u64) {
+    if !delay.pending { delay.first = now; }
+    delay.latest = now;
+    delay.pending = true;
+}
+
+export fn remainingMillis(delay: &InteractionDelay, now: u64, quiet: int, maximum: int): int {
+    if !delay.pending { return 0; }
+    const idle = delay.latest + u64(quiet) * 1000000;
+    const limit = delay.first + u64(maximum) * 1000000;
+    const due = idle < limit ? idle : limit;
+    return now >= due ? 0 : int((due - now + 999999) / 1000000);
+}

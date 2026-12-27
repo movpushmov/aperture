@@ -1,10 +1,10 @@
 import { expect } from "std/testing";
 import { absFloat } from "std/math";
-import { clone, read } from "std/memory";
+import { clone, read, share } from "std/memory";
 import { Canvas, Event, EventKind } from "std/ui";
 import { newViewportPointer, trackViewportPointer } from "../src/viewport_geometry";
 import { processParameter } from "../src/process_field";
-import { handleGraph } from "../src/aperture/canvas";
+import { handleGraph, graphCanvas, trackGraphSockets } from "../src/aperture/canvas";
 import {
     GraphNavigation,
     activeGraph,
@@ -12,7 +12,7 @@ import {
     newGraphWorkspace,
     publishGraph
 } from "../src/aperture/session";
-import { GraphNode, NodeSettings } from "../src/aperture/graph";
+import { GraphEdge, GraphNode, NodeSettings } from "../src/aperture/graph";
 
 fn input(kind: int, x: float, y: float): Event => new Event {
     kind: kind,
@@ -189,4 +189,136 @@ test "Manual sky and signal boxes follow reverse drags on the reference image" {
     expect(pickArea(session, canvas, input(EventKind.PointerUp, 180.0, 150.0))).toBe(true);
     expect(session.parameters.value.snr?.background?.w ?? 0.0).toBe(0.25);
     expect(session.parameters.value.snr?.signal?.x ?? 0.0).toBe(0.5);
+}
+
+import {InteractionDelay, postpone, remainingMillis} from "../src/interaction";
+import {setPreviewNavigation, checkDraft, stopGraphWorkspace} from "../src/aperture/session";
+
+test "Bursts wait for quiet, hit a fixed deadline and round up sub-millisecond waits" {
+    let change = new InteractionDelay {};
+    expect(remainingMillis(change, 0, 85, 250)).toBe(0);
+    for (let i = 0; i < 250; i += 1) {
+        const now = u64(i) * 1000000;
+        postpone(change, now);
+        expect(remainingMillis(change, now, 85, 250) > 0).toBe(true);
+    }
+    expect(remainingMillis(change, 249999999, 85, 250)).toBe(1);
+    expect(remainingMillis(change, 250000000, 85, 250)).toBe(0);
+    change = new InteractionDelay {};
+    postpone(change, 332000000);
+    postpone(change, 342000000);
+    expect(remainingMillis(change, 426999999, 85, 250)).toBe(1);
+    expect(remainingMillis(change, 427000000, 85, 250)).toBe(0);
+}
+
+test "Zoom and A/B split gestures do not change the canvas or schedule a graph run" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const scene = session.sceneRevision.peek();
+    const generation = session.revision.peek();
+    const preview = session.previewRevision.peek();
+    for (let i = 1; i <= 120; i += 1) {
+        session.compareSplit.value = float(i) / 120.0;
+        setPreviewNavigation(session, new PreviewNav {factor: 1.0 + float(i) / 20.0});
+    }
+    expect(session.zoomTask.peek() != null).toBe(true);
+    expect(session.previewNav.peek().factor).toBe(7.0);
+    setPreviewNavigation(session, new PreviewNav {});
+    expect(session.zoomTask.peek() == null).toBe(true);
+    expect(session.sceneRevision.peek()).toBe(scene);
+    expect(session.previewRevision.peek()).toBe(preview);
+    expect(session.revision.peek()).toBe(generation);
+    expect(session.currentTask.peek() == null && session.previewTask.peek() == null).toBe(true);
+}
+
+test "Draft tracking ignores unrelated draws and cancels pending work on leaving the inspector" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    session.studio.prefs.value.livePreview = true;
+    session.tab.value = 1;
+    const control = processParameter("Threshold", "0.1");
+    const field = clone(control.input);
+    session.fields.value = [control];
+    checkDraft(session);
+    const version = session.draftInputs.peek();
+    const baseline = session.draftKey.peek();
+    for (let i = 0; i < 100; i += 1) {
+        session.nav.value.centerX = float(i);
+        checkDraft(session);
+    }
+    expect(session.draftInputs.peek()).toBe(version);
+    expect(session.draftTask.peek() == null).toBe(true);
+    field.value = "0.9";
+    checkDraft(session);
+    expect(session.draftInputs.peek() != version).toBe(true);
+    expect(session.draftTask.peek() != null).toBe(true);
+    for (let i = 0; i < 100; i += 1) {
+        session.parameters.value.radius = float(i);
+        checkDraft(session);
+    }
+    expect(session.draftKey.peek()).toBe(baseline);
+    expect(session.parameters.peek().radius).toBe(99.0);
+    session.tab.value = 0;
+    checkDraft(session);
+    expect(session.draftTask.peek() == null).toBe(true);
+}
+
+import {Node, UiRenderBackend, UiRenderDrawing, withUiRenderDrawing} from "std/ui";
+import {GraphReport, GraphResult} from "../src/aperture/evaluate";
+
+fn paint(node: &Node, canvas: &Canvas): Result<null, string> {
+    const basic = share(new UiRenderBackend {clear: _ => true,
+        rect: (_x, _y, _w, _h, _r, _c) => true, text: (_v, _x, _y, _w, _s, _c) => true,
+        measureText: (_v, _w, _s, _c) => 12.0, semanticText: (_k, _v, _x, _y, _w, _h) => true,
+        buttonRegion: (_k, _v, _x, _y, _w, _h) => true, buttonFocused: _ => false});
+    const drawing = share(new UiRenderDrawing {
+        styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true,
+        measureStyled: (_v, _w, _s, _style, _n) => 12.0,
+        pushClip: (_x, _y, _w, _h) => true, popClip: () => true});
+    match &node {
+        Node.Custom(custom) => {
+            match &custom.drawResult {
+                draw: fn(&Canvas):Result<null, string> => { return withUiRenderDrawing(basic, drawing, () => draw(canvas)); },
+                null => {},
+            }
+        },
+        _ => {},
+    }
+    return Err("Missing graph canvas");
+}
+
+test "Rendered graph reuses its scene across wheel samples and hit tests and refreshes on report changes" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const pointer = newViewportPointer();
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: false};
+    session.reducedMotion.value = true;
+    session.studio.prefs.value.grid = 0;
+    session.studio.prefs.value.minimap = false;
+    let graph = activeGraph(session);
+    graph.nodes = [
+        new GraphNode {id: 7, kind: "source", title: "Input", settings: new NodeSettings {}},
+        new GraphNode {id: 9, kind: "stretch", title: "Levels", x: 300.0, settings: new NodeSettings {}}
+    ];
+    graph.edges = [new GraphEdge {from: 7, to: 9, port: "image"}];
+    graph.selected = 7;
+    publishGraph(session, graph, false, true);
+    session.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+    const node = graphCanvas(session, pointer, 900.0, 700.0);
+    paint(node, canvas)?;
+    const revision = read(session.scene, scene => scene.revision);
+    expect(revision > 0).toBe(true);
+    let hover = input(EventKind.PointerMove, 653.0, 396.0);
+    hover.key = 0;
+    trackGraphSockets(session, hover, true);
+    expect(session.link.value.hot.id).toBe(7);
+    for (let i = 0; i < 8; i += 1) {
+        handleGraph(session, pointer, input(EventKind.Scroll, 0.0, 2.0), canvas);
+        paint(node, canvas)?;
+    }
+    expect(read(session.scene, scene => scene.revision)).toBe(revision);
+    session.report.value = new GraphReport {results: [new GraphResult {id: 9, state: "failed"}]};
+    paint(node, canvas)?;
+    expect(read(session.scene, scene => scene.revision != revision && scene.cards[1].phase == "failed")).toBe(true);
+    expect(activeGraphTab(session).dirty).toBe(false);
 }

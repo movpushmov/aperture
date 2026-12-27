@@ -17,7 +17,7 @@ import {TextEditor} from "std/ui/input";
 import {loadBatchArtifact} from "../batch_cache";
 import {accent, blue, field, green, raised, secondary, sheet, header, ink, muted, outline, paper, surface, tint} from "./appearance";
 import {editSelection, leavePage, selectionSteps} from "./author";
-import {grid, shelfCanvas, templateCanvas, drawGraphStamp} from "./canvas";
+import {grid, shelfCanvas, templateCanvas, prepareDiagram, drawGraphStamp} from "./canvas";
 import {addTemplate, exportProject, readShelf, readTemplate, saveTemplate, templateGraph} from "./documents";
 import {shownResult} from "./session";
 import {nodeBytes} from "./packages";
@@ -714,7 +714,7 @@ export fn shelfView(s: &GraphWorkspace, width: float, height: float): Node {
         const on = selected == index || (selected < 0 && chosen == null);
         if on || chosen == null { chosen = clone(graph); }
         const title = graph.title;
-        const stamp = clone(graph);
+        const stamp = prepareDiagram(graph);
         const countLabel = countOperations(graph);
         rows.pushMove((new Button {key: u64(661000) + u64(i), value: graphLabel(graph.title), width: sidebar - 33.0,
             height: entryHeight, size: 15.0, align: Align.Start, padding: 0.0, radius: 13.0,

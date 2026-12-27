@@ -1,3 +1,4 @@
+import {sampleTransfer, drawSamples} from "./plot_samples";
 import {tr} from "./localization";
 import {insert, splice} from "std/collections";
 import {max, min} from "std/math";
@@ -26,6 +27,7 @@ fn plotBars(histogram: &IntensityHistogram, width: float): PlotBars {
 }
 
 struct PlotEditor {
+    samples: float[] = [];
     histogram: HistogramSettings | null = null;
     curve: CurveSettings | null = null;
     channel: IntensityChannel = IntensityChannel.RGBK;
@@ -94,14 +96,16 @@ fn drawAxes(canvas: &Canvas, box: &UiRect, bars: &PlotBars) {
     text("1", box.x + box.width - 5.0, box.y + box.height + 2.0, 15.0, 10.0, muted);
 }
 
-fn drawTransfer(box: &UiRect, channel: IntensityChannel, valueAt: &fn(float):float) {
-    const steps = max(16, min(384, int(box.width)));
-    let previous = yPixel(box, valueAt(0.0));
-    for (let i = 1; i <= steps; i += 1) {
-        const x = float(i) / float(steps);
-        const y = yPixel(box, valueAt(x));
-        line(xPixel(box, float(i - 1) / float(steps)), previous, xPixel(box, x), y, 1.8, curveColor(channel));
-        previous = y;
+fn updateSamples(editor: &mut PlotEditor, width: float) {
+    const steps = max(16, min(384, int(width - 32.0)));
+    if editor.samples.length == steps + 1 { return; }
+    match &editor.histogram {
+        settings: HistogramSettings => { editor.samples = sampleTransfer(steps, x => histogramValue(settings, x)); },
+        null => {},
+    }
+    match &editor.curve {
+        settings: CurveSettings => { editor.samples = sampleTransfer(steps, x => curveValue(settings, x)); },
+        null => {},
     }
 }
 
@@ -111,14 +115,14 @@ fn drawPlot(canvas: &Canvas, bars: &PlotBars, editor: &PlotEditor) {
     let hint = tr("Проверьте параметры преобразования");
     match &editor.histogram {
         settings: HistogramSettings => {
-            drawTransfer(box, editor.channel, x => histogramValue(settings, x));
+            drawSamples(box, curveColor(editor.channel), editor.samples);
             hint = tr("Высота столбца показывает число отсчётов");
         },
         null => {},
     }
     match &editor.curve {
         settings: CurveSettings => {
-            drawTransfer(box, editor.channel, x => curveValue(settings, x));
+            drawSamples(box, curveColor(editor.channel), editor.samples);
             for (let i = 0; i < editor.points.length; i += 1) {
                 const x = xPixel(box, editor.points[i].x);
                 const y = yPixel(box, editor.points[i].y);
@@ -177,7 +181,7 @@ fn pointsChanged(current: &CurvePoint[], original: &CurvePoint[]): bool {
 
 fn replacePoints(editor: &mut PlotEditor, points: &CurvePoint[]): bool {
     match makeCurve(editor.channel, editor.method, points) {
-        Ok(curve) => { editor.curve = curve; editor.points = clone<CurvePoint[]>(points); return true; },
+        Ok(curve) => { editor.samples = []; editor.curve = curve; editor.points = clone<CurvePoint[]>(points); return true; },
         Err(_) => {},
     }
     return false;
@@ -196,6 +200,7 @@ fn movePoint(editor: &mut PlotEditor, box: &UiRect, mouseX: float, mouseY: float
         if valid > previous && valid < next { x = valid; }
     }
     const y = editPrecision(1.0 - (mouseY - box.y) / box.height + editor.offsetY);
+    if x == editor.points[i].x && y == editor.points[i].y { return; }
     let points = clone(editor.points);
     points[i] = new CurvePoint {x: x, y: y};
     replacePoints(editor, points);
@@ -275,6 +280,7 @@ export fn intensityPlot(histogram: &IntensityHistogram, process: ProcessId, argu
     const bars = share(plotBars(histogram, width - 32.0));
     const editor = share(plotEditor(process, arguments));
     const draw: fn(&Canvas):void = canvas => {
+        write(editor, model => { updateSamples(model, canvas.width); });
         read(bars, counts => { read(editor, model => { drawPlot(canvas, counts, model); }); });
     };
     const handle: fn(&Event, &Canvas):bool = (event, canvas) => {

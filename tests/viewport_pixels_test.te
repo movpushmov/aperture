@@ -91,3 +91,24 @@ test "Fractional draft reductions keep the requested size and include the last s
     expect(reducePreview(image, 8, true)?.width).toBe(8);
     expect(reducePreview(image, 16, true)?.width).toBe(8);
 }
+
+import {sameViewportTile} from "../src/viewport_pixels";
+
+test "Interactive pan reuses aligned tiles including the clipped right and bottom borders" {
+    const region = new PreviewRect {x: 13, y: 21, width: 5013, height: 3011};
+    const canvas = new UiRect {x: 4.0, y: 8.0, width: 1100.0, height: 730.0};
+    const center = viewportGeometry(region, new ImageNavigation {zoom: 1.0}, canvas)?;
+    const before = viewportTiles(center, canvas, true);
+    const shifted = viewportGeometry(region, new ImageNavigation {zoom: 1.0, centerX: 0.5002}, canvas)?;
+    const after = viewportTiles(shifted, canvas, true);
+    expect(before.length).toBe(after.length);
+    for (let i = 0; i < before.length; i += 1) {
+        expect(sameViewportTile(before[i], after[i])).toBe(true);
+    }
+    const corner = viewportGeometry(region, new ImageNavigation {zoom: 0.4, centerX: 1.0, centerY: 1.0}, canvas)?;
+    const tiles = viewportTiles(corner, canvas, true);
+    const last = &tiles[tiles.length - 1];
+    expect(last.region.x + last.region.width).toBe(region.x + region.width);
+    expect(last.region.y + last.region.height).toBe(region.y + region.height);
+    expect(last.width <= 256 && last.height <= 256).toBe(true);
+}

@@ -1,3 +1,5 @@
+import {monotonicNanos} from "std/time";
+import {InteractionDelay, postpone, remainingMillis} from "./interaction";
 import {splice} from "std/collections";
 import {clone, read, same, share, write} from "std/memory";
 import {Canvas, Custom, Event, EventKind, Node, UiRect, strokeRect, withClip} from "std/ui";
@@ -17,6 +19,8 @@ struct CachedViewportTile { plan: ViewportTile; image: ImageView; }
 
 struct ViewportSurfaceState {
     closed: bool = false;
+    movement: InteractionDelay = new InteractionDelay {};
+    nextDraw: u64 = 0;
     frame: ViewportFrame | null = null;
     tiles: CachedViewportTile[] = [];
     geometry: ViewportGeometry | null = null;
@@ -59,6 +63,8 @@ fn releaseTiles(state: &mut ViewportSurfaceState): Result<null, string> {
 fn resetSurface(state: &mut ViewportSurfaceState): Result<null, string> {
     cancelViewportGesture(state.gesture);
     state.geometry = null;
+    state.movement = new InteractionDelay {};
+    state.nextDraw = 0;
     return releaseTiles(state);
 }
 
@@ -71,6 +77,15 @@ export fn closeViewportSurface(surface: &ViewportSurface): Result<null, string> 
         return resetSurface(state);
     });
 }
+
+// A deadline belongs to this draw only. A hidden or clipped widget must
+// not keep the display clock running once it stops receiving paint calls.
+export fn takeRefinementDeadline(surface: &ViewportSurface): u64 =>
+    write(surface.state, state => {
+        const due = state.nextDraw;
+        state.nextDraw = 0;
+        return due;
+    });
 
 export fn viewportMagnify(surface: &ViewportSurface, factor: float): ImageNavigation | null {
     return read(surface.state, state => match &state.geometry {
@@ -104,10 +119,11 @@ fn pruneTiles(state: &mut ViewportSurfaceState, plans: &ViewportTile[]): Result<
     return Ok(null);
 }
 
-fn cacheTile(state: &mut ViewportSurfaceState, frame: &ViewportFrame, tile: &ViewportTile): Result<int, string> {
+fn cacheTile(state: &mut ViewportSurfaceState, frame: &ViewportFrame, tile: &ViewportTile, allowRender: bool): Result<int, string> {
     for (let i = 0; i < state.tiles.length; i += 1) {
         if sameViewportTile(state.tiles[i].plan, tile) { return Ok(i); }
     }
+    if !allowRender { return Ok(-1); }
     const image = ImageView.fromRgba(tile.width, tile.height, renderViewportTile(frame, tile)?)?;
     state.tiles.pushMove(new CachedViewportTile {plan: clone(tile), image: image});
     return Ok(state.tiles.length - 1);
@@ -118,6 +134,15 @@ fn paintTile(tile: &CachedViewportTile, geometry: &ViewportGeometry): Result<nul
     const canvas = new Canvas {x: destination.x, y: destination.y, width: destination.width,
         height: destination.height, focused: false};
     return tile.image.draw(canvas);
+}
+
+fn paintBackdrop(frame: &ViewportFrame, geometry: &ViewportGeometry): Result<null, string> {
+    const image = clone(frame.backdrop);
+    if image == null { return Ok(null); }
+    const full = read(frame.source, source => new PreviewRect {x: 0, y: 0, width: source.width, height: source.height});
+    const destination = projectViewportRect(geometry, full);
+    return image.draw(new Canvas {x: destination.x, y: destination.y, width: destination.width,
+        height: destination.height, focused: false});
 }
 
 fn paintViewport(state: &mut ViewportSurfaceState, frame: &ViewportFrame, view: &ViewportGeometry,
@@ -131,14 +156,31 @@ fn paintViewport(state: &mut ViewportSurfaceState, frame: &ViewportFrame, view: 
         releaseTiles(state)?;
         state.frame = clone(frame);
     }
-    const plans = viewportTiles(view, clip);
+    const progressive = frame.backdrop != null;
+    const plans = viewportTiles(view, clip, progressive);
+    state.nextDraw = 0;
     pruneTiles(state, plans)?;
     if plans.length == 0 { return Ok(null); }
     let indexes: int[] = [];
     indexes.reserve(plans.length);
-    for (let i = 0; i < plans.length; i += 1) { indexes.push(cacheTile(state, frame, plans[i])?); }
+    // Only the native UI thread can upload ImageViews. During gestures
+    // reproject cached tiles and the reduced raster. Refine in small slices
+    // after the last sample, always making progress once the deadline passes.
+    const now = monotonicNanos();
+    const wait = remainingMillis(state.movement, now, 75, 220);
+    if wait == 0 { state.movement = new InteractionDelay {}; }
+    const limit = now + u64(3500000);
+    const initial = state.tiles.length;
+    for (let i = 0; i < plans.length; i += 1) {
+        const allowed = !progressive || (wait == 0 && (initial == state.tiles.length || monotonicNanos() < limit));
+        const index = cacheTile(state, frame, plans[i], allowed)?;
+        if index >= 0 { indexes.push(index); }
+    }
+    const missing = indexes.length < plans.length;
+    if missing { state.nextDraw = wait > 0 ? now + u64(wait) * 1000000 : u64(1); }
     const visible = intersectViewport(visibleViewport(view), clip);
     return withClip(visible.x, visible.y, visible.width, visible.height, ():Result<null, string> => {
+        if missing { paintBackdrop(frame, view)?; }
         for (let i = 0; i < indexes.length; i += 1) { paintTile(state.tiles[indexes[i]], view)?; }
         match &state.gesture.selection {
             region: PreviewRect => {
@@ -155,12 +197,16 @@ fn paintViewport(state: &mut ViewportSurfaceState, frame: &ViewportFrame, view: 
 
 fn drawViewport(state: &mut ViewportSurfaceState, frame: &ViewportFrame, region: &PreviewRect,
     navigation: &ImageNavigation, canvas: &Canvas): Result<null, string> {
+    state.nextDraw = 0;
     if state.closed || canvas.width <= 0.0 || canvas.height <= 0.0 { return Ok(null); }
     const bounds = canvasBounds(canvas);
     const geometry = viewportGeometry(region, navigation, bounds)?;
     validateViewportFrame(frame, region)?;
     match &state.geometry {
         previous: ViewportGeometry => {
+            if previous.scale != geometry.scale || previous.imageX != geometry.imageX || previous.imageY != geometry.imageY {
+                postpone(state.movement, monotonicNanos());
+            }
             if !sameViewportRegion(previous.region, region) || !sameViewportBounds(previous.canvas, bounds) {
                 cancelViewportGesture(state.gesture);
             }
@@ -209,7 +255,7 @@ fn handleViewport(state: &mut ViewportSurfaceState, region: &PreviewRect, naviga
     match &update.action {
         ViewportAction.Navigate(next) => {
             match viewportGeometry(region, next, bounds) {
-                Ok(changed) => { state.geometry = changed; },
+                Ok(changed) => { state.geometry = changed; postpone(state.movement, monotonicNanos()); },
                 Err(_) => {},
             };
         },

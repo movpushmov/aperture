@@ -261,7 +261,9 @@ export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: 
     const watch = share(new JobWatch {last: monotonicNanos(), replayable: replayable});
     const monitor = follow(progress, report => {
         write(watch, job => { job.last = monotonicNanos(); job.complete = report.complete; });
-        callback(report);
+        // The complete report is returned by graphInWorker. Publishing it
+        // here as well would refresh the scene and thumbnail queue twice.
+        if !report.complete { callback(report); }
     });
     defer { monitor.cancel(); }
     (await ownFuture(runWorker(lane, [workerFlag, input, cache, progress], directory, watch)))?;

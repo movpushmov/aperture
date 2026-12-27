@@ -24,11 +24,11 @@ import {trackGraphSockets, grid, changeGraphZoom, navigateGraph, graphCanvas, no
 import {ToolDemo, toolDemoHeight, toolDemoView} from "./demo";
 import {shownResult} from "./session";
 import {Socket, linkProblem, socketName} from "./wiring";
-import {isImage, inputEdge, GraphNode, ProcessingGraph, apertureName, imagePorts, portLabel, nodeIndex, toolName} from "./graph";
+import {isImage, inputEdge, GraphNode, apertureName, imagePorts, portLabel, nodeIndex, toolName} from "./graph";
 import {suggestedComposition, sourceLabelText, sourceName, sourceDisplay} from "./sources";
 import {inspectorPane} from "./inspector";
 import {panelMotion} from "./motion";
-import {rewireGraph, GraphFrameChoice, GraphMenu, GraphNavigation, GraphToolHover, GraphWorkspace, acceptFrames, installSources, activeGraph, activeGraphTab, addBuiltin,
+import {fromGraph, rewireGraph, GraphFrameChoice, GraphMenu, GraphNavigation, GraphToolHover, GraphWorkspace, acceptFrames, installSources, activeGraph, activeGraphTab, addBuiltin,
     addLibraryNode, addTool, addWasmNode, autoArrange, cancelGitImport, cancelGraphRun, chooseGraphProject, chooseGraphSource, chooseLocalNode,
     status, dialogStatus, openGraphSource, chooseSaveGraph, hideToolHint, commitCodeNode, commitGroupNode, createGraphProject, createTransferTarget, importFromGit, nodePreview, runGraph, selectGraphNode,
     savePreferences, showCodeEditor, showToolHint, showLibrary, switchGraph, switchProject, toggleGraphMenu, toolDemoFor} from "./session";
@@ -152,7 +152,7 @@ fn commandGroup(title: &string, entries: Node[]): Node {
 fn commandList(session: &GraphWorkspace, host: &GraphHost, width: float, height: float): Node {
     const target = clone(session);
     const processing = session.currentTask.value != null;
-    const record = shownResult(session, activeGraph(session).selected);
+    const record = shownResult(session, fromGraph<int>(session, graph => graph.selected));
     let path = "";
     if record != null {
         match &record.artifact { item: BatchArtifact => { path = item.path; }, null => {}, };
@@ -284,7 +284,18 @@ fn projectPicker(session: &GraphWorkspace, width: float, height: float, allowed:
     }).render();
 }
 
-fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &ProcessingGraph, width: float, height: float, allowMenu: bool): Node {
+struct WorkspaceHeading {empty: bool; title: string; kind: string;}
+
+fn workspaceHeading(session: &GraphWorkspace): WorkspaceHeading {
+    const compare = session.compare.value;
+    return fromGraph<WorkspaceHeading>(session, graph => {
+        const selection = nodeIndex(graph, compare.mode == "off" ? graph.selected : compare.b);
+        return new WorkspaceHeading {empty: graph.nodes.length == 0, title: graph.title,
+            kind: selection < 0 ? "" : graph.nodes[selection].kind};
+    });
+}
+
+fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading, width: float, height: float, allowMenu: bool): Node {
     const target = clone(session);
     const open = allowMenu && (session.menu.value == GraphMenu.Commands || session.menu.value == GraphMenu.More);
     const menu = (new Popup {key: 610012, open: open, width: 59.0, popupWidth: 286.0,
@@ -302,7 +313,7 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &ProcessingGraph, 
         (new Column {width: 1.0, height: 20.0, background: outline}).render(), menu,
         projectPicker(session, width, height, allowMenu),
     ];
-    if graph.nodes.length > 0 && width > 790.0 {
+    if !graph.empty && width > 790.0 {
         content.pushMove((new Text {value: "/", width: 8.0, size: 16.0, color: muted}).render());
         content.pushMove((new Column {width: min(220.0, width * 0.17), children: [(new Button {key: 610016, value: graphLabel(graph.title), width: min(220.0, width * 0.17), height: 32.0,
             color: muted, size: 14.0, background: u32(0), padding: 4.0, align: Align.Start,
@@ -412,18 +423,15 @@ fn sourceButton(session: &GraphWorkspace, width: float, height: float): Node {
     ]}).render();
 }
 
-fn graphBody(session: &GraphWorkspace, host: &GraphHost, graph: &ProcessingGraph, width: float, height: float): Node {
+fn graphBody(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading, width: float, height: float): Node {
     const status = host.decorate("status", [], width, 44.0);
     const h = height - (status.length > 0 ? 44.0 : 0.0);
-    const empty = graph.nodes.length == 0;
+    const empty = graph.empty;
     const area = empty ? emptyCanvas(session, width, h) : graphCanvas(session, host.pointer, width, h);
     let rows = [(new Column {width: width, height: h, gap: 0.0, overflow: Overflow.Hidden,
         children: host.decorate("preview", [area], width, h)}).render()];
     if status.length > 0 { rows.pushMove((new Row {width: width, height: 44.0, background: header, children: status}).render()); }
-    const compare = session.compare.value;
-    const selection = nodeIndex(graph, compare.mode == "off" ? graph.selected : compare.b);
-    const kind = selection < 0 ? "" : graph.nodes[selection].kind;
-    rows.pushMove(rail(session, h, kind));
+    rows.pushMove(rail(session, h, graph.kind));
     rows.pushMove(empty ? sourceButton(session, width, h) : navigation(session, width, h));
     return (new Column {width: width, height: height, gap: 0.0, background: paper, children: rows}).render();
 }
@@ -441,7 +449,8 @@ fn divider(session: &GraphWorkspace, width: float, height: float): Node {
             if event.kind == EventKind.PointerDown { target.studio.resizing.value = true; return true; }
             if !target.studio.resizing.value { return false; }
             if event.kind == EventKind.PointerMove {
-                target.studio.prefs.value.width = max(270.0, min(width - 352.0, width - event.x - 6.0));
+                const next = max(270.0, min(width - 352.0, width - event.x - 6.0));
+                if target.studio.prefs.peek().width != next { target.studio.prefs.value.width = next; }
                 return true;
             }
             if event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel {
@@ -771,7 +780,7 @@ fn toolTooltip(session: &GraphWorkspace, hover: &GraphToolHover, width: float): 
         iconButton(610594, tr("Скрыть подсказку"), "close", 20.0, () => hideToolHint(target), 14.0)]),
         caption(toolDetails(kind), 12.5, muted, false, 2)];
     if kind != "library" {
-        const before = nodePreview(session, activeGraph(session).selected);
+        const before = nodePreview(session, fromGraph<int>(session, graph => graph.selected));
         const after = session.toolPreview.value;
         let demo = toolDemoFor(session, hover.kind);
         if before != null && after != null {
@@ -870,8 +879,8 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
     const pageHeight = height - toolbarHeight;
     const modal = session.modal.value;
     const allowMenu = allowDialog && modal == "";
-    const graph = activeGraph(session);
-    const inspector: Node[] = graph.nodes.length == 0 ? [] : [inspectorPane(session, right, pageHeight, allowMenu)];
+    const graph = workspaceHeading(session);
+    const inspector: Node[] = graph.empty ? [] : [inspectorPane(session, right, pageHeight, allowMenu)];
     const side = host.decorate("inspector", inspector, right, pageHeight);
     const sideWidth = side.length == 0 ? 0.0 : right + 12.0;
     let page = [graphBody(session, host, graph, width - sideWidth, pageHeight)];

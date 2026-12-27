@@ -1,5 +1,6 @@
 import {ceil, floor, isFinite, max, min} from "std/math";
 import {read, same} from "std/memory";
+import {ImageView} from "std/ui/image";
 import {UiRect} from "std/ui";
 import {Image, rowsTopDown, validateImage} from "./image";
 import {PreviewRect, validatePreviewRect} from "./image_view_state";
@@ -21,6 +22,9 @@ export struct ViewportFrame {
     mask: ViewportMask | null = null;
     revision: int = 0;
     pointer: ViewportPointer | null = null;
+    // Borrow the document's existing reduced raster while detail is pending.
+    // Only its document owns and closes this handle.
+    backdrop: ImageView | null = null;
 }
 
 export struct ViewportTile {
@@ -42,7 +46,7 @@ export fn sameViewportTile(a: &ViewportTile, b: &ViewportTile): bool =>
 export fn validateViewportFrame(frame: &ViewportFrame, region: &PreviewRect): Result<null, string> =>
     read(frame.source, image => validatePreviewRect(region, image.width, image.height));
 
-export fn viewportTiles(view: &ViewportGeometry, clip: &UiRect): ViewportTile[] {
+export fn viewportTiles(view: &ViewportGeometry, clip: &UiRect, aligned: bool = false): ViewportTile[] {
     const visible = intersectViewport(visibleViewport(view), clip);
     let result: ViewportTile[] = [];
     if visible.width <= 0.0 || visible.height <= 0.0 { return result; }
@@ -58,12 +62,15 @@ export fn viewportTiles(view: &ViewportGeometry, clip: &UiRect): ViewportTile[] 
     const top = max(0, int(floor((visible.y - view.imageY) / span)));
     const right = min(columns, int(ceil((visible.x + visible.width - view.imageX) / span)));
     const bottom = min(rows, int(ceil((visible.y + visible.height - view.imageY) / span)));
-    let y = top;
+    // Stable tile identities during pan. Offline rendering still returns
+    // precisely the requested intersection, with no padding.
+    const edge = aligned ? 256 : tileEdge;
+    let y = aligned ? (top / edge) * edge : top;
     while y < bottom {
-        const endY = min(bottom, (y / tileEdge + 1) * tileEdge);
-        let x = left;
+        const endY = min(aligned ? rows : bottom, (y / edge + 1) * edge);
+        let x = aligned ? (left / edge) * edge : left;
         while x < right {
-            const endX = min(right, (x / tileEdge + 1) * tileEdge);
+            const endX = min(aligned ? columns : right, (x / edge + 1) * edge);
             result.pushMove(new ViewportTile {width: endX - x, height: endY - y,
                 region: new PreviewRect {x: region.x + x * step, y: region.y + y * step,
                     width: min(region.width, endX * step) - x * step,

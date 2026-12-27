@@ -1,3 +1,4 @@
+import {sampleTransfer, drawSamples} from "../plot_samples";
 import {tr} from "../localization";
 import {absFloat, max, min} from "std/math";
 import {clone} from "std/memory";
@@ -7,7 +8,7 @@ import {curveValue, histogramValue} from "../intensity";
 import {accent, amber, fault, green, ink, muted, outline, paper, portTint, purple} from "./appearance";
 import {autoClip} from "./tone-histogram";
 import {ToneLayer, byLuminance, compileCurve, layerIndex, levelSettings, toneChannels} from "./tone-map";
-import {ToneEditor, currentLayer, dragTone, endToneDrag, moveSelection, readToneNumbers, removePoint, resetLayers,
+import {ToneEditor, currentLayer, dragTone, queueToneDrag, endToneDrag, moveSelection, readToneNumbers, removePoint, resetLayers,
     saveLayer, selectTone, startCurveDrag} from "./tone-state";
 import {action, bar, caption, checkOption, spacer} from "./widgets";
 
@@ -29,18 +30,19 @@ export fn distribution(box: &UiRect, bins: &int[], tint: u32) {
     }
 }
 
-export fn trace(box: &UiRect, color: u32, evaluate: &fn(float):float) {
-    const steps = max(32, min(300, int(box.width)));
-    let last = box.y + box.height * (1.0 - evaluate(0.0));
-    for (let i = 1; i <= steps; i += 1) {
-        const t = float(i) / float(steps);
-        const next = box.y + box.height * (1.0 - evaluate(t));
-        line(box.x + box.width * float(i - 1) / float(steps), last, box.x + box.width * t, next, 1.8, color);
-        last = next;
+fn layerSamples(layer: &ToneLayer, width: float): float[] {
+    const steps = max(32, min(300, int(width - 20.0)));
+    if layer.points.length == 0 {
+        const levels = levelSettings(layer);
+        return sampleTransfer(steps, x => histogramValue(levels, x));
     }
+    return match compileCurve(layer) {
+        Ok(curve) => sampleTransfer(steps, x => curveValue(curve, x)),
+        Err(_) => [],
+    };
 }
 
-fn plot(canvas: &Canvas, layer: &ToneLayer, selected: int, bins: &int[]) {
+fn plot(canvas: &Canvas, layer: &ToneLayer, selected: int, bins: &int[], samples: &float[]) {
     const box = bounds(canvas);
     const bottom = box.y + box.height;
     const right = box.x + box.width;
@@ -56,9 +58,9 @@ fn plot(canvas: &Canvas, layer: &ToneLayer, selected: int, bins: &int[]) {
     strokeRect(box.x, box.y, box.width, box.height, 1.0, 1.0, outline);
     if byLuminance(layer.channel) { line(box.x, bottom - box.height * 0.5, right, bottom - box.height * 0.5, 1.0, muted); }
     else { line(box.x, bottom, right, box.y, 1.0, 0xff565c66); }
+    if samples.length == 0 { return; }
+    drawSamples(box, color, samples);
     if layer.points.length == 0 {
-        const levels = levelSettings(layer);
-        trace(box, color, x => histogramValue(levels, x));
         const handles = markers(layer);
         for (let i = 0; i < handles.length; i += 1) {
             const x = box.x + handles[i] * box.width;
@@ -68,10 +70,6 @@ fn plot(canvas: &Canvas, layer: &ToneLayer, selected: int, bins: &int[]) {
         }
         return;
     }
-    match compileCurve(layer) {
-        Ok(curve) => { trace(box, color, x => curveValue(curve, x)); },
-        Err(_) => { return; },
-    };
     for (let i = 0; i < layer.points.length; i += 1) {
         const x = box.x + layer.points[i].x * box.width;
         const y = bottom - layer.points[i].y * box.height;
@@ -115,7 +113,7 @@ export fn handleTone(editor: &ToneEditor, event: &Event, canvas: &Canvas): bool 
         return true;
     }
     if editor.dragging.value < 0 { return false; }
-    if event.kind == EventKind.PointerMove { dragTone(editor, x, y); return true; }
+    if event.kind == EventKind.PointerMove { queueToneDrag(editor, x, y); return true; }
     if event.kind == EventKind.PointerUp { endToneDrag(editor, false); return true; }
     if event.kind == EventKind.PointerCancel || (event.kind == EventKind.Focus && event.code == 0) {
         endToneDrag(editor, true);
@@ -248,9 +246,10 @@ export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], output: int[
         }
         rows.pushMove(caption(tr("Вход · тени, полутона и света"), 12.0));
     } else { rows.pushMove(caption(description(layer.channel), 12.0, muted, false, 2)); }
+    const samples = layerSamples(layer, width);
     rows.pushMove(Node.Custom(new Custom {key: 685030, width: width, height: min(224.0, width * 0.77),
         flex: 0.0, capturePointer: true, label: tr("Тоновая кривая"),
-        draw: c => plot(c, layer, point, bins), handle: (event, canvas) => handleTone(target, event, canvas)}));
+        draw: c => plot(c, layer, point, bins, samples), handle: (event, canvas) => handleTone(target, event, canvas)}));
     if stretch { rows.pushAll(levelControls(editor, width, bins)); }
     else { rows.pushAll(curveControls(editor, width)); }
     if editor.issue.value != "" { rows.pushMove(caption(editor.issue.value, 12.0, fault, false, 2)); }

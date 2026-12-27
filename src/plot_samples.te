@@ -1,0 +1,23 @@
+import {UiRect, line} from "std/ui";
+
+// Keep display samples in normalized coordinates. Scrolling moves the plot,
+// but does not require refitting a spline or evaluating an inverse GHS.
+export fn sampleTransfer(steps: int, evaluate: &fn(float):float): float[] {
+    let values: float[] = [];
+    if steps < 1 { return values; }
+    values.reserve(steps + 1);
+    for (let i = 0; i <= steps; i += 1) { values.push(evaluate(float(i) / float(steps))); }
+    return values;
+}
+
+export fn drawSamples(box: &UiRect, color: u32, values: &float[]) {
+    const steps = values.length - 1;
+    if steps <= 0 { return; }
+    let last = box.y + box.height * (1.0 - values[0]);
+    for (let i = 1; i <= steps; i += 1) {
+        const t = float(i) / float(steps);
+        const next = box.y + box.height * (1.0 - values[i]);
+        line(box.x + box.width * float(i - 1) / float(steps), last, box.x + box.width * t, next, 1.8, color);
+        last = next;
+    }
+}

@@ -9,7 +9,7 @@ import {CurvePoint} from "../src/intensity";
 import {runOperation} from "../src/aperture/operations";
 import {ToneLayer, flatChannel, originalLayer, validTone} from "../src/aperture/tone-map";
 import {applyTone} from "../src/aperture/tone-process";
-import {toneEditor, readToneNumbers, selectTone, resetToneEditor, startCurveDrag, dragTone, endToneDrag,
+import {toneEditor, readToneNumbers, selectTone, resetToneEditor, startCurveDrag, dragTone, endToneDrag, queueToneDrag, flushToneDrag,
     currentLayer, removePoint, resetLayers} from "../src/aperture/tone-state";
 import {tonePanel} from "../src/aperture/tone-panel";
 import {sampleBins, toneBins, autoClip} from "../src/aperture/tone-histogram";
@@ -124,4 +124,23 @@ test "all interpolation modes and color spaces survive a graph operation" {
             expect(absFloat(float(actual.samples[j]) - float(expected.samples[j])) < 0.000001).toBe(true);
         }
     }
+}
+
+test "Tone drags apply at draw, release flushes the last sample and cancel discards it" {
+    const model = store(new NodeSettings {tones: []});
+    const editor = toneEditor(model);
+    resetToneEditor(editor, "curves");
+    startCurveDrag(editor, 0.5, 0.5, -1);
+    for (let i = 1; i <= 80; i += 1) { queueToneDrag(editor, float(i) / 100.0, 0.6); }
+    expect(currentLayer(editor).points[1].x).toBe(0.5);
+    flushToneDrag(editor);
+    expect(currentLayer(editor).points[1].x).toBe(0.8);
+    queueToneDrag(editor, 0.7, 0.9);
+    endToneDrag(editor, false);
+    expect(currentLayer(editor).points[1].x).toBe(0.7);
+    startCurveDrag(editor, 0.7, 0.9, 1);
+    queueToneDrag(editor, 0.2, 0.4);
+    endToneDrag(editor, true);
+    flushToneDrag(editor);
+    expect(currentLayer(editor).points[1].x).toBe(0.7);
 }

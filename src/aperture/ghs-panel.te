@@ -6,10 +6,11 @@ import {accent, amber, fault, ink, muted, outline, paper, field} from "./appeara
 import {action, bar, caption, checkOption, spacer} from "./widgets";
 import {GhsSettings, ghsMap, ghsValue} from "./ghs";
 import {ToneEditor, currentGhs, setGhs, ghsValues} from "./tone-state";
-import {numbers, distribution, trace} from "./tone-panel";
+import {sampleTransfer, drawSamples} from "../plot_samples";
+import {numbers, distribution} from "./tone-panel";
 
-fn transferPlot(canvas: &Canvas, settings: &GhsSettings, bins: &int[]) {
-    const map = match ghsMap(settings) { Ok(m) => m, Err(_) => { return; } };
+fn transferPlot(canvas: &Canvas, settings: &GhsSettings, bins: &int[], samples: &float[]) {
+    if samples.length == 0 { return; }
     const box = new UiRect {x: canvas.x + 9.0, y: canvas.y + 9.0, width: canvas.width - 18.0, height: canvas.height - 18.0};
     rect(canvas.x, canvas.y, canvas.width, canvas.height, 9.0, paper);
     distribution(box, bins, 0xff324457);
@@ -25,7 +26,7 @@ fn transferPlot(canvas: &Canvas, settings: &GhsSettings, bins: &int[]) {
         const x = box.x + markers[i] * box.width;
         line(x, box.y, x, box.y + box.height, 1.0, i == 0 ? amber : muted);
     }
-    trace(box, accent, value => ghsValue(map, value));
+    drawSamples(box, accent, samples);
 }
 
 fn change(editor: &ToneEditor, index: int, number: float) {
@@ -42,6 +43,11 @@ fn change(editor: &ToneEditor, index: int, number: float) {
 export fn ghsPanel(editor: &ToneEditor, width: float, bins: int[]): Node[] {
     const target = clone(editor);
     const s = currentGhs(editor);
+    const steps = max(32, min(300, int(width - 18.0)));
+    const samples: float[] = match ghsMap(s) {
+        Ok(map) => sampleTransfer(steps, value => ghsValue(map, value)),
+        Err(_) => [],
+    };
     const channels = ["rgb", "r", "g", "b", "lum"];
     const labels = ["RGB/K", "R", "G", "B", tr("Ярк.")];
     let buttons: Node[] = [];
@@ -56,7 +62,7 @@ export fn ghsPanel(editor: &ToneEditor, width: float, bins: int[]): Node[] {
     let rows = [bar([caption("GHS", 15.0, ink, true), spacer(), action(695005, tr("Сбросить"), 92.0,
         () => setGhs(target, new GhsSettings {strength: 0.0}))]), bar(buttons),
         (new Custom {key: 695006, label: tr("Кривая GHS"), width: width, height: min(185.0, width * 0.57),
-            draw: canvas => transferPlot(canvas, s, bins)}).render()];
+            draw: canvas => transferPlot(canvas, s, bins, samples)}).render()];
     const values = ghsValues(s);
     const lows = [0.0, -5.0, 0.0, 0.0, 0.0];
     const highs = [20.0, 15.0, 1.0, 1.0, 1.0];

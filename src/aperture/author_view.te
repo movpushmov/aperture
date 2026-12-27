@@ -15,7 +15,7 @@ import {addControl, removeControl, makePrimary, addPluginStep, addStep, buildNod
 import {grid} from "./canvas";
 import {GraphStep, maskResult, stepLabel, toolName} from "./graph";
 import {panelMotion} from "./motion";
-import {activeGraph, GraphWorkspace} from "./session";
+import {fromGraph, GraphWorkspace} from "./session";
 import {action, bar, caption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, rule, spacer} from "./widgets";
 
 fn stepName(step: &GraphStep): string =>
@@ -55,7 +55,7 @@ export fn trackAuthorDrag(s: &GraphWorkspace, renderer: &UiRenderer, event: &Eve
     let at = -1;
     if event.y >= area.y && event.y < area.y + area.height && event.x >= area.x && event.x < area.x + area.width &&
         renderer.pointerCaptureAt(event.x, event.y) == u64(640030) {
-        const count = a.steps.value.length;
+        const count = match a.steps.read<int>(steps => steps.length) { Ok(n) => n, Err(_) => 0 };
         at = chainSlot(chainLayout(area.view, area.height, count, a.chainZoom.value), event.x - area.x);
     }
     if a.insertion.value != at { a.insertion.value = at; }
@@ -553,7 +553,7 @@ export fn authorView(s: &GraphWorkspace, width: float, height: float): Node {
     const h = height - 66.0;
     const titleWidth: float = min(470.0, w - 420.0);
     let headerItems = [iconButton(640001, tr("Отмена"), "back", 36.0, () => leavePage(target)),
-        (new Text {value: edit ? graphLabel(activeGraph(s).title) + "   /   " + s.nodeName.value.text() : tr("Новая нода"), width: edit ? titleWidth : 142.0, size: 16.0, color: ink}).render(), spacer()];
+        (new Text {value: edit ? fromGraph<string>(s, graph => graphLabel(graph.title)) + "   /   " + s.nodeName.value.text() : tr("Новая нода"), width: edit ? titleWidth : 142.0, size: 16.0, color: ink}).render(), spacer()];
     const names = [tr("Конструктор"), "Teyra", "WASM"];
     if !edit {
         let switches: Node[] = [];

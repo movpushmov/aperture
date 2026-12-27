@@ -32,3 +32,38 @@ test "Canvas indices track rewiring, undo and selection without depending on nod
     expect(index.targets[0]).toBe(-1);
     expect(index.used[0]).toBe(false);
 }
+
+import {GraphReport, GraphResult} from "../src/aperture/evaluate";
+import {occupiedPort, visibleResultRows} from "../src/aperture/canvas-index";
+import {Canvas, UiRect} from "std/ui";
+import {wireVisible} from "../src/aperture/graph-wire";
+
+test "Visible rows preserve output lanes and sockets stay indexed by target" {
+    const graph = new ProcessingGraph {title: "Test", nodes: [
+        new GraphNode {id: 9, title: "Input", kind: "source", settings: new NodeSettings {}},
+        new GraphNode {id: 4, title: "Split", kind: "remove-stars", view: 1, settings: new NodeSettings {}}
+    ], edges: [new GraphEdge {from: 9, to: 4, port: "image"}]};
+    let index = new CanvasIndex {};
+    updateCanvasIndex(index, graph, 4);
+    expect(occupiedPort(graph, index, 1, "image")).toBe(true);
+    expect(occupiedPort(graph, index, 1, "mask")).toBe(false);
+    expect(occupiedPort(graph, index, 0, "image")).toBe(false);
+    const report = new GraphReport {results: [
+        new GraphResult {id: 4, lane: 0, state: "cached"},
+        new GraphResult {id: 4, lane: 1, state: "running"},
+        new GraphResult {id: 23, state: "failed"},
+        new GraphResult {id: 9, state: "cached"}
+    ]};
+    expect(visibleResultRows(graph, report)).toBe([3, 1]);
+    expect(visibleResultRows(graph, null)).toBe([-1, -1]);
+}
+
+test "Culling keeps crossing wires and backward curves that can bend into the viewport" {
+    const area = new Canvas {x: 0.0, y: 0.0, width: 200.0, height: 100.0, focused: false};
+    const a = new UiRect {x: -100.0, y: 25.0, width: 20.0, height: 20.0};
+    const b = new UiRect {x: -70.0, y: 20.0, width: 20.0, height: 20.0};
+    const c = new UiRect {x: 380.0, y: 25.0, width: 20.0, height: 20.0};
+    expect(wireVisible(area, a, b, false, false)).toBe(false);
+    expect(wireVisible(area, a, c, false, false)).toBe(true);
+    expect(wireVisible(area, a, b, false, true)).toBe(true);
+}

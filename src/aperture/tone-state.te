@@ -2,7 +2,7 @@ import {tr} from "../localization";
 import {insert, splice} from "std/collections";
 import {Field, field} from "std/forms";
 import {isFinite, max, min, round} from "std/math";
-import {clone} from "std/memory";
+import {clone, read, share, write} from "std/memory";
 import {Store, store} from "std/reactivity";
 import {trim, replaceAll} from "std/text";
 import {parseBatchJson} from "../batch_manifest";
@@ -19,13 +19,14 @@ export struct ToneEditor {
     inputs: Field<string>[];
     issue: Store<string>;
     dragging: Store<int>;
+    pending: Shared<CurvePoint | null>;
     before: Store<NodeSettings>;
 }
 
 export fn toneEditor(settings: &Store<NodeSettings>): ToneEditor =>
     new ToneEditor {settings: clone(settings), kind: store(""), channel: store(""), point: store(0),
         inputs: [field(""), field(""), field(""), field(""), field("")], issue: store(""),
-        dragging: store(-1), before: store(new NodeSettings {})};
+        dragging: store(-1), pending: share<CurvePoint | null>(null), before: store(new NodeSettings {})};
 
 fn allLayers(editor: &ToneEditor): ToneLayer[] {
     const settings = editor.settings.value;
@@ -103,6 +104,8 @@ fn readGhs(editor: &ToneEditor): Result<null,string> {
 }
 
 export fn resetToneEditor(editor: &ToneEditor, kind: &string) {
+    write(editor.pending, sample => { sample = null; });
+    editor.dragging.value = -1;
     editor.kind.value = clone(kind);
     editor.before.value = new NodeSettings {};
     editor.issue.value = "";
@@ -185,6 +188,7 @@ export fn moveSelection(editor: &ToneEditor, delta: int) {
 fn precise(x: float): float => round(max(0.0, min(1.0, x)) * 1000000.0) / 1000000.0;
 
 export fn startCurveDrag(editor: &ToneEditor, x: float, y: float, hit: int) {
+    write(editor.pending, sample => { sample = null; });
     editor.before.value = editor.settings.value;
     let layer = currentLayer(editor);
     if layer.points.length == 0 {
@@ -208,26 +212,51 @@ export fn startCurveDrag(editor: &ToneEditor, x: float, y: float, hit: int) {
     showValues(editor, layer);
 }
 
+// Coordinates here are absolute. Only the latest sample is needed to
+// validate the edited layer and regenerate the numeric fields for a frame.
+export fn queueToneDrag(editor: &ToneEditor, x: float, y: float) {
+    if editor.dragging.peek() < 0 { return; }
+    write(editor.pending, sample => { sample = new CurvePoint {x: x, y: y}; });
+}
+
+export fn flushToneDrag(editor: &ToneEditor) {
+    if !read(editor.pending, sample => sample != null) { return; }
+    const last = write(editor.pending, sample => {
+        const point = clone(sample);
+        sample = null;
+        return point;
+    });
+    if last != null { dragTone(editor, last.x, last.y); }
+}
+
 export fn dragTone(editor: &ToneEditor, x: float, y: float) {
     const i = editor.dragging.value;
     if i < 0 { return; }
     let layer = currentLayer(editor);
     if layer.points.length == 0 {
+        const black = layer.shadows;
+        const mid = layer.midtones;
+        const white = layer.highlights;
         if i == 0 { layer.shadows = min(precise(x), layer.highlights - 0.000001); }
         if i == 1 { layer.midtones = max(0.000001, min(0.999999, precise((x - layer.shadows) / (layer.highlights - layer.shadows)))); }
         if i == 2 { layer.highlights = max(precise(x), layer.shadows + 0.000001); }
+        if black == layer.shadows && mid == layer.midtones && white == layer.highlights { return; }
         saveLayer(editor, layer, 0);
     } else if i < layer.points.length {
+        const previous = clone(layer.points[i]);
         if i > 0 && i + 1 < layer.points.length {
             layer.points[i].x = max(layer.points[i - 1].x + 0.000001, min(layer.points[i + 1].x - 0.000001, precise(x)));
         }
         layer.points[i].y = precise(y);
+        if previous.x == layer.points[i].x && previous.y == layer.points[i].y { return; }
         saveLayer(editor, layer, i);
     }
 }
 
 export fn endToneDrag(editor: &ToneEditor, cancelled: bool) {
     if editor.dragging.value < 0 { return; }
+    if cancelled { write(editor.pending, sample => { sample = null; }); }
+    else { flushToneDrag(editor); }
     editor.dragging.value = -1;
     if cancelled {
         editor.settings.value = editor.before.value;

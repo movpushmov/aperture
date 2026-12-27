@@ -1,7 +1,9 @@
+import {flushToneDrag} from "./aperture/tone-state";
 import {extensionLabel, extensionParameter, tr, isEnglish} from "./localization";
 import {control, ink, label, muted, panel, primary, processInput} from "./classic_widgets";
 import {reportFailure} from "./diagnostics";
-import {checkDraft} from "./aperture/session";
+import {InteractionDelay, postpone, remainingMillis} from "./interaction";
+import {checkDraft, cancelTask} from "./aperture/session";
 import {scaleWindow, localizeWindow} from "./aperture/compute";
 import {FileMetadata} from "std/fs";
 import {AtomicWriteMode} from "std/fs/atomic";
@@ -46,7 +48,7 @@ import {measureRegionLines, pixelReadoutText} from "./navigation_measure";
 import {regionReportAsync} from "./statistics_job";
 import {ViewportAction, ViewportFrame, ViewportMask, ViewportPixel, ViewportPointer, ViewportSurface,
     newViewportPointer, trackViewportPointer, viewportActualSize, viewportFit, viewportMagnify, viewportNode} from "./viewport";
-import {ViewportRegistry, acquireViewport, displayedViewport, focusViewport, sweepViewports, viewportRegistry} from "./viewport_registry";
+import {ViewportRegistry, acquireViewport, displayedViewport, focusViewport, sweepViewports, viewportRegistry, nextViewportFrame} from "./viewport_registry";
 import {openProjectDocuments, snapshotProject} from "./documents_project";
 import {saveProject} from "./project";
 import {IntensityChannel, IntensityHistogram, intensityHistogram, parseIntensityChannel} from "./intensity";
@@ -83,6 +85,19 @@ const background: u32 = 0xff131920;
 const workspace: u32 = 0xff0a0e13;
 const framePageSize = 40;
 
+struct PendingNavigation {
+    owner: OpenDocument;
+    revision: int;
+    preview: string;
+    navigation: ImageNavigation;
+}
+
+struct WorkspaceObservations {
+    delay: InteractionDelay = new InteractionDelay {};
+    view: bool = false;
+    resize: bool = false;
+}
+
 struct Viewer {
     graph: GraphWorkspace;
     graphVisible: Store<bool>;
@@ -91,6 +106,9 @@ struct Viewer {
     exportForm: Store<ExportForm | null>;
     navigationForm: Store<NavigationForm | null>;
     viewports: ViewportRegistry;
+    pendingNavigation: Shared<PendingNavigation | null>;
+    observations: Shared<WorkspaceObservations>;
+    observationTask: Store<Future<null> | null>;
     pointer: ViewportPointer;
     choosingMask: Store<bool>;
     pendingFiles: Store<string[]>;
@@ -185,8 +203,9 @@ struct ImageEdit {
 }
 
 fn activeDocument(viewer: &Viewer): OpenDocument | null {
-    const documents = viewer.documents.value;
-    return findDocument(documents, documents.activeId);
+    return match viewer.documents.read<OpenDocument | null>(book => findDocument(book, book.activeId)) {
+        Ok(document) => document, Err(error) => { panic(error); },
+    };
 }
 
 fn selectedImage(viewer: &Viewer): Document | null => match activeDocument(viewer) {
@@ -196,6 +215,17 @@ fn selectedImage(viewer: &Viewer): Document | null => match activeDocument(viewe
 fn activeHistory(viewer: &Viewer): EditHistory => match activeDocument(viewer) {
     doc: OpenDocument => doc.history.value, null => new EditHistory {},
 };
+
+struct HistorySummary {cursor: int = 0; count: int = 0; plugin: bool = false;}
+
+fn historySummary(viewer: &Viewer): HistorySummary {
+    const doc = activeDocument(viewer);
+    if doc == null { return new HistorySummary {}; }
+    return match doc.history.read<HistorySummary>(history => new HistorySummary {
+        cursor: history.cursor, count: history.entries.length,
+        plugin: history.cursor > 0 && history.cursor < history.entries.length && history.entries[history.cursor].plugin
+    }) { Ok(summary) => summary, Err(error) => { panic(error); } };
+}
 
 fn busy(viewer: &Viewer): bool => match activeDocument(viewer) {
     doc: OpenDocument => doc.task.value != null, null => false,
@@ -880,6 +910,21 @@ fn changeZoom(viewer: &Viewer, command: ZoomCommand) {
         };
     }
     navigateView(viewer, doc, nav);
+}
+
+// handleViewport compounds every wheel delta against the preceding one.
+// Only propagate the final transform to synchronized documents once per draw.
+fn flushNavigation(viewer: &Viewer) {
+    const pending = write(viewer.pendingNavigation, state => {
+        const item = clone(state);
+        state = null;
+        return item;
+    });
+    if pending == null { return; }
+    const owner = &pending.owner;
+    if owner.closed.peek() || owner.displayRevision.peek() != pending.revision ||
+        viewer.documents.peek().activeId != owner.id || owner.viewState.peek().selected != pending.preview { return; }
+    navigateView(viewer, owner, pending.navigation);
 }
 
 fn navigateView(viewer: &Viewer, doc: &OpenDocument, nav: &ImageNavigation) {
@@ -1721,6 +1766,7 @@ fn cancelWorkspaceTask(viewer: &Viewer) {
 }
 
 fn detachWorkspace(viewer: &Viewer) {
+    resetObservations(viewer);
     if viewer.workspace.value == null { return; }
     cancelWorkspaceTask(viewer);
     viewer.workspaceQueue.value = [];
@@ -1807,10 +1853,44 @@ fn dismissWorkspaceModal(viewer: &Viewer): bool {
 }
 
 fn notifyViewChange(viewer: &Viewer) {
-    match viewer.workspace.value {
-        session: WorkspaceSession => { if followsView(session) { sendWorkspaceEvent(viewer, WorkspaceEvent.View, "", null); } },
-        null => {},
-    };
+    sendWorkspaceEvent(viewer, WorkspaceEvent.View, "", null);
+}
+
+// View and Resize carry a snapshot taken at dispatch, not an incremental
+// delta. Keep one pending notification of each kind per workspace. Explicit
+// actions and text/slider commits still go through the ordered event queue.
+fn resetObservations(viewer: &Viewer) {
+    cancelTask(viewer.observationTask);
+    write(viewer.observations, pending => { pending = new WorkspaceObservations {}; });
+}
+
+async fn deliverObservations(viewer: Viewer): null {
+    while true {
+        const wait = read(viewer.observations, pending => remainingMillis(pending.delay, monotonicNanos(), 50, 120));
+        if wait == 0 { break; }
+        await sleep(wait);
+    }
+    const ready = write(viewer.observations, pending => {
+        const current = clone(pending);
+        pending = new WorkspaceObservations {};
+        return current;
+    });
+    reportFailure(viewer.observationTask.set(null));
+    if ready.resize { sendInteraction(viewer, new WorkspaceInteraction {event: WorkspaceEvent.Resize, id: "", value: null}); }
+    if ready.view { sendInteraction(viewer, new WorkspaceInteraction {event: WorkspaceEvent.View, id: "", value: null}); }
+    return null;
+}
+
+fn observeLater(viewer: &Viewer, event: WorkspaceEvent) {
+    const subscribed = match viewer.workspace.read<bool>(current => match &current {
+        session: WorkspaceSession => followsInteraction(session, event), null => false,
+    }) { Ok(value) => value, Err(_) => false };
+    if !subscribed { return; }
+    write(viewer.observations, pending => {
+        if event == WorkspaceEvent.Resize { pending.resize = true; } else { pending.view = true; }
+        postpone(pending.delay, monotonicNanos());
+    });
+    if viewer.observationTask.peek() == null { viewer.observationTask.value = deliverObservations(clone(viewer)); }
 }
 
 fn workspaceSnapshot(viewer: &Viewer): WorkspaceViewSnapshot | null {
@@ -1910,9 +1990,9 @@ fn sendInteraction(viewer: &Viewer, interaction: WorkspaceInteraction) {
             // If a file opens while the first request is pending, initialize
             // the workspace with the new document context.
             const currentEvent: WorkspaceEvent = event == WorkspaceEvent.Document && session.reply == null ? WorkspaceEvent.Mount : event;
-            const history = activeHistory(viewer);
+            const history = historySummary(viewer);
             const revision: WorkspaceHistory | null = document == null ? null : new WorkspaceHistory {
-                revision: history.cursor, revisions: max(1, history.entries.length)};
+                revision: history.cursor, revisions: max(1, history.count)};
             const input = new WorkspaceInput {event: currentEvent, action: interaction.id, value: interaction.value,
                 state: state, document: document, history: revision, pointer: clone(interaction.pointer),
                 view: followsView(session) ? workspaceSnapshot(viewer) : null, viewport: viewer.windowViewport.value};
@@ -1928,6 +2008,11 @@ fn sendWorkspaceEvent(viewer: &Viewer, event: WorkspaceEvent, id: string, value:
         text: string => { if text.length > 8192 { viewer.status.value = tr("Текст поля превышает 8192 символов UTF-16"); return; } },
         _ => {},
     };
+    if event == WorkspaceEvent.View || event == WorkspaceEvent.Resize { observeLater(viewer, event); return; }
+    if event == WorkspaceEvent.Document {
+        resetObservations(viewer);
+        write(viewer.pendingNavigation, pending => { pending = null; });
+    }
     sendInteraction(viewer, new WorkspaceInteraction {event: event, id: id, value: value});
 }
 
@@ -2117,7 +2202,7 @@ fn inspector(viewer: &Viewer, document: &Document, key: u64): Node {
 
 fn preview(viewer: &Viewer, width: float, height: float, key: u64): Node {
     const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return emptyPreview(); }, };
-    const image = owner.image.value;
+    const image = displayImage(owner);
     const state = owner.viewState.value;
     const rect = activePreviewRect(state, image.width, image.height);
     const binding = owner.mask.value;
@@ -2128,7 +2213,7 @@ fn preview(viewer: &Viewer, width: float, height: float, key: u64): Node {
         };
     }
     const frame = new ViewportFrame {source: clone(image.source), range: clone(image.range), midtone: image.linear ? 0.5 : image.midtone,
-        mask: overlay, revision: owner.displayRevision.value, pointer: clone(viewer.pointer)};
+        mask: overlay, revision: owner.displayRevision.value, pointer: clone(viewer.pointer), backdrop: clone(image.raster)};
     const surface = acquireViewport(viewer.viewports, owner.id, key);
     const target = clone(viewer);
     const title = state.selected == "" ? image.title : image.title + " · " + state.selected;
@@ -2137,7 +2222,13 @@ fn preview(viewer: &Viewer, width: float, height: float, key: u64): Node {
             if owner.closed.value || target.documents.value.activeId != owner.id { return; }
             focusViewport(target.viewports, key);
             match result {
-                ViewportAction.Navigate(nav) => { navigateView(target, owner, nav); },
+                ViewportAction.Navigate(nav) => {
+                    write(target.pendingNavigation, pending => {
+                        pending = new PendingNavigation {owner: clone(owner), navigation: clone(nav),
+                            revision: owner.displayRevision.peek(), preview: owner.viewState.peek().selected};
+                    });
+                    requestRedraw();
+                },
                 ViewportAction.Select(area) => { showNavigation(target, area, false); },
                 ViewportAction.Pick(pixel) => {
                     const source = clone(owner.image.value.source);
@@ -2352,14 +2443,14 @@ fn standardWorkspace(viewer: &Viewer, size: &WorkspaceLayout, session: &Workspac
         };
     }
     let status: Node[] = [action(4024, tr("Кадры и проект"), 132.0, false, () => showDocuments(target))];
-    const history = activeHistory(viewer);
+    const history = historySummary(viewer);
     if busy(viewer) { status.pushMove(action(12, tr("Прервать"), 94.0, false, () => cancelPlugin(target))); }
     else {
         if history.cursor > 0 {
-            const caption = history.entries[history.cursor].plugin ? tr("Отменить плагин") : tr("Отменить обработку");
+            const caption = history.plugin ? tr("Отменить плагин") : tr("Отменить обработку");
             status.pushMove(action(13, caption, 154.0, false, () => undoPlugin(target)));
         }
-        if history.cursor + 1 < history.entries.length { status.pushMove(action(18, tr("Повторить"), 96.0, false, () => redoEdit(target))); }
+        if history.cursor + 1 < history.count { status.pushMove(action(18, tr("Повторить"), 96.0, false, () => redoEdit(target))); }
     }
     if document != null {
         status.pushMove(action(17, tr("История"), 78.0, false, () => showHistory(target)));
@@ -2573,7 +2664,17 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     const failure = store<string | null>(null);
     const appliedScale = store(100);
     const appliedLanguage = store(-1);
+    const quietAfter = share(u64(0));
     const result = window(tr(apertureName), width, height, event => {
+        if event.kind == EventKind.Draw || event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp ||
+            event.kind == EventKind.KeyDown || event.kind == EventKind.PointerCancel || event.kind == EventKind.Focus {
+            flushNavigation(viewer);
+        }
+        if event.kind == EventKind.Scroll || event.kind == EventKind.KeyDown || event.kind == EventKind.Resized ||
+            event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp ||
+            (event.kind == EventKind.PointerMove && event.key != 0) {
+            write(quietAfter, until => { until = monotonicNanos() + u64(400000000); });
+        }
         if event.kind == EventKind.Idle {
             const currentLanguage = isEnglish() ? 1 : 0;
             if currentLanguage != appliedLanguage.value {
@@ -2599,8 +2700,14 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
                 Err(_) => {},
             };
         }
-        if event.kind == EventKind.Idle { flushWindowChange(viewer, native); if viewer.graphVisible.value { autosave(viewer.graph); } }
-        if event.kind == EventKind.Draw { observeWindowSize(viewer, event.width, event.height, event.scale); }
+        if event.kind == EventKind.Idle {
+            flushWindowChange(viewer, native);
+            if viewer.graphVisible.value && read(quietAfter, until => monotonicNanos() >= until) { autosave(viewer.graph); }
+        }
+        if event.kind == EventKind.Draw {
+            if viewer.graphVisible.peek() { read(viewer.graph.tone, editor => { flushToneDrag(editor); }); }
+            observeWindowSize(viewer, event.width, event.height, event.scale);
+        }
         if event.kind == EventKind.KeyDown && (event.flags & Modifier.Composing) == 0 &&
             event.code == 68 && (event.flags & 31) == (shortcutKey() | Modifier.Shift) && viewer.framePicker.value == null &&
             viewer.stackForm.value == null && !viewer.batch.visible.value {
@@ -2661,7 +2768,11 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
                 if event.kind == EventKind.Draw {
                     const now = monotonicNanos();
                     const delay = read(animatedGraph, visible => visible) ? graphFrameInterval(viewer.graph, now) : 0.0;
-                    write(graphFrames, due => { due = delay <= 0.0 ? u64(0) : delay <= 16.0 ? u64(1) : now + u64(delay * 1000000.0); });
+                    const refine = nextViewportFrame(viewer.viewports);
+                    write(graphFrames, due => {
+                        due = delay <= 0.0 ? u64(0) : delay <= 16.0 ? u64(1) : now + u64(delay * 1000000.0);
+                        if refine != 0 && (due == 0 || refine < due) { due = refine; }
+                    });
                 }
                 const due = read(graphFrames, deadline => deadline);
                 if due != 0 && code >= 0 && (code & WindowControl.Close) == 0 {
@@ -2687,7 +2798,9 @@ fn newViewer(): Viewer {
     return new Viewer {graph: newGraphWorkspace(), graphVisible: store(true),
         documents: store(new Documents {}), documentsVisible: store(false), choosingMask: store(false),
         exportForm: store<ExportForm | null>(null),
-        navigationForm: store<NavigationForm | null>(null), viewports: viewportRegistry(), pointer: newViewportPointer(),
+        navigationForm: store<NavigationForm | null>(null), viewports: viewportRegistry(),
+        pendingNavigation: share<PendingNavigation | null>(null),
+        observations: share(new WorkspaceObservations {}), observationTask: store<Future<null> | null>(null), pointer: newViewportPointer(),
         pendingFiles: store<string[]>([]), historyVisible: store(false),
         status: store(tr("Готово к открытию FITS и XISF")), stackRejection: store(false), stackForm: store<StackForm | null>(null),
         stackTask: store<Future<null> | null>(null), stackGeneration: store(0),
@@ -2744,6 +2857,7 @@ fn runWindow(paths: &string[], classic: bool): int {
     closeQualityReview(viewer);
     cancelStack(viewer);
     clearNavigation(viewer);
+    resetObservations(viewer);
     cancelWorkspaceTask(viewer);
     viewer.workspaceQueue.value = [];
     syncWorkspaceInputs(viewer.inputCache, []);

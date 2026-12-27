@@ -1,5 +1,5 @@
 import {absFloat, floor, max, min} from "std/math";
-import {path, UiRect, line} from "std/ui";
+import {Canvas, path, UiRect, line} from "std/ui";
 import {purple} from "./appearance";
 import {translucent} from "./motion";
 
@@ -15,6 +15,19 @@ fn ease(t: float): float => t * t * (3.0 - 2.0 * t);
 } else {
     fn mesh(x: float, y: float, dx: float, dy: float, a: float, b: float,
         progress: float, width: float, color: u32, dashed: bool): bool => false;
+}
+
+// A cubic is inside its control hull. Include the arrow and stroke, and
+// allow backward links to bow beyond both cards near the canvas edge.
+export fn wireVisible(canvas: &Canvas, from: &UiRect, to: &UiRect, reverseFrom: bool, reverseTo: bool): bool {
+    if max(from.y + from.height, to.y + to.height) < canvas.y - 18.0 ||
+        min(from.y, to.y) > canvas.y + canvas.height + 18.0 { return false; }
+    const x = from.x + (reverseFrom ? 0.0 : from.width);
+    const end = to.x + (reverseTo ? to.width : 0.0);
+    const bend = reverseFrom != reverseTo ? 66.0 : max(20.0, absFloat(end - x) * 0.5);
+    const a = x + (reverseFrom ? -bend : bend);
+    const b = end + (reverseTo ? bend : -bend);
+    return max(max(x, end), max(a, b)) >= canvas.x - 18.0 && min(min(x, end), min(a, b)) <= canvas.x + canvas.width + 18.0;
 }
 
 export fn wire(from: &UiRect, to: &UiRect, fromY: float, toY: float, branch: bool, selected: bool, progress: float,
