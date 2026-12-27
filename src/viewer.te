@@ -40,7 +40,7 @@ import {ProcessField, processParameter} from "./process_field";
 import {writeExportFrames} from "./format_export";
 import {Image} from "./image";
 import {Document, DocumentMask, Documents, OpenDocument, availableId, canMask, cancelDocumentJob, clearMaskOverlay, closeDocuments,
-    closeOpenDocument, defaultMidtone, displayImage, fileStem, findDocument, makeRaster, openImage, otherViews, prepareImage,
+    closeOpenDocument, defaultMidtone, displayImage, fileStem, findDocument, makeBackdrop, openImage, otherViews, prepareImage,
     reconcileMasks, refreshMaskOverlay, removeDocument} from "./documents";
 import {LiveImage, ViewMask} from "./image_views";
 import {ImageNavigation, PreviewRect, ViewState, activeNavigation, activePreviewRect, createPreview, extractPreview,
@@ -506,7 +506,7 @@ fn saveSession(viewer: &Viewer) {
 fn duplicateFrame(viewer: &Viewer) {
     const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return; } };
     let image = owner.image.value;
-    const raster = read(image.reduced, reduced => makeRaster(reduced, image.range, image.linear ? 0.5 : image.midtone));
+    const raster = makeBackdrop(image.reduced, image.range, image.linear ? 0.5 : image.midtone);
     match raster {
         Ok(copy) => {
             image.raster = copy;
@@ -883,7 +883,7 @@ fn changePreview(viewer: &Viewer, toggleMode: bool, midtone: float) {
             else { next.midtone = midtone; next.linear = false; }
             const level = next.linear ? 0.5 : next.midtone;
             const range = clone(next.range);
-            match read(next.reduced, image => makeRaster(image, range, level)) {
+            match makeBackdrop(next.reduced, range, level) {
                 Ok(raster) => {
                     const previous = clone(next.raster);
                     next.raster = raster;

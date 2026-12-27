@@ -3,17 +3,28 @@ import {InteractionDelay, postpone, remainingMillis} from "./interaction";
 import {splice} from "std/collections";
 import {clone, read, same, share, write} from "std/memory";
 import {Canvas, Custom, Event, EventKind, Node, UiRect, strokeRect, withClip} from "std/ui";
-import {PreviewRaster, viewportRaster} from "./aperture/preview-raster";
+import {ImageView} from "std/ui/image";
+import {PreviewRaster, displayRaster, tryPackedSurface} from "./aperture/preview-raster";
+import {packedRgbaReady} from "./packed_rgba";
 import {ImageNavigation, PreviewRect} from "./image_view_state";
 import {ViewportAction, ViewportGeometry, ViewportGesture, ViewportPoint, ViewportPointer, ViewportUpdate,
     cancelViewportGesture, insideViewport, intersectViewport, projectViewportRect, sameViewportBounds, sameViewportRegion,
     viewportGeometry, viewportGesture, viewportPointerLocation, visibleViewport, zoomViewport} from "./viewport_geometry";
 import {ViewportFrame, ViewportMask, ViewportTile, sameViewportTile, validateViewportFrame,
-    viewportTiles} from "./viewport_pixels";
+    fillViewportTile, renderViewportTile, viewportTiles} from "./viewport_pixels";
 
 export {ViewportAction, ViewportPixel, ViewportPointer, newViewportPointer, trackViewportPointer,
     viewportActualSize, viewportFit} from "./viewport_geometry";
 export {ViewportFrame, ViewportMask} from "./viewport_pixels";
+
+fn viewportRaster(frame: &ViewportFrame, tile: &ViewportTile): Result<PreviewRaster, string> {
+    if tile.width <= 512 && tile.height <= 512 && packedRgbaReady() {
+        const raster = unsafe tryPackedSurface(tile.width, tile.height, (data, length) =>
+            unsafe fillViewportTile(frame, tile, data, length))?;
+        if raster != null { return Ok(raster); }
+    }
+    return Ok(displayRaster(ImageView.fromRgba(tile.width, tile.height, renderViewportTile(frame, tile)?)?));
+}
 
 struct CachedViewportTile { plan: ViewportTile; image: PreviewRaster; }
 

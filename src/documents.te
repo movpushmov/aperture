@@ -1,11 +1,14 @@
 import {reportFailure} from "./diagnostics";
 import {splice} from "std/collections";
-import {clone, read, readWith, replace, share} from "std/memory";
+import {clone, read, readWith, replace, share, write} from "std/memory";
 import {Store, store} from "std/reactivity";
 import {Future} from "std/tasks";
 import {documentId} from "./documents_ids";
 export {documentId, fileStem} from "./documents_ids";
 import {ImageView} from "std/ui/image";
+import {PreviewRaster, displayRaster, tryPackedSurface} from "./aperture/preview-raster";
+import {packedRgbaReady, renderPackedRgba} from "./packed_rgba";
+import {PreviewRect} from "./image_view_state";
 import {EditHistory, closeHistory} from "./edit_history";
 import {Image, ImageStats, imageStats, rowsTopDown, validateImage} from "./image";
 import {maskCoverage, overlayRaster} from "./documents_overlay";
@@ -25,13 +28,13 @@ export struct Document {
     source: Shared<Image>;
     reduced: Shared<Image>;
     range: DisplayRange;
-    raster: ImageView;
+    raster: PreviewRaster;
     midtone: float = defaultMidtone;
     linear: bool = false;
 }
 
 export struct DocumentMask { id: string | null = null; enabled: bool = false; inverted: bool = false; visible: bool = false; }
-export struct MaskOverlay { protection: Shared<f32[]>; raster: ImageView; }
+export struct MaskOverlay { protection: Shared<Image>; raster: PreviewRaster; }
 
 // Stores belong to the open image. Copies of this record share each store;
 // switching the active ID never copies pixels, closes a handle or moves history.
@@ -58,16 +61,35 @@ export fn makeRaster(image: &Image, range: &DisplayRange, midtone: float): Resul
     return ImageView.fromRgba(preview.width, preview.height, pixels);
 }
 
+// Reuse the same packed pixel path as detail tiles. A reduced mask stores
+// top-down protection, so its values are already opacity (inverted=true).
+export fn makeBackdrop(source: &Shared<Image>, range: &DisplayRange, midtone: float,
+    coverage: Shared<Image> | null = null): Result<PreviewRaster, string> {
+    if packedRgbaReady() {
+        const full = read(source, frame => new PreviewRect {x: 0, y: 0, width: frame.width, height: frame.height});
+        const raster = unsafe tryPackedSurface(full.width, full.height, (data, length) =>
+            write(source, frame => unsafe renderPackedRgba(data, length, frame, full, full.width, full.height,
+                range, midtone, clone(coverage), true)))?;
+        if raster != null { return Ok(raster); }
+    }
+    if coverage != null {
+        const raster = read(coverage, weights => readWith(source, weights,
+            (image, mask) => overlayRaster(image, range, midtone, mask.samples)))?;
+        return Ok(displayRaster(raster));
+    }
+    return Ok(displayRaster(read(source, image => makeRaster(image, range, midtone))?));
+}
+
 export fn prepareImage(source: Shared<Image>, title: &string, linear: bool, midtone: float): Result<Document, string> {
     read(source, image => validateImage(image))?;
     const stats = read(source, image => match imageStats(image) {
         Ok(values) => values, Err(_) => new ImageStats {minimum: 0.0, maximum: 0.0, mean: 0.0, valid: 0},
     });
     const range = stats.valid == 0 ? new DisplayRange {black: 0.0, white: 1.0} : read(source, image => autoRange(image))?;
-    const reduced = read(source, image => reducePreview(image, previewEdge))?;
-    const raster = makeRaster(reduced, range, linear ? 0.5 : midtone)?;
+    const reduced = share(read(source, image => reducePreview(image, previewEdge))?);
+    const raster = makeBackdrop(reduced, range, linear ? 0.5 : midtone)?;
     return Ok(new Document {title: title, width: read(source, image => image.width), height: read(source, image => image.height),
-        channels: reduced.channels, stats: stats, source: source, reduced: share(reduced), range: range,
+        channels: read(reduced, image => image.channels), stats: stats, source: source, reduced: reduced, range: range,
         raster: raster, midtone: midtone, linear: linear});
 }
 
@@ -97,16 +119,18 @@ export fn refreshMaskOverlay(book: &Documents, doc: &OpenDocument, reuseCoverage
     if !canMask(doc, source) { clearMaskOverlay(doc); return Ok(null); }
     const image = doc.image.value;
     const old = doc.overlay.value;
-    let coverage: Shared<f32[]> | null = null;
+    let coverage: Shared<Image> | null = null;
     match &old { item: MaskOverlay => { if reuseCoverage { coverage = clone(item.protection); } }, null => {} };
     if coverage == null {
         const targetTopDown = read(image.reduced, view => rowsTopDown(view));
         const weights = source.image.value;
-        coverage = share(read(weights.source, other => maskCoverage(other, targetTopDown, previewEdge, mask.inverted))?);
+        const samples = read(weights.source, other => maskCoverage(other, targetTopDown, previewEdge, mask.inverted))?;
+        const width = read(image.reduced, item => item.width);
+        const height = read(image.reduced, item => item.height);
+        coverage = share(new Image {width: width, height: height, channels: 1, cards: ["ROWORDER= 'TOP-DOWN'"], samples: samples});
     }
-    const protection = match coverage { value: Shared<f32[]> => value, null => { return Err("Missing mask coverage"); } };
-    const raster = read(protection, weights => readWith(image.reduced, weights,
-        (reduced, coverage) => overlayRaster(reduced, image.range, image.linear ? 0.5 : image.midtone, coverage)))?;
+    const protection = match coverage { value: Shared<Image> => value, null => { return Err("Missing mask coverage"); } };
+    const raster = makeBackdrop(image.reduced, image.range, image.linear ? 0.5 : image.midtone, clone(protection))?;
     doc.overlay.value = new MaskOverlay {protection: protection, raster: raster};
     doc.displayRevision.value += 1;
     match &old { item: MaskOverlay => { reportFailure(item.raster.close()); }, null => {} };

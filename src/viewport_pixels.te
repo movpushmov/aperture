@@ -1,6 +1,6 @@
 import {ceil, floor, isFinite, max, min} from "std/math";
 import {read, readWith, same, write, clone} from "std/memory";
-import {ImageView} from "std/ui/image";
+import {PreviewRaster} from "./aperture/preview-raster";
 import {UiRect} from "std/ui";
 import {Image, rowsTopDown, validateImage} from "./image";
 import {PreviewRect, validatePreviewRect} from "./image_view_state";
@@ -25,7 +25,7 @@ export struct ViewportFrame {
     pointer: ViewportPointer | null = null;
     // Borrow the document's existing reduced raster while detail is pending.
     // Only its document owns and closes this handle.
-    backdrop: ImageView | null = null;
+    backdrop: PreviewRaster | null = null;
 }
 
 export struct ViewportTile {

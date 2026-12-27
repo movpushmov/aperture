@@ -113,27 +113,18 @@ fn loadPacked(api: &Service, path: &string, width: int, height: int, length: int
     return upload(api, data, width, height, length);
 }
 
-import {ViewportFrame, ViewportTile, fillViewportTile, renderViewportTile} from "../viewport_pixels";
-import {packedRgbaReady} from "../packed_rgba";
-
-export fn viewportRaster(frame: &ViewportFrame, tile: &ViewportTile): Result<PreviewRaster, string> {
-    const width = tile.width;
-    const height = tile.height;
-    if width > 0 && width <= 512 && height > 0 && height <= 512 && packedRgbaReady() {
-        match imageService() {
-            Ok(api) => {
-                const length = width * height * 4;
-                const data = (unsafe allocate(u64(length))).address();
-                if data == 0 { return Err(tr("Недостаточно памяти для предпросмотра")); }
-                defer { unsafe free(unsafe fromAddress(data)); }
-                if unsafe fillViewportTile(frame, tile, data, length) {
-                    return upload(api, data, width, height, length);
-                }
-            },
-            Err(_) => {},
-        };
-    }
-    return Ok(displayRaster(ImageView.fromRgba(width, height, renderViewportTile(frame, tile)?)?));
+// Fill only owned scratch space. The callback must write exactly length
+// bytes before reporting success. The provider copies them before return.
+export unsafe fn tryPackedSurface(width: int, height: int, fill: &fn(u64, int): bool): Result<PreviewRaster | null, string> {
+    if width < 1 || width > 1024 || height < 1 || height > 1024 { return Ok(null); }
+    const api = match imageService() { Ok(service) => service, Err(_) => { return Ok(null); } };
+    const length = width * height * 4;
+    const data = allocate(u64(length)).address();
+    if data == 0 { return Err(tr("Недостаточно памяти для предпросмотра")); }
+    defer { free(fromAddress(data)); }
+    if !fill(data, length) { return Ok(null); }
+    const image = upload(api, data, width, height, length)?;
+    return Ok(image);
 }
 
 export fn loadPreviewRaster(path: &string, width: int, height: int): Result<PreviewRaster, string> {
