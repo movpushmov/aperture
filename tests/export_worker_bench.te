@@ -1,6 +1,6 @@
 // Build as a desktop executable next to the UI library. Supply one test FITS,
 // with APERTURE_HOME set to an isolated scratch directory. No picker is opened.
-import {canonicalize, exists, metadata, readFileBounded} from "std/fs";
+import {canonicalize, exists, metadata, readFileBounded, writeText} from "std/fs";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {eprint} from "std/io";
 import {clone, write} from "std/memory";
@@ -44,7 +44,7 @@ async fn finish(s: GraphWorkspace, label: string, start: u64): Result<null, stri
     const initial = previous - start;
     let worst = initial;
     let ticks = 0;
-    while s.exportTask.peek() != null {
+    while s.exportTask.peek() != null || s.autosaveTask.peek() != null {
         if previous - start > 120000000000 { return Err("Export timeout: " + s.notice.peek()); }
         await sleep(1);
         const now = monotonicNanos();
@@ -145,13 +145,56 @@ async fn run(path: string, size: int): Result<null, string> {
         book.projects[book.active].dirty = true;
         book.projects[book.active].project.title = "M45";
     });
+    const changing = monotonicNanos();
+    autosave(s);
+    if s.autosaveTask.peek() == null { return Err("Autosave blocked or did not start"); }
+    autosave(s);
+    await sleep(4);
+    s.book.mutate(book => { book.projects[book.active].project.title = "M45 changed"; });
+    (await ownFuture(finish(clone(s), "superseded", changing)))?;
+    if loadGraphProject(project)?.title != "Плеяды" ||
+        !fromBook<bool>(s, book => book.projects[book.active].dirty) {
+        return Err("A superseded autosave wrote a stale revision or cleared the dirty flag");
+    }
     const auto = monotonicNanos();
     autosave(s);
-    eprint("autosave synchronousUs " + toString((monotonicNanos() - auto) / 1000));
-    if loadGraphProject(project)?.title != "M45" ||
+    (await ownFuture(finish(clone(s), "autosave", auto)))?;
+    if loadGraphProject(project)?.title != "M45 changed" ||
         fromBook<bool>(s, book => book.projects[book.active].dirty) {
         return Err("Autosave did not preserve the edit: " + s.notice.peek());
     }
+    // The user can also replace the destination outside the editor while a
+    // worker is busy. Never replace that newer file or spin on an idle tick.
+    write(s.lastSave, before => { before = 0; });
+    s.book.mutate(book => {
+        book.projects[book.active].dirty = true;
+        book.projects[book.active].project.title = "Another revision";
+    });
+    s.notice.value = "";
+    autosave(s);
+    await sleep(4);
+    writeText(project, "changed externally")?;
+    for (let n = 0; n < 15000 && s.autosaveTask.peek() != null; n += 1) { await sleep(1); }
+    if s.autosaveTask.peek() != null || s.notice.peek() == "" || readFileBounded(project, 32)?.length != 18 ||
+        !fromBook<bool>(s, book => book.projects[book.active].dirty) {
+        return Err("External edits were not protected");
+    }
+    autosave(s);
+    if s.autosaveTask.peek() != null { return Err("Failed autosave retried on the next idle tick"); }
+
+    startFile(s, "save-project");
+    resetEditor(s.studio.saveName, "Uncommitted");
+    s.studio.destination.value = root;
+    submitFile(s, "save-project", projectExtension);
+    await sleep(4);
+    s.book.mutate(book => { book.projects[book.active].project.title = "Final change"; });
+    for (let n = 0; n < 15000 && s.exportTask.peek() != null; n += 1) { await sleep(1); }
+    if s.exportTask.peek() != null || s.modal.peek() != "save-project" || s.notice.peek() == "" ||
+        exists(join(root, "Uncommitted" + projectExtension)?)? ||
+        fromBook<bool>(s, book => !book.projects[book.active].dirty || book.projects[book.active].project.title != "Final change") {
+        return Err("A stale Save As action renamed a newer revision");
+    }
+    eprint("Superseded writes, automatic retry, external changes and save-as revision checks passed");
     open(s, root, "discard", "archive");
     submitFile(s, "export-project", ".aproj");
     resetGraph(s);

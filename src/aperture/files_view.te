@@ -28,11 +28,11 @@ import {grid, shelfCanvas, templateCanvas, prepareDiagram, drawGraphStamp} from 
 import {addTemplate, readShelf, readTemplate, saveTemplate, templateGraph} from "./documents";
 import {cancelTask, fromBook, fromGraph, firstProjectSource, projectLabels, shownResult, writeProjectRequest} from "./session";
 import {nodeBytes} from "./packages";
-import {isImage, appendOperation, GraphStep, maskResult, stepLabel, NodeSettings, GraphNode, GraphEdge, blankGraph, NodeDefinition, toolName, ProcessingGraph, nodeIndex, projectExtension, saveGraphProject, validNodeTitle} from "./graph";
+import {isImage, appendOperation, GraphStep, maskResult, stepLabel, NodeSettings, GraphNode, GraphEdge, blankGraph, NodeDefinition, toolName, ProcessingGraph, nodeIndex, projectExtension, maximumProjectBytes, validNodeTitle} from "./graph";
 import {imageSuffix, withFileSuffix} from "./image_export";
 import {framePreview} from "./inspector";
 import {panelMotion} from "./motion";
-import {GraphThumbnail, GraphWorkspace, activeGraph, activeGraphTab, markProjectSaved, assignCompare, chooseGraphSource, dialogStatus,
+import {GraphThumbnail, GraphWorkspace, activeGraph, markProjectSaved, assignCompare, chooseGraphSource, dialogStatus,
     nodePreview, openGraphSource, openNameSheet, startImageExport, status} from "./session";
 import {windowedRows, action, bar, caption, checkOption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, roundPhoto, rule, spacer} from "./widgets";
 
@@ -144,6 +144,7 @@ export fn importGraph(s: &GraphWorkspace) {
 }
 
 export fn startFile(s: &GraphWorkspace, action: &string) {
+    cancelTask(s.autosaveTask);
     if diagramSheet(action) { s.editingDiagram.value = false; }
     const name = diagramSheet(action) ?
         fromGraph<string>(s, graph => graphLabel(graph.title)) :
@@ -168,11 +169,6 @@ fn finishFile(s: &GraphWorkspace, kind: &string, path: &string): Result<null, st
         const def = new NodeDefinition {id: trim(s.nodeId.value.text()), name: trim(s.nodeName.value.text()), kind: "group",
             mask: maskResult(ops[ops.length - 1].kind), exposed: keep ? at : -1, parameter: label, initial: op.settings.value, steps: clone(ops)};
         writeBytesAtomic(path, nodeBytes(def, [])?, AtomicWriteMode.CreateNew)?;
-    } else if kind == "save-project" {
-        let tab = activeGraphTab(s);
-        tab.project.title = name;
-        saveGraphProject(path, tab.project, AtomicWriteMode.CreateNew)?;
-        markProjectSaved(s, path, name);
     } else if kind == "export-graph" || kind == "save-template" {
         let graph = activeGraph(s);
         graph.title = name;
@@ -192,9 +188,11 @@ fn imagePayload(s: &GraphWorkspace): Result<string, string> {
         depth: s.studio.exportDepth.peek(), space: s.studio.exportProfile.peek()});
 }
 
-fn completeExport(s: &GraphWorkspace, file: &string, path: &string): Result<null, string> {
+fn completeExport(s: &GraphWorkspace, file: &string, path: &string, projectName: &string, revision: u64): Result<null, string> {
+    if projectName != "" && s.book.revision.peek() != revision { return Err(tr("Проект изменился. Сохраните ещё раз")); }
     const label = fileName(path)? ?? "";
     publishExport(file, path)?;
+    if projectName != "" { markProjectSaved(s, path, clone(projectName)); }
     s.modal.value = "";
     s.notice.value = tr("Сохранено · ") + label;
     return Ok(null);
@@ -207,16 +205,19 @@ async fn exportSelection(s: GraphWorkspace, kind: string, title: string, suffix:
     const temporary = createDirectory(new TempOptions {prefix: "aperture-output-"})?;
     defer { reportFailure(temporary.cleanup()); }
     const directory = canonicalize(temporary.path())?;
-    const mode = kind == "export-image" ? "image" : s.studio.savePreview.peek() ? "archive-history" : "archive";
+    const saving = kind == "save-project";
+    const projectName = saving ? title : "";
+    const mode = saving ? "project" : kind == "export-image" ? "image" : s.studio.savePreview.peek() ? "archive-history" : "archive";
     const request = join(directory, "request.json")?;
     if s.book.revision.peek() != revision { return Err(tr("Проект изменился. Сохраните ещё раз")); }
     if kind == "export-image" { writeTextAtomic(request, imagePayload(s)?, AtomicWriteMode.CreateNew)?; }
+    else if saving { (await ownFuture(writeProjectRequest(clone(s), request, revision, title, maximumProjectBytes)))?; }
     else { (await ownFuture(writeProjectRequest(clone(s), request, revision)))?; }
     const file = (await ownFuture(stageExport(directory, mode)))?;
     if s.modal.peek() != kind { return Ok(null); }
-    if local != "" { return completeExport(s, file, local); }
+    if local != "" { return completeExport(s, file, local, projectName, revision); }
     dialogStatus(s, documentDialogs().withSaveFile(withFileSuffix(title, suffix), path =>
-        completeExport(s, file, withFileSuffix(path, suffix))));
+        completeExport(s, file, withFileSuffix(path, suffix), projectName, revision)));
     return Ok(null);
 }
 
@@ -238,8 +239,9 @@ export fn submitFile(s: &GraphWorkspace, kind: &string, extension: &string) {
         s.notice.value = tr("Проверьте название файла");
         return;
     }
-    if kind == "export-project" || kind == "export-image" {
+    if kind == "export-project" || kind == "export-image" || kind == "save-project" {
         s.notice.value = "";
+        s.studio.dropdown.value = u64(0);
         s.exportTask.value = exportInBackground(clone(s), clone(kind), title, clone(extension), s.studio.destination.peek(), s.book.revision.peek());
         return;
     }
@@ -259,11 +261,11 @@ export fn submitFile(s: &GraphWorkspace, kind: &string, extension: &string) {
         finishFile(target, operation, withFileSuffix(path, ext))));
 }
 
-fn projectFormat(key: u64, title: &string, note: &string, symbol: &string, width: float, chosen: bool, press: fn(): void): Node {
+fn projectFormat(key: u64, title: &string, note: &string, symbol: &string, width: float, chosen: bool, busy: bool, press: fn(): void): Node {
     const name = clone(title);
     const info = clone(note);
     const art = iconPath(symbol);
-    return (new Button {key: key, value: title, width: width, height: 98.0, radius: 14.0, padding: 0.0,
+    return (new Button {key: key, value: title, width: width, disabled: busy, height: 98.0, radius: 14.0, padding: 0.0,
         background: chosen ? tint : surface, color: ink, onClick: press, drawContent: c => {
             const color = chosen ? accent : muted;
             strokeRect(c.x + 1.0, c.y + 1.0, c.width - 2.0, c.height - 2.0, 14.0, 1.5, chosen ? accent : outline);
@@ -312,9 +314,9 @@ fn fixedValue(label: &string, value: &string, w: float): Node =>
         children: [(new Text {value: value, width: w - 22.0, size: 14.0, color: ink, maxLines: 1}).render()]}).render());
 
 fn fileField(key: u64, label: &string, model: &Store<TextEditor>, width: float, suffix: &string,
-    focus: (fn(): Result<null, string>) | null): Node {
+    focus: (fn(): Result<null, string>) | null, busy: bool = false): Node {
     const end = suffix == "" ? 0.0 : min(width * 0.5, float(suffix.length) * 7.0 + 22.0);
-    let parts = [(new TextInput {key: key, label: label, model: clone(model), onFocus: focus, width: max(60.0, width - end), size: 14.0,
+    let parts = [(new TextInput {key: key, label: label, model: clone(model), onFocus: focus, readOnly: busy, width: max(60.0, width - end), size: 14.0,
         background: field, color: ink, focusColor: accent, radius: 9.0, padding: 11.0}).render()];
     if end > 0.0 {
         parts.pushMove((new Text {value: suffix, width: end - 18.0, size: 13.0, color: muted, align: Align.End, maxLines: 1}).render());
@@ -323,10 +325,10 @@ fn fileField(key: u64, label: &string, model: &Store<TextEditor>, width: float, 
         background: field, children: parts}).render());
 }
 
-fn fileChoice(key: u64, value: &string, icon: &string, width: float, press: fn(): void): Node {
+fn fileChoice(key: u64, value: &string, icon: &string, width: float, press: fn(): void, busy: bool = false): Node {
     const art = icon == "" ? "" : iconPath(icon);
     const title = clone(value);
-    return (new Button {key: key, value: value, width: width, height: 40.0, radius: 9.0, background: field,
+    return (new Button {key: key, value: value, disabled: busy, width: width, height: 40.0, radius: 9.0, background: field,
         color: ink, onClick: press, drawContent: c => {
             if art != "" { path(art, c.x + 12.0, c.y + 12.0, 0.67, u32(0), muted, 1.5); }
             const inset = art == "" ? 12.0 : 38.0;
@@ -355,7 +357,7 @@ fn exportChoice(s: &GraphWorkspace, depth: bool, w: float): Node {
             }, item == value));
         }
     }
-    const choice = fileChoice(key, value, "", w, () => { target.studio.dropdown.value = open ? u64(0) : key; });
+    const choice = fileChoice(key, value, "", w, () => { target.studio.dropdown.value = open ? u64(0) : key; }, s.exportTask.value != null);
     return labeledControl(label, w, (new Popup {key: key + 100, open: open, width: w, popupWidth: w,
         padding: 7.0, gap: 2.0, radius: 11.0, offset: 5.0, background: raised, border: outline, borderWidth: 1.0,
         dismissLabel: tr("Закрыть список"), captureWheel: true, onDismiss: () => { target.studio.dropdown.value = u64(0); },
@@ -515,7 +517,7 @@ fn imageExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, format: &s
     for (let i = 0; i < formats.length; i += 1) {
         const option = formats[i];
         const picked = option == format;
-        choices.pushMove((new Button {key: u64(660010) + u64(i), value: option, width: (w - 16.0) / 5.0, height: 31.0,
+        choices.pushMove((new Button {key: u64(660010) + u64(i), value: option, disabled: s.exportTask.value != null, width: (w - 16.0) / 5.0, height: 31.0,
             padding: 2.0, size: 13.0, radius: 7.0, align: Align.Center, color: picked ? ink : secondary,
             background: picked ? u32(0xff31343b) : u32(0), onClick: () => { target.studio.exportFormat.value = option; }}).render());
     }
@@ -550,8 +552,8 @@ fn graphExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, graph: &Fi
     const target = clone(s);
     if archive {
         const cell = (w - 8.0) * 0.5;
-        rows.pushMove(bar([projectFormat(660025, tr("Апертура · .aproj"), tr("Проект целиком"), "aperture", cell, format != "ZIP", () => { target.studio.exportFormat.value = "Апертура"; }),
-            projectFormat(660026, tr("Архив ZIP"), tr("Исходник и граф"), "package", cell, format == "ZIP", () => { target.studio.exportFormat.value = "ZIP"; })], 8.0));
+        rows.pushMove(bar([projectFormat(660025, tr("Апертура · .aproj"), tr("Проект целиком"), "aperture", cell, format != "ZIP", s.exportTask.value != null, () => { target.studio.exportFormat.value = "Апертура"; }),
+            projectFormat(660026, tr("Архив ZIP"), tr("Исходник и граф"), "package", cell, format == "ZIP", s.exportTask.value != null, () => { target.studio.exportFormat.value = "ZIP"; })], 8.0));
         rows.pushMove(bar([glyph("layout", 16.0), caption(tr("Граф с параметрами")), spacer(), caption(graphLabel(graph.title), 14.0, ink)]));
         if graph.source != null {
             const name = graph.source ?? "";
@@ -563,7 +565,7 @@ fn graphExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, graph: &Fi
     }
     if archive {
         const keep = s.studio.savePreview.value;
-        rows.pushMove((new Button {key: 660017, value: tr("История правок"), width: w, height: 24.0, padding: 0.0,
+        rows.pushMove((new Button {key: 660017, value: tr("История правок"), disabled: s.exportTask.value != null, width: w, height: 24.0, padding: 0.0,
             background: u32(0), onClick: () => { target.studio.savePreview.value = !keep; }, drawContent: c => {
                 styledText(tr("История правок"), c.x, c.y + 3.0, c.width - 58.0, 14.0, ink, 0, 1);
                 rect(c.x + c.width - 34.0, c.y + 3.0, 34.0, 18.0, 9.0, keep ? blue : outline);
@@ -590,17 +592,17 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     if kind == "import-graph" || kind == "apply-graph" {
         return graphImportDialog(s, kind, available, cancel, dismiss);
     }
-    if s.exportTask.value != null && (kind == "export-image" || kind == "export-project") {
-        return [caption(kind == "export-image" ? tr("Кодирование изображения…") : tr("Упаковка проекта…"), 16.0, ink),
-            caption(trim(s.studio.saveName.peek().text()), 14.0, muted, false, 2), bar([spacer(), cancel], 8.0)];
-    }
+    // Keep the sheet and its labelled controls in place until the exact
+    // submitted values have either been published or returned for retry.
+    const busy = s.exportTask.value != null;
     const wide = kind == "export-image" && available > 680.0;
     const previewWidth = wide ? (available - 28.0) / 2.12 : 0.0;
     const w = wide ? available - previewWidth - 28.0 : available;
     const operation = clone(kind);
     const graph = fileSelection(s, kind == "export-project");
     const saving = kind == "save-project" || kind == "save-template";
-    const title = match kind {
+    const title = busy ? (kind == "save-project" ? tr("Сохранение проекта…") :
+        kind == "export-image" ? tr("Кодирование изображения…") : tr("Упаковка проекта…")) : match kind {
         "export-node" => tr("Экспортировать как ноду"), "save-project" => tr("Сохранить проект"), "export-project" => tr("Экспорт проекта"), "save-template" => tr("Сохранить граф в библиотеку"),
         "export-graph" => tr("Экспорт графа"), _ => tr("Экспорт изображения"),
     };
@@ -641,7 +643,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
         s.studio.saveName, w, saving ? "" : ext, diagramSheet(kind) ? () => {
             if !target.editingDiagram.peek() { target.editingDiagram.value = true; }
             return Ok(null);
-        } : null));
+        } : null, busy));
     if kind != "save-template" {
         const dest = s.studio.destination.value;
         const label = match fileName(dest) { Ok(name) => name ?? dest, Err(_) => dest };
@@ -651,7 +653,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
                 Ok(path) => { if path != "" { target.studio.destination.value = path; } },
                 Err(error) => { target.notice.value = error; },
             };
-        })));
+        }, busy)));
     }
     if kind == "export-node" {
         rows.pushMove((new Column {width: w, height: 40.0, children: [
@@ -689,7 +691,12 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     }
     footer.pushMove(spacer());
     footer.pushMove(cancel);
-    footer.pushMove(action(660019, saving ? tr("Сохранить") : tr("Экспортировать"), saving ? 114.0 : 136.0, () => submitFile(target, operation, ext), true));
+    const submitLabel = saving ? tr("Сохранить") : tr("Экспортировать");
+    const submitWidth = saving ? 114.0 : 136.0;
+    if busy {
+        footer.pushMove((new Button {key: 660019, value: submitLabel, disabled: true, height: 34.0, width: submitWidth,
+            size: 13.0, radius: 10.0, padding: 7.0, align: Align.Center, color: muted, background: field}).render());
+    } else { footer.pushMove(action(660019, submitLabel, submitWidth, () => submitFile(target, operation, ext), true)); }
     rows.pushMove((new Column {gap: 4.0, width: available, children: [gap(0.0), bar(footer, 8.0)]}).render());
     return rows;
 }

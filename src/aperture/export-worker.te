@@ -1,6 +1,7 @@
 // Keep large FITS reads, colour conversion and archive creation out of the
 // display loop. Only the owner of the save panel knows the destination.
 import {readFileTextBounded} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
 import {maximumRequestBytes} from "./project-snapshot";
 import {join} from "std/path";
 import {executablePath} from "std/platform";
@@ -11,7 +12,7 @@ import {parseBatchJson} from "../batch_manifest";
 import {tr} from "../localization";
 import {captureWindowWorker} from "../worker_capture";
 import {exportProject} from "./documents";
-import {GraphProject, maximumProjectBytes} from "./graph";
+import {GraphProject, maximumProjectBytes, saveGraphProject} from "./graph";
 import {exportFrame, imageSuffix} from "./image_export";
 
 export const exportFlag = "--aperture-prepare-export";
@@ -31,6 +32,10 @@ export fn prepareExport(directory: &string, mode: &string): Result<null, string>
         if imageSuffix(request.format) == "" { return Err(tr("Неизвестный формат изображения")); }
         const image = loadBatchArtifact(request.item)?;
         return exportFrame(output, image, request.format, request.depth, request.space, directory);
+    }
+    if mode == "project" {
+        const project = parseBatchJson<GraphProject>(readFileTextBounded(input, maximumProjectBytes)?)?;
+        return saveGraphProject(output, project, AtomicWriteMode.CreateNew);
     }
     if mode == "archive" || mode == "archive-history" {
         const project = parseBatchJson<GraphProject>(readFileTextBounded(input, maximumRequestBytes)?)?;

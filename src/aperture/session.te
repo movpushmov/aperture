@@ -12,13 +12,14 @@ import {signalIndex} from "./signal_tools";
 import {ToneEditor, toneEditor, resetToneEditor, readToneNumbers} from "./tone-state";
 import {toneTool} from "./tone-map";
 import {numberText} from "./values";
-import {canonicalize, metadata} from "std/fs";
-import {AtomicWriteMode} from "std/fs/atomic";
+import {canonicalize, FileKind, metadata} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {stageExport} from "./export-worker";
 import {TempEntry, TempOptions, createDirectory} from "std/fs/temp";
 import {absFloat, max, min} from "std/math";
 import {SnapshotCursor, maximumRequestBytes, snapshotSlice} from "./project-snapshot";
 import {clone, read, readWith, replace, share, write} from "std/memory";
-import {fileName, isFullyQualified} from "std/path";
+import {fileName, isFullyQualified, join} from "std/path";
 import {Signal, Store, computed, computedLazy, store} from "std/reactivity";
 import {DocumentDialogError} from "std/system/documents/dialogs";
 import {documentDialogs} from "../file_panels";
@@ -41,7 +42,7 @@ import {SourceInput, SourceScan, scanSources, orderChannels, canStack, suggested
 import {Socket, Link} from "./wiring";
 import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
     ProcessingGraph, arrangeGraph, blankGraph, blankProject, connectGraph, disconnectGraph, graphInput, groupMembers, parameterValues, stepSettings,
-    maskResult, producesMask, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
+    maskResult, producesMask, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
     removeGraphNode, saveGraphProject, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
 import {FoldOffset, FocusLayout, CameraMotion, GraphAppearance, cameraMoving} from "./graph_motion";
 import {suggestedImageName} from "./image_export";
@@ -203,6 +204,7 @@ export struct GraphWorkspace {
     plugins: Store<PluginInfo[]>;
     sourceTask: Store<Future<null> | null>;
     exportTask: Store<Future<null> | null>;
+    autosaveTask: Store<Future<null> | null>;
     retryFrame: Store<GraphFrameChoice | null>;
     channels: Store<SourceInput[]>;
     referenceChannel: Store<string>;
@@ -303,7 +305,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         projectName: editor(), nodeName: editor(), nodeId: editor(),
         expression: editor("$T * amount"), gitAddress: editor(),
         gitCommit: editor(), library: store<LibraryNode[]>([]), plugins: store<PluginInfo[]>([]),
-        exportTask: store<Future<null> | null>(null),
+        exportTask: store<Future<null> | null>(null), autosaveTask: store<Future<null> | null>(null),
         sourceTask: store<Future<null> | null>(null), referenceChannel: store(""), channels: store<SourceInput[]>([]), retryFrame: store<GraphFrameChoice | null>(null), transferTarget: store(-1), currentCode: store(0),
         reducedMotion: clone(reducedMotion), lastSave: share(monotonicNanos()), railMotion: share(new RailMotion {}), selectionStart: share(u64(0)),
         hoveredTool: store<GraphToolHover | null>(null), toolDemos: store<ToolDemo[]>([]),
@@ -404,6 +406,7 @@ export fn stopGraphWorkspace(session: &GraphWorkspace) {
     stopPreviewQueue(session);
     cancelTask(session.importTask);
     cancelTask(session.exportTask);
+    cancelTask(session.autosaveTask);
     cancelSourceScan(session);
     hideToolHint(session);
     stopWorkers(session.workers);
@@ -469,6 +472,7 @@ fn resetGraphPresentation(session: &GraphWorkspace) {
 
 export fn resetGraph(session: &GraphWorkspace) {
     cancelTask(session.exportTask);
+    cancelTask(session.autosaveTask);
     cancelSourceScan(session);
     cancelGraphRun(session);
     stopPreviewQueue(session);
@@ -1677,6 +1681,8 @@ export fn chooseGraphProject(session: &GraphWorkspace) {
 }
 
 export fn markProjectSaved(session: &GraphWorkspace, file: &string, title: string = "") {
+    cancelTask(session.autosaveTask);
+    write(session.lastSave, saved => { saved = monotonicNanos(); });
     session.book.mutate(book => {
         const tab = &mut book.projects[book.active];
         if title != "" { tab.project.title = title; }
@@ -1695,6 +1701,7 @@ fn writeProject(session: &GraphWorkspace, path: &string, mode: AtomicWriteMode):
 }
 
 export fn chooseSaveGraph(session: &GraphWorkspace, saveAs: bool = false) {
+    cancelTask(session.autosaveTask);
     if !saveAs {
         const path = fromBook<string>(session, book => clone(book.projects[book.active].path));
         if path != "" { status(session, writeProject(session, path, AtomicWriteMode.Replace)); return; }
@@ -2017,6 +2024,7 @@ export fn cancelGitImport(session: &GraphWorkspace) {
 
 export fn clearGraphCache(session: &GraphWorkspace) {
     cancelTask(session.exportTask);
+    cancelTask(session.autosaveTask);
     cancelGraphRun(session);
     stopPreviewQueue(session);
     hideToolHint(session);
@@ -2035,15 +2043,71 @@ fn rememberProject(s: &GraphWorkspace, path: &string) {
     savePreferences(s);
 }
 
+fn currentForAutosave(s: &GraphWorkspace, revision: u64): bool =>
+    s.book.revision.peek() == revision && s.modal.peek() == "" && s.studio.page.peek() == "" &&
+    s.exportTask.peek() == null && s.studio.prefs.peek().autoSave;
+
+async fn stageAutosave(s: GraphWorkspace, path: string, revision: u64): Result<null, string> {
+    const previous = metadata(path)?;
+    if previous == null || previous.kind != FileKind.File { return Err(tr("Файл проекта перемещён или изменён")); }
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-autosave-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const directory = canonicalize(temporary.path())?;
+    (await ownFuture(writeProjectRequest(clone(s), join(directory, "request.json")?, revision, "", maximumProjectBytes)))?;
+    if !currentForAutosave(s, revision) { return Ok(null); }
+    const file = (await ownFuture(stageExport(directory, "project")))?;
+    if !currentForAutosave(s, revision) { return Ok(null); }
+    const now = metadata(path)?;
+    if now == null || now.kind != FileKind.File || now.size != previous.size || now.modifiedSeconds != previous.modifiedSeconds {
+        return Err(tr("Файл проекта перемещён или изменён"));
+    }
+    // The worker never receives the destination. Only the editor can commit
+    // a checked file, with no suspension between the revision test and publish.
+    const ready = metadata(file)?;
+    if ready == null || ready.kind != FileKind.File || ready.size <= 0 || ready.size > i64(maximumProjectBytes) ||
+        canonicalize(file)? != file { return Err(tr("Не удалось подготовить файл")); }
+    copyFileAtomic(path, file, int(ready.size), AtomicWriteMode.Replace)?;
+    s.book.mutate(book => { book.projects[book.active].dirty = false; });
+    write(s.lastSave, saved => { saved = monotonicNanos(); });
+    return Ok(null);
+}
+
+async fn backgroundAutosave(s: GraphWorkspace, path: string, revision: u64): null {
+    await sleep(1);
+    if currentForAutosave(s, revision) {
+        const outcome = await ownFuture(stageAutosave(clone(s), path, revision));
+        // Superseded work stays dirty and retries on the next quiet interval.
+        // I/O failures must not trigger a retry on every idle tick.
+        if currentForAutosave(s, revision) {
+            match outcome {
+                Err(error) => {
+                    write(s.lastSave, saved => { saved = monotonicNanos(); });
+                    s.notice.value = error;
+                },
+                Ok(_) => {},
+            };
+        }
+    }
+    reportFailure(s.autosaveTask.set(null));
+    return null;
+}
+
 export fn autosave(s: &GraphWorkspace) {
-    const prefs = s.studio.prefs.value;
-    if !prefs.autoSave || s.modal.value != "" || s.studio.page.value != "" { return; }
+    // Idle ticks are frequent. Avoid copying preferences or inspecting the
+    // project book until the minimum configurable interval has expired.
     const now = monotonicNanos();
-    if read(s.lastSave, value => elapsedMillis(value, now)) < float(prefs.interval) * 60000.0 { return; }
-    write(s.lastSave, value => { value = now; });
+    const elapsed = read(s.lastSave, value => elapsedMillis(value, now));
+    if elapsed < 60000.0 || s.autosaveTask.peek() != null || s.exportTask.peek() != null ||
+        s.modal.peek() != "" || s.studio.page.peek() != "" { return; }
+    const due = match s.studio.prefs.read<bool>(prefs => prefs.autoSave && elapsed >= float(prefs.interval) * 60000.0) {
+        Ok(value) => value, Err(_) => false,
+    };
+    if !due { return; }
     const path = fromBook<string>(s, book => {
         const tab = &book.projects[book.active];
         return tab.dirty ? tab.path : "";
     });
-    if endsWith(path, projectExtension) { status(s, writeProject(s, path, AtomicWriteMode.Replace)); }
+    if endsWith(path, projectExtension) {
+        s.autosaveTask.value = backgroundAutosave(clone(s), path, s.book.revision.peek());
+    } else { write(s.lastSave, value => { value = now; }); }
 }

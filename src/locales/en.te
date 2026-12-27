@@ -361,6 +361,7 @@ fn addFilesView(messages: &mut Map<string, string>) {
     messages.set("Такой файл уже есть. Выберите другое имя", "That file already exists. Choose a different name");
     messages.set("Файл создан, но не удалось синхронизировать папку", "File created, but its folder could not be synced");
     messages.set("Не удалось подготовить файл", "Could not prepare the file");
+    messages.set("Сохранение проекта…", "Saving project…");
     messages.set("Кодирование изображения…", "Encoding image…");
     messages.set("Упаковка проекта…", "Packaging project…");
     messages.set("Проверьте название файла", "Check the file name");
@@ -758,6 +759,7 @@ fn addSession(messages: &mut Map<string, string>) {
     messages.set("Введите название длиной до 120 символов", "Enter a name of up to 120 characters");
     messages.set("Открыто слишком много проектов", "Too many projects open");
     messages.set("В проекте уже 32 графа", "This project already has 32 graphs");
+    messages.set("Файл проекта перемещён или изменён", "The project file was moved or modified");
     messages.set("Проект изменился. Сохраните ещё раз", "The project changed. Save again");
     messages.set("Проект сохранён", "Project saved");
     messages.set("Выберите целевой проект", "Select a destination project");
