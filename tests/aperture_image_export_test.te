@@ -4,6 +4,7 @@ import {createDirectory, TempOptions} from "std/fs/temp";
 import {join} from "std/path";
 import {slice} from "std/collections";
 import {Image, missingSample, float32FromBits} from "../src/image";
+import {colorProfile} from "../src/aperture/image_codec";
 import {exportFrame, renderTiff} from "../src/aperture/image_export";
 
 test "Mono TIFF retains the low byte, aligns odd ICC profiles and clips only the copy" {
@@ -53,4 +54,20 @@ test "A completed presentation export never replaces a previously chosen name" {
         expect(exportFrame(path, frame, format, 16, "sRGB", root)).toBeErr();
         expect(readFileBounded(path, 4)?).toBe(contents);
     }
+}
+
+test "A TIFF block ending inside a scanline is identical to the contiguous encoding" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-chunks-test-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const root = canonicalize(tmp.path())?;
+    const path = join(root, "stream.tif")?;
+    const space = "Display P3";
+    const profile = readFileBounded(colorProfile(space)?, 1048576)?;
+    let frame = new Image {width: 1031, height: 255, channels: 3, samples: []};
+    const n = frame.width * frame.height * frame.channels;
+    frame.samples.reserve(n);
+    for (let i = 0; i < n; i += 1) { frame.samples.push(f32(float(i % 1033) / 1032.0)); }
+    exportFrame(path, frame, "TIFF", 16, space, root)?;
+    const packed = renderTiff(frame, 16, profile, space)?;
+    expect(readFileBounded(path, packed.length)?).toBe(packed);
 }

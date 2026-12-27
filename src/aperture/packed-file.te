@@ -14,13 +14,22 @@ import {tr} from "../localization";
     import native fn putFile(handle: Pointer, data: Pointer, count: u32, written: &mut u32,
         overlap: Pointer): int from "kernel32.dll" as "WriteFile";
 
-    unsafe fn finish(path: &string, data: u64, size: int): Result<bool, string> {
+    unsafe fn openStage(path: &string, createNew: bool): Result<u64, string> {
         const wide = utf16(path)?.address();
         defer { free(fromAddress(wide)); }
         // GENERIC_WRITE, CREATE_NEW or OPEN_EXISTING, no reparse traversal.
         const file = openFile(fromAddress(wide), u32(0x40000000), 0, nullPointer(),
-            size > 0 ? u32(1) : u32(3), u32(0x00200080), nullPointer()).address();
-        if file == 0 || file == u64(0xffffffffffffffff) { return Ok(false); }
+            createNew ? u32(1) : u32(3), u32(0x00200080), nullPointer()).address();
+        if file == 0 || file == u64(0xffffffffffffffff) { return Err(tr("Не удалось записать ") + path); }
+        return Ok(file);
+    }
+
+    unsafe fn closeStage(file: u64, complete: bool): bool {
+        const ok = complete && syncFile(fromAddress(file)) != 0;
+        return closeFile(fromAddress(file)) != 0 && ok;
+    }
+
+    unsafe fn append(file: u64, data: u64, size: int): bool {
         let pos = 0;
         while pos < size {
             const count = u32(min(size - pos, 4194304));
@@ -29,8 +38,7 @@ import {tr} from "../localization";
                 written == 0 || written > count { break; }
             pos += int(written);
         }
-        const ok = pos == size && syncFile(fromAddress(file)) != 0;
-        return Ok(closeFile(fromAddress(file)) != 0 && ok);
+        return pos == size;
     }
 } else {
     import {utf8} from "std/ffi";
@@ -60,11 +68,24 @@ import {tr} from "../localization";
         return true;
     }
 
-    unsafe fn finish(path: &string, data: u64, size: int): Result<bool, string> {
+    unsafe fn openStage(path: &string, createNew: bool): Result<u64, string> {
         const name = utf8(path)?.address();
         defer { free(fromAddress(name)); }
-        const fd = openFile(fromAddress(name), size > 0 ? access | create : access, 384);
-        if fd < 0 { return Ok(false); }
+        const fd = openFile(fromAddress(name), createNew ? access | create : access, 384);
+        if fd < 0 { return Err(tr("Не удалось записать ") + path); }
+        return Ok(u64(fd));
+    }
+
+    unsafe fn closeStage(file: u64, complete: bool): bool {
+        const fd = int(file);
+        // System encoders use the default umask. Match the 0600 mode
+        // of files created with std/fs/atomic before linking into place.
+        const ok = complete && restrictFile(fd, 384) == 0 && flush(fd);
+        return closeFile(fd) == 0 && ok;
+    }
+
+    unsafe fn append(file: u64, data: u64, size: int): bool {
+        const fd = int(file);
         let pos = 0;
         while pos < size {
             const written = putFile(fd, fromAddress(data + u64(pos)), u64(min(size - pos, 4194304)));
@@ -72,22 +93,34 @@ import {tr} from "../localization";
             if written <= 0 { break; }
             pos += int(written);
         }
-        // System encoders use the default umask. Match the 0600 mode
-        // of files created with std/fs/atomic before linking into place.
-        const ok = pos == size && (size > 0 || restrictFile(fd, 384) == 0) && flush(fd);
-        return Ok(closeFile(fd) == 0 && ok);
+        return pos == size;
     }
 }
 
-// Caller owns exactly size readable bytes until this returns.
-export unsafe fn stagePixels(path: &string, data: u64, size: int): Result<null, string> {
-    if data == 0 || size <= 0 || path.includes("\0") || !finish(path, data, size)? {
-        return Err(tr("Не удалось записать ") + path);
+// Keep the input borrowed across synchronous writes. No pointer or OS
+// handle is retained by the callback. Close even if rendering fails.
+export fn stagePixels<T>(path: &string, input: &T,
+    render: &fn(&T, u64): Result<null, string>): Result<null, string> {
+    if path.includes("\0") { return Err(tr("Проверьте название файла")); }
+    const file = unsafe openStage(path, true)?;
+    const result = render(input, file);
+    match result {
+        Err(reason) => { const _ = unsafe closeStage(file, false); return Err(reason); },
+        Ok(_) => {},
     }
+    if !unsafe closeStage(file, true) { return Err(tr("Не удалось записать ") + path); }
+    return Ok(null);
+}
+
+// Caller borrows file from stagePixels and owns size readable bytes.
+export unsafe fn appendPixels(file: u64, data: u64, size: int): Result<null, string> {
+    if data == 0 || size <= 0 || !append(file, data, size) { return Err(tr("Не удалось подготовить файл")); }
     return Ok(null);
 }
 
 export fn flushEncoded(path: &string): Result<null, string> {
-    if path.includes("\0") || !unsafe finish(path, 0, 0)? { return Err(tr("Не удалось записать ") + path); }
+    if path.includes("\0") { return Err(tr("Проверьте название файла")); }
+    const file = unsafe openStage(path, false)?;
+    if !unsafe closeStage(file, true) { return Err(tr("Не удалось записать ") + path); }
     return Ok(null);
 }
