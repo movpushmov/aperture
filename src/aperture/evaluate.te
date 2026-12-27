@@ -312,11 +312,18 @@ fn branchJob(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
     return Ok(new BranchJob {cache: clone(cache), node: clone(node), input: input, mask: mask});
 }
 
-// Probe small cached branches in the graph worker before spawning another
-// executable. Full-size checksums still run concurrently for large frames.
-// Extensions must go through their normal installed-module checks.
+// On Apple Silicon a local cache hit for a 1–3 MP mono image is usually
+// cheaper than starting a second copy of the editor to verify it.
+@cfg(os == "macos") {
+    const branchProbeBytes = 16 * 1024 * 1024;
+} else {
+    const branchProbeBytes = 4 * 1024 * 1024;
+}
+
+// Large checksums still run concurrently. Extensions must go through their
+// normal installed-module checks even for small inputs.
 fn cachedBranch(job: &BranchJob): Result<BatchArtifact[] | null, string> {
-    if !job.cache.reuse || job.input.bytes > 4 * 1024 * 1024 ||
+    if !job.cache.reuse || job.input.bytes > branchProbeBytes ||
         job.node.kind == "plugin" || job.node.kind == "custom" { return Ok(null); }
     if job.node.kind == "remove-stars" {
         const keys = starKeys(job.node, job.input)?;
