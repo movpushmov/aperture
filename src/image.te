@@ -80,15 +80,24 @@ export struct ImageStats {
     mean: float;
 }
 
-export fn imageStats(image: &Image): Result<ImageStats, string> {
-    const count = validateImage(image)?;
-    let valid = 0;
-    let minimum = 0.0;
-    let maximum = 0.0;
-    let sum = 0.0;
-    let compensation = 0.0;
-    let index = 0;
-    while index < count {
+// Carry the correction across slice boundaries. Reordering the sum or
+// averaging per-slice means would change the scientific result.
+export struct SampleStats {
+    valid: int = 0;
+    minimum: float = 0.0;
+    maximum: float = 0.0;
+    sum: float = 0.0;
+    compensation: float = 0.0;
+}
+
+export fn accumulateStats(image: &Image, previous: &SampleStats, first: int, end: int): SampleStats {
+    let valid = previous.valid;
+    let minimum = previous.minimum;
+    let maximum = previous.maximum;
+    let sum = previous.sum;
+    let compensation = previous.compensation;
+    let index = first;
+    while index < end {
         const value = float(image.samples[index]);
         if isFinite(value) {
             if valid == 0 || value < minimum { minimum = value; }
@@ -101,6 +110,15 @@ export fn imageStats(image: &Image): Result<ImageStats, string> {
         }
         index += 1;
     }
-    if valid == 0 { return Err("The image has no finite samples"); }
-    return Ok(new ImageStats {valid: valid, minimum: minimum, maximum: maximum, mean: sum / float(valid)});
+    return new SampleStats {valid: valid, minimum: minimum, maximum: maximum, sum: sum, compensation: compensation};
+}
+
+export fn finishStats(state: &SampleStats): ImageStats => new ImageStats {valid: state.valid, minimum: state.minimum,
+    maximum: state.maximum, mean: state.valid == 0 ? 0.0 : state.sum / float(state.valid)};
+
+export fn imageStats(image: &Image): Result<ImageStats, string> {
+    const count = validateImage(image)?;
+    const state = accumulateStats(image, new SampleStats {}, 0, count);
+    if state.valid == 0 { return Err("The image has no finite samples"); }
+    return Ok(finishStats(state));
 }

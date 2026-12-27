@@ -13,7 +13,7 @@ import {configureRuntime} from "../src/aperture/resources";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {loadFits, loadWorkerFits, saveFits, stageWorkerFits} from "../src/fits";
 import {EditHistory, acceptEdit, beginEdit, closeHistory, readRevision, releaseEdit, writeEdit} from "../src/edit_history";
-import {defaultMidtone, prepareImage} from "../src/documents";
+import {defaultMidtone, finishImage, preparePixels} from "../src/documents";
 import {float32Bits, float32FromBits, Image} from "../src/image";
 import {WorkerLane, liveFlag, newWorkerPool, stopWorkers} from "../src/aperture/live-worker";
 import {runGraphWorker} from "../src/aperture/worker";
@@ -189,7 +189,7 @@ fn equalWords(a: &Image, b: &Image): bool {
 
 async fn checkpointRoundtrip(input: Shared<Image>, frame: Shared<Image>): Result<Shared<Image>, string> {
     const start = monotonicNanos();
-    const document = prepareImage(clone(frame), "Edit", false, defaultMidtone)?;
+    const document = finishImage((await ownFuture(preparePixels(clone(frame))))?, "Edit", false, defaultMidtone)?;
     defer { const _ = document.raster.close(); }
     const ready = monotonicNanos();
     let history = new EditHistory {};
@@ -201,7 +201,7 @@ async fn checkpointRoundtrip(input: Shared<Image>, frame: Shared<Image>): Result
     const saved = monotonicNanos();
     const original = (await ownFuture(readRevision(clone(history.entries[0]))))?;
     const loaded = monotonicNanos();
-    const undone = prepareImage(clone(original), "Undo", false, defaultMidtone)?;
+    const undone = finishImage((await ownFuture(preparePixels(clone(original))))?, "Undo", false, defaultMidtone)?;
     defer { const _ = undone.raster.close(); }
     const finished = monotonicNanos();
     eprint("prepareUs " + toString((ready - start) / 1000) + " recordUs " + toString((saved - ready) / 1000) +

@@ -1,8 +1,10 @@
 import {reportFailure} from "./diagnostics";
 import {splice} from "std/collections";
-import {clone, read, readWith, replace, share, write} from "std/memory";
+import {max, min} from "std/math";
+import {clone, read, readWith, replace, share, write, writeWith} from "std/memory";
 import {Store, store} from "std/reactivity";
-import {Future} from "std/tasks";
+import {Future, sleep} from "std/tasks";
+import {monotonicNanos} from "std/time";
 import {documentId} from "./documents_ids";
 export {documentId, fileStem} from "./documents_ids";
 import {ImageView} from "std/ui/image";
@@ -10,11 +12,11 @@ import {PreviewRaster, displayRaster, tryPackedSurface} from "./aperture/preview
 import {packedRgbaReady, renderPackedRgba} from "./packed_rgba";
 import {PreviewRect} from "./image_view_state";
 import {EditHistory, closeHistory} from "./edit_history";
-import {Image, ImageStats, imageStats, rowsTopDown, validateImage} from "./image";
+import {Image, ImageStats, SampleStats, accumulateStats, finishStats, rowsTopDown, validateImage} from "./image";
 import {maskCoverage, overlayRaster} from "./documents_overlay";
 import {LiveImage, maskCompatible} from "./image_views";
 import {ViewState} from "./image_view_state";
-import {DisplayRange, autoRange, reducePreview, renderPreview} from "./tone";
+import {DisplayRange, appendPreview, autoRange, previewSize, reducePreview, renderPreview} from "./tone";
 
 export const defaultMidtone = 0.22;
 const previewEdge = 1024;
@@ -80,18 +82,78 @@ export fn makeBackdrop(source: &Shared<Image>, range: &DisplayRange, midtone: fl
     return Ok(displayRaster(read(source, image => makeRaster(image, range, midtone))?));
 }
 
-export fn prepareImage(source: Shared<Image>, title: &string, linear: bool, midtone: float): Result<Document, string> {
-    read(source, image => validateImage(image))?;
-    const stats = read(source, image => match imageStats(image) {
-        Ok(values) => values, Err(_) => new ImageStats {minimum: 0.0, maximum: 0.0, mean: 0.0, valid: 0},
-    });
-    const range = stats.valid == 0 ? new DisplayRange {black: 0.0, white: 1.0} : read(source, image => autoRange(image))?;
-    const reduced = share(read(source, image => reducePreview(image, previewEdge))?);
-    const raster = makeBackdrop(reduced, range, linear ? 0.5 : midtone)?;
-    return Ok(new Document {title: title, width: read(source, image => image.width), height: read(source, image => image.height),
-        channels: read(reduced, image => image.channels), stats: stats, source: source, reduced: reduced, range: range,
-        raster: raster, midtone: midtone, linear: linear});
+// No native image handle is acquired until the UI accepts the result.
+// A cancelled task owns only managed buffers, with immutable source pixels.
+export struct DocumentPixels {
+    source: Shared<Image>;
+    reduced: Shared<Image>;
+    stats: ImageStats;
+    range: DisplayRange;
 }
+
+fn imageRange(source: &Shared<Image>, stats: &ImageStats): Result<DisplayRange, string> {
+    if stats.valid == 0 { return Ok(new DisplayRange {black: 0.0, white: 1.0}); }
+    return read(source, image => autoRange(image, clone(stats)));
+}
+
+fn immediatePixels(source: Shared<Image>): Result<DocumentPixels, string> {
+    const count = read(source, image => validateImage(image))?;
+    const stats = read(source, image => finishStats(accumulateStats(image, new SampleStats {}, 0, count)));
+    const range = imageRange(source, stats)?;
+    const reduced = share(read(source, image => reducePreview(image, previewEdge))?);
+    return Ok(new DocumentPixels {source: source, reduced: reduced, stats: stats, range: range});
+}
+
+export async fn preparePixels(source: Shared<Image>): Result<DocumentPixels, string> {
+    const count = read(source, image => validateImage(image))?;
+    if count <= 65536 { return immediatePixels(source); }
+    let started = monotonicNanos();
+    let acc = new SampleStats {};
+    for (let first = 0; first < count; first += 65536) {
+        const from = first;
+        const end = min(from + 65536, count);
+        const previous = acc;
+        acc = read(source, image => accumulateStats(image, previous, from, end));
+        if monotonicNanos() - started >= 1500000 {
+            await sleep(1);
+            started = monotonicNanos();
+        }
+    }
+    const stats = finishStats(acc);
+    const range = imageRange(source, stats)?;
+    const size = read(source, image => previewSize(image.width, image.height, previewEdge, false));
+    const reduced = read(source, image => share(new Image {width: size.width, height: size.height,
+        channels: image.channels, cards: clone(image.cards), samples: []}));
+    const pixels = read(reduced, image => image.width * image.height * image.channels);
+    write(reduced, image => { image.samples.reserve(pixels); });
+    // Bound both output writes and input visits. Small edge bins can be
+    // incomplete, especially for long, single-row astronomical spectra.
+    const block = max(1, min(16384, 65536 / max(1, count / pixels)));
+    for (let first = 0; first < pixels; first += block) {
+        if monotonicNanos() - started >= 1500000 {
+            await sleep(1);
+            started = monotonicNanos();
+        }
+        const from = first;
+        const end = min(from + block, pixels);
+        read(source, image => writeWith(reduced, image, (small, full) => {
+            appendPreview(full, size, small.samples, from, end);
+        }));
+    }
+    if monotonicNanos() - started >= 1500000 { await sleep(1); }
+    return Ok(new DocumentPixels {source: source, reduced: reduced, stats: stats, range: range});
+}
+
+export fn finishImage(pixels: DocumentPixels, title: &string, linear: bool, midtone: float): Result<Document, string> {
+    const raster = makeBackdrop(pixels.reduced, pixels.range, linear ? 0.5 : midtone)?;
+    return Ok(new Document {title: title, width: read(pixels.source, image => image.width),
+        height: read(pixels.source, image => image.height), channels: read(pixels.source, image => image.channels),
+        stats: clone(pixels.stats), source: clone(pixels.source), reduced: clone(pixels.reduced),
+        range: clone(pixels.range), raster: raster, midtone: midtone, linear: linear});
+}
+
+export fn prepareImage(source: Shared<Image>, title: &string, linear: bool, midtone: float): Result<Document, string> =>
+    finishImage(immediatePixels(source)?, title, linear, midtone);
 
 export fn openImage(id: &string, image: Document, history: EditHistory, mask: DocumentMask, status: &string): OpenDocument {
     return new OpenDocument {id: id, image: store(image), history: store(history), mask: store(mask),

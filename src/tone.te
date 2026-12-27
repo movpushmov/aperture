@@ -2,7 +2,7 @@ import {PixelPass, pixelPass} from "./aperture/pixels";
 import {sort} from "std/collections";
 import {isFinite, max} from "std/math";
 import {clone} from "std/memory";
-import {Image, imageStats, missingSample, rowsTopDown, validateImage} from "./image";
+import {Image, ImageStats, imageStats, missingSample, rowsTopDown, validateImage} from "./image";
 import {finiteSample} from "./processing";
 
 export struct DisplayRange {
@@ -16,7 +16,7 @@ export struct PreviewImage {
     rgba: u8[];
 }
 
-export fn autoRange(image: &Image): Result<DisplayRange, string> {
+export fn autoRange(image: &Image, known: ImageStats | null = null): Result<DisplayRange, string> {
     const count = validateImage(image)?;
     let values = finiteSample(image.samples, 0, count);
     if values.length > 0 {
@@ -26,7 +26,7 @@ export fn autoRange(image: &Image): Result<DisplayRange, string> {
         const white = values[(last * 998 + 999) / 1000];
         if white > black { return Ok(new DisplayRange {black: black, white: white}); }
     }
-    const stats = imageStats(image)?;
+    const stats = match known { values: ImageStats => values, null => imageStats(image)? };
     let white = stats.maximum;
     if white == stats.minimum {
         const magnitude = white < 0.0 ? -white : white;
@@ -97,41 +97,51 @@ export fn reducePreview(image: &Image, edge: int, fitEdge: bool = false): Result
     const size = previewSize(image.width, image.height, edge, fitEdge);
     const width = size.width;
     const height = size.height;
+    let output: f32[] = [];
+    const count = width * height * image.channels;
+    output.reserve(count);
+    appendPreview(image, size, output, 0, count);
+    return Ok(new Image {width: width, height: height, channels: image.channels, samples: output, cards: clone(image.cards)});
+}
+
+// Output is plane-major. Even a very wide panorama can yield within a
+// row, while each reduction bin is evaluated in the original sample order.
+export fn appendPreview(image: &Image, size: &PreviewSize, output: &mut f32[], start: int, end: int) {
+    const width = size.width;
+    const height = size.height;
     const step = size.step;
     const fit = step == 0;
-    let output: f32[] = [];
-    output.reserve(width * height * image.channels);
-    let channel = 0;
-    while channel < image.channels {
+    const area = width * height;
+    let first = start;
+    while first < end {
+        const channel = first / area;
         const plane = channel * image.width * image.height;
-        let row = 0;
-        while row < height {
-            const top = fit ? int(i64(row) * i64(image.height) / i64(height)) : row * step;
-            const bottom = fit ? int(i64(row + 1) * i64(image.height) / i64(height)) : top + step < image.height ? top + step : image.height;
-            let column = 0;
-            while column < width {
-                const left = fit ? int(i64(column) * i64(image.width) / i64(width)) : column * step;
-                const right = fit ? int(i64(column + 1) * i64(image.width) / i64(width)) : left + step < image.width ? left + step : image.width;
-                let sum = 0.0;
-                let count = 0;
-                let y = top;
-                while y < bottom {
-                    let x = left;
-                    while x < right {
-                        const value = float(image.samples[plane + y * image.width + x]);
-                        if isFinite(value) { sum += value; count += 1; }
-                        x += 1;
-                    }
-                    y += 1;
+        const within = first - channel * area;
+        const row = within / width;
+        const top = fit ? int(i64(row) * i64(image.height) / i64(height)) : row * step;
+        const bottom = fit ? int(i64(row + 1) * i64(image.height) / i64(height)) : top + step < image.height ? top + step : image.height;
+        let column = within - row * width;
+        const limit = end - first < width - column ? column + end - first : width;
+        while column < limit {
+            const left = fit ? int(i64(column) * i64(image.width) / i64(width)) : column * step;
+            const right = fit ? int(i64(column + 1) * i64(image.width) / i64(width)) : left + step < image.width ? left + step : image.width;
+            let sum = 0.0;
+            let count = 0;
+            let y = top;
+            while y < bottom {
+                let x = left;
+                while x < right {
+                    const value = float(image.samples[plane + y * image.width + x]);
+                    if isFinite(value) { sum += value; count += 1; }
+                    x += 1;
                 }
-                output.push(count == 0 ? missingSample() : f32(sum / float(count)));
-                column += 1;
+                y += 1;
             }
-            row += 1;
+            output.push(count == 0 ? missingSample() : f32(sum / float(count)));
+            column += 1;
+            first += 1;
         }
-        channel += 1;
     }
-    return Ok(new Image {width: width, height: height, channels: image.channels, samples: output, cards: clone(image.cards)});
 }
 
 fn displayByte(sample: f32, range: &DisplayRange, midtone: float): u8 {

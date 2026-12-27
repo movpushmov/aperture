@@ -1,0 +1,49 @@
+import {min} from "std/math";
+import {expect} from "std/testing";
+import {Image, SampleStats, accumulateStats, finishStats, float32Bits, imageStats, missingSample} from "../src/image";
+import {appendPreview, autoRange, previewSize, reducePreview} from "../src/tone";
+
+test "sliced statistics carry the compensated sum and ignore empty slices" {
+    const lost = missingSample();
+    const field = new Image {width: 6, height: 1, channels: 1,
+        samples: [f32(9007199254740992.0), f32(1), lost, lost, f32(1), f32(-9007199254740992.0)]};
+    let acc = new SampleStats {};
+    for (let i = 0; i < field.samples.length; i += 2) {
+        acc = accumulateStats(field, acc, i, i + 2);
+    }
+    const stats = finishStats(acc);
+    expect(stats.valid).toBe(4);
+    expect(stats.mean).toBe(0.5);
+    const all = imageStats(field)?;
+    expect(stats.mean).toBe(all.mean);
+    expect(stats.minimum).toBe(all.minimum);
+    expect(stats.maximum).toBe(all.maximum);
+    const empty = finishStats(accumulateStats(field, new SampleStats {}, 2, 4));
+    expect(empty.mean).toBe(0.0);
+    expect(empty.valid).toBe(0);
+    const flat = new Image {width: 3, height: 1, channels: 1, samples: [f32(-0.25), lost, f32(-0.25)]};
+    const known = autoRange(flat, imageStats(flat)?)?;
+    const fallback = autoRange(flat)?;
+    expect(known.black).toBe(fallback.black);
+    expect(known.white).toBe(fallback.white);
+}
+
+test "preview slices can cross rows and RGB planes without changing finite pixels or NaNs" {
+    let data: f32[] = [];
+    for (let i = 0; i < 307 * 129 * 3; i += 1) {
+        data.push(i % 83 == 0 || i < 307 * 5 ? missingSample() : f32(float(i % 71) / 37.0 - 0.4));
+    }
+    const field = new Image {width: 307, height: 129, channels: 3, samples: data};
+    for (let mode = 0; mode < 2; mode += 1) {
+        const full = reducePreview(field, 111, mode == 1)?;
+        const size = previewSize(field.width, field.height, 111, mode == 1);
+        let sliced: f32[] = [];
+        for (let i = 0; i < full.samples.length; i += 113) {
+            appendPreview(field, size, sliced, i, min(i + 113, full.samples.length));
+        }
+        expect(sliced.length).toBe(size.width * size.height * field.channels);
+        for (let i = 0; i < sliced.length; i += 1) {
+            if float32Bits(sliced[i]) != float32Bits(full.samples[i]) { panic("Preview sample differs"); }
+        }
+    }
+}
