@@ -13,7 +13,8 @@ import {ToneEditor, toneEditor, resetToneEditor, readToneNumbers} from "./tone-s
 import {toneTool} from "./tone-map";
 import {numberText} from "./values";
 import {canonicalize, FileKind, metadata} from "std/fs";
-import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {SaveQueue, enqueueSave, finishSave, flushSaveQueue, needsSaveWorker, newSaveQueue, nextSave, publishProject, saveQueuedProject} from "./project-writer";
+import {AtomicWriteMode} from "std/fs/atomic";
 import {stageExport} from "./export-worker";
 import {TempEntry, TempOptions, createDirectory} from "std/fs/temp";
 import {absFloat, max, min} from "std/math";
@@ -205,6 +206,8 @@ export struct GraphWorkspace {
     sourceTask: Store<Future<null> | null>;
     exportTask: Store<Future<null> | null>;
     autosaveTask: Store<Future<null> | null>;
+    saves: SaveQueue;
+    saveTask: Store<Future<null> | null>;
     retryFrame: Store<GraphFrameChoice | null>;
     channels: Store<SourceInput[]>;
     referenceChannel: Store<string>;
@@ -305,6 +308,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         projectName: editor(), nodeName: editor(), nodeId: editor(),
         expression: editor("$T * amount"), gitAddress: editor(),
         gitCommit: editor(), library: store<LibraryNode[]>([]), plugins: store<PluginInfo[]>([]),
+        saves: newSaveQueue(), saveTask: store<Future<null> | null>(null),
         exportTask: store<Future<null> | null>(null), autosaveTask: store<Future<null> | null>(null),
         sourceTask: store<Future<null> | null>(null), referenceChannel: store(""), channels: store<SourceInput[]>([]), retryFrame: store<GraphFrameChoice | null>(null), transferTarget: store(-1), currentCode: store(0),
         reducedMotion: clone(reducedMotion), lastSave: share(monotonicNanos()), railMotion: share(new RailMotion {}), selectionStart: share(u64(0)),
@@ -399,6 +403,8 @@ fn stopPreviewQueue(session: &GraphWorkspace) {
 
 import {discardSlider} from "./slider";
 export fn stopGraphWorkspace(session: &GraphWorkspace) {
+    cancelTask(session.saveTask);
+    flushSaveQueue(session.saves);
     releaseLayer(session.backdrop);
     releaseLayer(session.sheetDiagram);
     discardSlider(session.studio.slider);
@@ -1700,11 +1706,42 @@ fn writeProject(session: &GraphWorkspace, path: &string, mode: AtomicWriteMode):
     return Ok(null);
 }
 
+async fn runSaveQueue(s: GraphWorkspace): null {
+    await sleep(1);
+    while true {
+        const job = nextSave(s.saves);
+        if job == null { break; }
+        const result = await ownFuture(saveQueuedProject(clone(s.saves), clone(job)));
+        if !finishSave(s.saves, job) { continue; }
+        match result {
+            Ok(_) => {
+                // Mark only the exact tab and revision that the user submitted.
+                if s.book.revision.peek() == job.revision { markProjectSaved(s, job.file); }
+            },
+            Err(error) => { s.notice.value = error; },
+        };
+    }
+    reportFailure(s.saveTask.set(null));
+    return null;
+}
+
+fn saveExisting(s: &GraphWorkspace, path: &string): Result<null, string> {
+    const file = endsWith(path, projectExtension) ? path : path + projectExtension;
+    if s.saveTask.peek() == null &&
+        !fromBook<bool>(s, book => needsSaveWorker(book.projects[book.active].project)) {
+        return writeProject(s, file, AtomicWriteMode.Replace);
+    }
+    const revision = s.book.revision.peek();
+    fromBook<Result<null, string>>(s, book => enqueueSave(s.saves, file, revision, book.projects[book.active].project))?;
+    if s.saveTask.peek() == null { s.saveTask.value = runSaveQueue(clone(s)); }
+    return Ok(null);
+}
+
 export fn chooseSaveGraph(session: &GraphWorkspace, saveAs: bool = false) {
     cancelTask(session.autosaveTask);
     if !saveAs {
         const path = fromBook<string>(session, book => clone(book.projects[book.active].path));
-        if path != "" { status(session, writeProject(session, path, AtomicWriteMode.Replace)); return; }
+        if path != "" { status(session, saveExisting(session, path)); return; }
     }
     const target = clone(session);
     const title = fromBook<string>(session, book => clone(book.projects[book.active].project.title));
@@ -2057,16 +2094,7 @@ async fn stageAutosave(s: GraphWorkspace, path: string, revision: u64): Result<n
     if !currentForAutosave(s, revision) { return Ok(null); }
     const file = (await ownFuture(stageExport(directory, "project")))?;
     if !currentForAutosave(s, revision) { return Ok(null); }
-    const now = metadata(path)?;
-    if now == null || now.kind != FileKind.File || now.size != previous.size || now.modifiedSeconds != previous.modifiedSeconds {
-        return Err(tr("Файл проекта перемещён или изменён"));
-    }
-    // The worker never receives the destination. Only the editor can commit
-    // a checked file, with no suspension between the revision test and publish.
-    const ready = metadata(file)?;
-    if ready == null || ready.kind != FileKind.File || ready.size <= 0 || ready.size > i64(maximumProjectBytes) ||
-        canonicalize(file)? != file { return Err(tr("Не удалось подготовить файл")); }
-    copyFileAtomic(path, file, int(ready.size), AtomicWriteMode.Replace)?;
+    publishProject(file, path, previous)?;
     s.book.mutate(book => { book.projects[book.active].dirty = false; });
     write(s.lastSave, saved => { saved = monotonicNanos(); });
     return Ok(null);
@@ -2097,7 +2125,7 @@ export fn autosave(s: &GraphWorkspace) {
     // project book until the minimum configurable interval has expired.
     const now = monotonicNanos();
     const elapsed = read(s.lastSave, value => elapsedMillis(value, now));
-    if elapsed < 60000.0 || s.autosaveTask.peek() != null || s.exportTask.peek() != null ||
+    if elapsed < 60000.0 || s.saveTask.peek() != null || s.autosaveTask.peek() != null || s.exportTask.peek() != null ||
         s.modal.peek() != "" || s.studio.page.peek() != "" { return; }
     const due = match s.studio.prefs.read<bool>(prefs => prefs.autoSave && elapsed >= float(prefs.interval) * 60000.0) {
         Ok(value) => value, Err(_) => false,

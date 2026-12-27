@@ -19,8 +19,9 @@ import {GraphReport, GraphResult} from "../src/aperture/evaluate";
 import {startFile, submitFile} from "../src/aperture/files_view";
 import {loadGraphProject, projectExtension} from "../src/aperture/graph";
 import {imageSuffix} from "../src/aperture/image_export";
-import {GraphWorkspace, autosave, fromBook, cancelTask, newGraphWorkspace, publishGraph, resetGraph, stopGraphWorkspace} from "../src/aperture/session";
+import {GraphWorkspace, autosave, chooseSaveGraph, fromBook, cancelTask, newGraphWorkspace, publishGraph, resetGraph, stopGraphWorkspace} from "../src/aperture/session";
 import {isGraphWorker, runGraphWorker} from "../src/aperture/worker";
+import {configureRuntime} from "../src/aperture/resources";
 import {fieldGraph} from "./save_graph_fixture";
 
 fn same(a: &Image, b: &Image): bool {
@@ -44,7 +45,7 @@ async fn finish(s: GraphWorkspace, label: string, start: u64): Result<null, stri
     const initial = previous - start;
     let worst = initial;
     let ticks = 0;
-    while s.exportTask.peek() != null || s.autosaveTask.peek() != null {
+    while s.exportTask.peek() != null || s.autosaveTask.peek() != null || s.saveTask.peek() != null {
         if previous - start > 120000000000 { return Err("Export timeout: " + s.notice.peek()); }
         await sleep(1);
         const now = monotonicNanos();
@@ -138,6 +139,40 @@ async fn run(path: string, size: int): Result<null, string> {
         fromBook<bool>(s, book => book.projects[book.active].dirty || book.projects[book.active].path != project) {
         return Err("Save did not update the active project: " + s.notice.peek());
     }
+    s.book.mutate(book => { book.projects[book.active].dirty = true; });
+    const manual = monotonicNanos();
+    chooseSaveGraph(s);
+    if s.saveTask.peek() == null { eprint("existing synchronousUs " + toString((monotonicNanos() - manual) / 1000)); }
+    else { (await ownFuture(finish(clone(s), "existing", manual)))?; }
+    if fromBook<bool>(s, book => book.projects[book.active].dirty) || loadGraphProject(project)?.title != "Плеяды" {
+        return Err("The existing project was not saved");
+    }
+    if size > 100 {
+        const batch = monotonicNanos();
+        for (let n = 0; n < 18; n += 1) {
+            s.book.mutate(book => {
+                book.projects[book.active].dirty = true;
+                book.projects[book.active].project.title = "Saved " + toString(n);
+            });
+            chooseSaveGraph(s);
+            // Repeat the same command, then supersede it before completion.
+            chooseSaveGraph(s);
+            if n == 2 || n == 11 { await sleep(5); }
+        }
+        s.book.mutate(book => { book.projects[book.active].project.title = "Unsubmitted"; });
+        (await ownFuture(finish(clone(s), "burst", batch)))?;
+        if loadGraphProject(project)?.title != "Saved 17" ||
+            !fromBook<bool>(s, book => book.projects[book.active].dirty &&
+                book.projects[book.active].project.title == "Unsubmitted") {
+            return Err("An older save overwrote the latest request or cleared newer edits");
+        }
+        s.book.mutate(book => { book.projects[book.active].project.title = "Плеяды"; });
+        chooseSaveGraph(s);
+        (await ownFuture(finish(clone(s), "replacement", monotonicNanos())))?;
+        if loadGraphProject(project)?.title != "Плеяды" || fromBook<bool>(s, book => book.projects[book.active].dirty) {
+            return Err("Manual save did not mark the requested revision as saved");
+        }
+    }
     s.studio.prefs.value.autoSave = true;
     s.studio.prefs.value.interval = 1;
     write(s.lastSave, before => { before = 0; });
@@ -200,11 +235,38 @@ async fn run(path: string, size: int): Result<null, string> {
     resetGraph(s);
     await sleep(12);
     if s.exportTask.peek() != null || exists(join(root, "discard.aproj")?)? { return Err("Reset left a pending export"); }
+    if size > 100 {
+        const closing = scoped<GraphWorkspace>(scope, () => newGraphWorkspace());
+        let pending = fieldGraph(size);
+        pending.nodes[0].path = canonicalize(path)?;
+        publishGraph(closing, pending, true);
+        const first = join(root, "One" + projectExtension)?;
+        const second = join(root, "Two" + projectExtension)?;
+        closing.book.mutate(book => {
+            book.projects[book.active].path = first;
+            book.projects[book.active].project.title = "First";
+        });
+        chooseSaveGraph(closing);
+        await sleep(5);
+        closing.book.mutate(book => {
+            book.projects[book.active].path = second;
+            book.projects[book.active].project.title = "Second";
+        });
+        chooseSaveGraph(closing);
+        stopGraphWorkspace(closing);
+        await sleep(10);
+        if loadGraphProject(first)?.title != "First" || loadGraphProject(second)?.title != "Second" ||
+            closing.saveTask.peek() != null {
+            return Err("Shutdown lost an explicit save");
+        }
+        eprint("Repeated Cmd/Ctrl+S, unsaved edits and close during two pending file saves passed");
+    }
     eprint("Float32 roundtrips, file collisions, duplicate submission, cancellation and project reset passed");
     return Ok(null);
 }
 
 async fn main(): int {
+    match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; } }
     const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
     if isGraphWorker(input) { return runGraphWorker(input); }
     if input.length != 1 && input.length != 2 { eprint("Supply a FITS file and optional --large-graph"); return 1; }

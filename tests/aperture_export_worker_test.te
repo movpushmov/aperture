@@ -9,13 +9,14 @@ import {batchDigest, batchSubdirectory, openBatchCache, storeBatchImage} from ".
 import {batchJson} from "../src/batch_manifest";
 import {Image} from "../src/image";
 import {loadFits, saveFits} from "../src/fits";
+import {enqueueSave, finishSave, flushSaveQueue, needsSaveWorker, newSaveQueue, nextSave} from "../src/aperture/project-writer";
 import {SnapshotCursor, snapshotSlice} from "../src/aperture/project-snapshot";
 import {fieldGraph} from "./save_graph_fixture";
 import {publishExport} from "../src/aperture/export-publish";
 import {ImageExport, prepareExport} from "../src/aperture/export-worker";
 import {unpackFiles} from "../src/aperture/archives";
 import {GraphEdge, GraphNode, GraphProject, NodeSettings, NodeRevision,
-    ProcessingGraph, newSourceNode} from "../src/aperture/graph";
+    ProcessingGraph, loadGraphProject, newSourceNode} from "../src/aperture/graph";
 
 fn frame(): Image => new Image {width: 3, height: 1, channels: 1, samples: [f32(-0.125), f32(0.25), f32(1.5)]};
 
@@ -114,4 +115,34 @@ test "A sliced project request preserves the complete schema, graph order and es
     let collision = new SnapshotCursor {};
     expect(snapshotSlice(project, path, &mut collision)).toBeErr();
     expect(fromUtf8(readFileBounded(path, 8 * 1024 * 1024)?)? == reference).toBe(true);
+}
+
+test "A newer explicit save supersedes only its own file, with a stable snapshot on shutdown" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-pending-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const root = canonicalize(temp.path())?;
+    const a = join(root, "A.aperture-project")?;
+    const b = join(root, "B.aperture-project")?;
+    const queue = newSaveQueue();
+    let initial = new GraphProject {version: 2, title: "A", graphs: [fieldGraph(3)]};
+    initial.graphs[0].nodes[0].path = join(root, "field.fits")?;
+    expect(needsSaveWorker(initial)).toBe(false);
+    expect(needsSaveWorker(new GraphProject {version: 2, title: "Large", graphs: [fieldGraph(511)]})).toBe(true);
+    enqueueSave(queue, a, 10, initial)?;
+    const previous = nextSave(queue);
+    if previous == null { return Err("No queued project"); }
+    initial.title = "B";
+    enqueueSave(queue, b, 11, initial)?;
+    initial.title = "A2";
+    enqueueSave(queue, a, 12, initial)?;
+    expect(finishSave(queue, previous)).toBe(false);
+    initial.title = "Further edits";
+    expect(exists(a)?).toBe(false);
+    expect(exists(b)?).toBe(false);
+    flushSaveQueue(queue);
+    expect(nextSave(queue) == null).toBe(true);
+    expect(loadGraphProject(a)?.title).toBe("A2");
+    expect(loadGraphProject(b)?.title).toBe("B");
+    flushSaveQueue(queue);
+    expect(loadGraphProject(a)?.title).toBe("A2");
 }

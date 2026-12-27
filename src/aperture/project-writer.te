@@ -1,0 +1,127 @@
+// Explicit saves must outlive subsequent edits, unlike an autosave. Keep a
+// single immutable snapshot per requested file. A second Cmd/Ctrl+S replaces
+// the pending snapshot for that path, including while a worker is running.
+import {FileKind, FileMetadata, canonicalize, metadata} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {clone, read, share, write} from "std/memory";
+import {join} from "std/path";
+import {ownFuture, sleep} from "std/tasks";
+import {reportFailure} from "../diagnostics";
+import {tr} from "../localization";
+import {stageExport} from "./export-worker";
+import {GraphProject, NodeRevision, maximumProjectBytes, saveGraphProject} from "./graph";
+import {SnapshotCursor, snapshotSlice} from "./project-snapshot";
+
+export struct PendingSave {
+    file: string;
+    revision: u64;
+    private before: FileMetadata | null;
+    private snapshot: Shared<GraphProject>;
+}
+
+export struct SaveQueue {private entries: Shared<PendingSave[]>;}
+export fn newSaveQueue(): SaveQueue => new SaveQueue {entries: share<PendingSave[]>([])};
+
+// Small projects finish in less time than it takes to launch a worker.
+export fn needsSaveWorker(project: &GraphProject): bool {
+    let items = 0;
+    for (let i = 0; i < project.graphs.length; i += 1) {
+        const graph = &project.graphs[i];
+        items += graph.nodes.length + graph.edges.length;
+        if items > 96 { return true; }
+        for (let j = 0; j < graph.nodes.length; j += 1) {
+            const node = &graph.nodes[j];
+            if node.definition != null { return true; }
+            match &node.history {
+                edits: NodeRevision[] => { items += edits.length; },
+                null => {},
+            };
+            if items > 96 { return true; }
+        }
+    }
+    return false;
+}
+
+export fn nextSave(queue: &SaveQueue): PendingSave | null =>
+    read(queue.entries, rows => rows.length == 0 ? null : clone(rows[rows.length - 1]));
+
+export fn enqueueSave(queue: &SaveQueue, path: &string, revision: u64, project: &GraphProject): Result<null, string> {
+    const prior = read(queue.entries, rows => {
+        for (let i = 0; i < rows.length; i += 1) {
+            if rows[i].file == path { return i; }
+        }
+        return -1;
+    });
+    if prior >= 0 && read(queue.entries, rows => rows[prior].revision == revision) { return Ok(null); }
+    const job = new PendingSave {file: clone(path), revision: revision, before: metadata(path)?, snapshot: share(clone(project))};
+    write(queue.entries, rows => {
+        if prior >= 0 { rows[prior] = clone(job); }
+        else { rows.insert(0, clone(job)); }
+    });
+    return Ok(null);
+}
+
+fn current(queue: &SaveQueue, job: &PendingSave): bool => read(queue.entries, rows =>
+    rows.length > 0 && rows[rows.length - 1].file == job.file && rows[rows.length - 1].revision == job.revision);
+
+// Only the request that is still current may remove its own slot.
+export fn finishSave(queue: &SaveQueue, job: &PendingSave): bool {
+    if !current(queue, job) { return false; }
+    write(queue.entries, rows => { rows.pop(); });
+    return true;
+}
+
+fn targetMode(path: &string, before: &(FileMetadata | null)): Result<AtomicWriteMode, string> {
+    const now = metadata(path)?;
+    if before == null && now == null { return Ok(AtomicWriteMode.CreateNew); }
+    if before == null || now == null || before.kind != FileKind.File || now.kind != FileKind.File ||
+        now.size != before.size || now.modifiedSeconds != before.modifiedSeconds {
+        return Err(tr("Файл проекта перемещён или изменён"));
+    }
+    return Ok(AtomicWriteMode.Replace);
+}
+
+// No suspension between checking the last known destination and committing
+// the validated file. The worker has access only to the scratch directory.
+export fn publishProject(file: &string, path: &string, before: &(FileMetadata | null)): Result<null, string> {
+    const ready = metadata(file)?;
+    if ready == null || ready.kind != FileKind.File || ready.size <= 0 || ready.size > i64(maximumProjectBytes) ||
+        canonicalize(file)? != file { return Err(tr("Не удалось подготовить файл")); }
+    copyFileAtomic(path, file, int(ready.size), targetMode(path, before)?)?;
+    return Ok(null);
+}
+
+export async fn saveQueuedProject(queue: SaveQueue, job: PendingSave): Result<null, string> {
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-save-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const directory = canonicalize(temporary.path())?;
+    const path = join(directory, "request.json")?;
+    let cursor = new SnapshotCursor {};
+    while !cursor.done {
+        if !current(queue, job) { return Ok(null); }
+        const position = cursor;
+        cursor = read(job.snapshot, project => {
+            let next = clone(position);
+            snapshotSlice(project, path, &mut next, "", maximumProjectBytes)?;
+            return Ok(next);
+        })?;
+        if !cursor.done { await sleep(1); }
+    }
+    const file = (await ownFuture(stageExport(directory, "project")))?;
+    if current(queue, job) { return publishProject(file, job.file, job.before); }
+    return Ok(null);
+}
+
+// If a user quits directly after Cmd/Ctrl+S, finish their requests before
+// tearing down the UI. Interrupted autosaves and exports are never replayed.
+export fn flushSaveQueue(queue: &SaveQueue) {
+    while true {
+        const job = write(queue.entries, rows => rows.pop());
+        if job == null { return; }
+        match targetMode(job.file, job.before) {
+            Ok(mode) => { reportFailure(read(job.snapshot, project => saveGraphProject(job.file, project, mode))); },
+            Err(error) => { reportFailure<null>(Err(error)); },
+        };
+    }
+}
