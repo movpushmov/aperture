@@ -3,7 +3,7 @@ import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {resetEditor} from "std/ui/forms";
 import {reportFailure} from "../diagnostics";
 import {signalValue} from "./signal_tools";
-import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {AtomicWriteMode, writeBytesAtomic, writeTextAtomic} from "std/fs/atomic";
 import {max, min, round} from "std/math";
 import {astroSource} from "../formats";
 import {clone, read, replace} from "std/memory";
@@ -26,7 +26,7 @@ import {diagramSheet, SheetLayer} from "./sheet-backdrop";
 import {Diagram} from "./canvas-index";
 import {grid, shelfCanvas, templateCanvas, prepareDiagram, drawGraphStamp} from "./canvas";
 import {addTemplate, readShelf, readTemplate, saveTemplate, templateGraph} from "./documents";
-import {cancelTask, fromBook, fromGraph, firstProjectSource, projectLabels, shownResult} from "./session";
+import {cancelTask, fromBook, fromGraph, firstProjectSource, projectLabels, shownResult, writeProjectRequest} from "./session";
 import {nodeBytes} from "./packages";
 import {isImage, appendOperation, GraphStep, maskResult, stepLabel, NodeSettings, GraphNode, GraphEdge, blankGraph, NodeDefinition, toolName, ProcessingGraph, nodeIndex, projectExtension, saveGraphProject, validNodeTitle} from "./graph";
 import {imageSuffix, withFileSuffix} from "./image_export";
@@ -184,10 +184,7 @@ fn finishFile(s: &GraphWorkspace, kind: &string, path: &string): Result<null, st
     return Ok(null);
 }
 
-fn exportPayload(s: &GraphWorkspace, kind: &string): Result<string, string> {
-    if kind == "export-project" {
-        return fromBook<Result<string, string>>(s, book => batchJson(book.projects[book.active].project));
-    }
+fn imagePayload(s: &GraphWorkspace): Result<string, string> {
     const result = shownResult(s, fromGraph<int>(s, graph => graph.selected));
     const item = result?.artifact;
     if item == null { return Err(tr("Сначала пересчитайте результат")); }
@@ -204,14 +201,18 @@ fn completeExport(s: &GraphWorkspace, file: &string, path: &string): Result<null
 }
 
 async fn exportSelection(s: GraphWorkspace, kind: string, title: string, suffix: string,
-    destination: string): Result<null, string> {
+    destination: string, revision: u64): Result<null, string> {
     const local = destination == "" ? "" : join(destination, withFileSuffix(title, suffix))?;
     if local != "" { checkExportTarget(local)?; }
     const temporary = createDirectory(new TempOptions {prefix: "aperture-output-"})?;
     defer { reportFailure(temporary.cleanup()); }
     const directory = canonicalize(temporary.path())?;
     const mode = kind == "export-image" ? "image" : s.studio.savePreview.peek() ? "archive-history" : "archive";
-    const file = (await ownFuture(stageExport(directory, mode, exportPayload(s, kind)?)))?;
+    const request = join(directory, "request.json")?;
+    if s.book.revision.peek() != revision { return Err(tr("Проект изменился. Сохраните ещё раз")); }
+    if kind == "export-image" { writeTextAtomic(request, imagePayload(s)?, AtomicWriteMode.CreateNew)?; }
+    else { (await ownFuture(writeProjectRequest(clone(s), request, revision)))?; }
+    const file = (await ownFuture(stageExport(directory, mode)))?;
     if s.modal.peek() != kind { return Ok(null); }
     if local != "" { return completeExport(s, file, local); }
     dialogStatus(s, documentDialogs().withSaveFile(withFileSuffix(title, suffix), path =>
@@ -219,11 +220,11 @@ async fn exportSelection(s: GraphWorkspace, kind: string, title: string, suffix:
     return Ok(null);
 }
 
-async fn exportInBackground(s: GraphWorkspace, kind: string, title: string, suffix: string, destination: string): null {
+async fn exportInBackground(s: GraphWorkspace, kind: string, title: string, suffix: string, destination: string, revision: u64): null {
     // Let the modal commit its busy state before collecting the request.
     await sleep(1);
     if s.modal.peek() == kind {
-        const outcome = await ownFuture(exportSelection(clone(s), kind, title, suffix, destination));
+        const outcome = await ownFuture(exportSelection(clone(s), kind, title, suffix, destination, revision));
         status(s, outcome);
     }
     reportFailure(s.exportTask.set(null));
@@ -239,7 +240,7 @@ export fn submitFile(s: &GraphWorkspace, kind: &string, extension: &string) {
     }
     if kind == "export-project" || kind == "export-image" {
         s.notice.value = "";
-        s.exportTask.value = exportInBackground(clone(s), clone(kind), title, clone(extension), s.studio.destination.peek());
+        s.exportTask.value = exportInBackground(clone(s), clone(kind), title, clone(extension), s.studio.destination.peek(), s.book.revision.peek());
         return;
     }
     if kind == "save-template" { status(s, finishFile(s, kind, "")); return; }

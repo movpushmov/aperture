@@ -1,0 +1,72 @@
+// Build a bounded, private worker request from the open book. The editor
+// borrows one graph at a time and can repaint or cancel between slices.
+// As on disk, the schema encoder owns every user string, node and edge.
+import {appendBytes} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {TextBuilder, toString, utf8} from "std/text";
+import {monotonicNanos} from "std/time";
+import {batchJson} from "../batch_manifest";
+import {tr} from "../localization";
+import {GraphProject, maximumProjectBytes} from "./graph";
+
+// Archives may contain long input paths and history that are stripped before
+// packaging. The final project document is still limited to 8 MiB.
+export const maximumRequestBytes = 8 * maximumProjectBytes;
+
+export struct SnapshotCursor {
+    graph: int = 0;
+    node: int = 0;
+    edge: int = 0;
+    bytes: int = 0;
+    done: bool = false;
+}
+
+// No other reader sees the private file before the final slice. The caller
+// owns its directory, checks the book revision and discards partial requests.
+export fn snapshotSlice(project: &GraphProject, file: &string, cursor: &mut SnapshotCursor,
+    title: string = "", limit: int = maximumRequestBytes): Result<bool, string> {
+    if cursor.done { return Ok(true); }
+    const start = monotonicNanos();
+    let out = TextBuilder.make();
+    if cursor.bytes == 0 {
+        out.append("{\"title\":");
+        out.append(batchJson(title == "" ? project.title : title)?);
+        out.append(",\"version\":" + toString(project.version) + ",\"active\":" + toString(project.active) + ",\"graphs\":[");
+    }
+    while cursor.graph < project.graphs.length {
+        const graph = &project.graphs[cursor.graph];
+        if cursor.node == 0 && cursor.edge == 0 {
+            if cursor.graph > 0 { out.append(","); }
+            out.append("{\"title\":");
+            out.append(batchJson(graph.title)?);
+            out.append(",\"selected\":" + toString(graph.selected) + ",\"nodes\":[");
+        }
+        if cursor.node < graph.nodes.length {
+            if cursor.node > 0 { out.append(","); }
+            out.append(batchJson(graph.nodes[cursor.node])?);
+            cursor.node += 1;
+        } else {
+            if cursor.edge == 0 { out.append("],\"edges\":["); }
+            if cursor.edge < graph.edges.length {
+                if cursor.edge > 0 { out.append(","); }
+                out.append(batchJson(graph.edges[cursor.edge])?);
+                cursor.edge += 1;
+            } else {
+                out.append("]}");
+                cursor.graph += 1;
+                cursor.node = 0;
+                cursor.edge = 0;
+            }
+        }
+        if out.length() >= 131072 || monotonicNanos() - start >= 2000000 { break; }
+    }
+    const done = cursor.graph == project.graphs.length;
+    if done { out.append("]}\n"); }
+    const part = utf8(out.finish())?;
+    if part.length > limit - cursor.bytes { return Err(tr("Проект превышает допустимый размер")); }
+    if cursor.bytes == 0 { writeBytesAtomic(file, part, AtomicWriteMode.CreateNew)?; }
+    else { appendBytes(file, part)?; }
+    cursor.bytes += part.length;
+    cursor.done = done;
+    return Ok(done);
+}

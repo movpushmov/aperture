@@ -9,6 +9,8 @@ import {batchDigest, batchSubdirectory, openBatchCache, storeBatchImage} from ".
 import {batchJson} from "../src/batch_manifest";
 import {Image} from "../src/image";
 import {loadFits, saveFits} from "../src/fits";
+import {SnapshotCursor, snapshotSlice} from "../src/aperture/project-snapshot";
+import {fieldGraph} from "./save_graph_fixture";
 import {publishExport} from "../src/aperture/export-publish";
 import {ImageExport, prepareExport} from "../src/aperture/export-worker";
 import {unpackFiles} from "../src/aperture/archives";
@@ -79,4 +81,37 @@ test "Archive preparation embeds original pixels and respects the history switch
             }
         }
     }
+}
+
+test "A sliced project request preserves the complete schema, graph order and escaped UTF-8" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-snapshot-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const root = canonicalize(temp.path())?;
+    const path = join(root, "request.json")?;
+    let graph = fieldGraph(511);
+    graph.title = "Дуга «А» ✨";
+    graph.nodes[1].title = "OIII \"Blue\"";
+    graph.nodes[0].path = "D:\\sky\\М 42\\one.fits";
+    const blank = new ProcessingGraph {title: "Blank", nodes: [], edges: []};
+    const project = new GraphProject {version: 2, title: "Поле звёзд", active: 1, graphs: [clone(blank), graph, fieldGraph(1), blank]};
+    let cursor = new SnapshotCursor {};
+    let steps = 0;
+    while !cursor.done {
+        snapshotSlice(project, path, &mut cursor)?;
+        steps += 1;
+        if steps > 2000 { return Err("Snapshot did not finish"); }
+    }
+    expect(steps > 1).toBe(true);
+    expect(snapshotSlice(project, path, &mut cursor)?).toBe(true);
+    const data = readFileBounded(path, 8 * 1024 * 1024)?;
+    expect(cursor.bytes).toBe(data.length);
+    const reference = batchJson(project)? + "\n";
+    expect(fromUtf8(data)? == reference).toBe(true);
+    let limited = new SnapshotCursor {};
+    const denied = join(root, "too-large.json")?;
+    expect(snapshotSlice(project, denied, &mut limited, "", 10)).toBeErr();
+    expect(exists(denied)?).toBe(false);
+    let collision = new SnapshotCursor {};
+    expect(snapshotSlice(project, path, &mut collision)).toBeErr();
+    expect(fromUtf8(readFileBounded(path, 8 * 1024 * 1024)?)? == reference).toBe(true);
 }

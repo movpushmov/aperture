@@ -3,7 +3,7 @@
 import {canonicalize, exists, metadata, readFileBounded} from "std/fs";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {eprint} from "std/io";
-import {clone} from "std/memory";
+import {clone, write} from "std/memory";
 import {join} from "std/path";
 import {args} from "std/process";
 import {createScope, scoped} from "std/reactivity";
@@ -17,8 +17,9 @@ import {loadFits} from "../src/fits";
 import {loadXisf} from "../src/xisf_read";
 import {GraphReport, GraphResult} from "../src/aperture/evaluate";
 import {startFile, submitFile} from "../src/aperture/files_view";
+import {loadGraphProject, projectExtension} from "../src/aperture/graph";
 import {imageSuffix} from "../src/aperture/image_export";
-import {GraphWorkspace, cancelTask, newGraphWorkspace, publishGraph, resetGraph, stopGraphWorkspace} from "../src/aperture/session";
+import {GraphWorkspace, autosave, fromBook, cancelTask, newGraphWorkspace, publishGraph, resetGraph, stopGraphWorkspace} from "../src/aperture/session";
 import {isGraphWorker, runGraphWorker} from "../src/aperture/worker";
 import {fieldGraph} from "./save_graph_fixture";
 
@@ -124,6 +125,32 @@ async fn run(path: string, size: int): Result<null, string> {
         }
         if format == "XISF" && !same(loadXisf(target)?, input) { return Err("XISF samples changed"); }
         if project && readFileBounded(target, 256 * 1024 * 1024)?.length < 128 { return Err("Incomplete archive"); }
+    }
+    const project = join(root, "Плеяды" + projectExtension)?;
+    startFile(s, "save-project");
+    resetEditor(s.studio.saveName, "Плеяды");
+    s.studio.destination.value = root;
+    const started = monotonicNanos();
+    submitFile(s, "save-project", projectExtension);
+    if s.exportTask.peek() == null { eprint("save synchronousUs " + toString((monotonicNanos() - started) / 1000)); }
+    else { (await ownFuture(finish(clone(s), "save", started)))?; }
+    if s.modal.peek() != "" || loadGraphProject(project)?.title != "Плеяды" ||
+        fromBook<bool>(s, book => book.projects[book.active].dirty || book.projects[book.active].path != project) {
+        return Err("Save did not update the active project: " + s.notice.peek());
+    }
+    s.studio.prefs.value.autoSave = true;
+    s.studio.prefs.value.interval = 1;
+    write(s.lastSave, before => { before = 0; });
+    s.book.mutate(book => {
+        book.projects[book.active].dirty = true;
+        book.projects[book.active].project.title = "M45";
+    });
+    const auto = monotonicNanos();
+    autosave(s);
+    eprint("autosave synchronousUs " + toString((monotonicNanos() - auto) / 1000));
+    if loadGraphProject(project)?.title != "M45" ||
+        fromBook<bool>(s, book => book.projects[book.active].dirty) {
+        return Err("Autosave did not preserve the edit: " + s.notice.peek());
     }
     open(s, root, "discard", "archive");
     submitFile(s, "export-project", ".aproj");

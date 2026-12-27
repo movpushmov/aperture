@@ -16,6 +16,7 @@ import {canonicalize, metadata} from "std/fs";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {TempEntry, TempOptions, createDirectory} from "std/fs/temp";
 import {absFloat, max, min} from "std/math";
+import {SnapshotCursor, maximumRequestBytes, snapshotSlice} from "./project-snapshot";
 import {clone, read, readWith, replace, share, write} from "std/memory";
 import {fileName, isFullyQualified} from "std/path";
 import {Signal, Store, computed, computedLazy, store} from "std/reactivity";
@@ -326,6 +327,24 @@ export fn fromGraph<T>(session: &GraphWorkspace, select: &fn(&ProcessingGraph): 
         const project = &book.projects[book.active].project;
         return projectGraph(project.graphs[project.active]);
     });
+}
+
+// Reacquire the short-lived borrow for each slice. Never carry a mutable
+// project reference across an await, or mix two revisions in the same file.
+export async fn writeProjectRequest(session: GraphWorkspace, path: string, revision: u64,
+    title: string = "", limit: int = maximumRequestBytes): Result<null, string> {
+    let cursor = new SnapshotCursor {};
+    while !cursor.done {
+        if session.book.revision.peek() != revision { return Err(tr("Проект изменился. Сохраните ещё раз")); }
+        const position = cursor;
+        cursor = fromBook<Result<SnapshotCursor, string>>(session, book => {
+            let next = clone(position);
+            snapshotSlice(book.projects[book.active].project, path, &mut next, title, limit)?;
+            return Ok(next);
+        })?;
+        if !cursor.done { await sleep(1); }
+    }
+    return Ok(null);
 }
 
 export fn activeGraph(session: &GraphWorkspace): ProcessingGraph =>
