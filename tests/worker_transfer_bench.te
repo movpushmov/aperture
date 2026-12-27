@@ -12,6 +12,8 @@ import {monotonicNanos} from "std/time";
 import {configureRuntime} from "../src/aperture/resources";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {loadFits, loadWorkerFits, saveFits, stageWorkerFits} from "../src/fits";
+import {EditHistory, closeHistory, recordEdit, restoreCheckpoint} from "../src/edit_history";
+import {defaultMidtone, prepareImage} from "../src/documents";
 import {float32Bits, Image} from "../src/image";
 import {WorkerLane, liveFlag, newWorkerPool, stopWorkers} from "../src/aperture/live-worker";
 import {runGraphWorker} from "../src/aperture/worker";
@@ -130,18 +132,39 @@ async fn maskedEdits(lane: WorkerLane): Result<null, string> {
     return Ok(null);
 }
 
-async fn measure(path: string): Result<null, string> {
+fn checkpointRoundtrip(input: &Shared<Image>, frame: &Shared<Image>): Result<null, string> {
+    const start = monotonicNanos();
+    const document = prepareImage(clone(frame), "Edit", false, defaultMidtone)?;
+    defer { const _ = document.raster.close(); }
+    const ready = monotonicNanos();
+    let history = new EditHistory {};
+    recordEdit(history, input, frame, "flip-x", [], false)?;
+    defer { closeHistory(history); }
+    const saved = monotonicNanos();
+    const original = share(restoreCheckpoint(history, 0)?);
+    const loaded = monotonicNanos();
+    const undone = prepareImage(clone(original), "Undo", false, defaultMidtone)?;
+    defer { const _ = undone.raster.close(); }
+    const finished = monotonicNanos();
+    eprint("prepareUs " + toString((ready - start) / 1000) + " recordUs " + toString((saved - ready) / 1000) +
+        " restoreUs " + toString((loaded - saved) / 1000) + " undoUs " + toString((finished - loaded) / 1000));
+    if !read(original, src => readWith(frame, src, (dst, original) => flipped(original, dst))) { return Err("Undo changed input"); }
+    return Ok(null);
+}
+
+async fn measure(path: string, document: bool): Result<null, string> {
     const pool = newWorkerPool();
     defer { stopWorkers(pool); }
     const input = share(loadFits(path)?);
-    (await ownFuture(transfer(clone(input))))?;
+    if !document { (await ownFuture(transfer(clone(input))))?; }
     for (let i = 0; i < 2; i += 1) {
         const start = monotonicNanos();
         const clock = share(new Ticks {last: start});
         const task = ownFuture(tick(clone(clock)));
         const frame = (await ownFuture(runImageProcess("flip-x", [], clone(input), clone(pool.editor))))?;
+        if document { checkpointRoundtrip(input, frame)?; }
         const _ = task.cancel();
-        result(clock, "flip-x", start);
+        result(clock, document ? "edit+undo" : "flip-x", start);
         if !read(input, src => readWith(frame, src, (dst, original) => flipped(original, dst))) { return Err("Frame differs after transfer"); }
     }
     return await ownFuture(maskedEdits(clone(pool.editor)));
@@ -152,6 +175,7 @@ async fn main(): int {
     const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
     if input.length == 1 && input[0] == liveFlag { return runGraphWorker(input); }
     if isImageWorker(input) { return runImageWorker(input); }
-    if input.length != 1 { eprint("Supply one input FITS image"); return 1; }
-    return match await ownFuture(measure(input[0])) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+    const withDocument = input.length == 2 && input[1] == "--document";
+    if input.length != 1 && !withDocument { eprint("Supply one input FITS image [--document]"); return 1; }
+    return match await ownFuture(measure(input[0], withDocument)) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
 }
