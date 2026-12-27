@@ -1166,6 +1166,7 @@ fn addWorker(messages: &mut Map<string, string>) {
     messages.set("Нет изображения для предпросмотра", "No image to preview");
     messages.set("Не удалось отобразить предпросмотр", "Cannot draw the preview");
     messages.set("Не удалось освободить память предпросмотра", "Cannot release the preview buffer");
+    messages.set("Недостаточно памяти для экспорта", "Not enough memory to export the image");
     messages.set("Недостаточно памяти для предпросмотра", "Insufficient memory for the preview");
     messages.set("Не удалось создать предпросмотр", "Cannot create the preview");
     messages.set("Неполный ответ при подготовке миниатюр", "Incomplete thumbnail response");

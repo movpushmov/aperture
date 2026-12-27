@@ -1,14 +1,23 @@
 import {tr} from "../localization";
 import {reportFailure} from "../diagnostics";
-import {canonicalize, readFileBounded} from "std/fs";
-import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {canonicalize, FileKind, metadata, readFileBounded, readFileRange} from "std/fs";
+import {Pointer, free, fromAddress, readBytes} from "std/ffi";
+import {storeU8} from "std/raw";
+import {publishPrepared} from "./export-publish";
+import {flushEncoded, stagePixels} from "./packed-file";
+import native fn allocateStrip(bytes: u64): Pointer from "c" as "malloc";
+import {AtomicWriteMode} from "std/fs/atomic";
 import {TempOptions, createDirectory} from "std/fs/temp";
 import {isFinite, max, min} from "std/math";
 import {extension, fileName, join} from "std/path";
 import {colorProfile, encodeRgb} from "./image_codec";
 import {endsWith, replaceAll, slice, toLowerCase, trim} from "std/text";
-import {Image, rowsTopDown, validateImage} from "../image";
+import {Image, maximumSamples, rowsTopDown, validateImage} from "../image";
 import {AstroFormat, saveAstroImage} from "../formats";
+
+const maxProfileBytes = 1048576;
+const tiffDirectorySize = 8 + 2 + 11 * 12 + 4;
+const maximumTiff = tiffDirectorySize + 6 + maxProfileBytes + 6 * maximumSamples;
 
 fn shortLE(data: &mut u8[], value: int) {
     data.push(u8(value & 255)); data.push(u8((value >> 8) & 255));
@@ -42,10 +51,10 @@ fn encodeLight(value: float, p3: bool): float {
 
 // Linear transforms computed from the three ColorSync profiles' XYZ
 // colorants, normalized to keep neutral tones neutral. Quantize only once.
-fn convertRGB(rgb: &mut float[], p3: bool) {
+fn convertRGB(rgb: &mut float[], p3: bool, mono: bool) {
     const red = linearLight(rgb[0]);
-    const green = linearLight(rgb[1]);
-    const blue = linearLight(rgb[2]);
+    const green = mono ? red : linearLight(rgb[1]);
+    const blue = mono ? red : linearLight(rgb[2]);
     if p3 {
         rgb[0] = encodeLight(0.82239 * red + 0.17761 * green, true);
         rgb[1] = encodeLight(0.03318 * red + 0.96682 * green, true);
@@ -59,19 +68,24 @@ fn convertRGB(rgb: &mut float[], p3: bool) {
 
 // One interleaved, unsigned RGB strip. Conversion is confined to the exported
 // file. Use the original samples, including low bits, even for a 16-bit TIFF.
-export fn renderTiff(image: &Image, depth: int, profile: &u8[], space: string = "sRGB"): Result<u8[], string> {
+// The sink borrows a packed strip for one synchronous call. Teyra array
+// cells are wider than bytes. A full-frame u8[] and its second packed copy
+// would use about 900 MiB for a single 4096 x 4096 16-bit RGB file.
+fn withTiff<T>(image: &Image, depth: int, profile: &u8[], space: &string,
+    consume: &fn(u64, int): Result<T, string>): Result<T, string> {
     validateImage(image)?;
     if depth != 8 && depth != 16 { return Err(tr("Выберите 8 или 16 бит")); }
+    if profile.length > maxProfileBytes { return Err(tr("Неизвестный цветовой профиль")); }
     const p3 = space == "Display P3";
     const convert = space != "sRGB";
     if convert && !p3 && space != "Adobe RGB (1998)" { return Err(tr("Неизвестный цветовой профиль")); }
     let rgb = [0.0, 0.0, 0.0];
     const plane = image.width * image.height;
     const byteCount = plane * 3 * (depth / 8);
-    const size = 8 + 2 + 11 * 12 + 4;
+    const size = tiffDirectorySize;
     const offset = size + 6 + profile.length + profile.length % 2;
     let data: u8[] = [73, 73, 42, 0, 8, 0, 0, 0];
-    data.reserve(offset + byteCount);
+    data.reserve(offset);
     shortLE(data, 11);
     tag(data, 256, 4, 1, image.width);
     tag(data, 257, 4, 1, image.height);
@@ -88,22 +102,66 @@ export fn renderTiff(image: &Image, depth: int, profile: &u8[], space: string = 
     for (let i = 0; i < 3; i += 1) { shortLE(data, depth); }
     data.pushAll(profile);
     if profile.length % 2 != 0 { data.push(u8(0)); }
+    if data.length != offset { return Err(tr("Не удалось подготовить файл")); }
+    // validateImage caps the plane at 100M samples. The largest strip
+    // is 600M bytes plus a bounded header. Every path writes exactly
+    // three or six bytes per pixel. No callback sees an unfilled strip.
+    const total = offset + byteCount;
+    const address = (unsafe allocateStrip(u64(total))).address();
+    if address == 0 { return Err(tr("Недостаточно памяти для экспорта")); }
+    defer { unsafe free(unsafe fromAddress(address)); }
+    for (let i = 0; i < offset; i += 1) {
+        unsafe storeU8(unsafe fromAddress(address + u64(i)), data[i]);
+    }
+    let dest = address + u64(offset);
+    const mono = image.channels == 1;
     const top = rowsTopDown(image);
     const maximum = depth == 16 ? 65535.0 : 255.0;
     for (let y = 0; y < image.height; y += 1) {
         const start = (top ? y : image.height - 1 - y) * image.width;
         for (let x = 0; x < image.width; x += 1) {
-            for (let c = 0; c < 3; c += 1) {
-                rgb[c] = normalized(image.samples[start + x + (image.channels == 1 ? 0 : c * plane)]);
+            const pos = start + x;
+            const red = normalized(image.samples[pos]);
+            let r = int(red * maximum + 0.5);
+            let g = r;
+            let b = r;
+            if convert {
+                rgb[0] = red;
+                rgb[1] = mono ? red : normalized(image.samples[pos + plane]);
+                rgb[2] = mono ? red : normalized(image.samples[pos + 2 * plane]);
+                convertRGB(rgb, p3, mono);
+                r = int(rgb[0] * maximum + 0.5);
+                g = int(rgb[1] * maximum + 0.5);
+                b = int(rgb[2] * maximum + 0.5);
+            } else if !mono {
+                g = int(normalized(image.samples[pos + plane]) * maximum + 0.5);
+                b = int(normalized(image.samples[pos + 2 * plane]) * maximum + 0.5);
             }
-            if convert { convertRGB(rgb, p3); }
-            for (let c = 0; c < 3; c += 1) {
-                const scalar = int(rgb[c] * maximum + 0.5);
-                if depth == 16 { shortLE(data, scalar); } else { data.push(u8(scalar)); }
+            if depth == 16 {
+                unsafe strip16(dest, r);
+                unsafe strip16(dest + 2, g);
+                unsafe strip16(dest + 4, b);
+                dest += 6;
+            } else {
+                unsafe storeU8(unsafe fromAddress(dest), u8(r));
+                unsafe storeU8(unsafe fromAddress(dest + 1), u8(g));
+                unsafe storeU8(unsafe fromAddress(dest + 2), u8(b));
+                dest += 3;
             }
         }
     }
-    return Ok(data);
+    if dest - address != u64(total) { return Err(tr("Не удалось подготовить файл")); }
+    return consume(address, total);
+}
+
+unsafe fn strip16(target: u64, value: int) {
+    storeU8(fromAddress(target), u8(value & 255));
+    storeU8(fromAddress(target + 1), u8(value >> 8));
+}
+
+// Retain the in-memory API for callers explicitly requesting an owned copy.
+export fn renderTiff(image: &Image, depth: int, profile: &u8[], space: string = "sRGB"): Result<u8[], string> {
+    return withTiff<u8[]>(image, depth, profile, space, (address, size) => unsafe readBytes(unsafe fromAddress(address), size));
 }
 
 export fn imageSuffix(format: &string): string => match format {
@@ -138,23 +196,33 @@ export fn exportFrame(path: &string, image: &Image, format: &string, depth: int,
     }
     if imageSuffix(format) == "" { return Err(tr("Неизвестный формат изображения")); }
     const profilePath = colorProfile(space)?;
-    const profile = readFileBounded(profilePath, 1048576)?;
-    const data = renderTiff(image, format == "JPEG" ? 8 : depth, profile, space)?;
-    if format == "TIFF" {
-        writeBytesAtomic(path, data, AtomicWriteMode.CreateNew)?;
-        return Ok(null);
-    }
-    // Keep codec scratch data within the parent-owned job directory, so a
-    // cancelled process cannot leave intermediate TIFFs in the system temp.
+    const profile = readFileBounded(profilePath, maxProfileBytes)?;
+    const bits = format == "JPEG" ? 8 : depth;
+    const w = image.width;
+    const h = image.height;
+    const profileSize = profile.length;
+    // All intermediate files stay below the worker job directory. Only a
+    // closed, validated output can be handed to the atomic publication path.
     const tmp = createDirectory(new TempOptions {prefix: "aperture-export-", directory: scratch})?;
     defer { reportFailure(tmp.cleanup()); }
     const root = canonicalize(tmp.path())?;
     const output = join(root, "rgb" + imageSuffix(format))?;
-    encodeRgb(root, output, format, data, image.width, image.height, format == "JPEG" ? 8 : depth, profile.length)?;
-    const encoded = readFileBounded(output, 512 * 1024 * 1024)?;
-    if format == "PNG" && (encoded.length < 33 || int(encoded[24]) != depth) {
-        return Err(tr("Системный кодировщик изменил разрядность PNG"));
+    withTiff<null>(image, bits, profile, space, (address, size) => {
+        if format == "TIFF" { return unsafe stagePixels(output, address, size); }
+        return unsafe encodeRgb(root, output, format, address, size, w, h, bits, profileSize);
+    })?;
+    const limit = format == "TIFF" ? maximumTiff : 512 * 1024 * 1024;
+    if format != "TIFF" {
+        const info = metadata(output)?;
+        if info == null || info.kind != FileKind.File || info.size <= 0 || info.size > i64(limit) ||
+            canonicalize(output)? != output { return Err(tr("Не удалось подготовить файл")); }
+        if format == "PNG" {
+            const header = readFileRange(output, 0, 33)?;
+            if header.length != 33 || int(header[24]) != bits {
+                return Err(tr("Системный кодировщик изменил разрядность PNG"));
+            }
+        }
+        flushEncoded(output)?;
     }
-    writeBytesAtomic(path, encoded, AtomicWriteMode.CreateNew)?;
-    return Ok(null);
+    return publishPrepared(output, path, AtomicWriteMode.CreateNew, limit);
 }

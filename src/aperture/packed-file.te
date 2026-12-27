@@ -1,0 +1,93 @@
+// Only for files in a fresh, private export directory. Flush the packed
+// pixels (or a file closed by the native codec) before atomic publication.
+// Never open a user-selected path here, even when it does not exist yet.
+import {Pointer, free, fromAddress} from "std/ffi";
+import {min} from "std/math";
+import {tr} from "../localization";
+
+@cfg(os == "windows") {
+    import {utf16, nullPointer} from "std/ffi";
+    import native fn openFile(name: Pointer, access: u32, sharing: u32, security: Pointer, disposition: u32,
+        attributes: u32, template: Pointer): Pointer from "kernel32.dll" as "CreateFileW";
+    import native fn closeFile(handle: Pointer): int from "kernel32.dll" as "CloseHandle";
+    import native fn syncFile(handle: Pointer): int from "kernel32.dll" as "FlushFileBuffers";
+    import native fn putFile(handle: Pointer, data: Pointer, count: u32, written: &mut u32,
+        overlap: Pointer): int from "kernel32.dll" as "WriteFile";
+
+    unsafe fn finish(path: &string, data: u64, size: int): Result<bool, string> {
+        const wide = utf16(path)?.address();
+        defer { free(fromAddress(wide)); }
+        // GENERIC_WRITE, CREATE_NEW or OPEN_EXISTING, no reparse traversal.
+        const file = openFile(fromAddress(wide), u32(0x40000000), 0, nullPointer(),
+            size > 0 ? u32(1) : u32(3), u32(0x00200080), nullPointer()).address();
+        if file == 0 || file == u64(0xffffffffffffffff) { return Ok(false); }
+        let pos = 0;
+        while pos < size {
+            const count = u32(min(size - pos, 4194304));
+            let written: u32 = 0;
+            if putFile(fromAddress(file), fromAddress(data + u64(pos)), count, &mut written, nullPointer()) == 0 ||
+                written == 0 || written > count { break; }
+            pos += int(written);
+        }
+        const ok = pos == size && syncFile(fromAddress(file)) != 0;
+        return Ok(closeFile(fromAddress(file)) != 0 && ok);
+    }
+} else {
+    import {utf8} from "std/ffi";
+    import {loadI32} from "std/raw";
+    import native fn restrictFile(fd: int, mode: int): int from "c" as "fchmod";
+    import native fn openFile(path: Pointer, flags: int, ... mode: int): int from "c" as "open";
+    import native fn closeFile(fd: int): int from "c" as "close";
+    import native fn syncFile(fd: int): int from "c" as "fsync";
+    import native fn putFile(fd: int, data: Pointer, count: u64): i64 from "c" as "write";
+
+    // WRONLY | CLOEXEC | NOFOLLOW and, for a new TIFF, CREAT | EXCL.
+    @cfg(os == "macos") {
+        import native fn errorAddress(): Pointer from "c" as "__error";
+        const access = 0x01000101;
+        const create = 0x0a00;
+    } else {
+        import native fn errorAddress(): Pointer from "c" as "__errno_location";
+        @cfg(arch == "aarch64") { const access = 0x88001; }
+        else { const access = 0xa0001; }
+        const create = 0xc0;
+    }
+
+    unsafe fn flush(fd: int): bool {
+        while syncFile(fd) != 0 {
+            if loadI32(errorAddress()) != 4 { return false; } // EINTR
+        }
+        return true;
+    }
+
+    unsafe fn finish(path: &string, data: u64, size: int): Result<bool, string> {
+        const name = utf8(path)?.address();
+        defer { free(fromAddress(name)); }
+        const fd = openFile(fromAddress(name), size > 0 ? access | create : access, 384);
+        if fd < 0 { return Ok(false); }
+        let pos = 0;
+        while pos < size {
+            const written = putFile(fd, fromAddress(data + u64(pos)), u64(min(size - pos, 4194304)));
+            if written < 0 && loadI32(errorAddress()) == 4 { continue; }
+            if written <= 0 { break; }
+            pos += int(written);
+        }
+        // System encoders use the default umask. Match the 0600 mode
+        // of files created with std/fs/atomic before linking into place.
+        const ok = pos == size && (size > 0 || restrictFile(fd, 384) == 0) && flush(fd);
+        return Ok(closeFile(fd) == 0 && ok);
+    }
+}
+
+// Caller owns exactly size readable bytes until this returns.
+export unsafe fn stagePixels(path: &string, data: u64, size: int): Result<null, string> {
+    if data == 0 || size <= 0 || path.includes("\0") || !finish(path, data, size)? {
+        return Err(tr("Не удалось записать ") + path);
+    }
+    return Ok(null);
+}
+
+export fn flushEncoded(path: &string): Result<null, string> {
+    if path.includes("\0") || !unsafe finish(path, 0, 0)? { return Err(tr("Не удалось записать ") + path); }
+    return Ok(null);
+}

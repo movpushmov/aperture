@@ -1,5 +1,5 @@
 import {tr} from "../localization";
-import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {stagePixels} from "./packed-file";
 import {join} from "std/path";
 import {outputLimited} from "std/process";
 import {trim} from "std/text";
@@ -14,10 +14,11 @@ export fn colorProfile(space: &string): Result<string, string> {
     return Ok(profilePath);
 }
 
-export fn encodeRgb(root: &string, output: &string, format: &string, data: &u8[], w: int, h: int,
+// data points to exactly size bytes for the duration of this call.
+export unsafe fn encodeRgb(root: &string, output: &string, format: &string, data: u64, size: int, w: int, h: int,
     depth: int, profileSize: int): Result<null, string> {
     const file = join(root, "rgb.tif")?;
-    writeBytesAtomic(file, data, AtomicWriteMode.CreateNew)?;
+    stagePixels(file, data, size)?;
     // sips -m drops the low byte on some macOS releases. Convert before
     // encoding and verify the bit depth of the resulting PNG.
     const result = outputLimited("/usr/bin/sips", ["-s", "format", format == "PNG" ? "png" : "jpeg", file, "--out", output],

@@ -1,0 +1,56 @@
+import {expect} from "std/testing";
+import {canonicalize, readFileBounded, writeBytes} from "std/fs";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {join} from "std/path";
+import {slice} from "std/collections";
+import {Image, missingSample, float32FromBits} from "../src/image";
+import {exportFrame, renderTiff} from "../src/aperture/image_export";
+
+test "Mono TIFF retains the low byte, aligns odd ICC profiles and clips only the copy" {
+    const profile: u8[] = [8, 7, 6, 5, 4];
+    const frame = new Image {width: 3, height: 2, channels: 1,
+        samples: [f32(-1.0), f32(0.25), f32(1.75), f32(0.5), f32(0.001), missingSample()]};
+    const bytes = renderTiff(frame, 16, profile)?;
+    // No ROWORDER means the last row is displayed first. One extra pad
+    // byte follows the ICC. Each scalar is repeated on all three planes.
+    const expected: u8[] = [
+        8, 7, 6, 5, 4, 0,
+        0, 128, 0, 128, 0, 128, 66, 0, 66, 0, 66, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 64, 0, 64, 0, 64, 255, 255, 255, 255, 255, 255
+    ];
+    expect(slice(bytes, 152, bytes.length)).toBe(expected);
+    expect(frame.samples[0]).toBe(f32(-1.0));
+    expect(frame.samples[2]).toBe(f32(1.75));
+}
+
+test "Planar RGB becomes interleaved RGB without a second vertical flip" {
+    const profile: u8[] = [1, 2, 3, 4, 5, 6];
+    const frame = new Image {width: 2, height: 2, channels: 3, cards: ["ROWORDER= 'TOP-DOWN'"],
+        samples: [f32(1.0), f32(0.0), f32(0.5), missingSample(),
+            f32(0.0), f32(1.0), f32(0.25), float32FromBits(u32(0x7f800000)),
+            f32(0.0), f32(0.0), f32(0.75), float32FromBits(u32(0xff800000))]};
+    const bytes = renderTiff(frame, 8, profile)?;
+    const expected: u8[] = [255, 0, 0, 0, 255, 0, 128, 64, 191, 0, 0, 0];
+    expect(slice(bytes, 158, bytes.length)).toBe(expected);
+    const words = renderTiff(frame, 16, profile)?;
+    const wide: u8[] = [255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 128, 0, 64, 255, 191, 0, 0, 0, 0, 0, 0];
+    expect(slice(words, 158, words.length)).toBe(wide);
+    expect(renderTiff(frame, 12, profile)).toBeErr();
+    expect(renderTiff(frame, 8, profile, "unknown")).toBeErr();
+    expect(renderTiff(new Image {width: 2, height: 2, channels: 3, samples: []}, 16, profile)).toBeErr();
+}
+
+test "A completed presentation export never replaces a previously chosen name" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-existing-test-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const root = canonicalize(tmp.path())?;
+    const path = join(root, "Плеяды.данные")?;
+    const contents: u8[] = [78, 111, 118, 97];
+    writeBytes(path, contents)?;
+    const frame = new Image {width: 1, height: 1, channels: 1, samples: [f32(0.5)]};
+    for (let i = 0; i < 3; i += 1) {
+        const format = i == 0 ? "TIFF" : i == 1 ? "JPEG" : "PNG";
+        expect(exportFrame(path, frame, format, 16, "sRGB", root)).toBeErr();
+        expect(readFileBounded(path, 4)?).toBe(contents);
+    }
+}

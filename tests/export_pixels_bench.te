@@ -1,0 +1,67 @@
+// Manual export benchmark. Compare the digest for every case before
+// interpreting timings. Hashing and fixture creation are outside the timer.
+// teyra build tests/export_pixels_bench.te --prod -o dist/export-pixels-bench
+import {eprint} from "std/io";
+import {monotonicNanos} from "std/time";
+import {toString} from "std/text";
+import {sha256} from "std/crypto/sha256_stream";
+import {encodeHex} from "std/encoding";
+import {Image, missingSample} from "../src/image";
+import {args} from "std/process";
+import {exportFrame, renderTiff} from "../src/aperture/image_export";
+
+fn measure(image: &Image, profile: &u8[], depth: int, space: &string): Result<null, string> {
+    const clock = monotonicNanos();
+    const bytes = renderTiff(image, depth, profile, space)?;
+    const micros = int((monotonicNanos() - clock) / u64(1000));
+    const label = toString(image.channels) + "/" + toString(depth) + "/" + (space == "sRGB" ? "sRGB" :
+        space == "Display P3" ? "P3" : "Adobe");
+    eprint(label + " " + toString(micros) + " us " + encodeHex(sha256(bytes)));
+    return Ok(null);
+}
+
+fn exercise(channels: int): Result<null, string> {
+    // Uneven scanlines, distinct colour planes, clipped highlights, missing
+    // samples and odd ICC padding must all survive the optimized path.
+    let frame = new Image {width: 1319, height: 983, channels: channels, samples: []};
+    if channels == 1 { frame.cards.push("ROWORDER= 'TOP-DOWN'"); }
+    const count = frame.width * frame.height * channels;
+    frame.samples.reserve(count);
+    let pattern = 3;
+    for (let i = 0; i < count; i += 1) {
+        pattern = (pattern + 8161) % 524287;
+        frame.samples.push(i % 2039 == 0 ? missingSample() : f32(float(pattern - 20000) / 464128.0));
+    }
+    const profile: u8[] = [0, 17, 47, 63, 82];
+    for (let i = 0; i < 3; i += 1) {
+        const space = i == 0 ? "sRGB" : i == 1 ? "Display P3" : "Adobe RGB (1998)";
+        measure(frame, profile, 8, space)?;
+        measure(frame, profile, 16, space)?;
+    }
+    return Ok(null);
+}
+
+// Pass a format and a new destination to measure peak RSS and file latency
+// in a single process, e.g. /usr/bin/time -l dist/export-pixels-bench TIFF output.tif.
+fn large(format: &string, path: &string): Result<null, string> {
+    let frame = new Image {width: 4096, height: 4096, channels: 1, samples: []};
+    const count = frame.width * frame.height;
+    frame.samples.reserve(count);
+    for (let i = 0; i < count; i += 1) {
+        frame.samples.push(f32(float((i ^ (i >> 8)) % 65537) / 65536.0));
+    }
+    const start = monotonicNanos();
+    exportFrame(path, frame, format, 16)?;
+    eprint(format + " " + toString(int((monotonicNanos() - start) / u64(1000))) + " us");
+    return Ok(null);
+}
+
+fn main(): int {
+    const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
+    if input.length == 2 {
+        return match large(input[0], input[1]) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+    }
+    if input.length != 0 { return 1; }
+    match exercise(1) { Err(e) => { eprint(e); return 1; }, Ok(_) => {}, }
+    return match exercise(3) { Err(e) => { eprint(e); 1 }, Ok(_) => 0 };
+}

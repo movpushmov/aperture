@@ -1,5 +1,5 @@
 import {tr} from "../localization";
-import {Pointer, bytes, free, fromAddress, utf16} from "std/ffi";
+import {Pointer, free, fromAddress, utf16} from "std/ffi";
 import {join} from "std/path";
 import {appContents} from "./resources";
 
@@ -16,13 +16,12 @@ export fn colorProfile(space: &string): Result<string, string> {
     return join(appContents()?, "Resources/Profiles/" + file);
 }
 
-export fn encodeRgb(root: &string, output: &string, format: &string, data: &u8[], w: int, h: int,
+// data points to exactly size bytes for the duration of this call.
+export unsafe fn encodeRgb(root: &string, output: &string, format: &string, data: u64, size: int, w: int, h: int,
     depth: int, profileSize: int): Result<null, string> {
     const file = utf16(output)?.address();
-    defer { unsafe free(unsafe fromAddress(file)); }
-    const input = bytes(data).address();
-    defer { unsafe free(unsafe fromAddress(input)); }
-    if unsafe encode(unsafe fromAddress(file), unsafe fromAddress(input), data.length, w, h, depth,
+    defer { free(fromAddress(file)); }
+    if encode(fromAddress(file), fromAddress(data), size, w, h, depth,
         format == "JPEG" ? 1 : 0, profileSize) != 1 { return Err(tr("Не удалось записать ") + format); }
     return Ok(null);
 }
