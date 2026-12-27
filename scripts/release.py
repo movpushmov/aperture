@@ -17,7 +17,7 @@ from distribution import artifacts, check_installer, installers, targets
 top_files = {'.gitattributes', '.gitignore', 'LICENSE', 'README.md', 'README.ru.md',
              'APERTURE-NODES.md', 'PLUGINS.md', 'project.json',
              'build-macos.sh', 'build-windows.sh', 'build-linux.sh'}
-trees = {'.github', 'docs', 'examples', 'linux', 'macos', 'scripts', 'src', 'tests', 'updater', 'windows'}
+trees = {'.github', 'docs', 'examples', 'linux', 'macos', 'scripts', 'site', 'src', 'tests', 'updater', 'windows'}
 ignore = {'.git', '.teyra', '__pycache__', '.cache', '.build', 'dist', '.DS_Store'}
 sensitive = {'.ssh', '.aws', '.idea', '.vscode', '.codex', 'profiling', 'TASKS.md', 'PARITY.md'}
 private_extensions = {'.key', '.pem', '.p12', '.pfx', '.mobileprovision', '.log', '.dSYM', '.pdb', '.pyc'}

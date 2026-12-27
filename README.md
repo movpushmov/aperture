@@ -17,6 +17,7 @@
 </p>
 
 <p align="center">
+  <a href="https://movpushmov.dev/aperture/?lang=en"><b>Website</b></a> ·
   <a href="https://github.com/movpushmov/aperture/releases/latest"><b>Download</b></a> ·
   <a href="https://github.com/movpushmov/aperture/raw/refs/heads/main/examples/Aperture-Branches.aproj">Sample project</a> ·
   <a href="docs/processing.ru.md">Processing guide</a> ·
@@ -36,18 +37,18 @@
 
 ## Start with a frame
 
-1. Extract the [latest release](https://github.com/movpushmov/aperture/releases/latest) to a writable location. Keep the application and its resources together.
+1. Choose an installer from the [Aperture website](https://movpushmov.dev/aperture/?lang=en#get) or [GitHub Releases](https://github.com/movpushmov/aperture/releases/latest). For a portable copy, extract the matching ZIP into a writable folder and keep the application and its resources together.
 2. Open the [sample project](examples/Aperture-Branches.aproj) or click **Add source frame** to load FITS or XISF data.
 3. Select three monochrome frames for RGB or four for LRGB. Check the channel order before combining.
 4. Drag from a blue image to a red operation, or click the two ports in turn. Connect the same image to another operation to compare results. Select any output to preview or export it.
 
-| Platform | Archive suffix | Open |
+| Platform | Fresh install | Portable ZIP |
 | --- | --- | --- |
-| Windows 10 or 11 on x64 | `Windows-x64.zip` | `Aperture/Aperture.exe` |
-| Linux on x64, tested on Debian 13 | `Linux-x64.zip` | `./Aperture/Aperture` |
-| macOS 27.2+ on Apple Silicon | `macOS-arm64.zip` | `Aperture.app` |
+| Windows 10 or 11 on x64 | Run the EXE or use the MSI for deployment. Both install the same app. | `Aperture/Aperture.exe` |
+| Linux on x64, tested on Debian 13 | From the download folder run `sudo apt install ./Aperture-*-Linux-x64.deb` with only one version present. | `./Aperture/Aperture` |
+| macOS 27.2+ on Apple Silicon | Open the DMG and drag Aperture into Applications. | `Aperture.app` |
 
-The Windows build is unsigned. The macOS build is ad hoc signed and has no Apple notarization. Each release includes `SHA256SUMS`. On Debian 13, install the desktop dependencies before starting Aperture.
+The Windows build is unsigned. The macOS build is ad hoc signed and has no Apple notarization. Each release includes `SHA256SUMS`. The DEB pulls in the necessary system packages through apt. For the portable ZIP on Debian 13, install the desktop dependencies before starting Aperture.
 
 ```sh
 sudo apt install zenity libsdl3-0 libcurl3t64-gnutls libcurl4t64 libpangocairo-1.0-0 libgssapi-krb5-2
@@ -55,7 +56,7 @@ sudo apt install zenity libsdl3-0 libcurl3t64-gnutls libcurl4t64 libpangocairo-1
 
 **Language** follows your system preferences at startup. Aperture uses the first supported language and falls back to English. Choose **System default**, **English** or **Русский** in **Settings → General → Interface language**. Changes take effect immediately and persist across launches.
 
-**Updates** are available under **Settings → General → Check for updates**. Aperture checks the latest stable release on GitHub when you ask. It requests confirmation before downloading and again before installation, checks the size and SHA-256, waits for the editor to close and keeps the previous version alongside the app. For an older build without this button, install the current archive once.
+**Updates** are available under **Settings → General → Check for updates**. Aperture checks the latest stable release on GitHub on request. It asks for confirmation and checks the size and SHA-256 of the download. Save your work and quit the editor before installing. Windows installations made with EXE or MSI use Windows Installer. A DEB update opens the system package installer. Portable and macOS updates keep a copy of the previous version alongside the app.
 
 ## What you can do
 
@@ -80,4 +81,4 @@ Install a node (`.anode`), plugin (`.aplugin`) or mixed pack (`.apack`) from a f
 
 ## License
 
-Aperture is available under the [MIT License](LICENSE). Bundled dependencies retain their own licenses. The Orion Nebula tool previews use an [image by ESO/Igor Chekalin](src/aperture/assets/LICENSE-M42.txt) under CC BY 4.0.
+Aperture is available under the [MIT License](LICENSE). Bundled dependencies retain their own licenses. The Orion Nebula tool previews use an [image by ESO/Igor Chekalin](src/aperture/assets/LICENSE-M42.txt) under CC BY 4.0. See [website credits](docs/build.md#website) for the photos and typeface.

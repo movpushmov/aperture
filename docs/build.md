@@ -93,3 +93,22 @@ The [workflow](../.github/workflows/release.yml) uses Apple Silicon for the macO
 Only a manual run with **Publish** checked can update the branch or create a release. After the checks pass, the publishing job confirms that the branch still points to the tested commit. It commits the version files if necessary, uploads all nine files to a draft, verifies their sizes and GitHub digests, then marks the release as latest. If the branch moved, start a fresh run. A failed upload leaves the draft available for inspection.
 
 Local builds use `movpushmov/aperture` by default. Set `APERTURE_REPOSITORY=owner/repository` at build time to select another public repository. Actions uses the current repository. The updater reads [the latest stable release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) and expects a tag like `v1.2.3` and a matching platform package. Portable installations and macOS use the ZIP. Windows Installer and Debian installations use MSI and DEB respectively. A checksum guards against download corruption. The current builds rely on the publishing repository for authenticity.
+
+## Website
+
+The [Aperture website](https://movpushmov.dev/aperture/) is a static page in `site/`. Build into a fresh directory with Python 3.10 or newer. The builder also includes both editor screenshots and the downloadable examples from this repository.
+
+```sh
+python3 scripts/build_site.py --preview dist/site-preview
+python3 -m http.server 8000 --bind 127.0.0.1 --directory dist/site-preview
+```
+
+For production, use the public release metadata to embed working links for offline API fallback.
+
+```sh
+gh api repos/movpushmov/aperture/releases/latest | python3 scripts/build_site.py dist/site
+```
+
+Serve the contents of `dist/site/` at `/aperture/`. The page can discover a newer complete release through the public GitHub API. No GitHub credentials or build tools are needed on the web server. Use `?lang=ru` or `?lang=en` to share a specific language.
+
+The [Helix Nebula](https://www.eso.org/public/images/eso0907a/) is credited to ESO and the [Orion Nebula](https://www.eso.org/public/images/eso1103a/) to ESO/Igor Chekalin. Both use [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The page crops the photos and adjusts the displayed channels or brightness. [Manrope](https://fontsource.org/fonts/manrope) is served locally under the [SIL Open Font License 1.1](../site/assets/manrope-OFL.txt).
