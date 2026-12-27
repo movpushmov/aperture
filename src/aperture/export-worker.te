@@ -3,14 +3,13 @@
 import {readFileTextBounded} from "std/fs";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {maximumRequestBytes} from "./project-snapshot";
-import {join} from "std/path";
+import {join, parent} from "std/path";
 import {executablePath} from "std/platform";
 import {ownFuture} from "std/tasks";
-import {trim} from "std/text";
 import {BatchArtifact, loadBatchArtifact} from "../batch_cache";
 import {parseBatchJson} from "../batch_manifest";
 import {tr} from "../localization";
-import {captureWindowWorker} from "../worker_capture";
+import {dispatchJob, WorkerLane} from "./live-worker";
 import {exportProject} from "./documents";
 import {GraphProject, maximumProjectBytes, saveGraphProject} from "./graph";
 import {exportFrame, imageSuffix} from "./image_export";
@@ -44,14 +43,13 @@ export fn prepareExport(directory: &string, mode: &string): Result<null, string>
     return Err(tr("Неизвестное действие"));
 }
 
-// A fresh process for each export releases large temporary buffers on both
-// success and cancellation. Never replay a failed or interrupted export.
-export async fn stageExport(directory: string, mode: string): Result<string, string> {
-    const result = (await ownFuture(captureWindowWorker(executablePath()?,
-        [exportFlag, directory, mode], directory, 1800000, 65536)))?;
-    if result.status != 0 || result.timedOut {
-        const error = trim(result.stderr);
-        return Err(error == "" ? tr("Не удалось подготовить файл") : error);
-    }
+// Reuse the file lane for project saves and on Windows, where starting a
+// process can stall input. No watch means no replay. Cancellation retires
+// the process before its output can be mistaken for a later request.
+export async fn stageExport(lane: WorkerLane, directory: string, mode: string): Result<string, string> {
+    // A Windows child keeps an open handle to its working directory. The
+    // fallback process must not pin the temporary folder during cancellation.
+    const working = parent(executablePath()?)? ?? "";
+    (await ownFuture(dispatchJob(lane, [exportFlag, directory, mode], working, null, mode == "project")))?;
     return join(directory, "prepared");
 }

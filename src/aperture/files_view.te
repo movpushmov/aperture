@@ -213,8 +213,9 @@ async fn exportSelection(s: GraphWorkspace, kind: string, title: string, suffix:
     if kind == "export-image" { writeTextAtomic(request, imagePayload(s)?, AtomicWriteMode.CreateNew)?; }
     else if saving { (await ownFuture(writeProjectRequest(clone(s), request, revision, title, maximumProjectBytes)))?; }
     else { (await ownFuture(writeProjectRequest(clone(s), request, revision)))?; }
-    const file = (await ownFuture(stageExport(directory, mode)))?;
+    const file = (await ownFuture(stageExport(clone(s.workers.files), directory, mode)))?;
     if s.modal.peek() != kind { return Ok(null); }
+    if saving && s.book.revision.peek() != revision { return Err(tr("Проект изменился. Сохраните ещё раз")); }
     if local != "" { return completeExport(s, file, local, projectName, revision); }
     dialogStatus(s, documentDialogs().withSaveFile(withFileSuffix(title, suffix), path =>
         completeExport(s, file, withFileSuffix(path, suffix), projectName, revision)));

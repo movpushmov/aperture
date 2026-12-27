@@ -3,7 +3,7 @@
 import {canonicalize, exists, metadata, readFileBounded, writeText} from "std/fs";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {eprint} from "std/io";
-import {clone, write} from "std/memory";
+import {clone, read} from "std/memory";
 import {join} from "std/path";
 import {args} from "std/process";
 import {createScope, scoped} from "std/reactivity";
@@ -19,7 +19,7 @@ import {GraphReport, GraphResult} from "../src/aperture/evaluate";
 import {startFile, submitFile} from "../src/aperture/files_view";
 import {loadGraphProject, projectExtension} from "../src/aperture/graph";
 import {imageSuffix} from "../src/aperture/image_export";
-import {GraphWorkspace, autosave, chooseSaveGraph, fromBook, cancelTask, newGraphWorkspace, publishGraph, resetGraph, stopGraphWorkspace} from "../src/aperture/session";
+import {GraphWorkspace, autosave, autosaveAt, chooseSaveGraph, fromBook, cancelTask, newGraphWorkspace, publishGraph, resetGraph, stopGraphWorkspace} from "../src/aperture/session";
 import {isGraphWorker, runGraphWorker} from "../src/aperture/worker";
 import {configureRuntime} from "../src/aperture/resources";
 import {fieldGraph} from "./save_graph_fixture";
@@ -175,15 +175,17 @@ async fn run(path: string, size: int): Result<null, string> {
     }
     s.studio.prefs.value.autoSave = true;
     s.studio.prefs.value.interval = 1;
-    write(s.lastSave, before => { before = 0; });
     s.book.mutate(book => {
         book.projects[book.active].dirty = true;
         book.projects[book.active].project.title = "M45";
     });
+    const dueAt = read(s.lastSave, before => before + u64(60000000000));
+    autosaveAt(s, dueAt - u64(1000000));
+    if s.autosaveTask.peek() != null { return Err("Autosave ran before its interval"); }
     const changing = monotonicNanos();
-    autosave(s);
+    autosaveAt(s, dueAt);
     if s.autosaveTask.peek() == null { return Err("Autosave blocked or did not start"); }
-    autosave(s);
+    autosaveAt(s, dueAt);
     await sleep(4);
     s.book.mutate(book => { book.projects[book.active].project.title = "M45 changed"; });
     (await ownFuture(finish(clone(s), "superseded", changing)))?;
@@ -192,7 +194,7 @@ async fn run(path: string, size: int): Result<null, string> {
         return Err("A superseded autosave wrote a stale revision or cleared the dirty flag");
     }
     const auto = monotonicNanos();
-    autosave(s);
+    autosaveAt(s, dueAt);
     (await ownFuture(finish(clone(s), "autosave", auto)))?;
     if loadGraphProject(project)?.title != "M45 changed" ||
         fromBook<bool>(s, book => book.projects[book.active].dirty) {
@@ -200,13 +202,12 @@ async fn run(path: string, size: int): Result<null, string> {
     }
     // The user can also replace the destination outside the editor while a
     // worker is busy. Never replace that newer file or spin on an idle tick.
-    write(s.lastSave, before => { before = 0; });
     s.book.mutate(book => {
         book.projects[book.active].dirty = true;
         book.projects[book.active].project.title = "Another revision";
     });
     s.notice.value = "";
-    autosave(s);
+    autosaveAt(s, read(s.lastSave, before => before + u64(60000000000)));
     await sleep(4);
     writeText(project, "changed externally")?;
     for (let n = 0; n < 15000 && s.autosaveTask.peek() != null; n += 1) { await sleep(1); }

@@ -1711,7 +1711,7 @@ async fn runSaveQueue(s: GraphWorkspace): null {
     while true {
         const job = nextSave(s.saves);
         if job == null { break; }
-        const result = await ownFuture(saveQueuedProject(clone(s.saves), clone(job)));
+        const result = await ownFuture(saveQueuedProject(clone(s.saves), clone(job), clone(s.workers.files)));
         if !finishSave(s.saves, job) { continue; }
         match result {
             Ok(_) => {
@@ -2092,7 +2092,7 @@ async fn stageAutosave(s: GraphWorkspace, path: string, revision: u64): Result<n
     const directory = canonicalize(temporary.path())?;
     (await ownFuture(writeProjectRequest(clone(s), join(directory, "request.json")?, revision, "", maximumProjectBytes)))?;
     if !currentForAutosave(s, revision) { return Ok(null); }
-    const file = (await ownFuture(stageExport(directory, "project")))?;
+    const file = (await ownFuture(stageExport(clone(s.workers.files), directory, "project")))?;
     if !currentForAutosave(s, revision) { return Ok(null); }
     publishProject(file, path, previous)?;
     s.book.mutate(book => { book.projects[book.active].dirty = false; });
@@ -2120,10 +2120,11 @@ async fn backgroundAutosave(s: GraphWorkspace, path: string, revision: u64): nul
     return null;
 }
 
-export fn autosave(s: &GraphWorkspace) {
+export fn autosave(s: &GraphWorkspace) => autosaveAt(s, monotonicNanos());
+
+export fn autosaveAt(s: &GraphWorkspace, now: u64) {
     // Idle ticks are frequent. Avoid copying preferences or inspecting the
     // project book until the minimum configurable interval has expired.
-    const now = monotonicNanos();
     const elapsed = read(s.lastSave, value => elapsedMillis(value, now));
     if elapsed < 60000.0 || s.saveTask.peek() != null || s.autosaveTask.peek() != null || s.exportTask.peek() != null ||
         s.modal.peek() != "" || s.studio.page.peek() != "" { return; }

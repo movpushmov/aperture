@@ -31,15 +31,17 @@ export struct WorkerPool {
     graph: WorkerLane;
     draft: WorkerLane;
     preview: WorkerLane;
+    files: WorkerLane;
 }
 
 export fn newWorkerPool(): WorkerPool =>
-    new WorkerPool {graph: newLane(), draft: newLane(), preview: newLane()};
+    new WorkerPool {graph: newLane(), draft: newLane(), preview: newLane(), files: newLane()};
 
 export fn stopWorkers(pool: &WorkerPool) {
     closeLane(pool.graph);
     closeLane(pool.draft);
     closeLane(pool.preview);
+    closeLane(pool.files);
 }
 
 @cfg(os == "windows" || os == "macos" || os == "linux") {
@@ -200,6 +202,7 @@ export fn stopWorkers(pool: &WorkerPool) {
 
 async fn standalone(program: string, args: string[], directory: string): Result<null, string> {
     const result = (await ownFuture(captureWindowWorker(program, args, directory, timeout, 65536)))?;
+    if result.timedOut { return Err(tr("Превышено время ожидания операции")); }
     if result.status != 0 {
         const detail = trim(result.stderr);
         return Err(detail == "" ? tr(failed) : detail);

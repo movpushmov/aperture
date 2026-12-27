@@ -211,6 +211,7 @@ fn maintain(ledger: &Shared<CacheLedger>): Result<null, string> {
 }
 
 fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> {
+    if args.length == 3 && args[0] == exportFlag { return prepareExport(args[1], args[2]); }
     if args.length == 2 && args[0] == scanFlag {
         const input = join(args[1], "sources.json")?;
         const paths = parseBatchJson<string[]>(readFileTextBounded(input, maximumProjectBytes)?)?;
@@ -263,11 +264,6 @@ fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> 
 }
 
 export fn runGraphWorker(args: &string[]): int {
-    if args.length == 3 && args[0] == exportFlag {
-        return match prepareExport(args[1], args[2]) {
-            Ok(_) => 0, Err(error) => { eprint(error); 1 },
-        };
-    }
     defer { finishWorker(); }
     const ledger = share(new CacheLedger {});
     if args.length == 1 && args[0] == liveFlag {

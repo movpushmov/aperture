@@ -9,6 +9,7 @@ import {join} from "std/path";
 import {ownFuture, sleep} from "std/tasks";
 import {reportFailure} from "../diagnostics";
 import {tr} from "../localization";
+import {WorkerLane} from "./live-worker";
 import {stageExport} from "./export-worker";
 import {GraphProject, NodeRevision, maximumProjectBytes, saveGraphProject} from "./graph";
 import {SnapshotCursor, snapshotSlice} from "./project-snapshot";
@@ -92,7 +93,7 @@ export fn publishProject(file: &string, path: &string, before: &(FileMetadata | 
     return Ok(null);
 }
 
-export async fn saveQueuedProject(queue: SaveQueue, job: PendingSave): Result<null, string> {
+export async fn saveQueuedProject(queue: SaveQueue, job: PendingSave, lane: WorkerLane): Result<null, string> {
     const temporary = createDirectory(new TempOptions {prefix: "aperture-save-"})?;
     defer { reportFailure(temporary.cleanup()); }
     const directory = canonicalize(temporary.path())?;
@@ -108,7 +109,7 @@ export async fn saveQueuedProject(queue: SaveQueue, job: PendingSave): Result<nu
         })?;
         if !cursor.done { await sleep(1); }
     }
-    const file = (await ownFuture(stageExport(directory, "project")))?;
+    const file = (await ownFuture(stageExport(lane, directory, "project")))?;
     if current(queue, job) { return publishProject(file, job.file, job.before); }
     return Ok(null);
 }
