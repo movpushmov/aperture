@@ -14,6 +14,7 @@ import {TextBuilder, codeUnitAt, indexOf, slice, toString, trim, trimEnd, utf8} 
 import {TimeZone, ZonedDateTime} from "std/time";
 import {BayerPattern, shiftBayerPattern, storedBayerPattern} from "./debayer";
 import {cardKey} from "./fits";
+import {apertureVersion} from "./aperture/version";
 import {Image, float32Bits, missingSample, rowsTopDown, validateImage} from "./image";
 import {LiveImage, validViewId} from "./image_views";
 import {PixelTransform, transformedCards} from "./wcs_geometry";
@@ -166,7 +167,7 @@ fn textProperty(id: &string, value: &string): Result<XmlNode, string> =>
 fn fileMetadata(created: &string, frames: &OutputFrame[], level: int): Result<XmlNode, string> {
     let properties: XmlNode[] = [];
     properties.pushMove(metadataProperty("XISF:CreationTime", "TimePoint", created)?);
-    properties.pushMove(textProperty("XISF:CreatorApplication", "Aperture 0.1.0")?);
+    properties.pushMove(textProperty("XISF:CreatorApplication", "Aperture " + apertureVersion)?);
     properties.pushMove(metadataProperty("XISF:BlockAlignmentSize", "UInt16", toString(attachmentAlignment))?);
     let compression: string | null = null;
     let checksum: string | null = null;

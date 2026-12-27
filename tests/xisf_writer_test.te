@@ -6,7 +6,8 @@ import {TempOptions, createDirectory} from "std/fs/temp";
 import {clone, share} from "std/memory";
 import {join} from "std/path";
 import {expect} from "std/testing";
-import {indexOf, split, toString} from "std/text";
+import {apertureVersion} from "../src/aperture/version";
+import {fromUtf8, indexOf, split, toString} from "std/text";
 import {Image, float32Bits, float32FromBits, missingSample, rowsTopDown} from "../src/image";
 import {LiveImage} from "../src/image_views";
 import {parseXisfUnsigned} from "../src/xisf_numbers";
@@ -47,6 +48,7 @@ test "XISF writer stores physical Float32 values in aligned top-first RGB planes
     ], cards: ["ROWORDER= 'BOTTOM-UP'", "CRPIX1  = 1.5", "CRPIX2  = 1.25", "CD1_1   = 0.1", "CD2_2   = 0.2",
         "OBJECT  = ' O''Brien/SII & H-alpha ' / <catalog> \"name\"", "HISTORY Preserved data"]};
     const encoded = encodeXisf(&source)?;
+    expect(indexOf(fromUtf8(byteSpan(encoded, 16, 4096))?, "Aperture " + apertureVersion + "<", 0) >= 0).toBe(true);
     expect(encodeHex(byteSpan(&encoded, 0, 8))).toBe("5849534630313030");
     expect(encodeHex(byteSpan(&encoded, 12, 16))).toBe("00000000");
     const parsed = header(&encoded)?;
