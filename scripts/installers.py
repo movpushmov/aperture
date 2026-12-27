@@ -169,7 +169,7 @@ def windows(archive, work):
     shutil.copyfile(root / 'windows/installer.nsi', work / 'installer.nsi')
     shutil.copyfile(root / 'LICENSE', work / 'LICENSE.txt')
     run('makensis', '-V2', '-DVERSION=' + version, 'installer.nsi', cwd=work)
-    return {'msi': work / 'Aperture.msi', 'exe': work / 'Setup.exe'}
+    return {'msi': work / 'Aperture.msi', 'exe': work / 'Aperture-x64.exe'}
 
 
 def main(target):

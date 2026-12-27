@@ -4,7 +4,7 @@ Unicode true
 !include "LogicLib.nsh"
 !include "x64.nsh"
 Name "Aperture ${VERSION}"
-OutFile "Setup.exe"
+OutFile "Aperture-x64.exe"
 RequestExecutionLevel admin
 SetCompressor /FINAL zlib
 SetCompress off
