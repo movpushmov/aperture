@@ -1,4 +1,5 @@
 import {GraphReport} from "./evaluate";
+import {UiRect} from "std/ui";
 import {Map} from "std/maps";
 import {ProcessingGraph, edgeInput, shownLane} from "./graph";
 
@@ -12,6 +13,13 @@ export struct CanvasIndex {
     heads: int[] = [];
     used: bool[] = [];
     highlighted: int = 0;
+}
+
+export struct Diagram {
+    graph: ProcessingGraph;
+    bounds: UiRect;
+    index: CanvasIndex;
+    reverse: bool[];
 }
 
 fn matches(index: &CanvasIndex, graph: &ProcessingGraph): bool {

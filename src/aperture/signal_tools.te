@@ -1,4 +1,6 @@
 import {round} from "std/math";
+import {Map} from "std/maps";
+import {readWith, share} from "std/memory";
 import {toString} from "std/text";
 import {intensityText, numberText} from "./values";
 
@@ -65,13 +67,16 @@ export const signalTools = [
         note: "Меняет местами защищённые и открытые области маски.", search: "invert mask", initial: 1.0, mask: true},
 ];
 
-export fn signalIndex(kind: &string): int {
-    const tools = signalTools;
-    for (let i = 0; i < tools.length; i += 1) {
-        if tools[i].kind == kind { return i; }
-    }
-    return -1;
+// Checking a socket should not copy the catalogue and all tool descriptions.
+fn indexTools(tools: &SignalTool[]): Map<string, int> {
+    let result = Map<string, int>.make();
+    for (let i = 0; i < tools.length; i += 1) { result.set(tools[i].kind, i); }
+    return result;
 }
+const indices = share(indexTools(signalTools));
+
+export fn signalIndex(kind: &string): int =>
+    readWith(indices, kind, (table, name) => table.get(name) ?? -1);
 
 export fn channelTool(kind: &string): bool =>
     kind == "red-plane" || kind == "green-plane" || kind == "blue-plane" || kind == "luminance" || kind == "red-excess";

@@ -1,3 +1,4 @@
+import {frameSlider, SliderSample} from "./slider";
 import {tr} from "../localization";
 import {min, max, round} from "std/math";
 import {clone} from "std/memory";
@@ -40,7 +41,7 @@ fn change(editor: &ToneEditor, index: int, number: float) {
     setGhs(editor, s);
 }
 
-export fn ghsPanel(editor: &ToneEditor, width: float, bins: int[]): Node[] {
+export fn ghsPanel(slider: &Shared<SliderSample | null>, editor: &ToneEditor, width: float, bins: int[]): Node[] {
     const target = clone(editor);
     const s = currentGhs(editor);
     const steps = max(32, min(300, int(width - 18.0)));
@@ -70,9 +71,9 @@ export fn ghsPanel(editor: &ToneEditor, width: float, bins: int[]): Node[] {
     for (let i = 0; i < values.length; i += 1) {
         const index = i;
         const edit = numbers(editor, 122.0, [names[i]], i);
-        rows.pushMove(bar([edit, (new Slider {key: u64(695010 + i), label: names[i], min: lows[i], max: highs[i],
+        rows.pushMove(bar([edit, frameSlider(slider, new Slider {key: u64(695010 + i), label: names[i], min: lows[i], max: highs[i],
             step: i < 2 ? 0.01 : 0.0001, value: values[i], width: width - 128.0, accent: accent, track: field,
-            onChange: value => change(target, index, value)}).render()]));
+            onChange: value => change(target, index, value)})]));
     }
     rows.pushMove(checkOption(695020, tr("Обратное преобразование"), width, s.inverse, () => {
         let current = currentGhs(target);

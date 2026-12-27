@@ -105,7 +105,7 @@ done
 mkdir -p "$bundle/MacOS"
 cp "$staging/Aperture" "$staging/libteyra_ui_native.dylib" "$staging/libzstd.1.dylib" "$staging/libcfitsio.dylib" "$staging/liblz4.1.dylib" "$bundle/MacOS/"
 /usr/bin/xcrun clang -arch "$native_arch" -O3 -dynamiclib -install_name @rpath/libaperture_native.dylib \
-    -framework AppKit -framework Metal -fobjc-arc -fblocks -ffp-contract=off macos/aperture-native.m \
+    -framework AppKit -framework Metal -fobjc-arc -fblocks -ffp-contract=off macos/aperture-native.m src/native/posix-fits.c \
     -o "$bundle/MacOS/libaperture_native.dylib"
 /usr/bin/codesign --force --sign - "$bundle/MacOS/libaperture_native.dylib"
 /usr/bin/strip -S "$bundle/MacOS/libteyra_ui_native.dylib"

@@ -1,0 +1,69 @@
+// Only the inert canvas behind a modal is reusable. Keep controls, focus,
+// accessibility and the editor in the normal paint and input pass.
+import {clone, write} from "std/memory";
+import {Canvas} from "std/ui";
+import {transitionService, TransitionService} from "std/ui/internal/transition_service";
+
+export fn diagramSheet(modal: &string): bool => modal == "save-template" || modal == "export-graph";
+
+export fn nameSheet(modal: &string): bool => diagramSheet(modal) || modal == "save-project" ||
+    modal == "export-project" || modal == "export-image" || modal == "export-node" || modal == "new-project";
+
+export struct SheetLayer {
+    private id: u64 = 0;
+    private service: TransitionService | null = null;
+    private revision: u64 = 0;
+    private area: Canvas | null = null;
+    private scale: float = 0.0;
+}
+
+fn reset(layer: &mut SheetLayer) {
+    if layer.id == 0 { return; }
+    match &layer.service {
+        provider: TransitionService => { const _ = provider.release(layer.id); },
+        null => {},
+    }
+    layer = new SheetLayer {};
+}
+
+export fn releaseLayer(cache: &Shared<SheetLayer>) => write(cache, reset);
+
+fn present(provider: &TransitionService, id: u64, area: &Canvas): Result<null, string> =>
+    provider.draw(id, 0, id, 0, area.x, area.y, area.width, area.height,
+        area.x, area.y, area.width, area.height, 0.0, 0.0, 1.0);
+
+export fn sheetLayer(cache: &Shared<SheetLayer>, box: &Canvas, scale: float, revision: u64,
+    paint: &fn(): Result<null, string>): Result<null, string> {
+    // Bound the single retained image to about 32 MiB at device resolution.
+    if scale <= 0.0 || scale > 4.0 || box.width <= 0.0 || box.height <= 0.0 ||
+        (box.width * scale + 2.0) * (box.height * scale + 2.0) > 8388608.0 {
+        releaseLayer(cache);
+        return paint();
+    }
+    return write(cache, layer => {
+        const old = clone(layer.area);
+        if old != null && old.x == box.x && old.y == box.y && old.width == box.width && old.height == box.height &&
+            layer.scale == scale && layer.revision == revision {
+            match &layer.service {
+                provider: TransitionService => { return present(provider, layer.id, box); },
+                null => {},
+            }
+        }
+        reset(layer);
+        const service = match transitionService() { Ok(v) => v, Err(_) => { return paint(); } };
+        const id = match service.captureBegin(box.x, box.y, box.width, box.height) {
+            Ok(value) => value, Err(_) => { return paint(); },
+        };
+        match paint() {
+            Err(error) => { const _ = service.captureAbort(id); return Err(error); },
+            Ok(_) => {},
+        }
+        service.captureEnd(id)?;
+        layer.area = clone(box);
+        layer.scale = scale;
+        layer.revision = revision;
+        layer.service = clone(service);
+        layer.id = id;
+        return present(service, id, box);
+    });
+}

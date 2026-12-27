@@ -19,11 +19,15 @@ import {ParameterEditor} from "./studio_state";
 import {updateResult, maskResult, stepLabel, ExternalParameter, parameterValues, toolName, GraphStep, NodeDefinition, nodeIndex, toolDefaults, validateGraph} from "./graph";
 import {LibraryNode, useWasmNode, useLibraryNode} from "./library";
 import {channelBundle, installDelivery, nodeBytes, readDelivery} from "./packages";
-import {GraphWorkspace, activeGraph, cancelTask, currentGraphNode, dialogStatus, groupedSteps, invalidate,
+import {GraphWorkspace, activeGraph, fromGraph, cancelTask, currentGraphNode, dialogStatus, groupedSteps, invalidate,
     publishGraph, runGraph, reloadLibrary, showLibrary, status, syncParameters} from "./session";
 
 export fn leavePage(s: &GraphWorkspace) {
     cancelTask(s.importTask);
+    if s.studio.page.value == "shelf" {
+        s.studio.graph.value = null;
+        s.studio.shelf.value = [];
+    }
     s.studio.pending.value = null;
     s.studio.dragging.value = ""; s.studio.insertion.value = -1;
     s.studio.dropdown.value = u64(0); s.studio.insertMenu.value = -1;
@@ -112,10 +116,9 @@ export fn changeEditorMode(s: &GraphWorkspace, index: int) {
 }
 
 export fn selectionSteps(s: &GraphWorkspace): Result<GraphStep[], string> {
-    const graph = activeGraph(s);
     const start = s.studio.rangeStart.value;
-    const end = graph.selected;
-    return groupedSteps(graph, start == 0 ? end : start, end);
+    return fromGraph<Result<GraphStep[], string>>(s, graph =>
+        groupedSteps(graph, start == 0 ? graph.selected : start, graph.selected));
 }
 
 export fn editSelection(s: &GraphWorkspace) {

@@ -1,0 +1,23 @@
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {GraphEdge, GraphNode, NodeRevision, ProcessingGraph, NodeSettings} from "../src/aperture/graph";
+
+// Long processing chains with history make copies on every key press obvious.
+export fn fieldGraph(count: int): ProcessingGraph {
+    let graph = new ProcessingGraph {title: "Field RGB", nodes: [], edges: [], selected: 1};
+    let history: NodeRevision[] = [];
+    for (let i = 0; i < 8; i += 1) {
+        history.pushMove(new NodeRevision {date: "2026-01-01", description: "Correction",
+            settings: new NodeSettings {value: 0.1, extra: [0.2, 0.3]}});
+    }
+    for (let i = 0; i < count; i += 1) {
+        const kind = i == 0 ? "source" : i % 2 == 0 ? "image" : "stretch";
+        let card = new GraphNode {id: i + 1, title: "Field " + toString(i + 1), kind: kind, x: float(i % 32) * 212.0, y: float(i / 32) * 220.0,
+            settings: new NodeSettings {}};
+        if i == 0 { card.path = "field.fit"; }
+        if kind == "stretch" { card.history = clone(history); }
+        graph.nodes.pushMove(card);
+        if i > 0 { graph.edges.pushMove(new GraphEdge {from: i, to: i + 1}); }
+    }
+    return graph;
+}

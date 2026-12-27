@@ -1,10 +1,10 @@
 import { expect } from "std/testing";
 import { absFloat } from "std/math";
-import { clone, read, share } from "std/memory";
-import { Canvas, Event, EventKind } from "std/ui";
+import { clone, read, share, write, same } from "std/memory";
+import { Canvas, Event, EventKind, UiRect } from "std/ui";
 import { newViewportPointer, trackViewportPointer } from "../src/viewport_geometry";
 import { processParameter } from "../src/process_field";
-import { handleGraph, graphCanvas, trackGraphSockets } from "../src/aperture/canvas";
+import { changeGraphZoom, zoomLabel, handleGraph, graphCanvas, trackGraphSockets } from "../src/aperture/canvas";
 import {
     GraphNavigation,
     activeGraph,
@@ -147,7 +147,45 @@ test "Both the editor and CLI recognize grouped thumbnail requests" {
     expect(isGraphWorker(["graph", "run", "file"])).toBe(false);
 }
 
+import {ViewerShortcut, viewerShortcut} from "../src/viewer_shortcuts";
 import {Modifier} from "std/ui";
+
+test "Only viewer commands inspect panels, never plain input, preedits or text navigation" {
+    let e = input(EventKind.KeyDown, 0.0, 0.0);
+    const primary = [Modifier.Meta, Modifier.Control];
+    for (let i = 0; i < primary.length; i += 1) {
+        const mod = primary[i];
+        const ordinary = [8, 13, 32, 37, 38, 39, 40, 46, 65, 68, 83, 90];
+        e.flags = 0;
+        for (let j = 0; j < ordinary.length; j += 1) {
+            e.code = ordinary[j];
+            expect(viewerShortcut(e, mod) == ViewerShortcut.None).toBe(true);
+        }
+        e.code = 27;
+        expect(viewerShortcut(e, mod) == ViewerShortcut.Escape).toBe(true);
+        e.flags = mod;
+        e.code = 83;
+        expect(viewerShortcut(e, mod) == ViewerShortcut.Save).toBe(true);
+        e.code = 65;
+        expect(viewerShortcut(e, mod) == ViewerShortcut.Stretch).toBe(true);
+        e.code = 90;
+        expect(viewerShortcut(e, mod) == ViewerShortcut.Undo).toBe(true);
+        e.flags = mod | Modifier.Shift;
+        expect(viewerShortcut(e, mod) == ViewerShortcut.Redo).toBe(true);
+        e.code = 68;
+        expect(viewerShortcut(e, mod) == ViewerShortcut.Documents).toBe(true);
+        e.flags = mod | Modifier.Composing;
+        e.code = 83;
+        expect(viewerShortcut(e, mod) == ViewerShortcut.None).toBe(true);
+        e.flags = mod;
+        e.kind = EventKind.Text;
+        expect(viewerShortcut(e, mod) == ViewerShortcut.None).toBe(true);
+        e.kind = EventKind.KeyDown;
+    }
+    e.flags = Modifier.Control;
+    e.code = 65;
+    expect(viewerShortcut(e, Modifier.Meta) == ViewerShortcut.Stretch).toBe(true);
+}
 import {PreviewNav, navigatePreview, previewBounds, stfShortcut} from "../src/aperture/preview-nav";
 import {ViewportPoint} from "../src/viewport_geometry";
 import {RegionPick} from "../src/aperture/session";
@@ -183,6 +221,19 @@ test "Manual sky and signal boxes follow reverse drags on the reference image" {
     session.region.value = new RegionPick {mode: 1};
     const canvas = new Canvas {x: 30.0, y: 30.0, width: 200.0, height: 160.0, focused: false};
     expect(pickArea(session, canvas, input(EventKind.PointerDown, 80.0, 110.0))).toBe(true);
+    const overlay = session.region.peek().pending;
+    const baseline = session.draftInputs.peek();
+    for (let i = 0; i < 120; i += 1) {
+        expect(pickArea(session, canvas, input(EventKind.PointerMove, 90.0 + float(i), 150.0))).toBe(true);
+    }
+    expect(same(overlay, session.region.peek().pending)).toBe(true);
+    expect(read(overlay, area => area?.h ?? 0.0)).toBe(0.25);
+    expect(session.draftInputs.peek()).toBe(baseline);
+    expect(pickArea(session, canvas, input(EventKind.PointerCancel, 209.0, 150.0))).toBe(true);
+    expect(read(session.region.peek().pending, area => area == null)).toBe(true);
+    expect(session.parameters.peek().snr?.background == null).toBe(true);
+    expect(pickArea(session, canvas, input(EventKind.PointerDown, 80.0, 110.0))).toBe(true);
+    expect(pickArea(session, canvas, input(EventKind.PointerMove, 57.0, 80.0))).toBe(true);
     expect(pickArea(session, canvas, input(EventKind.PointerUp, 30.0, 30.0))).toBe(true);
     expect(session.region.value.mode).toBe(2);
     expect(pickArea(session, canvas, input(EventKind.PointerDown, 130.0, 110.0))).toBe(true);
@@ -263,18 +314,27 @@ test "Draft tracking ignores unrelated draws and cancels pending work on leaving
     expect(session.draftTask.peek() == null).toBe(true);
 }
 
-import {Node, UiRenderBackend, UiRenderDrawing, withUiRenderDrawing} from "std/ui";
+import {Node, UiRenderBackend, UiRenderDrawing, withUiRenderDrawing, prepareUiRenderer, WindowSize} from "std/ui";
+import {windowedRows, action} from "../src/aperture/widgets";
 import {GraphReport, GraphResult} from "../src/aperture/evaluate";
 
-fn paint(node: &Node, canvas: &Canvas): Result<null, string> {
-    const basic = share(new UiRenderBackend {clear: _ => true,
+fn canvasBackend(): Shared<UiRenderBackend> {
+    return share(new UiRenderBackend {clear: _ => true,
         rect: (_x, _y, _w, _h, _r, _c) => true, text: (_v, _x, _y, _w, _s, _c) => true,
         measureText: (_v, _w, _s, _c) => 12.0, semanticText: (_k, _v, _x, _y, _w, _h) => true,
         buttonRegion: (_k, _v, _x, _y, _w, _h) => true, buttonFocused: _ => false});
-    const drawing = share(new UiRenderDrawing {
+}
+
+fn canvasDrawing(): Shared<UiRenderDrawing> {
+    return share(new UiRenderDrawing {
         styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true,
         measureStyled: (_v, _w, _s, _style, _n) => 12.0,
         pushClip: (_x, _y, _w, _h) => true, popClip: () => true});
+}
+
+fn paint(node: &Node, canvas: &Canvas): Result<null, string> {
+    const basic = canvasBackend();
+    const drawing = canvasDrawing();
     match &node {
         Node.Custom(custom) => {
             match &custom.drawResult {
@@ -308,10 +368,17 @@ test "Rendered graph reuses its scene across wheel samples and hit tests and ref
     paint(node, canvas)?;
     const revision = read(session.scene, scene => scene.revision);
     expect(revision > 0).toBe(true);
+    const layout = read(session.scene, scene => scene.layoutRevision);
+    expect(layout > 0).toBe(true);
     let hover = input(EventKind.PointerMove, 653.0, 396.0);
     hover.key = 0;
     trackGraphSockets(session, hover, true);
     expect(session.link.value.hot.id).toBe(7);
+    expect(zoomLabel(session, canvas.width, canvas.height)).toBe("100%");
+    changeGraphZoom(session, canvas.width, canvas.height, 1.25);
+    expect(zoomLabel(session, canvas.width, canvas.height)).toBe("125%");
+    changeGraphZoom(session, canvas.width, canvas.height, 0.8);
+    expect(zoomLabel(session, canvas.width, canvas.height)).toBe("100%");
     for (let i = 0; i < 8; i += 1) {
         handleGraph(session, pointer, input(EventKind.Scroll, 0.0, 2.0), canvas);
         paint(node, canvas)?;
@@ -320,5 +387,270 @@ test "Rendered graph reuses its scene across wheel samples and hit tests and ref
     session.report.value = new GraphReport {results: [new GraphResult {id: 9, state: "failed"}]};
     paint(node, canvas)?;
     expect(read(session.scene, scene => scene.revision != revision && scene.cards[1].phase == "failed")).toBe(true);
+    expect(read(session.scene, scene => scene.layoutRevision == layout && scene.wires.length == 1 && !scene.wires[0].mask)).toBe(true);
     expect(activeGraphTab(session).dirty).toBe(false);
+
+    // Reconnecting a different port of the same operation leaves all ids
+    // and array lengths unchanged, but must update both anchor and colour.
+    let redGraph = activeGraph(session);
+    redGraph.nodes[1].kind = "lrgb-combine";
+    redGraph.edges[0].port = "r";
+    publishGraph(session, redGraph, false, true);
+    paint(node, canvas)?;
+    const red = read(session.scene, scene => clone(scene.wires[0]));
+    expect(read(session.scene, scene => scene.layoutRevision != layout)).toBe(true);
+    let blueGraph = activeGraph(session);
+    blueGraph.edges[0].port = "b";
+    publishGraph(session, blueGraph, false, true);
+    paint(node, canvas)?;
+    expect(read(session.scene, scene => scene.wires[0].toY > red.toY && scene.wires[0].tint != red.tint)).toBe(true);
+}
+
+test "A card press uses the displayed scene and changing selection invalidates its hit targets" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const pointer = newViewportPointer();
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: false};
+    session.reducedMotion.value = true;
+    session.studio.prefs.value.grid = 0;
+    session.studio.prefs.value.minimap = false;
+    let graph = activeGraph(session);
+    graph.nodes = [
+        new GraphNode {id: 7, kind: "source", title: "Input", settings: new NodeSettings {}},
+        new GraphNode {id: 9, kind: "stretch", title: "Levels", x: 230.0, settings: new NodeSettings {value: 0.42}}
+    ];
+    graph.edges = [new GraphEdge {from: 7, to: 9, port: "image"}];
+    graph.selected = 7;
+    publishGraph(session, graph, false, true);
+    session.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+    const node = graphCanvas(session, pointer, 900.0, 700.0);
+    paint(node, canvas)?;
+    const revision = read(session.scene, scene => scene.revision);
+    handleGraph(session, pointer, input(EventKind.PointerDown, 569.0, 396.0), canvas);
+    handleGraph(session, pointer, input(EventKind.PointerUp, 569.0, 396.0), canvas);
+    expect(activeGraphTab(session).dirty).toBe(false);
+    expect(session.sceneRevision.peek()).toBe(revision);
+    handleGraph(session, pointer, input(EventKind.PointerDown, 799.0, 396.0), canvas);
+    expect(activeGraph(session).selected).toBe(9);
+    expect(session.parameters.value.value).toBe(0.42);
+    expect(activeGraphTab(session).dirty).toBe(true);
+    expect(session.sceneRevision.peek() != revision).toBe(true);
+    handleGraph(session, pointer, input(EventKind.PointerMove, 810.0, 399.0), canvas);
+    expect(read(session.drag, drag => drag.id == 9 && drag.x == 241.0 && drag.y == 3.0)).toBe(true);
+    handleGraph(session, pointer, input(EventKind.PointerUp, 810.0, 399.0), canvas);
+    expect(activeGraph(session).nodes[1].x).toBe(241.0);
+    // A second press can arrive before the next draw.
+    handleGraph(session, pointer, input(EventKind.PointerDown, 569.0, 396.0), canvas);
+    expect(activeGraph(session).selected).toBe(7);
+    handleGraph(session, pointer, input(EventKind.PointerCancel, 569.0, 396.0), canvas);
+}
+
+import {wire} from "../src/aperture/graph-wire";
+
+struct WireSample {lines: int = 0; x: float = 0.0; y: float = 0.0; farthest: float = 0.0;}
+
+fn sampleWire(dx: float, dy: float, progress: float): WireSample {
+    const sample = share(new WireSample {});
+    const drawing = share(new UiRenderDrawing {
+        styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true,
+        measureStyled: (_v, _w, _s, _style, _n) => 12.0,
+        pushClip: (_x, _y, _w, _h) => true, popClip: () => true,
+        line: (_a, _b, x, y, _width, _color) => {
+            write(sample, s => {
+                s.lines += 1;
+                s.x = x;
+                s.y = y;
+                if x > s.farthest { s.farthest = x; }
+            });
+            return true;
+        }});
+    const from = new UiRect {x: 0.0, y: 0.0, width: 10.0, height: 10.0};
+    const to = new UiRect {x: dx + 10.0, y: dy, width: 10.0, height: 10.0};
+    withUiRenderDrawing(canvasBackend(), drawing, () => {
+        wire(from, to, 0.5, 0.5, false, false, progress, false, false, 1.0, u32(0));
+    });
+    return read(sample, value => clone(value));
+}
+
+test "Solid wires need one line when straight and keep the animated cubic endpoint and backward bend" {
+    const straight = sampleWire(220.0, 0.0, 0.8);
+    expect(straight.lines).toBe(1);
+    const rising = sampleWire(160.0, 72.0, 0.25);
+    expect(rising.lines > 1).toBe(true);
+    expect(absFloat(rising.x - 57.5) < 0.001).toBe(true);
+    expect(absFloat(rising.y - 16.25) < 0.001).toBe(true);
+    const backward = sampleWire(-200.0, 0.0, 0.8);
+    expect(backward.farthest > 20.0).toBe(true);
+}
+
+@cfg(os != "windows") {
+    test "The desktop dot raster is lazy and is retired with the workspace, including headless drawing" {
+        const session = newGraphWorkspace();
+        const canvas = new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: false};
+        session.studio.prefs.value.grid = 2;
+        const node = graphCanvas(session, newViewportPointer(), canvas.width, canvas.height);
+        paint(node, canvas)?;
+        expect(read(session.dots, tile => tile.attempted)).toBe(false);
+        session.studio.prefs.value.grid = 1;
+        paint(node, canvas)?;
+        paint(node, canvas)?;
+        expect(read(session.dots, tile => tile.attempted)).toBe(true);
+        stopGraphWorkspace(session);
+        expect(read(session.dots, tile => tile.raster == null && !tile.attempted)).toBe(true);
+    }
+}
+
+test "A 512-entry list keeps visible controls across small deltas and activates the end after a jump" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const built = share(0);
+    const chosen = share(-1);
+    const renderer = prepareUiRenderer(new WindowSize {width:900.0, height:700.0}, _ =>
+        windowedRows(610499, 610800, 360.0, 156.0, 512, 39.0, session.listOffset, (i, key) => {
+            write(built, count => { count += 1; });
+            return action(key, "Pick", 340.0, () => { write(chosen, target => { target = i; }); });
+        }), () => true)?;
+    defer { const _ = renderer.close(); }
+    const basic = canvasBackend();
+    const drawing = canvasDrawing();
+    const draw = (): Result<int,string> => withUiRenderDrawing(basic, drawing, () =>
+        renderer.dispatch(input(EventKind.Draw, 0.0, 0.0)));
+    draw()?;
+    const start = renderer.visibleButtonBounds(610800);
+    if start == null { return Err("Missing first graph row"); }
+    const initially = read(built, count => count);
+    expect(initially > 0 && initially < 32).toBe(true);
+    let move = input(EventKind.PointerMove, start.x + 10.0, start.y + 10.0);
+    move.key = 0;
+    renderer.dispatch(move)?;
+    move.kind = EventKind.Scroll;
+    move.x = 0.0;
+    move.y = -12.0;
+    for (let i = 0; i < 5; i += 1) { renderer.dispatch(move)?; draw()?; }
+    expect(session.listOffset.peek()).toBe(60.0);
+    expect(read(built, count => count)).toBe(initially);
+    move.y = -50000.0;
+    renderer.dispatch(move)?;
+    draw()?;
+    expect(renderer.visibleButtonBounds(611311) != null).toBe(true);
+    expect(renderer.visibleButtonBounds(610800) == null).toBe(true);
+    expect(read(built, count => count) < initially + 32).toBe(true);
+    let activate = input(EventKind.Activate, 0.0, 0.0);
+    activate.key = 611311;
+    renderer.dispatch(activate)?;
+    expect(read(chosen, target => target)).toBe(511);
+    session.listOffset.value = 0.0;
+    draw()?;
+    expect(renderer.visibleButtonBounds(610800) != null).toBe(true);
+}
+
+import {showShelf, shelfView} from "../src/aperture/files_view";
+import {leavePage} from "../src/aperture/author";
+import {resetEditor} from "std/ui/forms";
+
+// Inspect the real controls here. Icons and native text input require
+// a desktop renderer and are exercised by graph_window_bench.
+fn findShelfAction(rows: &Node[], key: u64, activate: bool): bool {
+    for (let i = 0; i < rows.length; i += 1) {
+        if shelfAction(rows[i], key, activate) { return true; }
+    }
+    return false;
+}
+
+fn shelfAction(node: &Node, key: u64, activate: bool): bool => match &node {
+    Node.Button(button) => {
+        if button.key != key { return false; }
+        if activate { button.onClick(); }
+        true
+    },
+    Node.Column(column) => findShelfAction(column.children, key, activate),
+    Node.Row(row) => findShelfAction(row.children, key, activate),
+    Node.Scroll(scroll) => findShelfAction(scroll.children, key, activate),
+    _ => false,
+};
+
+test "Library filters and name sorting reuse prepared diagrams and preserve distinct rows with the same title" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    session.studio.prefs.value.grid = 0;
+    session.studio.prefs.value.motion = false;
+    let a = activeGraph(session);
+    a.title = "Orion";
+    let b = activeGraph(session);
+    b.title = "Aldebaran";
+    let c = activeGraph(session);
+    c.title = "Orion";
+    c.nodes = [new GraphNode {id: 7, kind: "source", title: "Input", settings: new NodeSettings {}}];
+    session.studio.shelfOffset.value = 800.0;
+    showShelf(session, [a, b, c]);
+    expect(session.studio.shelfOffset.value).toBe(0.0);
+    const original = session.studio.shelf.peek();
+    const press = (key: u64) => shelfAction(shelfView(session, 900.0, 700.0), key, true);
+    expect(press(661002)).toBe(true);
+    expect(session.studio.selected.peek()).toBe(2);
+    expect(press(660028)).toBe(true);
+    expect(read(session.studio.shelfOrder.peek(), order => clone(order))).toBe([1, 0, 2]);
+    expect(session.studio.selected.peek()).toBe(2);
+    resetEditor(session.studio.query, "  ORioN ");
+    const page = shelfView(session, 900.0, 700.0);
+    expect(shelfAction(page, 661001, false)).toBe(false);
+    expect(shelfAction(page, 661002, false)).toBe(true);
+    const matches = session.studio.shelfOrder.peek();
+    expect(read(matches, order => clone(order))).toBe([0, 2]);
+    expect(press(660063)).toBe(true);
+    expect(same(matches, session.studio.shelfOrder.peek())).toBe(true);
+    expect(session.studio.shelfZoom.peek()).toBe(1.25);
+    const selected = session.studio.graph.peek();
+    if selected == null { return Err("Selected graph was lost"); }
+    expect(same(selected, original[2])).toBe(true);
+    expect(read(selected, diagram => diagram.index.ids[0])).toBe(7);
+    resetEditor(session.studio.query, "nothing here");
+    expect(press(660023)).toBe(false);
+    resetEditor(session.studio.query, "Aldebaran");
+    expect(press(660023)).toBe(true);
+    const applied = session.studio.graph.peek();
+    if applied == null { return Err("Missing filtered graph"); }
+    expect(same(applied, original[1])).toBe(true);
+    expect(session.modal.peek()).toBe("apply-graph");
+    leavePage(session);
+    expect(session.studio.shelf.peek().length).toBe(0);
+    expect(session.studio.graph.peek() == null).toBe(true);
+}
+
+import {appendOperation, graphInput, shownLane} from "../src/aperture/graph";
+
+test "Click-to-connect, right-click disconnect and two-output previews release the displayed graph first" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const pointer = newViewportPointer();
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: false};
+    session.reducedMotion.value = true;
+    session.studio.prefs.value.grid = 0;
+    session.studio.prefs.value.minimap = false;
+    let graph = activeGraph(session);
+    graph.nodes = [new GraphNode {id: 1, kind: "source", title: "Input", path: "sky.fits", settings: new NodeSettings {}}];
+    appendOperation(graph, new GraphNode {id: 2, kind: "mix", title: "Combine", x: 230.0, settings: new NodeSettings {}});
+    appendOperation(graph, new GraphNode {id: 4, kind: "remove-stars", title: "Stars", x: 230.0, y: 170.0, settings: new NodeSettings {}});
+    graph.selected = 1;
+    publishGraph(session, graph, false, true);
+    session.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+    const node = graphCanvas(session, pointer, 900.0, 700.0);
+    paint(node, canvas)?;
+    handleGraph(session, pointer, input(EventKind.PointerDown, 653.0, 396.0), canvas);
+    handleGraph(session, pointer, input(EventKind.PointerUp, 653.0, 396.0), canvas);
+    expect(session.link.value.start.id).toBe(1);
+    handleGraph(session, pointer, input(EventKind.PointerDown, 712.0, 394.0), canvas);
+    expect(graphInput(activeGraph(session), 2, "first")).toBe(1);
+    expect(session.currentTask.peek() == null).toBe(true);
+    paint(node, canvas)?;
+    let cut = input(EventKind.PointerDown, 712.0, 394.0);
+    cut.code = 1;
+    handleGraph(session, pointer, cut, canvas);
+    expect(graphInput(activeGraph(session), 2, "first")).toBe(0);
+    paint(node, canvas)?;
+    handleGraph(session, pointer, input(EventKind.PointerDown, 799.0, 596.0), canvas);
+    const selected = activeGraph(session);
+    expect(selected.selected).toBe(4);
+    expect(shownLane(selected.nodes[3])).toBe(1);
+    expect(session.currentTask.peek() == null).toBe(true);
 }

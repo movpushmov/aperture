@@ -1,3 +1,4 @@
+import {frameSlider} from "./slider";
 import {extensionLabel, extensionParameter, tr, languageOption, languageSetting, languageLabel} from "../localization";
 import {applyLanguage} from "../system_language";
 import {LibraryNode} from "./library";
@@ -122,18 +123,19 @@ fn choice(s: &GraphWorkspace, key: u64, label: &string, value: int, choices: &in
 
 fn limitControl(s: &GraphWorkspace, cache: bool, limit: int): Node {
     const target = clone(s);
+    const prefs = clone(s.studio.prefs);
     const values = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
     let tick = 0;
     for (let i = 0; i < values.length; i += 1) {
         if values[i] <= limit { tick = i; }
     }
     return (new Row {width: 238.0, gap: 6.0, align: Align.Center, children: [
-        (new Slider {key: cache ? u64(650054) : u64(650052), label: cache ? tr("Максимальный объём") : tr("Лимит памяти"),
+        frameSlider(s.studio.slider, new Slider {key: cache ? u64(650054) : u64(650052), label: cache ? tr("Максимальный объём") : tr("Лимит памяти"),
             min: 0.0, max: cache ? 10.0 : 8.0, step: 1.0, width: 180.0, value: float(tick),
             accent: accent, track: field, onChange: v => {
                 const gigabytes = values[int(v)];
-                reportFailure(target.studio.prefs.update(p => { if cache { p.quotaGB = gigabytes; } else { p.memoryGB = gigabytes; } }));
-            }, onCommit: _ => { savePreferences(target); if cache { updateUsage(target); } }}).render(),
+                reportFailure(prefs.update(p => { if cache { p.quotaGB = gigabytes; } else { p.memoryGB = gigabytes; } }));
+            }, onCommit: _ => { savePreferences(target); if cache { updateUsage(target); } }}),
         (new Text {width: 52.0, value: toString(limit) + tr(" ГБ"), size: 13.0, align: Align.End, color: secondary}).render(),
     ]}).render();
 }

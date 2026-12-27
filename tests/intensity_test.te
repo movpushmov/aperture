@@ -206,6 +206,53 @@ test "plot gestures preview, commit, cancel, and delete a knot while protecting 
     }
 }
 
+test "Bursting curve edits draw only the last point and release, return and focus loss settle it" {
+    const history = share<string[]>([]);
+    const node = intensityPlot(new IntensityHistogram {bins: [1, 3, 8, 0]}, ProcessId.Curves,
+        ["rgb", "pchip", "0:0,0.5:0.5,1:1"], 232.0, value => { write(history, entries => { entries.push(value); }); });
+    const canvas = new Canvas {x: 10.0, y: 20.0, width: 232.0, height: 168.0, focused: true};
+    const sampled = share<float[]>([]);
+    const backend = share(new UiRenderBackend {
+        clear: _ => true, rect: (_x, _y, _w, _h, _r, _c) => true,
+        text: (_v, _x, _y, _w, _s, _color) => true, measureText: (_v, _w, _s, _color) => 12.0,
+        semanticText: (_key, _value, _x, _y, _w, _h) => true,
+        buttonRegion: (_key, _value, _x, _y, _w, _h) => true, buttonFocused: _ => false});
+    const drawing = share(new UiRenderDrawing {
+        styledText: (_v, _x, _y, _w, _size, _color, _style, _limit) => true,
+        measureStyled: (_v, _w, _size, _style, _limit) => 12.0,
+        pushClip: (_x, _y, _w, _h) => true, popClip: () => true,
+        strokeRect: (_x, _y, _w, _h, _r, _s, _c) => true,
+        line: (_x1, _y1, x, y, _s, color) => {
+            if color == u32(0xfff0deaf) && x == 131.0 { write(sampled, samples => { samples.push(y); }); }
+            return true;
+        }});
+    match &node {
+        Node.Custom(plot) => {
+            plot.handle(pointer(EventKind.PointerDown, 131.0, 86.0), canvas);
+            for (let i = 0; i < 256; i += 1) {
+                plot.handle(pointer(EventKind.PointerMove, 131.0, 40.0 + float(i % 90)), canvas);
+            }
+            plot.handle(pointer(EventKind.PointerMove, 131.0, 57.0), canvas);
+            withUiRenderDrawing(backend, drawing, () => { plot.draw(canvas); });
+            expect(read(sampled, samples => clone(samples))).toBe([57.0]);
+            expect(read(history, entries => entries.length)).toBe(0);
+            plot.handle(pointer(EventKind.PointerMove, 131.0, 101.0), canvas);
+            plot.handle(pointer(EventKind.Focus, 131.0, 101.0, 0), canvas);
+            withUiRenderDrawing(backend, drawing, () => { plot.draw(canvas); });
+            expect(read(sampled, samples => clone(samples))).toBe([57.0, 86.0]);
+            plot.handle(pointer(EventKind.PointerDown, 131.0, 86.0), canvas);
+            plot.handle(pointer(EventKind.PointerMove, 131.0, 57.0), canvas);
+            plot.handle(pointer(EventKind.PointerUp, 131.0, 86.0), canvas);
+            expect(read(history, entries => entries.length)).toBe(0);
+            plot.handle(pointer(EventKind.PointerDown, 131.0, 86.0), canvas);
+            plot.handle(pointer(EventKind.PointerMove, 131.0, 57.0), canvas);
+            plot.handle(pointer(EventKind.PointerUp, 131.0, 115.0), canvas);
+            expect(read(history, entries => clone(entries))).toBe(["0:0,0.5:0.25,1:1"]);
+        },
+        _ => { panic("Expected a native plot"); },
+    }
+}
+
 test "native canvas draws the full histogram distribution and a calibrated transfer line" {
     const heights = share<float[]>([]);
     const ordinates = share<float[]>([]);

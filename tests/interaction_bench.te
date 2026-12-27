@@ -1,0 +1,414 @@
+// Manual CPU benchmark. The UI backend discards draw commands so the
+// numbers measure the graph code and not the compositor or display FPS.
+// teyra build tests/interaction_bench.te --prod -o dist/interaction-bench
+import {createScope, scoped} from "std/reactivity";
+import {clone, share, read} from "std/memory";
+import {monotonicNanos} from "std/time";
+import {eprint} from "std/io";
+import {canonicalize} from "std/fs";
+import {join} from "std/path";
+import {flushSlider} from "../src/aperture/slider";
+import {ghsPanel} from "../src/aperture/ghs-panel";
+import {slice} from "std/collections";
+import {GraphBook, ProjectTab, moveGraphNode, selectGraphNode, fromBook, toneControls} from "../src/aperture/session";
+import {currentGhs, resetToneEditor} from "../src/aperture/tone-state";
+import {evaluationPayload} from "../src/aperture/worker";
+import {toString} from "std/text";
+import {Canvas, Event, EventKind, UiRect, Node, UiRenderBackend, UiRenderDrawing, withUiRenderDrawing} from "std/ui";
+import {newViewportPointer} from "../src/viewport_geometry";
+import {graphCanvas, handleGraph, trackGraphSockets, zoomLabel} from "../src/aperture/canvas";
+import {GraphNavigation, activeGraph, newGraphWorkspace, publishGraph, stopGraphWorkspace, syncParameters, draftSources} from "../src/aperture/session";
+import {Socket, inputChoices, linkProblem, socketAt} from "../src/aperture/wiring";
+import {GraphProject, ProcessingGraph, validateGraph, GraphEdge, GraphNode, NodeRevision, NodeSettings, cardHeightFor} from "../src/aperture/graph";
+import {GraphReport, GraphResult} from "../src/aperture/evaluate";
+import {BatchArtifact} from "../src/batch_cache";
+import {Image} from "../src/image";
+import {IntensityHistogram} from "../src/intensity";
+import {intensityPlot} from "../src/intensity_plot";
+import {ProcessId} from "../src/processes";
+import {PreviewRect} from "../src/image_view_state";
+import {DisplayRange} from "../src/tone";
+import {allocate} from "std/raw";
+import {free, fromAddress, readBytes} from "std/ffi";
+import {packedRgbaReady} from "../src/packed_rgba";
+import {ViewportFrame, ViewportTile, ViewportMask, renderViewportTile, fillViewportTile} from "../src/viewport_pixels";
+
+fn input(kind: int, x: float, y: float): Event => new Event {
+    kind: kind, key: 610100, code: 0, x: x, y: y, width: 900.0, height: 700.0, scale: 1.0, seconds: 0.0,
+    text: "", flags: 0, selectionAnchor: 0, selectionFocus: 0
+};
+
+fn paint(node: &Node, canvas: &Canvas): Result<null, string> {
+    const basic = share(new UiRenderBackend {clear: _ => true,
+        rect: (_x, _y, _w, _h, _r, _c) => true, text: (_v, _x, _y, _w, _s, _c) => true,
+        measureText: (_v, _w, _s, _c) => 12.0, semanticText: (_k, _v, _x, _y, _w, _h) => true,
+        buttonRegion: (_k, _v, _x, _y, _w, _h) => true, buttonFocused: _ => false});
+    const drawing = share(new UiRenderDrawing {
+        styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true,
+        measureStyled: (_v, _w, _s, _style, _n) => 12.0,
+        pushClip: (_x, _y, _w, _h) => true, popClip: () => true});
+    match &node {
+        Node.Custom(custom) => {
+            match &custom.drawResult {
+                draw: fn(&Canvas):Result<null, string> => { return withUiRenderDrawing(basic, drawing, () => draw(canvas)); },
+                null => {},
+            }
+        },
+        _ => {},
+    }
+    return Err("Missing graph canvas");
+}
+
+fn record(label: string, start: u64, count: int) {
+    const duration = monotonicNanos() - start;
+    eprint(label + " " + toString(int(duration / u64(count))) + " ns/op");
+}
+
+// A selection or a card drop must not copy the histories in inactive tabs.
+fn measureBook(sample: &ProcessingGraph, projects: int): Result<null, string> {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const graph = new ProcessingGraph {title: "Graph", selected: 1,
+        nodes: slice(sample.nodes, 0, 31), edges: slice(sample.edges, 0, 30)};
+    validateGraph(graph)?;
+    let book = new GraphBook {projects: []};
+    for (let p = 0; p < projects; p += 1) {
+        let project = new GraphProject {title: "Project " + toString(p), version: 2, graphs: []};
+        for (let i = 0; i < projects; i += 1) { project.graphs.pushMove(clone(graph)); }
+        book.projects.pushMove(new ProjectTab {project: project});
+    }
+    session.book.value = book;
+    const prefix = "book/" + toString(projects * projects) + "/";
+    for (let trial = 0; trial < 3; trial += 1) {
+        let clock = monotonicNanos();
+        for (let i = 0; i < 12; i += 1) { moveGraphNode(session, 1, float(i), float(i + 1)); }
+        record(prefix + "drop", clock, 12);
+        clock = monotonicNanos();
+        for (let i = 0; i < 12; i += 1) { selectGraphNode(session, 2 - i % 2); }
+        record(prefix + "select", clock, 12);
+        if !fromBook<bool>(session, state => {
+            const active = &state.projects[state.active];
+            const graph = &active.project.graphs[active.project.active];
+            return active.dirty && graph.selected == 1 && graph.nodes[0].x == 11.0 &&
+                (state.projects.length == 1 || (!state.projects[1].dirty && state.projects[1].project.graphs[0].nodes[0].x == 0.0));
+        }) { return Err("Unexpected edit in an inactive tab"); }
+    }
+    return Ok(null);
+}
+
+fn measure(count: int, revisions: int): Result<null, string> {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const pointer = newViewportPointer();
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: false};
+    session.reducedMotion.value = true;
+    session.studio.prefs.value.grid = 0;
+    session.studio.prefs.value.minimap = true;
+    let graph = activeGraph(session);
+    let report = new GraphReport {results: []};
+    const inputFile = join(canonicalize(".")?, "field.fit")?;
+    let history: NodeRevision[] = [];
+    for (let j = 0; j < revisions; j += 1) {
+        history.pushMove(new NodeRevision {date: "2026-01-01", description: "Edit", settings:
+            new NodeSettings {value: float(j) / 10.0, extra: [0.1, 0.2, 0.3, 0.4]}});
+    }
+    for (let i = 0; i < count; i += 1) {
+        const kind = i == 0 || i == count - 1 ? "source" : (i % 2 == 0 ? "image" : "stretch");
+        let card = new GraphNode {id: i + 1, kind: kind, title: "Input", x: 211.0 * float(i % 32),
+            y: 224.0 * float(i / 32), settings: new NodeSettings {}};
+        if kind == "source" { card.path = inputFile; }
+        if revisions != 0 && kind == "stretch" { card.history = clone(history); }
+        graph.nodes.pushMove(card);
+        if i > 0 && kind != "source" { graph.edges.pushMove(new GraphEdge {from: i, to: i + 1, port: "image"}); }
+        report.results.pushMove(new GraphResult {id: i + 1, state: "cached"});
+    }
+    graph.selected = 1;
+    if count == 512 { measureBook(graph, 1)?; measureBook(graph, 8)?; }
+    const inputSite = new Socket {id: 2, port: "image"};
+    const spare = new Socket {id: count};
+    const name = toString(count) + "/" + toString(revisions) + "/";
+    for (let trial = 0; trial < 3; trial += 1) {
+        let clock = monotonicNanos();
+        const choices = inputChoices(graph, inputSite);
+        if choices.length != 2 || choices[0] != 0 || choices[1] != count - 1 { return Err("Cycle in input choices"); }
+        record(name + "picker", clock, 1);
+        clock = monotonicNanos();
+        for (let i = 0; i < 5; i += 1) {
+            if linkProblem(graph, spare, inputSite, true) != "" { return Err("Expected available input"); }
+        }
+        record(name + "rewire-check", clock, 5);
+    }
+    publishGraph(session, graph, false, true);
+    session.report.value = report;
+    const node = graphCanvas(session, pointer, 900.0, 700.0);
+    const prefix = toString(count) + "/" + toString(revisions) + "/";
+    for (let trial = 0; trial < 3; trial += 1) {
+        const start = monotonicNanos();
+        const text = evaluationPayload(activeGraph(session), 0, session.studio.prefs.peek())?;
+        record(prefix + "request", start, 1);
+        if trial == 0 { eprint(prefix + "request length " + toString(text.length)); }
+    }
+    for (let trial = 0; trial < 3; trial += 1) {
+        session.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+        paint(node, canvas)?;
+        // A press and the first drag step run before the next Draw event.
+        let start = monotonicNanos();
+        for (let i = 0; i < 12; i += 1) {
+            handleGraph(session, pointer, input(EventKind.PointerDown, 2.0, 2.0), canvas);
+            handleGraph(session, pointer, input(EventKind.PointerMove, 12.0, 4.0), canvas);
+            if !read(session.drag, drag => drag.mode == "pan" && drag.active) { return Err("Expected a pan"); }
+            handleGraph(session, pointer, input(EventKind.PointerCancel, 12.0, 4.0), canvas);
+        }
+        record(prefix + "pan-begin", start, 12);
+        session.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+        paint(node, canvas)?;
+        start = monotonicNanos();
+        for (let i = 0; i < 12; i += 1) {
+            handleGraph(session, pointer, input(EventKind.PointerDown, 569.0, 396.0), canvas);
+            if !read(session.drag, drag => drag.id == 1 && drag.mode == "node") { return Err("Expected the selected card"); }
+            handleGraph(session, pointer, input(EventKind.PointerCancel, 569.0, 396.0), canvas);
+        }
+        record(prefix + "reselect", start, 12);
+        start = monotonicNanos();
+        for (let i = 0; i < 12; i += 1) { syncParameters(session); }
+        record(prefix + "sync-parameters", start, 12);
+        let mouse = input(EventKind.PointerMove, 100.0, 210.0);
+        mouse.key = 0;
+        let clock = monotonicNanos();
+        for (let i = 0; i < 300; i += 1) {
+            mouse.x = 70.0 + float(i);
+            trackGraphSockets(session, mouse, true);
+        }
+        record(prefix + "hover", clock, 300);
+        clock = monotonicNanos();
+        for (let i = 0; i < 32; i += 1) {
+            handleGraph(session, pointer, input(EventKind.Scroll, 0.0, i % 2 == 0 ? 5.0 : -5.0), canvas);
+            paint(node, canvas)?;
+            const label = zoomLabel(session, canvas.width, canvas.height);
+            if label == "" { return Err("Missing zoom label"); }
+        }
+        record(prefix + "zoom", clock, 32);
+        session.studio.prefs.value.grid = 1;
+        paint(node, canvas)?;
+        clock = monotonicNanos();
+        for (let i = 0; i < 16; i += 1) { paint(node, canvas)?; }
+        record(prefix + "redraw-grid", clock, 16);
+        session.studio.prefs.value.grid = 0;
+        handleGraph(session, pointer, input(EventKind.PointerDown, 569.0, 396.0), canvas);
+        handleGraph(session, pointer, input(EventKind.PointerMove, 570.0, 406.0), canvas);
+        if !read(session.drag, movement => movement.mode == "node" && movement.active) { return Err("Expected a card drag"); }
+        paint(node, canvas)?;
+        clock = monotonicNanos();
+        for (let i = 0; i < 32; i += 1) {
+            handleGraph(session, pointer, input(EventKind.PointerMove, 570.0 + float(i), 406.0), canvas);
+            paint(node, canvas)?;
+        }
+        record(prefix + "drag", clock, 32);
+        handleGraph(session, pointer, input(EventKind.PointerCancel, 0.0, 0.0), canvas);
+        session.nav.value = new GraphNavigation {zoom: 1.0, focus: true, fold: 0.0};
+        paint(node, canvas)?;
+        clock = monotonicNanos();
+        for (let i = 0; i < 32; i += 1) { paint(node, canvas)?; }
+        record(prefix + "focus", clock, 32);
+        session.nav.value = new GraphNavigation {fold: 0.0};
+        paint(node, canvas)?;
+        clock = monotonicNanos();
+        for (let i = 0; i < 8; i += 1) { paint(node, canvas)?; }
+        record(prefix + "fit", clock, 8);
+    }
+    return Ok(null);
+}
+
+fn measurePacked(frame: &ViewportFrame, tile: &ViewportTile, label: &string): Result<null,string> {
+    const length = tile.width * tile.height * 4;
+    const addr = (unsafe allocate(u64(length))).address();
+    if addr == 0 { return Err("Cannot allocate tile"); }
+    defer { unsafe free(unsafe fromAddress(addr)); }
+    const expected = renderViewportTile(frame, tile)?;
+    if unsafe fillViewportTile(frame, tile, addr, length - 1) { return Err("Accepted short tile"); }
+    if !unsafe fillViewportTile(frame, tile, addr, length) { return Err("Cannot render packed tile"); }
+    const actual = unsafe readBytes(unsafe fromAddress(addr), length)?;
+    for (let i = 0; i < length; i += 1) {
+        if actual[i] != expected[i] { return Err("Unexpected packed tile byte " + toString(i)); }
+    }
+    for (let trial = 0; trial < 3; trial += 1) {
+        const clock = monotonicNanos();
+        for (let i = 0; i < 12; i += 1) {
+            if !unsafe fillViewportTile(frame, tile, addr, length) { return Err("Packed render failed"); }
+        }
+        record("packed/" + label, clock, 12);
+    }
+    return Ok(null);
+}
+
+fn measurePixels(channels: int, overlay: bool): Result<null,string> {
+    const width = overlay ? 3072 : 1024;
+    const height = overlay ? 2048 : 1024;
+    let data: f32[] = [];
+    data.reserve(width * height * channels);
+    for (let i = 0; i < width * height * channels; i += 1) { data.push(f32(float(i % 1021) / 1020.0)); }
+    const image = share(new Image {width: width, height: height, samples: data, channels: channels});
+    let frame = new ViewportFrame {source: clone(image), range: new DisplayRange {black: 0.0, white: 1.0},
+        midtone: overlay ? 0.22 : 0.5};
+    if overlay { frame.mask = new ViewportMask {source: read(image, original => share(clone(original)))}; }
+    const tile = new ViewportTile {region: new PreviewRect {x: 128, y: 0, width: 768, height: 768}, width: 256, height: 256};
+    for (let trial = 0; trial < 3; trial += 1) {
+        const clock = monotonicNanos();
+        for (let i = 0; i < 12; i += 1) {
+            const pixels = renderViewportTile(frame, tile)?;
+            if pixels.length != 256 * 256 * 4 || pixels[3] != u8(255) { return Err("Unexpected tile"); }
+        }
+        record("tile/" + toString(channels) + (overlay ? "/mask" : "/plain"), clock, 12);
+    }
+    if packedRgbaReady() {
+        measurePacked(frame, tile, toString(channels) + (overlay ? "/mask" : "/plain"))?;
+        if overlay {
+            frame.mask = new ViewportMask {source: clone(image), inverted: true};
+            measurePacked(frame, tile, "3/inverted-self")?;
+        }
+    }
+    return Ok(null);
+}
+
+// A tall stack can have hundreds of sockets even though only a few fit
+// in the window. Exercise both a near-socket hover and a drop on the card.
+fn measureStack(): Result<null, string> {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    session.reducedMotion.value = true;
+    session.studio.prefs.value.grid = 0;
+    session.studio.prefs.value.minimap = false;
+    let graph = activeGraph(session);
+    graph.nodes = [];
+    graph.edges = [];
+    const stack = new GraphNode {id: 511, kind: "snr", title: "SNR", slots: 510, settings: new NodeSettings {}};
+    const height = cardHeightFor(stack);
+    for (let i = 1; i <= 510; i += 1) {
+        graph.nodes.pushMove(new GraphNode {id: i, kind: "source", title: "Frame", path: "frame.fit",
+            x: -500.0, y: 26.0 * float(i - 1) - 0.5 * height, settings: new NodeSettings {}});
+        if i < 510 { graph.edges.pushMove(new GraphEdge {from: i, to: stack.id, port: "F" + toString(i)}); }
+    }
+    graph.nodes.pushMove(clone(stack));
+    graph.nodes.pushMove(new GraphNode {id: 512, kind: "image", title: "Image", x: 300.0, settings: new NodeSettings {}});
+    graph.edges.pushMove(new GraphEdge {from: stack.id, to: 512});
+    graph.selected = stack.id;
+    publishGraph(session, clone(graph), false, true);
+    let report = new GraphReport {results: []};
+    for (let i = 510; i >= 1; i -= 1) {
+        report.results.pushMove(new GraphResult {id: i, state: "ready",
+            artifact: new BatchArtifact {path: "frame.fits", bytes: i, sha256: toString(i)}});
+    }
+    session.report.value = report;
+    session.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: false};
+    const node = graphCanvas(session, newViewportPointer(), canvas.width, canvas.height);
+    paint(node, canvas)?;
+    const area = new UiRect {x: 0.0, y: 0.0, width: 174.0, height: height};
+    const source = new Socket {id: 510};
+    for (let trial = 0; trial < 3; trial += 1) {
+        let clock = monotonicNanos();
+        for (let i = 0; i < 20; i += 1) {
+            const hit = socketAt(graph, stack, area, false, 0.0, 49.0 + float(i) * 26.0, source);
+            if hit.port != "F" + toString(i + 1) { return Err("Incorrect stack socket"); }
+        }
+        record("stack/hover", clock, 20);
+        clock = monotonicNanos();
+        for (let i = 0; i < 20; i += 1) {
+            const hit = socketAt(graph, stack, area, false, 80.0, 49.0 + float(i) * 26.0, source);
+            if hit.port != "F510" { return Err("Incorrect free slot"); }
+        }
+        record("stack/drop", clock, 20);
+        clock = monotonicNanos();
+        const choices = inputChoices(graph, new Socket {id: stack.id, port: "F510"});
+        if choices.length != 1 || choices[0] != 509 { return Err("Unexpected choices for stack input"); }
+        record("stack/picker", clock, 1);
+        clock = monotonicNanos();
+        for (let i = 0; i < 8; i += 1) { paint(node, canvas)?; }
+        record("stack/draw", clock, 8);
+        clock = monotonicNanos();
+        for (let i = 0; i < 16; i += 1) {
+            const draft = draftSources(session);
+            if draft == null || draft.inputs.length != 509 || draft.inputs[0].bytes != 1 ||
+                draft.inputs[508].bytes != 509 { return Err("Incorrect SNR draft inputs"); }
+        }
+        record("stack/draft", clock, 16);
+    }
+    return Ok(null);
+}
+
+// Several mouse events can arrive before the next draw. Measure dispatch
+// in isolation, including the final sample in the accompanying gesture tests.
+fn measureCurve(intervals: int): Result<null, string> {
+    let points = "0:0";
+    for (let i = 1; i <= intervals; i += 1) {
+        const value = toString(float(i) / float(intervals));
+        points += "," + value + ":" + value;
+    }
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 232.0, height: 168.0, focused: true};
+    const node = intensityPlot(new IntensityHistogram {bins: [1, 1]}, ProcessId.Curves,
+        ["rgb", "akima", points], 232.0, _ => {});
+    match &node {
+        Node.Custom(plot) => {
+            if !plot.handle(input(EventKind.PointerDown, 121.0, 66.0), canvas) { return Err("Curve point not selected"); }
+            let move = input(EventKind.PointerMove, 121.0, 0.0);
+            const clock = monotonicNanos();
+            for (let i = 0; i < 4096; i += 1) {
+                move.y = 10.0 + float(i % 110);
+                if !plot.handle(move, canvas) { return Err("Curve drag stopped early"); }
+            }
+            record("curve/drag/" + toString(intervals + 1), clock, 4096);
+            if !plot.handle(input(EventKind.PointerUp, 121.0, 37.0), canvas) { return Err("Curve point not released"); }
+        },
+        _ => { return Err("Missing curve controls"); },
+    }
+    return Ok(null);
+}
+
+// Drive the real control in bursts of 32 pointer samples between draws.
+fn measureSlider(): Result<null, string> {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const editor = toneControls(session);
+    resetToneEditor(editor, "ghs");
+    const rows = ghsPanel(session.studio.slider, editor, 360.0, []);
+    match &rows[3] {
+        Node.Row(row) => {
+            match &row.children[1] {
+                Node.Slider(slider) => {
+                    for (let trial = 0; trial < 3; trial += 1) {
+                        const clock = monotonicNanos();
+                        for (let i = 0; i < 4096; i += 1) {
+                            slider.onChange(float(i % 100) * 0.01);
+                            if i % 32 == 31 { flushSlider(session.studio.slider); }
+                        }
+                        record("ghs/drag", clock, 4096);
+                        if currentGhs(editor).strength != 0.95 { return Err("Incorrect GHS strength"); }
+                    }
+                },
+                _ => { return Err("Missing GHS strength"); },
+            }
+        },
+        _ => { return Err("Missing GHS row"); },
+    }
+    return Ok(null);
+}
+
+fn runBench(): Result<null,string> {
+    measureSlider()?;
+    measureCurve(4)?;
+    measureCurve(100)?;
+    measureStack()?;
+    measure(16, 0)?;
+    measure(128, 0)?;
+    measure(512, 8)?;
+    measurePixels(1, false)?;
+    measurePixels(3, false)?;
+    measurePixels(3, true)?;
+    return Ok(null);
+}
+
+async fn main(): int {
+    const scope = createScope();
+    defer { const _ = scope.dispose(); }
+    return scoped<int>(scope, () => match runBench() {Ok(_) => 0, Err(e) => {eprint(e);return 1;}});
+}

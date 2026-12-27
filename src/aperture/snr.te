@@ -1,7 +1,7 @@
 import {tr} from "../localization";
 import {sort} from "std/collections";
 import {isFinite, max, min, round} from "std/math";
-import {clone} from "std/memory";
+import {clone, replace} from "std/memory";
 import {toString, startsWith, trim, slice} from "std/text";
 import {Image, missingSample, rowsTopDown, validateImage} from "../image";
 import {Similarity} from "../geometry";
@@ -197,20 +197,24 @@ fn planStack(count: int, options: &SnrOptions, load: &fn(int):Result<Image,strin
     const cards = clone(first.cards);
     const reference: RegistrationReference | null = options.align ? prepareReference(first)? : null;
     let areas = candidateAreas(options, w, h)?;
+    // Record the reference once, before loading other images. Candidate
+    // comparisons use the extrema over the same frames in every box.
+    if options.background == null {
+        record(new StackFrame {image: first, mapping: new Similarity {}}, areas, true);
+    }
     let transforms: Similarity[] = [];
     for (let i = 0; i < count; i += 1) {
-        if !options.align && options.background != null {
-            // Manually registered boxes need no search or star detection.
+        if i == options.reference || (!options.align && options.background != null) {
             transforms.pushMove(new Similarity {});
             continue;
         }
-        const image = i == options.reference ? clone(first) : load(i)?;
+        const image = load(i)?;
         validateImage(image)?;
         if image.width != w || image.height != h || image.channels != channels || rowsTopDown(image) != topDown {
             return Err(tr("Размер, число каналов и порядок строк должны совпадать у всех кадров SNR"));
         }
         let mapping = new Similarity {};
-        const identity = i == options.reference || !options.align;
+        const identity = !options.align;
         if !identity && reference != null {
             const fit = match registerAgainst(reference, image) {
                 Ok(found) => found,
@@ -250,9 +254,9 @@ export fn integrateSnr(count: int, options: &SnrOptions, load: &fn(int):Result<I
     const size = plane * plan.channels;
     let sum: float[] = [];
     let total: float[] = [];
+    let output: f32[] = [];
     sum.reserve(size);
-    total.reserve(size);
-    for (let i = 0; i < size; i += 1) { sum.push(0.0); total.push(0.0); }
+    for (let i = 0; i < size; i += 1) { sum.push(0.0); }
     let cards = clone(plan.cards);
     const selection = &plan.selection;
     let adaptive = selection.adaptive;
@@ -264,7 +268,7 @@ export fn integrateSnr(count: int, options: &SnrOptions, load: &fn(int):Result<I
         if image.width != plan.width || image.height != plan.height || image.channels != plan.channels || rowsTopDown(image) != plan.topDown {
             return Err(tr("Вход SNR изменился во время расчёта"));
         }
-        const frame = new StackFrame {image: image, mapping: clone(plan.transforms[i])};
+        let frame = new StackFrame {image: image, mapping: clone(plan.transforms[i])};
         const identity = !options.align || i == options.reference;
         // The sparse search only chooses boxes. Measure every reference
         // pixel in those boxes before accumulating the full-size frame.
@@ -278,6 +282,7 @@ export fn integrateSnr(count: int, options: &SnrOptions, load: &fn(int):Result<I
         }
         const ratio = ((options.medianSignal ? light.median : light.mean) - dark.mean) / dark.sigma;
         const weight = ratio * ratio;
+        const priorWeight = weightSum;
         weightSum += weight;
         if !isFinite(weightSum) || ratio <= 0.0 || weight == 0.0 { return Err(tr("Некорректное отношение сигнал/шум")); }
         metrics.pushMove(new SnrMeasure {ratio: ratio, db: 20.0 * unsafe log10Native(ratio), weight: weight});
@@ -285,10 +290,20 @@ export fn integrateSnr(count: int, options: &SnrOptions, load: &fn(int):Result<I
             const offset = k % plane;
             const sample = identity ? float(frame.image.samples[k]) :
                 sampleAt(frame, k - offset, offset % plan.width, offset / plan.width, false);
-            if !isFinite(sample) { continue; }
+            if !isFinite(sample) {
+                // All pixels share a denominator until the first missing
+                // sample. Only the already processed prefix has this weight.
+                if total.length == 0 {
+                    total.reserve(size);
+                    for (let j = 0; j < k; j += 1) { total.push(weightSum); }
+                    for (let j = k; j < size; j += 1) { total.push(priorWeight); }
+                }
+                continue;
+            }
             sum[k] += sample * weight;
-            total[k] += weight;
+            if total.length > 0 { total[k] += weight; }
         }
+        if i + 1 == count { output = replace(frame.image.samples, []); }
     }
     cards.push("HISTORY AP-SNR BG " + boxText(selection.background) + " SIG " + boxText(selection.signal));
     cards.push("HISTORY AP-SNR " + (adaptive ? "adaptive" : options.background != null ? "manual" : "threshold") +
@@ -298,8 +313,9 @@ export fn integrateSnr(count: int, options: &SnrOptions, load: &fn(int):Result<I
         cards.push("HISTORY AP-SNR #" + toString(i + 1) + " SNR " + shortNumber(m.ratio) + " " + shortNumber(m.db) +
             " dB " + shortNumber(100.0 * (m.weight / weightSum)) + "%");
     }
-    let output: f32[] = [];
-    output.reserve(size);
-    for (let i = 0; i < size; i += 1) { output.push(total[i] > 0.0 ? f32(sum[i] / total[i]) : missingSample()); }
+    for (let i = 0; i < size; i += 1) {
+        const denominator = total.length == 0 ? weightSum : total[i];
+        output[i] = denominator > 0.0 ? f32(sum[i] / denominator) : missingSample();
+    }
     return Ok(new Image {width: plan.width, height: plan.height, channels: plan.channels, cards: cards, samples: output});
 }

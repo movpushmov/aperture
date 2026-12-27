@@ -1,8 +1,11 @@
+import {finishPanelResize, flushPanelResize} from "./aperture/studio_state";
+import {flushSlider, frameSlider} from "./aperture/slider";
 import {flushToneDrag} from "./aperture/tone-state";
 import {extensionLabel, extensionParameter, tr, isEnglish} from "./localization";
 import {control, ink, label, muted, panel, primary, processInput} from "./classic_widgets";
 import {reportFailure} from "./diagnostics";
-import {InteractionDelay, postpone, remainingMillis} from "./interaction";
+import {InteractionDelay, postpone, remainingMillis, noteInput} from "./interaction";
+import {nameSheet} from "./aperture/sheet-backdrop";
 import {checkDraft, cancelTask} from "./aperture/session";
 import {scaleWindow, localizeWindow} from "./aperture/compute";
 import {FileMetadata} from "std/fs";
@@ -25,7 +28,7 @@ import {cancelLink} from "./aperture/canvas";
 import {GraphMenu, GraphWorkspace, autosave, chooseSaveGraph, graphFrameInterval, newGraphWorkspace, openGraphProject, openGraphSource,
     stopGraphWorkspace} from "./aperture/session";
 import {GraphHost, graphWorkspaceView, trackGraphToolHover} from "./aperture/workspace";
-import {activeGraph, activeGraphTab, reviewDelivery, shownResult} from "./aperture/session";
+import {activeGraph, fromBook, reviewDelivery, shownResult} from "./aperture/session";
 import {isExtension, loadDelivery} from "./aperture/packages";
 import {openTemplate, startFile} from "./aperture/files_view";
 import {BatchArtifact} from "./batch_cache";
@@ -201,6 +204,19 @@ struct ImageEdit {
     newFrame: bool = false;
     nameHint: string = "result";
 }
+
+// Hidden panels may retain many plugin descriptors or large histograms.
+fn pluginsVisible(viewer: &Viewer): bool => match viewer.plugins.read<bool>(panel => panel.visible) {
+    Ok(visible) => visible, Err(error) => { panic(error); },
+};
+
+fn processesVisible(viewer: &Viewer): bool => match viewer.processes.read<bool>(panel => panel.visible) {
+    Ok(visible) => visible, Err(error) => { panic(error); },
+};
+
+fn hasPanel<T>(panel: &Store<T | null>): bool => match panel.read<bool>(entry => entry != null) {
+    Ok(visible) => visible, Err(error) => { panic(error); },
+};
 
 fn activeDocument(viewer: &Viewer): OpenDocument | null {
     return match viewer.documents.read<OpenDocument | null>(book => findDocument(book, book.activeId)) {
@@ -2136,9 +2152,10 @@ fn pluginDialog(viewer: &Viewer, state: &PluginPanel, hasImage: bool, busy: bool
             parameter: PluginParameter => {
                 const value = state.value ?? parameter.initial;
                 children.pushMove(label(extensionParameter(id, parameter.label) + "   " + toString(value), 13.0, ink));
-                children.pushMove((new Slider {key: 23, label: extensionParameter(id, parameter.label), min: parameter.minimum,
+                const plugins = clone(viewer.plugins);
+                children.pushMove(frameSlider(viewer.graph.studio.slider, new Slider {key: 23, label: extensionParameter(id, parameter.label), min: parameter.minimum,
                     max: parameter.maximum, value: value, accent: primary, track: control, knob: ink,
-                    onChange: value => { target.plugins.value.value = value; }}).render());
+                    onChange: value => { plugins.value.value = value; }}));
             },
             null => {},
         };
@@ -2348,8 +2365,8 @@ fn standardWorkspace(viewer: &Viewer, size: &WorkspaceLayout, session: &Workspac
     let toolbar: Node[] = [
         (new Text {value: tr(apertureName), size: 19.0, bold: true, color: ink, width: 105.0, maxLines: 1}).render(),
         action(1, tr("Открыть FITS/XISF"), 154.0, true, () => chooseFile(target)),
-        action(11, tr("Плагины"), 87.0, viewer.plugins.value.visible, () => pluginPanelVisible(target, true)),
-        action(14, tr("Процессы"), 100.0, viewer.processes.value.visible, () => showProcesses(target)),
+        action(11, tr("Плагины"), 87.0, pluginsVisible(viewer), () => pluginPanelVisible(target, true)),
+        action(14, tr("Процессы"), 100.0, processesVisible(viewer), () => showProcesses(target)),
     ];
     toolbar.pushMove(action(4, tr("Собрать стек"), 114.0, false, () => chooseStack(target)));
     toolbar.pushMove(action(120000, tr("Пакетная обработка"), 175.0, viewer.batch.visible.value, () => openBatchPanel(target)));
@@ -2562,11 +2579,10 @@ fn appendWorkspacePanels(viewer: &Viewer, reply: &WorkspaceReply, size: &WindowS
 
 fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>): Node {
     const target = clone(viewer);
-    const plugins = viewer.plugins.value;
-    const processes = viewer.processes.value;
+    const plugins = pluginsVisible(viewer);
+    const processes = processesVisible(viewer);
     const framePicker = viewer.framePicker.value;
     const stacking = viewer.stackForm.value;
-    const review = viewer.qualityReview.value;
     const batchVisible = viewer.batch.visible.value;
     const documentsVisible = viewer.documentsVisible.value;
     const historyVisible = viewer.historyVisible.value;
@@ -2578,19 +2594,18 @@ fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>): Node 
         },
         null => new WorkspaceSurface {},
     };
-    const reply = currentWorkspaceReply(viewer);
-    const graphOn = viewer.graphVisible.value && (reply == null || reply.mode == LayoutMode.Append);
+    const graphOn = viewer.graphVisible.value && (session?.reply?.mode ?? LayoutMode.Append) == LayoutMode.Append;
     const padding = surface.padding ?? (graphOn ? 0.0 : 14.0);
     const layout = new WorkspaceLayout {width: max(1.0, size.width - 2.0 * padding),
         height: max(1.0, size.height - 2.0 * padding), surface: surface};
     const free = framePicker == null && !batchVisible && stacking == null && !documentsVisible &&
-        !plugins.visible && !processes.visible && !historyVisible;
+        !plugins && !processes && !historyVisible;
     write(animatedGraph, current => { current = graphOn && free; });
     let children: Node[] = [];
     if graphOn {
-        const extension = clone(reply);
+        const extension: WorkspaceReply | null = session == null ? null : clone(session.reply);
         const host = new GraphHost {pointer: clone(viewer.pointer), plugins: () => graphPlugins(target), editor: path => graphEditor(target, path),
-            batch: () => openBatchPanel(target), extension: reply != null,
+            batch: () => openBatchPanel(target), extension: extension != null,
             decorate: (name, nodes, w, h) => graphDecoration(target, extension, name, nodes, w, h)};
         children.pushMove(graphWorkspaceView(viewer.graph, host, new WindowSize {width: layout.width, height: layout.height,
             scale: size.scale, appearance: size.appearance}, free));
@@ -2608,13 +2623,14 @@ fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>): Node 
             return target.graphVisible.value ? openGraphSource(target.graph, path, false) : openDocument(target, path);
         }));
     } else if stacking != null {
+        const review = viewer.qualityReview.value;
         children.pushMove(review == null ? stackDialog(viewer, stacking, size) : qualityDialog(viewer, review, stacking, size));
     } else if documentsVisible {
         children.pushMove(documentsDialog(viewer, size));
-    } else if plugins.visible {
-        children.pushMove(pluginDialog(viewer, plugins, selectedImage(viewer) != null, busy(viewer), size));
-    } else if processes.visible {
-        children.pushMove(processDialog(viewer, processes, size));
+    } else if plugins {
+        children.pushMove(pluginDialog(viewer, viewer.plugins.value, selectedImage(viewer) != null, busy(viewer), size));
+    } else if processes {
+        children.pushMove(processDialog(viewer, viewer.processes.value, size));
     } else if historyVisible {
         children.pushMove(historyDialog(viewer, size));
     }
@@ -2647,7 +2663,7 @@ fn flushWindowChange(viewer: &Viewer, state: &Shared<WindowRestore>) {
 else { fn shortcutKey(): int => Modifier.Control; }
 
 import {toggleStf} from "./aperture/session";
-import {stfShortcut} from "./aperture/preview-nav";
+import {ViewerShortcut, viewerShortcut} from "./viewer_shortcuts";
 fn mountViewer(viewer: &Viewer): Result<null, string> {
     const target = clone(viewer);
     const width = viewer.graphVisible.value ? 1440 : 1180;
@@ -2666,8 +2682,14 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     const appliedLanguage = store(-1);
     const quietAfter = share(u64(0));
     const result = window(tr(apertureName), width, height, event => {
+        if (event.kind == EventKind.KeyDown || event.kind == EventKind.Text || event.kind == EventKind.Preedit) &&
+            viewer.graphVisible.peek() && nameSheet(viewer.graph.modal.peek()) {
+            noteInput(viewer.graph.nameEdits, monotonicNanos());
+        }
         if event.kind == EventKind.Draw || event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp ||
             event.kind == EventKind.KeyDown || event.kind == EventKind.PointerCancel || event.kind == EventKind.Focus {
+            // PointerUp supplies a final position to the slider itself.
+            if event.kind != EventKind.PointerUp { flushSlider(viewer.graph.studio.slider); }
             flushNavigation(viewer);
         }
         if event.kind == EventKind.Scroll || event.kind == EventKind.KeyDown || event.kind == EventKind.Resized ||
@@ -2694,6 +2716,9 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
             write(stfHeld, held => { held = false; });
         }
         if viewer.graphVisible.value { trackGraphToolHover(viewer.graph, renderer, event); }
+        if event.kind == EventKind.Focus && event.key == 0 && event.code == 0 {
+            finishPanelResize(viewer.graph.studio, 0.0, 0.0, true);
+        }
         if event.kind == EventKind.Started || (event.kind == EventKind.Focus && event.key == 0 && event.code != 0) {
             match reducedWindowMotion() {
                 Ok(reduced) => { if viewer.graph.reducedMotion.value != reduced { viewer.graph.reducedMotion.value = reduced; } },
@@ -2705,26 +2730,28 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
             if viewer.graphVisible.value && read(quietAfter, until => monotonicNanos() >= until) { autosave(viewer.graph); }
         }
         if event.kind == EventKind.Draw {
-            if viewer.graphVisible.peek() { read(viewer.graph.tone, editor => { flushToneDrag(editor); }); }
+            if viewer.graphVisible.peek() {
+                flushPanelResize(viewer.graph.studio);
+                read(viewer.graph.tone, editor => { flushToneDrag(editor); });
+            }
             observeWindowSize(viewer, event.width, event.height, event.scale);
         }
-        if event.kind == EventKind.KeyDown && (event.flags & Modifier.Composing) == 0 &&
-            event.code == 68 && (event.flags & 31) == (shortcutKey() | Modifier.Shift) && viewer.framePicker.value == null &&
-            viewer.stackForm.value == null && !viewer.batch.visible.value {
+        const shortcut = viewerShortcut(event, shortcutKey());
+        const commands = shortcut != ViewerShortcut.None && !hasPanel<FramePicker>(viewer.framePicker) &&
+            !hasPanel<StackForm>(viewer.stackForm) && !viewer.batch.visible.value;
+        if commands && shortcut == ViewerShortcut.Documents {
             viewer.graph.menu.value = GraphMenu.Closed;
             if viewer.documentsVisible.value { clearNavigation(viewer); viewer.documentsVisible.value = false; } else { showDocuments(viewer); }
             return 1;
         }
-        if event.kind == EventKind.KeyDown && (event.flags & Modifier.Composing) == 0 && !viewer.documentsVisible.value &&
-            viewer.framePicker.value == null && viewer.stackForm.value == null && !viewer.batch.visible.value &&
-            !viewer.plugins.value.visible && !viewer.processes.value.visible && !viewer.historyVisible.value {
-            if viewer.graphVisible.value && viewer.graph.modal.value == "" && viewer.graph.studio.page.value == "" &&
-                event.code == 27 && viewer.graph.link.value.start.id != 0 {
+        if commands && !viewer.documentsVisible.value && !pluginsVisible(viewer) && !processesVisible(viewer) &&
+            !viewer.historyVisible.value && (!viewer.graphVisible.value || viewer.graph.modal.value == "") {
+            const graphKeys = viewer.graphVisible.value && viewer.graph.studio.page.value == "";
+            if graphKeys && shortcut == ViewerShortcut.Escape && viewer.graph.link.value.start.id != 0 {
                 cancelLink(viewer.graph);
                 return 1;
             }
-            if viewer.graphVisible.value && viewer.graph.modal.value == "" && viewer.graph.studio.page.value == "" &&
-                (stfShortcut(event, shortcutKey()) || stfShortcut(event, Modifier.Control)) {
+            if graphKeys && shortcut == ViewerShortcut.Stretch {
                 // Let focused fields consume Select All before using the global shortcut.
                 if event.key != 0 {
                     match renderer.dispatch(event) {
@@ -2738,25 +2765,24 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
                 }
                 return WindowControl.Redraw;
             }
-            if viewer.graphVisible.value && viewer.graph.modal.value == "" && viewer.graph.studio.page.value == "" &&
-                event.code == 83 && (event.flags & 31) == shortcutKey() {
+            if graphKeys && shortcut == ViewerShortcut.Save {
                 viewer.graph.menu.value = GraphMenu.Closed;
-                if activeGraphTab(viewer.graph).path == "" { startFile(viewer.graph, "save-project"); }
+                if fromBook<bool>(viewer.graph, book => book.projects[book.active].path == "") { startFile(viewer.graph, "save-project"); }
                 else { chooseSaveGraph(viewer.graph, false); }
                 return 1;
             }
-            if event.code == 90 && (!viewer.graphVisible.value || viewer.workspace.value != null) &&
-                ((event.flags & 31) == shortcutKey() || (event.flags & 31) == (shortcutKey() | Modifier.Shift)) {
+            if (shortcut == ViewerShortcut.Undo || shortcut == ViewerShortcut.Redo) &&
+                (!viewer.graphVisible.value || hasPanel<WorkspaceSession>(viewer.workspace)) {
                 takeWorkspaceTextUndo(viewer.inputCache);
                 match renderer.dispatch(event) {
                     Ok(_) => {},
                     Err(error) => { failure.value = error; return -1; },
                 };
                 if takeWorkspaceTextUndo(viewer.inputCache) || ownsWorkspaceInput(viewer.inputCache, event.key) { return 1; }
-                if (event.flags & Modifier.Shift) != 0 { redoEdit(viewer); } else { undoPlugin(viewer); }
+                if shortcut == ViewerShortcut.Redo { redoEdit(viewer); } else { undoPlugin(viewer); }
                 return 1;
             }
-            if event.code == 27 && viewer.workspace.value != null &&
+            if shortcut == ViewerShortcut.Escape && hasPanel<WorkspaceSession>(viewer.workspace) &&
                 (!read(animatedGraph, visible => visible) || viewer.graph.menu.value == GraphMenu.Closed) {
                 if !dismissWorkspaceModal(viewer) { detachWorkspace(viewer); }
                 return 1;

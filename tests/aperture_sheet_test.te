@@ -1,0 +1,144 @@
+import {expect} from "std/testing";
+import {clone, read, share, write} from "std/memory";
+import {Canvas} from "std/ui";
+import {TransitionSnapshotBackend, withTransitionSnapshots} from "std/ui/internal/transition_service";
+import {nameSheet, diagramSheet, releaseLayer, SheetLayer, sheetLayer} from "../src/aperture/sheet-backdrop";
+import {newGraphWorkspace, stopGraphWorkspace} from "../src/aperture/session";
+import {fileDialog, startFile} from "../src/aperture/files_view";
+import {resetEditor} from "std/ui/forms";
+
+struct Counts {captures: int = 0; paints: int = 0; blits: int = 0; releases: int = 0; aborts: int = 0;}
+
+fn fakeBackend(counts: &Shared<Counts>): Shared<TransitionSnapshotBackend> {
+    const data = clone(counts);
+    return share(new TransitionSnapshotBackend {
+        begin: (_x, _y, _w, _h) => write(data, tally => { tally.captures += 1; return u64(tally.captures); }),
+        end: id => id > 0, retain: _ => true,
+        abort: _ => write(data, tally => { tally.aborts += 1; return true; }),
+        release: _ => write(data, tally => { tally.releases += 1; return true; }),
+        draw: (src, _sm, dst, _dm, _x, _y, _w, _h, _cx, _cy, _cw, _ch, _r, _progress, _opacity) =>
+            write(data, tally => { tally.blits += 1; return src == dst && src == u64(tally.captures); }),
+    });
+}
+
+fn render(cache: &Shared<SheetLayer>, area: &Canvas, scale: float, version: u64, counts: &Shared<Counts>) {
+    const result = sheetLayer(cache, area, scale, version, () => {
+        write(counts, tally => { tally.paints += 1; });
+        return Ok(null);
+    });
+    match result { Err(reason) => { panic(reason); }, Ok(_) => {}, }
+}
+
+test "Save sheet reuses only unchanged canvas pixels and releases every replaced image" {
+    const counts = share(new Counts {});
+    const cache = share(new SheetLayer {});
+    withTransitionSnapshots(fakeBackend(counts), () => {
+        let area = new Canvas {x: 0.0, y: 10.0, width: 820.0, height: 580.0, focused: false};
+        for (let i = 0; i < 20; i += 1) { render(cache, area, 1.0, 5, counts); }
+        expect(read(counts, c => c.blits)).toBe(20);
+        expect(read(counts, c => c.paints)).toBe(1);
+        render(cache, area, 1.0, 6, counts);
+        render(cache, area, 2.0, 6, counts);
+        area.width += 2.0;
+        render(cache, area, 2.0, 6, counts);
+        area.y += 1.0;
+        render(cache, area, 2.0, 6, counts);
+        expect(read(counts, c => c.captures)).toBe(5);
+        expect(read(counts, c => c.releases)).toBe(4);
+        area.height = 6000.0;
+        render(cache, area, 2.0, 6, counts);
+        releaseLayer(cache);
+        releaseLayer(cache);
+        expect(read(counts, c => c.paints)).toBe(6);
+        expect(read(counts, c => c.releases)).toBe(5);
+    });
+}
+
+test "An interrupted sheet paint does not leave a live snapshot" {
+    const counts = share(new Counts {});
+    const cache = share(new SheetLayer {});
+    withTransitionSnapshots(fakeBackend(counts), () => {
+        const area = new Canvas {x: 0.0, y: 0.0, width: 320.0, height: 119.0, focused: false};
+        const result = sheetLayer(cache, area, 1.0, 4, () => Err("stopped"));
+        match result { Err(reason) => { expect(reason).toBe("stopped"); }, Ok(_) => { panic("Lost error"); }, }
+        expect(read(counts, c => c.aborts)).toBe(1);
+        render(cache, area, 1.0, 4, counts);
+        releaseLayer(cache);
+        expect(read(counts, c => c.captures)).toBe(2);
+        expect(read(counts, c => c.releases)).toBe(1);
+    });
+}
+
+test "Editing a name preserves graph caches while navigation only expires the backdrop" {
+    const s = newGraphWorkspace();
+    defer {stopGraphWorkspace(s);}
+    startFile(s, "save-project");
+    expect(nameSheet(s.modal.peek())).toBe(true);
+    expect(diagramSheet(s.modal.peek())).toBe(false);
+    const scene = s.sceneRevision.peek();
+    const canvas = s.backdropRevision.peek();
+    resetEditor(s.studio.saveName, "Звёзды");
+    expect(s.backdropRevision.peek()).toBe(canvas);
+    s.nav.value.zoom = 2.0;
+    expect(s.backdropRevision.peek() != canvas).toBe(true);
+    expect(s.sceneRevision.peek()).toBe(scene);
+    s.editingDiagram.value = true;
+    startFile(s, "save-template");
+    expect(diagramSheet(s.modal.peek())).toBe(true);
+    expect(s.editingDiagram.peek()).toBe(false);
+}
+
+import {inputWait, noteInput, InputActivity} from "../src/interaction";
+import {monotonicNanos} from "std/time";
+
+test "Name edits reserve idle time independently for report and preview publication" {
+    const edits = new InputActivity {};
+    const preview = clone(edits);
+    expect(inputWait(edits, 0, 10)).toBe(0);
+    noteInput(edits, 10000000);
+    expect(inputWait(preview, 10000000, 11000000)).toBe(179);
+    noteInput(edits, 179000000);
+    expect(inputWait(preview, 10000000, 358999999)).toBe(1);
+    expect(inputWait(preview, 10000000, 359000000)).toBe(0);
+    for (let i = 0; i < 12; i += 1) { noteInput(edits, u64(400000000 + 100000000 * i)); }
+    expect(inputWait(edits, 400000000, 1600000000)).toBe(0);
+    expect(inputWait(preview, 1400000000, 1600000000)).toBe(80);
+    expect(inputWait(preview, 1400000000, 1680000000)).toBe(0);
+}
+
+test "Opening Save reserves time before the first key without creating an empty preview row" {
+    const s = newGraphWorkspace();
+    defer {stopGraphWorkspace(s);}
+    s.filePreviewRow.value = true;
+    const start = monotonicNanos();
+    startFile(s, "save-project");
+    expect(s.filePreviewRow.peek()).toBe(false);
+    expect(inputWait(s.nameEdits, start, start) > 0).toBe(true);
+    expect(s.currentTask.peek() == null).toBe(true);
+}
+
+import {fieldGraph} from "./save_graph_fixture";
+import {GraphReport, GraphResult} from "../src/aperture/evaluate";
+import {GraphThumbnail, PreviewSlot, publishGraph} from "../src/aperture/session";
+import {PreviewRaster} from "../src/aperture/preview-raster";
+import {PreviewInfo} from "../src/aperture/worker";
+import {PreviewScale} from "../src/aperture/preview_scale";
+import {BatchArtifact} from "../src/batch_cache";
+
+test "A late thumbnail never inserts or removes a row above the focused file name" {
+    const s = newGraphWorkspace();
+    defer { stopGraphWorkspace(s); }
+    publishGraph(s, fieldGraph(3), false, true);
+    startFile(s, "save-project");
+    const rows = fileDialog(s, "save-project", 404.0).length;
+    s.report.value = new GraphReport {results: [new GraphResult {id: 1, state: "cached",
+        artifact: new BatchArtifact {sha256: "field", path: "field.fit", bytes: 1024}}]};
+    s.previews.value = [new PreviewSlot {digest: "field", mask: false, anchor: "", image: new GraphThumbnail {
+        info: new PreviewInfo {width: 240, height: 240, sourceWidth: 512, sourceHeight: 512, channels: 3,
+            scale: new PreviewScale {}}, raster: new PreviewRaster {}}}];
+    expect(fileDialog(s, "save-project", 404.0).length).toBe(rows);
+    startFile(s, "save-project");
+    expect(fileDialog(s, "save-project", 404.0).length).toBe(rows + 1);
+    s.previews.value = [];
+    expect(fileDialog(s, "save-project", 404.0).length).toBe(rows + 1);
+}

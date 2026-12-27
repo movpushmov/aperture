@@ -3,19 +3,19 @@ import {InteractionDelay, postpone, remainingMillis} from "./interaction";
 import {splice} from "std/collections";
 import {clone, read, same, share, write} from "std/memory";
 import {Canvas, Custom, Event, EventKind, Node, UiRect, strokeRect, withClip} from "std/ui";
-import {ImageView} from "std/ui/image";
+import {PreviewRaster, viewportRaster} from "./aperture/preview-raster";
 import {ImageNavigation, PreviewRect} from "./image_view_state";
 import {ViewportAction, ViewportGeometry, ViewportGesture, ViewportPoint, ViewportPointer, ViewportUpdate,
     cancelViewportGesture, insideViewport, intersectViewport, projectViewportRect, sameViewportBounds, sameViewportRegion,
     viewportGeometry, viewportGesture, viewportPointerLocation, visibleViewport, zoomViewport} from "./viewport_geometry";
-import {ViewportFrame, ViewportMask, ViewportTile, renderViewportTile, sameViewportTile, validateViewportFrame,
+import {ViewportFrame, ViewportMask, ViewportTile, sameViewportTile, validateViewportFrame,
     viewportTiles} from "./viewport_pixels";
 
 export {ViewportAction, ViewportPixel, ViewportPointer, newViewportPointer, trackViewportPointer,
     viewportActualSize, viewportFit} from "./viewport_geometry";
 export {ViewportFrame, ViewportMask} from "./viewport_pixels";
 
-struct CachedViewportTile { plan: ViewportTile; image: ImageView; }
+struct CachedViewportTile { plan: ViewportTile; image: PreviewRaster; }
 
 struct ViewportSurfaceState {
     closed: bool = false;
@@ -124,7 +124,7 @@ fn cacheTile(state: &mut ViewportSurfaceState, frame: &ViewportFrame, tile: &Vie
         if sameViewportTile(state.tiles[i].plan, tile) { return Ok(i); }
     }
     if !allowRender { return Ok(-1); }
-    const image = ImageView.fromRgba(tile.width, tile.height, renderViewportTile(frame, tile)?)?;
+    const image = viewportRaster(frame, tile)?;
     state.tiles.pushMove(new CachedViewportTile {plan: clone(tile), image: image});
     return Ok(state.tiles.length - 1);
 }
@@ -163,7 +163,7 @@ fn paintViewport(state: &mut ViewportSurfaceState, frame: &ViewportFrame, view: 
     if plans.length == 0 { return Ok(null); }
     let indexes: int[] = [];
     indexes.reserve(plans.length);
-    // Only the native UI thread can upload ImageViews. During gestures
+    // Only the native UI thread can upload tiles. During gestures
     // reproject cached tiles and the reduced raster. Refine in small slices
     // after the last sample, always making progress once the deadline passes.
     const now = monotonicNanos();

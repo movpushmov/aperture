@@ -1,6 +1,6 @@
 import {tr} from "./localization";
 import {max, min} from "std/math";
-import {read, share} from "std/memory";
+import {read, readWith, share} from "std/memory";
 import {toString} from "std/text";
 import {Canvas, Custom, Event, EventKind, Modifier, Node, UiRect, line, rect, strokeRect, text} from "std/ui";
 import {QualityColumn, QualityDistribution, QualityMark, QualityPlotPoint, QualitySeries, qualityBinCount, qualityBinNumber,
@@ -198,7 +198,7 @@ export fn qualityPlot(series: QualitySeries, mode: QualityPlotMode, metric: Qual
         if histogram {
             if event.x < box.x || event.x > box.x + box.width || event.y < box.y || event.y > box.y + box.height { return false; }
             const fraction = (event.x - box.x) / box.width;
-            index = read(plot, data => read(distribution, bins => qualityDistributionFrame(data, bins.bins.length, fraction, selected)));
+            index = read(plot, data => readWith(distribution, data, (bins, points) => qualityDistributionFrame(points, bins.bins.length, fraction, selected)));
         } else { index = read(plot, data => chartHit(data, box, event, selected)); }
         if index < 0 { return false; }
         if !histogram && (event.flags & Modifier.Alt) != 0 { actions.lock(index); }

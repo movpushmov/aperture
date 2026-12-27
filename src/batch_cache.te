@@ -107,13 +107,20 @@ fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRe
     return Ok(local);
 }
 
-@cfg(os == "windows") {
-    import {Pointer, free, fromAddress, readBytes, utf16, bytes as packedBytes} from "std/ffi";
+@cfg(os == "windows" || os == "macos" || os == "linux") {
+    import {free, fromAddress, readBytes, bytes as packedBytes} from "std/ffi";
     import {addressOf, allocate, sizeOf, copy} from "std/raw";
-    import native fn packFits(out: Pointer, size: int, samples: Pointer, count: int, offset: int, hash: Pointer): int
-        from "aperture_compute.dll" as "ap_fits_pack";
-    import native fn writePacked(name: Pointer, data: Pointer, length: int): int
-        from "aperture_compute.dll" as "ap_fits_publish";
+    @cfg(os == "windows") {
+        import {Pointer, utf16 as nativePath} from "std/ffi";
+        import native fn packFits(out: Pointer, size: int, samples: Pointer, count: int, offset: int, hash: Pointer): int
+            from "aperture_compute.dll" as "ap_fits_pack";
+        import native fn writePacked(name: Pointer, data: Pointer, length: int): int
+            from "aperture_compute.dll" as "ap_fits_publish";
+        fn packedReady(): bool => true;
+    } else {
+        import {utf8 as nativePath} from "std/ffi";
+        import {packedReady, packFits, writePacked} from "./posix_fits";
+    }
 
     fn encodePacked(image: &Image, header: &u8[], data: u64, size: int): Result<string, string> {
         const prefix = packedBytes(header).address();
@@ -133,7 +140,7 @@ fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRe
     }
 
     fn publishPacked(path: &string, data: u64, size: int): Result<bool, string> {
-        const name = utf16(path)?.address();
+        const name = nativePath(path)?.address();
         defer { unsafe free(unsafe fromAddress(name)); }
         if unsafe writePacked(unsafe fromAddress(name), unsafe fromAddress(data), size) != 1 {
             return Err("Cannot publish cached FITS: " + path);
@@ -143,7 +150,7 @@ fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRe
 
     fn storePacked(cache: &BatchCache, key: &string, image: &Image, mirror: &BatchCache | null,
         mask: bool): Result<BatchArtifact | null, string> {
-        if unsafe sizeOf<f32>() != 8 { return Ok(null); }
+        if !packedReady() || unsafe sizeOf<f32>() != 8 { return Ok(null); }
         const header = fitsHeader(image)?;
         const size = header.length + (image.samples.length * 4 + 2879) / 2880 * 2880;
         const data = (unsafe allocate(u64(size))).address();

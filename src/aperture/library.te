@@ -3,7 +3,7 @@ import {sort} from "std/collections";
 import {sha256} from "std/crypto/sha256_stream";
 import {encodeHex} from "std/encoding";
 import {FileKind, canonicalize, metadata, readDirectory, readFileTextBounded} from "std/fs";
-import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
 import {clone} from "std/memory";
 import {isFullyQualified, join} from "std/path";
 import {environment} from "std/platform";
@@ -109,10 +109,10 @@ export fn listLibrary(): Result<LibraryNode[], string> {
     return Ok(entries);
 }
 
-fn libraryWriteMode(path: &string, entry: &LibraryNode, replaceLocal: bool): Result<AtomicWriteMode | null, string> {
+fn libraryWriteMode(path: &string, entry: &LibraryNode, json: &string, replaceLocal: bool): Result<AtomicWriteMode | null, string> {
     if metadata(path)? == null { return Ok(AtomicWriteMode.CreateNew); }
     const previous = loadEntry(path)?;
-    if batchJson(previous)? == batchJson(entry)? { return Ok(null); }
+    if batchJson(previous)? == json { return Ok(null); }
     if replaceLocal && previous.origin == "" && entry.origin == "" && previous.definition.kind == "expression" {
         return Ok(AtomicWriteMode.Replace);
     }
@@ -121,11 +121,12 @@ fn libraryWriteMode(path: &string, entry: &LibraryNode, replaceLocal: bool): Res
 
 export fn installLibraryNode(entry: &LibraryNode, replaceLocal: bool = false): Result<null, string> {
     validateNodeCode(entry.definition)?;
-    const encoded = batchJson(entry)? + "\n";
-    if utf8(encoded)?.length > maximumEntry { return Err(tr("Описание ноды слишком большое")); }
+    const json = batchJson(entry)?;
+    const encoded = utf8(json + "\n")?;
+    if encoded.length > maximumEntry { return Err(tr("Описание ноды слишком большое")); }
     const path = join(writableLibrary()?, entry.definition.id + librarySuffix)?;
-    const mode = libraryWriteMode(path, entry, replaceLocal)?;
-    if mode != null { writeTextAtomic(path, encoded, mode)?; }
+    const mode = libraryWriteMode(path, entry, json, replaceLocal)?;
+    if mode != null { writeBytesAtomic(path, encoded, mode)?; }
     return Ok(null);
 }
 

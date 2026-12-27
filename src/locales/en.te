@@ -4,7 +4,7 @@ import {Map} from "std/maps";
 // Each key has one translation, shared across screens.
 export fn englishCatalog(): Map<string, string> {
     let messages = Map<string, string>.make();
-    messages.reserve(1571);
+    messages.reserve(1576);
     addArchives(messages);
     addAuthor(messages);
     addAuthorView(messages);
@@ -1155,6 +1155,11 @@ fn addWorker(messages: &mut Map<string, string>) {
     messages.set("Некорректный запрос графа", "Invalid graph request");
     messages.set("Неполный отчёт графа", "Incomplete graph report");
     messages.set("Некорректный буфер предпросмотра", "Invalid preview buffer");
+    messages.set("Нет изображения для предпросмотра", "No image to preview");
+    messages.set("Не удалось отобразить предпросмотр", "Cannot draw the preview");
+    messages.set("Не удалось освободить память предпросмотра", "Cannot release the preview buffer");
+    messages.set("Недостаточно памяти для предпросмотра", "Insufficient memory for the preview");
+    messages.set("Не удалось создать предпросмотр", "Cannot create the preview");
     messages.set("Неполный ответ при подготовке миниатюр", "Incomplete thumbnail response");
 }
 
@@ -1251,6 +1256,7 @@ fn addWorkspace2(messages: &mut Map<string, string>) {
     messages.set("Вниз", "Down");
     messages.set("Усреднить по SNR²", "SNR² average");
     messages.set("Импорт кадров", "Import frames");
+    messages.set("Чтение заголовков FITS/XISF…", "Reading FITS/XISF headers…");
     messages.set("Для общей сцены можно выровнять звёзды по первому кадру и сложить серию. Порядок можно менять.", "For a single field, align stars to the first frame and stack the series. You can change the order.");
 }
 

@@ -2,7 +2,7 @@ import {sampleTransfer, drawSamples} from "./plot_samples";
 import {tr} from "./localization";
 import {insert, splice} from "std/collections";
 import {max, min} from "std/math";
-import {clone, read, share, write} from "std/memory";
+import {clone, read, readWith, replace, share, write} from "std/memory";
 import {slice, toString} from "std/text";
 import {Canvas, Custom, Event, EventKind, Modifier, Node, UiRect, line, rect, strokeRect, text} from "std/ui";
 import {CurveInterpolation, CurvePoint, CurveSettings, HistogramSettings, IntensityChannel, IntensityHistogram,
@@ -34,6 +34,7 @@ struct PlotEditor {
     method: CurveInterpolation = CurveInterpolation.Akima;
     points: CurvePoint[] = [];
     original: CurvePoint[] = [];
+    pending: CurvePoint | null = null;
     active: int = -1;
     offsetX: float = 0.0;
     offsetY: float = 0.0;
@@ -187,7 +188,9 @@ fn replacePoints(editor: &mut PlotEditor, points: &CurvePoint[]): bool {
     return false;
 }
 
-fn movePoint(editor: &mut PlotEditor, box: &UiRect, mouseX: float, mouseY: float) {
+// Normalize while the event's canvas is current. Refit the curve only
+// once per draw (or on release if the next draw has not happened yet).
+fn queuePoint(editor: &mut PlotEditor, box: &UiRect, mouseX: float, mouseY: float) {
     if editor.active < 0 || (editor.pointerX == mouseX && editor.pointerY == mouseY) { return; }
     const i = editor.active;
     let x = editor.points[i].x;
@@ -200,12 +203,22 @@ fn movePoint(editor: &mut PlotEditor, box: &UiRect, mouseX: float, mouseY: float
         if valid > previous && valid < next { x = valid; }
     }
     const y = editPrecision(1.0 - (mouseY - box.y) / box.height + editor.offsetY);
-    if x == editor.points[i].x && y == editor.points[i].y { return; }
-    let points = clone(editor.points);
-    points[i] = new CurvePoint {x: x, y: y};
-    replacePoints(editor, points);
     editor.pointerX = mouseX;
     editor.pointerY = mouseY;
+    editor.pending = x == editor.points[i].x && y == editor.points[i].y ? null : new CurvePoint {x: x, y: y};
+}
+
+fn flushPoint(editor: &mut PlotEditor) {
+    const point = replace(editor.pending, null);
+    if point == null { return; }
+    const at = editor.active;
+    if at < 0 { return; }
+    const previous = clone(editor.points[at]);
+    editor.points[at] = point;
+    match makeCurve(editor.channel, editor.method, editor.points) {
+        Ok(curve) => { editor.samples = []; editor.curve = curve; },
+        Err(_) => { editor.points[at] = previous; },
+    }
 }
 
 struct GraphAction { redraw: bool = false; committed: string | null = null; }
@@ -216,6 +229,7 @@ fn editPlot(editor: &mut PlotEditor, event: &Event, canvas: &Canvas): GraphActio
     if event.kind == EventKind.PointerDown {
         if event.x < box.x - 5.0 || event.x > box.x + box.width + 5.0 ||
             event.y < box.y - 5.0 || event.y > box.y + box.height + 5.0 { return new GraphAction {}; }
+        flushPoint(editor);
         const hit = nearestPoint(editor.points, box, event.x, event.y);
         const remove = event.code == 1 || (event.code == 0 && (event.flags & Modifier.Alt) != 0);
         if remove {
@@ -255,19 +269,23 @@ fn editPlot(editor: &mut PlotEditor, event: &Event, canvas: &Canvas): GraphActio
     }
     if editor.active < 0 { return new GraphAction {}; }
     if event.kind == EventKind.PointerMove {
-        movePoint(editor, box, event.x, event.y);
+        queuePoint(editor, box, event.x, event.y);
         return new GraphAction {redraw: true};
     }
     if event.kind == EventKind.PointerUp && event.code == 0 {
-        movePoint(editor, box, event.x, event.y);
+        queuePoint(editor, box, event.x, event.y);
+        flushPoint(editor);
         const changed = pointsChanged(editor.points, editor.original);
         editor.active = -1;
         editor.original = [];
         return new GraphAction {redraw: true, committed: changed ? pointList(editor.points) : null};
     }
     if event.kind == EventKind.PointerCancel || (event.kind == EventKind.Focus && event.code == 0) {
-        const original = clone(editor.original);
-        replacePoints(editor, original);
+        editor.pending = null;
+        if pointsChanged(editor.points, editor.original) {
+            const original = clone(editor.original);
+            replacePoints(editor, original);
+        }
         editor.active = -1;
         editor.original = [];
         return new GraphAction {redraw: true};
@@ -280,8 +298,8 @@ export fn intensityPlot(histogram: &IntensityHistogram, process: ProcessId, argu
     const bars = share(plotBars(histogram, width - 32.0));
     const editor = share(plotEditor(process, arguments));
     const draw: fn(&Canvas):void = canvas => {
-        write(editor, model => { updateSamples(model, canvas.width); });
-        read(bars, counts => { read(editor, model => { drawPlot(canvas, counts, model); }); });
+        write(editor, model => { flushPoint(model); updateSamples(model, canvas.width); });
+        read(bars, counts => { readWith(editor, counts, (model, values) => { drawPlot(canvas, values, model); }); });
     };
     const handle: fn(&Event, &Canvas):bool = (event, canvas) => {
         const action = write(editor, model => editPlot(model, event, canvas));

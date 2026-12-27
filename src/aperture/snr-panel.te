@@ -1,11 +1,12 @@
+import {frameSlider} from "./slider";
 import {tr} from "../localization";
 import {min, max, absFloat, round} from "std/math";
-import {clone} from "std/memory";
+import {clone, read, write} from "std/memory";
 import {toString, split, replaceAll} from "std/text";
-import {Canvas, Column, Custom, Event, EventKind, Node, Scroll, Slider, strokeRect} from "std/ui";
+import {Canvas, Column, Custom, Event, EventKind, Node, Scroll, Slider, requestRedraw, strokeRect} from "std/ui";
 import {SnrArea, SnrOptions, validSnr} from "./snr";
-import {RegionPick, GraphWorkspace, GraphThumbnail, activeGraph, nodePreview, refreshGraphPreview} from "./session";
-import {GraphNode, nodeIndex, graphInput, inputPorts} from "./graph";
+import {RegionPick, GraphWorkspace, GraphThumbnail, fromGraph, nodePreview, refreshGraphPreview} from "./session";
+import {GraphNode, nodeIndex, stackSources} from "./graph";
 import {sourceDisplay} from "./sources";
 import {numberText} from "./values";
 import {action, bar, caption, checkOption, spacer} from "./widgets";
@@ -27,7 +28,7 @@ fn outline(canvas: &Canvas, area: &(SnrArea | null), color: u32) {
 }
 
 export fn pickArea(session: &GraphWorkspace, canvas: &Canvas, event: &Event): bool {
-    let pick = session.region.value;
+    const pick = session.region.peek();
     if pick.mode == 0 || canvas.width <= 0.0 || canvas.height <= 0.0 { return false; }
     const x = max(0.0, min(1.0, (event.x - canvas.x) / canvas.width));
     const y = max(0.0, min(1.0, (event.y - canvas.y) / canvas.height));
@@ -42,7 +43,12 @@ export fn pickArea(session: &GraphWorkspace, canvas: &Canvas, event: &Event): bo
     }
     if event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp { return false; }
     const area = new SnrArea {x: min(x, pick.x), y: min(y, pick.y), w: absFloat(x - pick.x), h: absFloat(y - pick.y)};
-    if event.kind == EventKind.PointerMove { pick.pending = area; session.region.value = pick; return true; }
+    if event.kind == EventKind.PointerMove {
+        // Draw the marquee without invalidating the inspector or draft.
+        write(pick.pending, current => { current = clone(area); });
+        requestRedraw();
+        return true;
+    }
     let s = options(session);
     if area.w * canvas.width >= 2.0 && area.h * canvas.height >= 2.0 {
         if pick.mode == 1 { s.background = area; } else { s.signal = area; }
@@ -65,7 +71,7 @@ fn regionImage(session: &GraphWorkspace, image: &GraphThumbnail, width: float, s
             raster.draw(canvas)?;
             outline(canvas, s.background, accent);
             outline(canvas, s.signal, amber);
-            outline(canvas, pick.pending, green);
+            read(pick.pending, area => { outline(canvas, area, green); });
             return Ok(null);
         }}).render();
 }
@@ -87,23 +93,25 @@ export fn stackReport(summary: &string, width: float, key: u64): Node {
 }
 
 export fn snrPanel(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
-    const graph = activeGraph(session);
-    const ports = inputPorts(node);
-    let ids: int[] = [];
-    for (let i = 0; i < ports.length; i += 1) {
-        const id = graphInput(graph, node.id, ports[i]);
-        if id != 0 { ids.push(id); }
-    }
+    const owner = node.id;
+    const ids = fromGraph<int[]>(session, graph => {
+        const at = nodeIndex(graph, owner);
+        if at < 0 { return []; }
+        return stackSources(graph, graph.nodes[at]);
+    });
     const target = clone(session);
     const s = options(session);
     const count = ids.length;
     let rows = [caption(tr("Усреднение SNR²  ·  ") + toString(count), 15.0, ink, true)];
     if count < 2 { rows.pushMove(caption(tr("Подключите минимум два кадра"), 12.0, amber)); return rows; }
     const index = s.reference;
-    const id = index < count ? ids[index] : 0;
-    const at = nodeIndex(graph, id);
+    const id = index >= 0 && index < count ? ids[index] : 0;
     const reference = nodePreview(session, id);
-    const name = at < 0 ? tr("Выберите опорный кадр") : graph.nodes[at].kind == "source" ? sourceDisplay(graph.nodes[at]) : graph.nodes[at].title;
+    const name = fromGraph<string>(session, graph => {
+        const at = nodeIndex(graph, id);
+        if at < 0 { return tr("Выберите опорный кадр"); }
+        return graph.nodes[at].kind == "source" ? sourceDisplay(graph.nodes[at]) : clone(graph.nodes[at].title);
+    });
     rows.pushMove(bar([action(696001, "‹", 36.0, () => changeReference(target, index <= 0 || index >= count ? count - 1 : index - 1)),
         caption(tr("Опора  ") + toString(index + 1) + " / " + toString(count), 13.0, ink), spacer(),
         action(696002, "›", 36.0, () => changeReference(target, (index + 1) % count))]));
@@ -130,12 +138,13 @@ export fn snrPanel(session: &GraphWorkspace, node: &GraphNode, width: float): No
         action(696007, tr("Сигнал"), cell, () => { target.region.value = new RegionPick {mode: 2}; }, false, mode == 2)]));
     if mode == 0 {
         rows.pushMove(caption(tr("Среднее + медиана ≥ ") + numberText(s.threshold), 13.0, ink));
-        rows.pushMove((new Slider {key: 696008, label: tr("Порог сигнала"), min: 0.0, max: 2.0, step: 0.001,
+        const parameters = clone(session.parameters);
+        rows.pushMove(frameSlider(session.studio.slider, new Slider {key: 696008, label: tr("Порог сигнала"), min: 0.0, max: 2.0, step: 0.001,
             value: s.threshold, width: width, accent: accent, track: field, onChange: value => {
-                let current = options(target);
+                let current = clone(parameters.value.snr) ?? new SnrOptions {};
                 current.threshold = round(value * 1000.0) / 1000.0;
-                target.parameters.value.snr = current;
-            }}).render());
+                parameters.value.snr = current;
+            }}));
         rows.pushMove(checkOption(696009, tr("Если темно, выбирать по контрасту"), width, s.adaptive, () => {
             let current = options(target);
             current.adaptive = !current.adaptive;

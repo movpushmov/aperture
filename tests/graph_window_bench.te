@@ -1,0 +1,428 @@
+import {clone, read, share, write} from "std/memory";
+import {monotonicNanos} from "std/time";
+import {eprint, print} from "std/io";
+import {toString} from "std/text";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {writeBytesAtomic, AtomicWriteMode} from "std/fs/atomic";
+import {join} from "std/path";
+import {GraphReport, GraphResult} from "../src/aperture/evaluate";
+import {Socket} from "../src/aperture/wiring";
+import {loadPreviewRaster, PreviewRaster} from "../src/aperture/preview-raster";
+import {Canvas, Event, EventKind, WindowControl, WindowSize, prepareUiRenderer, requestRedraw, window} from "std/ui";
+import {GraphHost, graphWorkspaceView} from "../src/aperture/workspace";
+import {SourceInput} from "../src/aperture/sources";
+import {AstroFrame} from "../src/formats";
+import {openAuthor} from "../src/aperture/author";
+import {BatchArtifact} from "../src/batch_cache";
+import {PreviewInfo} from "../src/aperture/worker";
+import {PreviewScale} from "../src/aperture/preview_scale";
+import {GraphThumbnail, PreviewSlot} from "../src/aperture/session";
+import {startFile, showShelf} from "../src/aperture/files_view";
+import {resetEditor} from "std/ui/forms";
+import {GraphMenu, GraphBook, ProjectTab, GraphFrameChoice, GraphWorkspace, GraphNavigation, GraphDrag, fromBook, fromGraph, newGraphWorkspace, stopGraphWorkspace, publishGraph, syncParameters} from "../src/aperture/session";
+import {projectExtension, loadGraphProject, validateGraphProject, GraphEdge, GraphNode, GraphProject, ProcessingGraph, NodeSettings} from "../src/aperture/graph";
+import {newViewportPointer} from "../src/viewport_geometry";
+import {handleGraph} from "../src/aperture/canvas";
+import {scoped, createScope} from "std/reactivity";
+
+import {fieldGraph} from "./save_graph_fixture";
+
+fn populate(session: &GraphWorkspace, count: int) {
+    const graph = fieldGraph(count);
+    publishGraph(session, graph, false, true);
+    syncParameters(session);
+}
+
+// Exercise the same packed preview and drawing provider as the inspector.
+// Delete the worker file before drawing so only the imported pixels remain.
+fn makeRaster(): Result<PreviewRaster, string> {
+    const work = createDirectory(new TempOptions {prefix: "aperture-render-"})?;
+    defer {const _ = work.cleanup();}
+    const path = join(work.path(), "sample.rgba")?;
+    let pixels: u8[] = [];
+    pixels.reserve(240 * 240 * 4);
+    for (let y = 0; y < 240; y += 1) {
+        for (let x = 0; x < 240; x += 1) {
+            pixels.push(u8(x));
+            pixels.push(u8(y));
+            pixels.push(u8(180));
+            pixels.push(u8(255));
+        }
+    }
+    writeBytesAtomic(path, pixels, AtomicWriteMode.CreateNew)?;
+    return loadPreviewRaster(path, 240, 240);
+}
+
+fn progress(frame: int): GraphReport {
+    let report = new GraphReport {results: []};
+    for (let i = 1; i <= 511; i += 1) {
+        report.results.pushMove(new GraphResult {id: i, state: i < frame ? "cached" : i == frame ? "running" : "queued"});
+    }
+    return report;
+}
+
+fn populateStack(session: &GraphWorkspace) {
+    let graph = new ProcessingGraph {title: "Stack", nodes: [], edges: [], selected: 511};
+    for (let i = 1; i <= 510; i += 1) {
+        graph.nodes.pushMove(new GraphNode {id: i, title: "Frame", kind: "source", path: "Field" + toString(i) + ".fit",
+            x: -340.0, y: float(i - 255) * 26.0, settings: new NodeSettings {}});
+        if i < 510 {graph.edges.pushMove(new GraphEdge {from: i, to: 511, port: "F" + toString(i)});}
+    }
+    graph.nodes.pushMove(new GraphNode {id: 511, title: "SNR", kind: "snr", slots: 510, settings: new NodeSettings {}});
+    graph.nodes.pushMove(new GraphNode {id: 512, title: "Result", kind: "image", x: 340.0, settings: new NodeSettings {}});
+    graph.edges.pushMove(new GraphEdge {from: 511, to: 512});
+    publishGraph(session, graph, false, true);
+    syncParameters(session);
+}
+
+fn sourceList(session: &GraphWorkspace, multi: bool) {
+    let frames: AstroFrame[] = [];
+    let inputs: SourceInput[] = [];
+    for (let i = 0; i < 510; i += 1) {
+        const name = "Light " + toString(i);
+        frames.pushMove(new AstroFrame {index: i, width: 3072, height: 2048, channels: 1, sampleFormat: "Float32", name: name});
+        inputs.pushMove(new SourceInput {path: name + ".fits", frame: clone(frames[i])});
+    }
+    session.listOffset.value = 0.0;
+    if multi {
+        session.retryFrame.value = new GraphFrameChoice {frames: frames, picked: [clone(inputs[0])], path: "stack.xisf"};
+        session.modal.value = "frames";
+    } else {
+        session.channels.value = inputs;
+        session.modal.value = "channels";
+    }
+}
+
+fn populateShelf(session: &GraphWorkspace) {
+    session.modal.value = "";
+    session.channels.value = [];
+    populate(session, 31);
+    let sample = fromGraph<ProcessingGraph>(session, graph => clone(graph));
+    let items: ProcessingGraph[] = [];
+    for (let i = 0; i < 80; i += 1) {
+        sample.title = "Saved " + toString(i + 1);
+        items.pushMove(clone(sample));
+    }
+    let book = new GraphBook {projects: []};
+    for (let i = 0; i < 8; i += 1) {
+        let project = new GraphProject {title: "Project " + toString(i), graphs: [], version: 2};
+        for (let j = 0; j < 8; j += 1) {project.graphs.pushMove(clone(items[i * 8 + j]));}
+        book.projects.pushMove(new ProjectTab {project:project, dirty:i%2==1});
+    }
+    session.book.value = book;
+    showShelf(session, items);
+}
+
+fn prepareSave(s: &GraphWorkspace, group: int, image: &PreviewRaster) {
+    s.menu.value = GraphMenu.Closed;
+    s.modal.value = "";
+    populate(s, group == 20 ? 31 : 511);
+    s.nav.value = group == 22 ? new GraphNavigation {zoom: 1.0, fold: 0.0} : new GraphNavigation {fold: 0.0};
+    s.report.value = new GraphReport {results: [new GraphResult {id: 1, state: "cached",
+        artifact: new BatchArtifact {sha256: "field", path: "field.fit", bytes: 1024}}]};
+    s.previews.value = [new PreviewSlot {digest: "field", mask: false, anchor: "", image: new GraphThumbnail {
+        info: new PreviewInfo {width: 240, height: 240, sourceWidth: 4096, sourceHeight: 4096, channels: 3, scale: new PreviewScale {}},
+        raster: clone(image)}}];
+    startFile(s, group == 22 ? "export-image" : group == 23 ? "save-template" : group == 24 ? "export-project" : "save-project");
+    resetEditor(s.studio.saveName);
+    if group == 26 {
+        s.book.mutate(book => { book.projects[book.active].project.graphs[book.projects[book.active].project.active].selected = 64; });
+        s.studio.rangeStart.value = 2;
+        s.studio.exposed.value = 31;
+        resetEditor(s.nodeName);
+        s.modal.value = "export-node";
+    } else if group == 27 {
+        resetEditor(s.projectName);
+        s.modal.value = "new-project";
+    } else if group == 28 || group == 29 {
+        s.modal.value = "";
+        openAuthor(s, 1);
+        s.currentCode.value = 2;
+        resetEditor(s.nodeName);
+        resetEditor(s.studio.source);
+    }
+}
+
+@cfg(os == "macos") {
+    import {environment, executablePath} from "std/platform";
+    import {parent} from "std/path";
+    import {Pointer, fromAddress} from "std/ffi";
+    import {codecHandle} from "../src/native_codec";
+    import {resolve} from "../src/native_symbols";
+    import {requestFocus} from "std/ui";
+
+    import native fn nextKey(callback: Pointer, length: int): int from "pointer";
+    import native fn sending(callback: Pointer): int from "pointer";
+
+    // Build the AppKit fixture beside the benchmark. Run it with
+    // APERTURE_BENCH_KEYS=save, template, image or long for the focused path.
+    // Use roundtrip only with a disposable APERTURE_HOME (preferences are written).
+    fn keyProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, mode: &string): Result<null, string> {
+        const path = join(parent(executablePath()?)? ?? "", "save_name_events.dylib")?;
+        const handle = codecHandle(path)?;
+        if handle == 0 { return Err("Build save_name_events.dylib beside the benchmark"); }
+        const driver = resolve(handle, "ap_save_name_frame")?;
+        const origin = resolve(handle, "ap_save_name_sending")?;
+        s.reducedMotion.value = false;
+        prepareSave(s, mode == "template" ? 23 : mode == "image" ? 22 : mode == "small" ? 20 :
+            mode == "node" ? 26 : mode == "project" ? 27 : 21, image);
+        const field = mode == "node" ? clone(s.nodeName) : mode == "project" ? clone(s.projectName) : clone(s.studio.saveName);
+        const fieldKey = mode == "node" ? u64(660031) : mode == "project" ? u64(610453) : u64(660018);
+        const saving = mode == "roundtrip";
+        const work = createDirectory(new TempOptions {prefix: "aperture-typing-"})?;
+        defer { const _ = work.cleanup(); }
+        const saved = join(work.path(), "Звёзды" + projectExtension)?;
+        if saving {
+            if (environment("APERTURE_HOME")? ?? "") == "" { return Err("Provide a temporary APERTURE_HOME"); }
+            const source = join(work.path(), "field.fit")?;
+            s.book.mutate(book => { book.projects[0].project.graphs[0].nodes[0].path = source; });
+            fromBook<Result<null, string>>(s, book => validateGraphProject(book.projects[0].project))?;
+            s.studio.destination.value = work.path();
+        }
+        if mode == "long" {
+            resetEditor(s.studio.saveName, "Орион_01_LRGB_1200s_Mosaic_01_Calibrated_Registered_Stacked_ChannelCombination_Processed_v1_");
+        }
+        const renderer = prepareUiRenderer(new WindowSize {width: 1440.0, height: 900.0},
+            size => graphWorkspaceView(s, host, size, true), () => requestRedraw())?;
+        defer { const _ = renderer.close(); }
+        const ready = share(false);
+        const edits = share(0);
+        const outside = share(0);
+        window("Aperture input test", 1440, 900, e => {
+            if e.kind == EventKind.KeyDown || e.kind == EventKind.KeyUp ||
+                e.kind == EventKind.Text || e.kind == EventKind.Preedit {
+                const step = unsafe sending(unsafe fromAddress(origin));
+                if step == 0 {
+                    write(outside, n => { n += 1; });
+                    return WindowControl.None;
+                }
+                if e.kind == EventKind.Text || (e.kind == EventKind.KeyDown && e.code == 8) {
+                    const edit = write(edits, n => { n += 1; return n; });
+                    if e.key != fieldKey || (step < 41 ? step : 41) != edit {
+                        eprint("Unexpected delivery on synthetic stroke " + toString(step));
+                        return -1;
+                    }
+                }
+            }
+            const before = monotonicNanos();
+            const code = match renderer.dispatch(e) { Ok(v) => v, Err(error) => { eprint(error); return -1; } };
+            if e.kind == EventKind.Draw {
+                if !read(ready, value => value) {
+                    match requestFocus(fieldKey) {
+                        Ok(focused) => { if !focused { return WindowControl.Redraw; } },
+                        Err(error) => { eprint(error); return -1; },
+                    }
+                    write(ready, value => { value = true; });
+                }
+                eprint("KEYDRAW 0 " + toString(int((monotonicNanos() - before) / 1000)));
+                const done = unsafe nextKey(unsafe fromAddress(driver), field.peek().text().length);
+                if done < 0 { eprint("Edit events " + toString(read(edits, n => n))); return -1; }
+                if done > 0 {
+                    if field.peek().text() != "Звёзды" { eprint("Incorrect replacement"); return -1; }
+                    if read(edits, n => n) != 41 { eprint("Unexpected edit count"); return -1; }
+                    if saving {
+                        let click = clone(e);
+                        click.kind = EventKind.Activate;
+                        click.key = 660019;
+                        const start = monotonicNanos();
+                        match renderer.dispatch(click) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; } }
+                        eprint("WRITE " + toString(int((monotonicNanos() - start) / 1000)));
+                        if s.modal.peek() != "" { eprint(s.notice.peek()); return -1; }
+                    }
+                    return WindowControl.Close;
+                }
+            }
+            return code;
+        })?;
+        if saving {
+            const project = loadGraphProject(saved)?;
+            if project.title != "Звёзды" || project.graphs.length != 1 || project.graphs[0].nodes.length != 511 ||
+                (project.graphs[0].nodes[1].history ?? []).length != 8 {
+                return Err("Saved project did not round-trip the name, graph and history");
+            }
+        }
+        eprint("OUTSIDE " + toString(read(outside, n => n)));
+        print("DONE AppKit");
+        return Ok(null);
+    }
+    fn keyMode(): Result<string, string> => Ok(environment("APERTURE_BENCH_KEYS")? ?? "");
+} else {
+    fn keyMode(): Result<string, string> => Ok("");
+    fn keyProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, mode: &string): Result<null, string> =>
+        Err("AppKit is unavailable");
+}
+
+fn run(): Result<null, string> {
+    const image = makeRaster()?;
+    defer {const _ = image.close();}
+    const s = newGraphWorkspace();
+    defer {stopGraphWorkspace(s);}
+    s.reducedMotion.value=true;
+    s.studio.prefs.value.grid=1;
+    s.studio.prefs.value.minimap=true;
+    populate(s,31);
+    const pointer=newViewportPointer();
+    const host=new GraphHost {pointer:clone(pointer),plugins:()=>{},editor:_=>{},batch:()=>{}};
+    const mode = keyMode()?;
+    if mode != "" { return keyProbe(s, host, image, mode); }
+    const step=share(0);
+    const last=share(u64(0));
+    const builds=share(0);
+    const renderer=prepareUiRenderer(new WindowSize {width:1260.0,height:740.0},size=>{
+        write(builds, n=>{n+=1;});
+        return graphWorkspaceView(s,host,size,true);
+    },()=>requestRedraw())?;
+    defer {const _=renderer.close();}
+    return window("Aperture · scroll benchmark",1260,740,e=>{
+        if e.kind==EventKind.Frame {return WindowControl.Redraw;}
+        if e.kind!=EventKind.Draw {return WindowControl.None;}
+        const index=write(step,n=>{n+=1;return n-1;});
+        const frame=index%26;
+        const group=index/26;
+        if group>=30 {print("DONE "+toString(read(builds,n=>n)));return WindowControl.Close;}
+        if frame==0 {
+            if group==1 {populate(s,511);}
+            write(s.drag,d=>{d=new GraphDrag {};});
+            s.nav.value = group==2 ? new GraphNavigation {fold:0.0} :
+                new GraphNavigation {zoom:1.0,fold:0.0,focus:group==3};
+            if group==5 {s.studio.prefs.value.minimap=false;s.studio.prefs.value.grid=0;}
+            if group==6 {
+                s.studio.prefs.value.minimap=true;
+                s.studio.prefs.value.grid=1;
+                s.picker.value=new Socket {id:510, port:"image"};
+            }
+            if group==8 {s.modal.value="";}
+            if group==9 {s.report.value=null;}
+            if group==10 {populateStack(s);}
+            if group==11 {s.tab.value=1;}
+            if group==12 {populate(s,511);s.tab.value=0;s.listOffset.value=0.0;s.modal.value="nodes";}
+            if group==13 {s.picker.value=new Socket {id:510, port:"image"};s.listOffset.value=0.0;s.modal.value="pick-output";}
+            if group==14 || group==15 {sourceList(s, group==15);}
+            if group==16 {populateShelf(s);}
+            if group==19 {s.studio.page.value="";}
+            if group>=20 {prepareSave(s,group,image);}
+        }
+        const now=monotonicNanos();
+        const delta=write(last,t=>{const dt=now-t;t=now;return dt;});
+        const before=read(builds,n=>n);
+        if group>=20 && frame>0 {
+            let key=clone(e);
+            key.key=group==26 ? u64(660031) : group==27 ? u64(610453) : group==28 ? u64(640040) :
+                group==29 ? u64(640034) : u64(660018);
+            key.kind=frame<=16 ? EventKind.Text : EventKind.KeyDown;
+            key.code=frame<=16 ? 0 : 8;
+            key.text=frame>16 ? "" : group==25 && frame==1 ? "2026_01_01_Orion_LRGB_1200s_Mosaic_01_Calibrated_Registered_Stacked_ChannelCombination_Processed_v1_" : "Я";
+            match renderer.dispatch(key) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
+            print("EDIT "+toString(group)+" "+toString(int((monotonicNanos()-now)/1000)));
+        }
+        // Exercise the cost of constructing and closing the actual dialogs.
+        if group==6 || group==7 {
+            s.modal.value=frame%2==0 ? (group==6 ? "pick-output" : "nodes") : "";
+        }
+        if group==8 {s.report.value=progress(frame*20+1);}
+        if group==10 {s.tab.value=frame%2==0 ? 1 : 0;}
+        const startKey = group==11 ? u64(693000) : group==12 ? u64(610800) : u64(675000);
+        const endKey = startKey + (group==11 ? u64(509) : group==12 ? u64(510) : u64(254));
+        if group==17 {
+            let zoom=clone(e);
+            zoom.kind=EventKind.Activate;
+            zoom.key=frame%2==0 ? u64(660063) : u64(660062);
+            match renderer.dispatch(zoom) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
+            if s.studio.shelfZoom.peek()!=(frame%2==0 ? 1.25 : 1.0) {eprint("Missed shelf zoom");return -1;}
+        }
+        if group==18 {resetEditor(s.studio.query, frame==25 ? "Saved 80" : frame%2==0 ? "Saved 7" : "");}
+        if group==19 {s.menu.value=frame%2==0 ? GraphMenu.Projects : GraphMenu.Closed;}
+        if group>=11 && group<=16 && frame>0 {
+            let move=clone(e);
+            move.kind=EventKind.PointerMove;
+            move.key=0;
+            if frame==1 {
+                // Native anchor coordinates intentionally exclude modal controls.
+                move.x=e.width*0.5;
+                move.y=e.height*0.5;
+                if group==11 || group==16 {
+                    const first=renderer.visibleButtonBounds(group==16 ? u64(661000) : startKey);
+                    if first==null {eprint("Missing first button in "+toString(group));return -1;}
+                    move.x=first.x+first.width*0.5;
+                    move.y=first.y+first.height*0.5;
+                }
+                match renderer.dispatch(move) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
+            }
+            move.kind=EventKind.Scroll;
+            move.x=0.0;
+            move.y=frame==24 ? -50000.0 : frame==25 ? (group==11 ? 50000.0 : 0.0) : -18.0;
+            match renderer.dispatch(move) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
+        }
+        if frame!=0 {
+            const surface=read(s.lastCanvas,v=>clone(v));
+            if surface==null {eprint("No graph");return -1;}
+            if group==0 || group==1 || group==5 {
+                const wheel=new Event {kind:EventKind.Scroll,key:610100,code:0,x:0.0,y:frame%10<5 ? 9.0:-9.0,
+                    width:e.width,height:e.height,scale:e.scale,seconds:e.seconds,text:"",flags:0,selectionAnchor:0,selectionFocus:0};
+                handleGraph(s,pointer,wheel,surface);
+            }
+            if group==4 {write(s.drag,d=>{d=new GraphDrag {active:true,mode:"node",id:1,x:float(frame)*3.0,y:float(frame)};});}
+        }
+        match renderer.dispatch(e) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
+        if group==9 {
+            const box=new Canvas {x:910.0,y:120.0,width:240.0,height:240.0,focused:false};
+            match image.draw(box) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
+        }
+        if group==18 && frame==25 && renderer.visibleButtonBounds(661079)==null {
+            eprint("Missing filtered template");return -1;
+        }
+        if group>=12 && group<=16 && frame==25 {
+            let activate=clone(e);
+            activate.kind=EventKind.Activate;
+            activate.key=group==14 ? u64(691018) : group==15 ? u64(612509) : group==16 ? u64(661079) : endKey;
+            match renderer.dispatch(activate) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
+            if group==14 {
+                const changed=s.channels.peek();
+                if changed[508].frame.index!=509 || changed[509].frame.index!=508 {eprint("Frame swap failed");return -1;}
+            } else if group==15 {
+                const selected=s.channels.peek();
+                if s.modal.peek()!="channels" || selected.length!=2 || selected[1].frame.index!=509 {
+                    eprint("Frame selection failed");return -1;
+                }
+            } else if group==16 {
+                const picked=s.studio.graph.peek();
+                if s.studio.selected.peek()!=79 || picked==null || !read(picked, diagram=>diagram.graph.title=="Saved 80") {
+                    eprint("Selected wrong template");return -1;
+                }
+            } else if s.modal.value!="" || (group==12 && fromGraph<int>(s,graph=>graph.selected)!=511) {
+                eprint("Failed to activate the last item in "+toString(group));return -1;
+            }
+        }
+        if group==11 && frame>=24 {
+            const expected=frame==24 ? endKey : startKey;
+            if renderer.visibleButtonBounds(expected)==null {
+                eprint("Missing item "+toString(expected)+" after wheel in "+toString(group));return -1;
+            }
+            if frame==24 {
+                let activate=clone(e);
+                activate.kind=EventKind.Activate;
+                activate.key=endKey;
+                match renderer.dispatch(activate) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
+                if s.modal.peek()!="pick-output" || s.picker.peek().port!="F510" {eprint("Wrong SNR slot");return -1;}
+                s.modal.value="";
+            }
+        }
+        const duration=monotonicNanos()-now;
+        if group>=20 && frame>0 {
+            print("REBUILD "+toString(group)+" "+toString(read(builds,n=>n)-before));
+            if frame==25 {
+                const expected=group==25 ? "2026_01_01_Orion_LRGB_1200s_Mosaic_01_Calibrated_Registered_Stacked_ChannelCombination_Processed_v1_ЯЯЯЯЯЯ" : "ЯЯЯЯЯЯЯ";
+                const field=group==26 || group==28 ? clone(s.nodeName) : group==27 ? clone(s.projectName) :
+                    group==29 ? clone(s.studio.source) : clone(s.studio.saveName);
+                if field.peek().text()!=expected {eprint("Missed text edit in "+toString(group));return -1;}
+            }
+        }
+        if frame>=6 {print("SAMPLE "+toString(group)+" "+toString(int(duration/1000))+" "+toString(int(delta/1000)));}
+        return WindowControl.RequestFrame;
+    });
+}
+async fn main():int {
+    const scope=createScope();
+    defer {const _=scope.dispose();}
+    return scoped<int>(scope,()=>match run(){Ok(_)=>0,Err(e)=>{eprint(e);return 1;}});
+}

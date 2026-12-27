@@ -1,6 +1,7 @@
 import {tr} from "../localization";
 import {clone, read} from "std/memory";
 import {Store} from "std/reactivity";
+import {VirtualList} from "std/ui/kit/virtual";
 import {monotonicNanos} from "std/time";
 import {Align, Button, Canvas, Column, Font, Icon, Justify, Node, Row, Text, TextInput,
     TextInputMode, path, rect, strokeRect, styledText} from "std/ui";
@@ -31,6 +32,24 @@ export fn action(key: u64, label: &string, width: float, press: fn(): void, prim
 export fn menuItem(key: u64, label: &string, width: float, press: fn(): void, active: bool = false): Node =>
     (new Button {key: key, value: label, width: width, height: 28.0, size: 12.5, radius: 6.0,
         padding: 9.0, color: active ? accent : ink, background: active ? tint : u32(0), onClick: press}).render();
+
+// Fixed-height controls in a long graph should cost about one viewport.
+// The renderer keeps the same rows during small wheel deltas; stable keys
+// also keep pointer and keyboard activation mapped to the underlying item.
+export fn windowedRows(key: u64, firstKey: u64, width: float, height: float, count: int,
+    step: float, offset: &Store<float>, item: fn(int, u64): Node, indices: Shared<int[]> | null = null): Node {
+    if count <= 0 || height <= 0.0 { return gap(0.0); }
+    const rows = (new VirtualList {
+        key: key, height: height, count: count, rowHeight: step, overscan: 4,
+        offset: clone(offset), keyAt: i => {
+            if indices == null { return Ok(firstKey + u64(i)); }
+            const row = read(indices, order => order[i]);
+            return Ok(firstKey + u64(row));
+        },
+        row: (_i, id) => Ok(item(int(id - firstKey), id))
+    }).render();
+    return (new Column {width: width, height: height, padding: 0.0, gap: 0.0, children: [rows]}).render();
+}
 
 export fn bar(children: Node[], gap: float = 6.0): Node =>
     (new Row {children: children, gap: gap, align: Align.Center}).render();

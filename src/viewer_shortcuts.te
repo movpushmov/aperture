@@ -1,0 +1,18 @@
+import {Event, EventKind, Modifier} from "std/ui";
+import {stfShortcut} from "./aperture/preview-nav";
+
+export enum ViewerShortcut {None, Documents, Escape, Stretch, Save, Undo, Redo}
+
+// Classify before reading any dialog, plugin or document state. In particular,
+// KeyDown for a letter, Delete or an arrow stays on the focused input path.
+export fn viewerShortcut(e: &Event, primary: int): ViewerShortcut {
+    if e.kind != EventKind.KeyDown || (e.flags & Modifier.Composing) != 0 { return ViewerShortcut.None; }
+    const mods = e.flags & 31;
+    if e.code == 27 { return ViewerShortcut.Escape; }
+    if e.code == 68 && mods == (primary | Modifier.Shift) { return ViewerShortcut.Documents; }
+    if stfShortcut(e, primary) || stfShortcut(e, Modifier.Control) { return ViewerShortcut.Stretch; }
+    if e.code == 83 && mods == primary { return ViewerShortcut.Save; }
+    if e.code == 90 && mods == primary { return ViewerShortcut.Undo; }
+    if e.code == 90 && mods == (primary | Modifier.Shift) { return ViewerShortcut.Redo; }
+    return ViewerShortcut.None;
+}

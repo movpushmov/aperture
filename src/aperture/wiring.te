@@ -1,9 +1,10 @@
 import {tr} from "../localization";
-import {absFloat, max, min} from "std/math";
+import {absFloat, floor, max, min} from "std/math";
+import {toString} from "std/text";
 import {clone} from "std/memory";
 import {UiRect} from "std/ui";
-import {GraphEdge, GraphNode, ProcessingGraph, acceptsNodeMask, cardHeightFor, connectGraph,
-    graphInput, imagePorts, inputPorts, stackSlot, isImage, multiInput, nodeIndex, portLabel, producesMask} from "./graph";
+import {GraphEdge, GraphNode, ProcessingGraph, acceptsNodeMask, cardHeightFor, checkConnection, availableImages,
+    graphInput, imagePorts, inputPorts, stackRows, stackSlot, isImage, multiInput, nodeIndex, portLabel, producesMask} from "./graph";
 
 // Only the reusable output of an image and the declared inputs of an
 // operation are interactive. Producer links are immutable.
@@ -40,6 +41,31 @@ export fn portY(node: &GraphNode, slot: int, name: &string): float {
 
 export fn portX(box: &UiRect, reverse: bool, output: bool): float => reverse == output ? box.x : box.x + box.width;
 
+// A stack has evenly spaced inputs. A direct port hit takes precedence
+// over a body drop, which chooses the nearest unoccupied slot.
+fn stackSocket(graph: &ProcessingGraph, node: &GraphNode, area: &UiRect, y: float,
+    atInput: bool, radius: float, drop: bool): Socket {
+    const scale = area.height / cardHeightFor(node);
+    const first = area.y + 49.0 * scale;
+    const step = 26.0 * scale;
+    if atInput {
+        const nearest = min(node.slots - 1, max(0, int(floor((y - first) / step + 0.5))));
+        if absFloat(y - (first + float(nearest) * step)) <= radius {
+            return new Socket {id: node.id, port: "F" + toString(nearest + 1)};
+        }
+    }
+    if !drop { return new Socket {}; }
+    const rows = stackRows(graph, node);
+    let best = area.height + radius;
+    let free = 0;
+    for (let i = 0; i < rows.length; i += 1) {
+        if rows[i] >= 0 { continue; }
+        const delta = absFloat(y - (first + float(i) * step));
+        if delta < best { best = delta; free = i; }
+    }
+    return new Socket {id: node.id, port: "F" + toString(free + 1)};
+}
+
 export fn socketAt(graph: &ProcessingGraph, node: &GraphNode, area: &UiRect, reverse: bool,
     x: float, y: float, start: &Socket): Socket {
     let found = new Socket {};
@@ -54,6 +80,9 @@ export fn socketAt(graph: &ProcessingGraph, node: &GraphNode, area: &UiRect, rev
             return new Socket {id: node.id};
         }
         return found;
+    }
+    if node.kind == "snr" && node.slots > 0 && area.height > 0.0 {
+        return stackSocket(graph, node, area, y, absFloat(x - input) <= radius, radius, active && body);
     }
     const ports = inputPorts(node);
     if absFloat(x - input) <= radius {
@@ -92,10 +121,26 @@ export fn linkEdge(a: &Socket, b: &Socket): Result<GraphEdge, string> {
 
 export fn linkProblem(graph: &ProcessingGraph, a: &Socket, b: &Socket, reassign: bool = false): string {
     const edge = match linkEdge(a, b) { Ok(e) => e, Err(error) => { return error; } };
-    let candidate = clone(graph);
-    return match connectGraph(candidate, edge.from, edge.to, edge.port, edge.output ?? 0, edge.input ?? 0, reassign) {
+    return match checkConnection(graph, edge, reassign) {
         Ok(_) => "", Err(reason) => reason,
     };
+}
+
+// Row indices in graph order, including the current source.
+export fn inputChoices(graph: &ProcessingGraph, site: &Socket): int[] {
+    match availableImages(graph, site.id, site.port, site.lane) {
+        Ok(choices) => { return choices; },
+        // An incomplete graph might be repairable by replacing one edge.
+        Err(_) => {},
+    }
+    const current = graphInput(graph, site.id, site.port, site.lane);
+    let rows: int[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const source = &graph.nodes[i];
+        if !isImage(source) { continue; }
+        if source.id == current || linkProblem(graph, new Socket {id: source.id}, site, true) == "" { rows.push(i); }
+    }
+    return rows;
 }
 
 export fn socketName(graph: &ProcessingGraph, site: &Socket): string {

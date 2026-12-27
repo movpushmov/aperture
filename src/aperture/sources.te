@@ -4,11 +4,29 @@ import {clone} from "std/memory";
 import {fileName} from "std/path";
 import {endsWith, slice, replaceAll, split, toLowerCase, toString} from "std/text";
 import {digestName} from "../batch_cache";
-import {AstroFrame} from "../formats";
+import {AstroFrame, astroSource} from "../formats";
 import {appendOperation, GraphEdge, GraphNode, ProcessingGraph, cardHeightFor, imagePorts, maximumGraphNodes,
     newSourceNode, nextNodeId, nodeIndex, toolDefaults, toolName, validateGraph} from "./graph";
 
 export struct SourceInput {path: string; frame: AstroFrame;}
+
+export struct SourceScan {inputs: SourceInput[]; path: string = ""; choices: AstroFrame[];}
+
+// Stop at the first ambiguous file. Later paths remain unread until the
+// user chooses a physical FITS HDU or XISF image, or cancels the selection.
+export fn scanSources(paths: &string[]): Result<SourceScan, string> {
+    if paths.length > maximumGraphNodes { return Err(tr("Слишком много кадров")); }
+    let inputs: SourceInput[] = [];
+    inputs.reserve(paths.length);
+    for (let i = 0; i < paths.length; i += 1) {
+        const source = astroSource(paths[i])?;
+        const frames = source.images()?;
+        if frames.length == 0 { return Err(tr("Нет доступных кадров в ") + sourceName(source.path)); }
+        if frames.length > 1 { return Ok(new SourceScan {inputs: inputs, path: source.path, choices: frames}); }
+        inputs.pushMove(new SourceInput {path: source.path, frame: clone(frames[0])});
+    }
+    return Ok(new SourceScan {inputs: inputs, choices: []});
+}
 
 export fn sourceName(path: &string): string =>
     match fileName(path) { Ok(name) => name ?? tr("Исходник"), Err(_) => tr("Исходник") };

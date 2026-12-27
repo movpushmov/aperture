@@ -1,0 +1,86 @@
+import {expect} from "std/testing";
+import {clone, read, share, write} from "std/memory";
+import {Node, Slider} from "std/ui";
+import {SliderSample, frameSlider, flushSlider, discardSlider} from "../src/aperture/slider";
+import {ghsPanel} from "../src/aperture/ghs-panel";
+import {newGraphWorkspace, stopGraphWorkspace, syncParameters, toneControls} from "../src/aperture/session";
+import {currentGhs, readToneNumbers, resetToneEditor} from "../src/aperture/tone-state";
+
+fn takeSlider(node: &Node): Slider => match &node {
+    Node.Slider(control) => clone(control),
+    _ => panic("Expected a slider"),
+};
+
+fn commit(control: &Slider, value: float) {
+    control.onChange(value);
+    match &control.onCommit {
+        apply: fn(float): void => { apply(value); },
+        null => { panic("Missing final slider sample"); },
+    }
+}
+
+test "slider bursts only change the model at draw and commits see the latest value" {
+    const pending = share<SliderSample | null>(null);
+    const log = share<float[]>([]);
+    const a = takeSlider(frameSlider(pending, new Slider {key: 1, value: 0.0,
+        onChange: v => { write(log, events => { events.push(v); }); },
+        onCommit: _ => { write(log, events => { const latest = events[events.length - 1]; events.push(10.0 + latest); }); }}));
+    const b = takeSlider(frameSlider(pending, new Slider {key: 2, value: 0.0,
+        onChange: v => { write(log, events => { events.push(-v); }); }}));
+    for (let i = 0; i <= 256; i += 1) { a.onChange(float(i) / 512.0); }
+    expect(read(log, events => events.length)).toBe(0);
+    flushSlider(pending);
+    a.onChange(0.5);
+    flushSlider(pending);
+    expect(read(log, events => events.length)).toBe(1);
+    a.onChange(0.6);
+    b.onChange(0.7);
+    flushSlider(pending);
+    b.onChange(0.9);
+    discardSlider(pending);
+    flushSlider(pending);
+    a.onChange(0.75);
+    commit(a, 0.8);
+    flushSlider(pending);
+    const events = read(log, values => clone(values));
+    expect(events.length).toBe(5);
+    expect(events[0]).toBe(0.5);
+    expect(events[1]).toBe(0.6);
+    expect(events[2]).toBe(-0.7);
+    expect(events[3]).toBe(0.8);
+    expect(events[4]).toBe(10.8);
+}
+
+fn ghsSlider(row: &Node): Slider => match &row {
+    Node.Row(content) => takeSlider(content.children[1]),
+    _ => panic("Expected GHS controls"),
+};
+
+test "GHS refreshes numeric fields at draw and never transfers queued edits to a new selection" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const editor = toneControls(session);
+    resetToneEditor(editor, "ghs");
+    const rows = ghsPanel(session.studio.slider, editor, 348.0, []);
+    const strength = ghsSlider(rows[3]);
+    const symmetry = ghsSlider(rows[5]);
+    const low = ghsSlider(rows[6]);
+    const high = ghsSlider(rows[7]);
+    const initial = currentGhs(editor).strength;
+    strength.onChange(4.3);
+    strength.onChange(6.7);
+    expect(currentGhs(editor).strength).toBe(initial);
+    flushSlider(session.studio.slider);
+    expect(currentGhs(editor).strength).toBe(6.7);
+    commit(symmetry, 0.4);
+    commit(low, 0.6);
+    commit(high, 0.35);
+    readToneNumbers(editor)?;
+    expect(currentGhs(editor).low).toBe(0.4);
+    expect(currentGhs(editor).high).toBe(0.4);
+    expect(currentGhs(editor).strength).toBe(6.7);
+    strength.onChange(9.8);
+    syncParameters(session);
+    flushSlider(session.studio.slider);
+    expect(currentGhs(editor).strength).toBe(6.7);
+}

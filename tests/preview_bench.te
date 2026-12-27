@@ -1,0 +1,59 @@
+// Measure the UI handoff after a graph worker has written opaque RGBA8.
+// Supply a directory containing 240.rgba, 720.rgba and 2560.rgba, each square.
+import {clone} from "std/memory";
+import {args} from "std/process";
+import {eprint} from "std/io";
+import {toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {join} from "std/path";
+import {readFileBounded} from "std/fs";
+import {ImageView} from "std/ui/image";
+import {loadPreviewRaster} from "../src/aperture/preview-raster";
+
+fn render(path: &string, edge: int, control: bool): Result<null, string> {
+    if !control {
+        const image = loadPreviewRaster(path, edge, edge)?;
+        image.close()?;
+        return Ok(null);
+    }
+    const bytes = readFileBounded(path, edge * edge * 4)?;
+    const image = ImageView.fromRgba(edge, edge, bytes)?;
+    image.close()?;
+    return Ok(null);
+}
+
+fn run(): Result<null, string> {
+    const input = args()?;
+    const control = input.length == 2 && input[1] == "--control";
+    if !control && input.length != 1 { return Err("Supply the preview directory and optional --control"); }
+    if !control {
+        const sample = join(input[0], "240.rgba")?;
+        // The provider owns the image copy. Closing another reference is a no-op.
+        const loaded = loadPreviewRaster(sample, 240, 240)?;
+        const other = clone(loaded);
+        loaded.close()?;
+        other.close()?;
+        for (let i = 0; i < 4; i += 1) {
+            const width = [0, 239, 241, 2561][i];
+            match loadPreviewRaster(sample, width, 240) {
+                Ok(image) => { image.close()?; return Err("Accepted wrong preview size"); },
+                Err(_) => {},
+            };
+        }
+    }
+    const sizes = [240, 720, 2560];
+    for (let i = 0; i < sizes.length; i += 1) {
+        const n = sizes[i];
+        const path = join(input[0], toString(n) + ".rgba")?;
+        render(path, n, control)?;
+        const rounds = i == 0 ? 20 : i == 1 ? 5 : 1;
+        for (let trial = 0; trial < 5; trial += 1) {
+            const start = monotonicNanos();
+            for (let j = 0; j < rounds; j += 1) { render(path, n, control)?; }
+            eprint(toString(n) + " " + toString((monotonicNanos() - start) / u64(rounds)) + " ns/op");
+        }
+    }
+    return Ok(null);
+}
+
+async fn main(): int => match run() { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };

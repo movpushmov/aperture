@@ -1,5 +1,5 @@
 import {expect} from "std/testing";
-import {chainLayout, chainSlot, chainGap, chainCenter, chainOffset, chainHit} from "../src/aperture/author_layout";
+import {editorLineCount, chainLayout, chainSlot, chainGap, chainCenter, chainOffset, chainHit} from "../src/aperture/author_layout";
 
 test "Constructor cards, insertion points and hit tests share the same geometry at every zoom" {
     const widths = [410.0, 764.8, 867.6, 1032.0];
@@ -35,4 +35,15 @@ test "Constructor follows the design proportions and centres the input and outpu
     const extended = chainLayout(848.0, 834.0, 3, 1.0);
     expect(chainCenter(extended, 2)).toBe(636.0);
     expect(chainOffset(extended, 1)).toBe(73.0);
+}
+
+test "Code line count tracks blank lines, trailing separators and the gutter limit" {
+    expect(editorLineCount("")).toBe(14);
+    let text = "";
+    for (let i = 0; i < 520; i += 1) {
+        text += i % 2 == 0 ? "\n" : "звезда\r\n";
+        if i == 13 { expect(editorLineCount(text)).toBe(15); }
+        if i == 498 { expect(editorLineCount(text)).toBe(500); }
+    }
+    expect(editorLineCount(text)).toBe(500);
 }

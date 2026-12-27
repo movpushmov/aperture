@@ -161,36 +161,67 @@ export fn focusMember(graph: &ProcessingGraph, focus: int, id: int): bool {
     return false;
 }
 
-export fn projectFocus(graph: &mut ProcessingGraph, focus: int, amount: float) {
-    if amount <= 0.0 || focus == 0 { return; }
-    const selected = nodeIndex(graph, focus);
-    if selected < 0 { return; }
+// The neighbours and target positions depend on the graph, not the
+// animation tick. Keep input port order and the document order of results.
+export struct FocusTarget {index: int; x: float; y: float;}
+export struct FocusLayout {
+    id: int = 0;
+    visible: bool[] = [];
+    targets: FocusTarget[] = [];
+}
+
+export fn focusLayout(graph: &ProcessingGraph, focus: int): FocusLayout {
+    let result = new FocusLayout {id: focus};
+    if focus == 0 { return result; }
+    let positions = Map<int,int>.make();
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        positions.set(graph.nodes[i].id, i);
+        result.visible.push(graph.nodes[i].id == focus);
+    }
+    const selected = positions.get(focus) ?? -1;
+    if selected < 0 { return result; }
+    let byPort = Map<string,int>.make();
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if edge.to == focus && edgeInput(edge) == 0 {
+            byPort.set(edge.port, edge.from);
+        } else if edge.from == focus {
+            const child = positions.get(edge.to) ?? -1;
+            if child >= 0 { result.visible[child] = true; }
+        }
+    }
+    let children: int[] = [];
+    for (let i = 0; i < result.visible.length; i += 1) {
+        if i != selected && result.visible[i] { children.push(i); }
+    }
+    const ports = inputPorts(graph.nodes[selected]);
+    let parents: int[] = [];
+    for (let i = 0; i < ports.length; i += 1) {
+        const at = positions.get(byPort.get(ports[i]) ?? 0) ?? -1;
+        if at >= 0 && !result.visible[at] { result.visible[at] = true; parents.push(at); }
+    }
     const x = graph.nodes[selected].x;
     const y = graph.nodes[selected].y;
-    const ports = inputPorts(graph.nodes[selected]);
-    let incoming: int[] = [];
-    for (let i = 0; i < ports.length; i += 1) {
-        const parent = graphInput(graph, focus, ports[i]);
-        if parent == 0 { continue; }
-        let seen = false;
-        for (let j = 0; j < incoming.length; j += 1) { if incoming[j] == parent { seen = true; } }
-        if !seen { incoming.push(parent); }
+    for (let i = 0; i < parents.length; i += 1) {
+        result.targets.pushMove(new FocusTarget {index: parents[i], x: x - 292.0,
+            y: y + (float(i) - float(parents.length - 1) * 0.5) * 224.0});
     }
-    let results: int[] = [];
-    for (let i = 0; i < graph.nodes.length; i += 1) {
-        const id = graph.nodes[i].id;
-        if id == focus { continue; }
-        let lane = -1;
-        for (let j = 0; j < incoming.length; j += 1) { if id == incoming[j] { lane = j; break; } }
-        if lane >= 0 {
-            const shift = (float(lane) - float(incoming.length - 1) * 0.5) * 224.0;
-            graph.nodes[i].x += (x - 292.0 - graph.nodes[i].x) * amount;
-            graph.nodes[i].y += (y + shift - graph.nodes[i].y) * amount;
-        } else if focusMember(graph, focus, id) { results.push(i); }
+    for (let i = 0; i < children.length; i += 1) {
+        result.targets.pushMove(new FocusTarget {index: children[i], x: x + 288.0,
+            y: y + (float(i) - float(children.length - 1) * 0.5) * 224.0});
     }
-    for (let i = 0; i < results.length; i += 1) {
-        const node = &mut graph.nodes[results[i]];
-        node.x += (x + 288.0 - node.x) * amount;
-        node.y += (y + (float(i) - float(results.length - 1) * 0.5) * 224.0 - node.y) * amount;
+    return result;
+}
+
+// Used for discrete actions before a canvas is available. Animation and
+// hit testing use the same targets with the scene's compact position data.
+export fn projectFocus(graph: &mut ProcessingGraph, focus: int, amount: float) {
+    if amount <= 0.0 || focus == 0 { return; }
+    const layout = focusLayout(graph, focus);
+    for (let i = 0; i < layout.targets.length; i += 1) {
+        const target = &layout.targets[i];
+        const node = &mut graph.nodes[target.index];
+        node.x += (target.x - node.x) * amount;
+        node.y += (target.y - node.y) * amount;
     }
 }

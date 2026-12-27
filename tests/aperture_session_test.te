@@ -2,7 +2,9 @@ import { expect } from "std/testing";
 import { BatchArtifact } from "../src/batch_cache";
 import { GraphReport, GraphResult } from "../src/aperture/evaluate";
 import {
+    GraphEdge,
     GraphNode,
+    NodeRevision,
     NodeSettings,
     ProcessingGraph,
     graphInput,
@@ -12,18 +14,92 @@ import {
     GraphBook,
     GraphCompare,
     ProjectTab,
+    openGraphSources,
+    acceptFrames,
+    cancelSourceScan,
     activeGraph,
+    fromBook,
+    moveGraphNode,
+    selectGraphNode,
+    switchProject,
+    switchGraph,
     addTool,
     publishGraph,
     syncParameters,
+    draftSources,
     toneControls,
     activeGraphTab,
+    firstProjectSource,
+    projectLabels,
     currentGraphNode,
     newGraphWorkspace,
+    stopGraphWorkspace,
     nodePreview,
     previewAnchor,
     shownResult
 } from "../src/aperture/session";
+
+test "Project menus read titles and the active source of each target without changing the selected tab" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    let project = blankProject("Orion");
+    let graph = activeGraph(session);
+    graph.nodes = [
+        new GraphNode {id: 1, kind: "source", title: "R", path: "r.fits", settings: new NodeSettings {}},
+        new GraphNode {id: 2, kind: "source", title: "G", path: "g.fits", settings: new NodeSettings {}}
+    ];
+    project.graphs.pushMove(graph);
+    project.active = 1;
+    session.book.value = new GraphBook {active: 1, projects: [
+        new ProjectTab {project: project, dirty: true}, new ProjectTab {project: blankProject("Empty")}]};
+    const labels = projectLabels(session);
+    expect(labels.titles).toBe(["Orion", "Empty"]);
+    expect(labels.dirty).toBe([true, false]);
+    expect(labels.active).toBe(1);
+    expect(firstProjectSource(session, -1) == null).toBe(true);
+    expect(firstProjectSource(session, 0) ?? "").toBe("r.fits");
+    expect(firstProjectSource(session, 1) ?? "unknown").toBe("");
+    expect(firstProjectSource(session, 2) == null).toBe(true);
+    expect(activeGraphTab(session).project.title).toBe("Empty");
+}
+
+fn available(id: int, lane: int = 0): GraphResult => new GraphResult {id: id, lane: lane, state: "ready",
+    artifact: new BatchArtifact {path: "frame.fits", bytes: id, sha256: "test"}};
+
+test "Draft inputs follow sparse socket order, wait for missing reports and keep the LRGB bit positions" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    let graph = activeGraph(session);
+    graph.selected = 4;
+    graph.nodes = [
+        new GraphNode {id: 1, kind: "source", title: "Red", settings: new NodeSettings {}},
+        new GraphNode {id: 2, kind: "source", title: "Green", settings: new NodeSettings {}},
+        new GraphNode {id: 3, kind: "source", title: "Blue", settings: new NodeSettings {}},
+        new GraphNode {id: 4, kind: "snr", title: "Stack", slots: 8, settings: new NodeSettings {}}
+    ];
+    graph.edges = [new GraphEdge {from: 2, to: 4, port: "F7"}, new GraphEdge {from: 1, to: 4, port: "F2"},
+        new GraphEdge {from: 3, to: 4, port: "F5"}];
+    publishGraph(session, graph, false, true);
+    session.report.value = new GraphReport {results: [available(3), available(2), available(1, 1)]};
+    expect(draftSources(session) == null).toBe(true);
+    session.report.value = new GraphReport {results: [available(3), available(2), available(1, 1), available(1)]};
+    const stack = draftSources(session);
+    if stack == null { return Err("Missing stack inputs"); }
+    expect(stack.inputs.length).toBe(3);
+    expect([stack.inputs[0].bytes, stack.inputs[1].bytes, stack.inputs[2].bytes]).toBe([1, 3, 2]);
+    let color = activeGraph(session);
+    color.nodes[3].kind = "lrgb-combine";
+    color.edges = [new GraphEdge {from: 3, to: 4, port: "l"}, new GraphEdge {from: 1, to: 4, port: "r"}];
+    publishGraph(session, color, false, true);
+    const lrgb = draftSources(session);
+    if lrgb == null { return Err("Missing LRGB inputs"); }
+    expect(lrgb.connected).toBe(9);
+    expect([lrgb.inputs[0].bytes, lrgb.inputs[1].bytes]).toBe([1, 3]);
+    let rgb = activeGraph(session);
+    rgb.nodes[3].kind = "rgb-combine";
+    publishGraph(session, rgb, false, true);
+    expect(draftSources(session) == null).toBe(true);
+}
 
 test "Preview queries use the selected project, graph and lane without changing the stored graph" {
     const session = newGraphWorkspace();
@@ -132,7 +208,9 @@ test "The retained scene follows visual inputs without invalidating on wheel mov
 }
 
 import {startCurveDrag, endToneDrag, currentLayer} from "../src/aperture/tone-state";
-import {canonicalize} from "std/fs";
+import multi from "./fixtures/xisf-r2-mixed.xisf" with {type: "bytes"};
+import {canonicalize, writeBytes} from "std/fs";
+import {TempOptions, createFile} from "std/fs/temp";
 
 test "adding a reference node preserves the running generation and selects the reference" {
     const session = newGraphWorkspace();
@@ -162,4 +240,189 @@ test "a curve drag invalidates the preview signature but cancellation restores t
     expect(currentLayer(toneControls(session)).points.length).toBe(3);
     syncParameters(session);
     expect(currentLayer(editor).points.length).toBe(2);
+}
+
+import {clone, share} from "std/memory";
+import {indexOf} from "std/text";
+import {PreviewScale} from "../src/aperture/preview_scale";
+import {evaluationPayload, GraphPreview, PreviewInfo, takePreviewPath, progressDue} from "../src/aperture/worker";
+
+test "Graph jobs validate revisions but send only the live graph without discarding the project history" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    let graph = activeGraph(session);
+    graph.nodes = [
+        new GraphNode {id: 1, kind: "source", path: canonicalize(".")?, title: "Input", settings: new NodeSettings {}},
+        new GraphNode {id: 2, kind: "stretch", title: "Levels", settings: new NodeSettings {value: 0.61},
+            history: [new NodeRevision {date: "2026-01-01", description: "previous_levels", settings: new NodeSettings {value: 0.75}}]},
+        new GraphNode {id: 3, kind: "image", title: "Result", settings: new NodeSettings {}}
+    ];
+    graph.edges = [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 2, to: 3}];
+    graph.selected = 3;
+    publishGraph(session, clone(graph), true);
+    const payload = evaluationPayload(activeGraph(session), 3, session.studio.prefs.peek())?;
+    expect(indexOf(payload, "previous_levels", 0) < 0).toBe(true);
+    const stored = activeGraph(session);
+    const undo = clone(stored.nodes[1].history) ?? [];
+    expect(undo.length).toBe(1);
+    expect(undo[0].settings.value).toBe(0.75);
+    graph.nodes[1].history = null;
+    expect(evaluationPayload(clone(graph), 3, session.studio.prefs.peek())?).toBe(payload);
+    graph.nodes[1].settings.value = 0.45;
+    expect(evaluationPayload(clone(graph), 3, session.studio.prefs.peek())? != payload).toBe(true);
+    graph.nodes[1].history = [new NodeRevision {date: "", description: "", settings: new NodeSettings {radius: -1.0}}];
+    expect(evaluationPayload(graph, 3, session.studio.prefs.peek())).toBeErr();
+}
+
+test "Progress coalesces short jobs and always writes the terminal snapshot" {
+    let next = u64(0);
+    let update = new GraphReport {total: 512, results: [new GraphResult {id: 7, state: "queued"}]};
+    expect(progressDue(next, update, 10)).toBe(false);
+    update.results[0].state = "running";
+    expect(progressDue(next, update, 20)).toBe(true);
+    for (let i = 1; i < 500; i += 1) {
+        update.finished = i;
+        expect(progressDue(next, update, u64(20) + u64(i) * 100000)).toBe(false);
+    }
+    expect(progressDue(next, update, 75000020)).toBe(true);
+    update.finished = update.total;
+    expect(progressDue(next, update, 75000021)).toBe(false);
+    update.complete = true;
+    expect(progressDue(next, update, 75000022)).toBe(true);
+    expect(progressDue(next, new GraphReport {results: [], complete: true}, 75000023)).toBe(true);
+}
+
+test "Only the first consumer receives the worker preview path" {
+    const reply = new GraphPreview {file: share("preview.rgba"), info: new PreviewInfo {
+        width: 1, height: 1, sourceWidth: 20, sourceHeight: 20, channels: 3, scale: new PreviewScale {}}};
+    expect(takePreviewPath(reply)).toBe("preview.rgba");
+    expect(takePreviewPath(reply).length).toBe(0);
+    expect(reply.info.sourceWidth).toBe(20);
+}
+
+import {beginPanelResize, queuePanelResize, flushPanelResize, finishPanelResize} from "../src/aperture/studio_state";
+
+test "Resizing publishes one width per frame, preserves graph revisions and commits only on release" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const studio = &session.studio;
+    studio.prefs.value.width = 0.0;
+    const revision = session.sceneRevision.peek();
+    beginPanelResize(studio, 380.0, 810.0);
+    for (let i = 0; i < 90; i += 1) {
+        expect(queuePanelResize(studio, 1200.0, 810.0 - float(i))).toBe(i == 0);
+    }
+    expect(studio.liveWidth.peek() ?? 0.0).toBe(380.0);
+    flushPanelResize(studio);
+    expect(studio.liveWidth.peek() ?? 0.0).toBe(469.0);
+    expect(queuePanelResize(studio, 1200.0, 720.0)).toBe(true);
+    expect(finishPanelResize(studio, 1200.0, 701.0, true)).toBe(false);
+    flushPanelResize(studio);
+    expect(studio.liveWidth.peek() == null).toBe(true);
+    expect(studio.prefs.peek().width).toBe(0.0);
+    expect(session.sceneRevision.peek()).toBe(revision);
+    beginPanelResize(studio, 380.0, 810.0);
+    expect(finishPanelResize(studio, 1200.0, 810.0, false)).toBe(false);
+    beginPanelResize(studio, 380.0, 810.0);
+    expect(queuePanelResize(studio, 1200.0, 701.0)).toBe(true);
+    expect(finishPanelResize(studio, 1200.0, 690.0, false)).toBe(true);
+    expect(studio.prefs.peek().width).toBe(500.0);
+    expect(queuePanelResize(studio, 1200.0, 330.0)).toBe(false);
+    beginPanelResize(studio, 500.0, 690.0);
+    expect(finishPanelResize(studio, 1200.0, -100.0, false)).toBe(true);
+    expect(studio.prefs.peek().width).toBe(848.0);
+}
+
+import {scanSources} from "../src/aperture/sources";
+
+test "Source discovery stops before later errors and a cancelled import cannot change a project" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const _ = file.cleanup(); }
+    const path = canonicalize(file.path())?;
+    expect(writeBytes(path, multi)?).toBe(true);
+    const scan = scanSources([path, path + ".missing"])?;
+    expect(scan.inputs.length).toBe(0);
+    expect(scan.path).toBe(path);
+    expect(scan.choices[6].index).toBe(8);
+    expect(scanSources([path + ".missing", path])).toBeErr();
+    const before = session.layoutRevision.peek();
+    let many: string[] = [];
+    for (let i = 0; i < 64; i += 1) { many.push(path); }
+    openGraphSources(session, many, false, 0, [])?;
+    expect(session.modal.peek()).toBe("scan-sources");
+    expect(session.sourceTask.peek() != null).toBe(true);
+    cancelSourceScan(session);
+    expect(session.modal.peek()).toBe("");
+    expect(session.sourceTask.peek() == null).toBe(true);
+    expect(session.retryFrame.peek() == null).toBe(true);
+    expect(session.layoutRevision.peek()).toBe(before);
+}
+
+test "Successive import lists reset their offset and keep physical XISF ordinals until confirmation" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const _ = file.cleanup(); }
+    const path = canonicalize(file.path())?;
+    expect(writeBytes(path, multi)?).toBe(true);
+    const before = session.layoutRevision.peek();
+    session.listOffset.value = 600.0;
+    openGraphSources(session, [path, path], false, 0, [])?;
+    for (let i = 0; i < 2; i += 1) {
+        expect(session.modal.peek()).toBe("frames");
+        expect(session.listOffset.peek()).toBe(0.0);
+        const choice = session.retryFrame.peek();
+        if choice == null { return Err("Missing XISF selector"); }
+        expect(choice.picked.length).toBe(i);
+        expect(choice.frames.length).toBe(7);
+        session.listOffset.value = 108.0;
+        acceptFrames(session, 6)?;
+    }
+    expect(session.listOffset.peek()).toBe(0.0);
+    expect(session.modal.peek()).toBe("channels");
+    const channels = session.channels.peek();
+    expect(channels.length).toBe(2);
+    expect(channels[0].frame.index).toBe(8);
+    expect(channels[1].frame.index).toBe(8);
+    expect(session.layoutRevision.peek()).toBe(before);
+}
+
+import {computedLazy} from "std/reactivity";
+
+test "In-place graph edits notify readers once and keep earlier snapshots and inactive tabs independent" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    let first = blankProject("First");
+    let graph = activeGraph(session);
+    graph.nodes = [new GraphNode {id: 4, kind: "source", title: "F", path: "a.fits", settings: new NodeSettings {}}];
+    first.graphs[0] = clone(graph);
+    first.graphs.pushMove(clone(graph));
+    session.book.value = new GraphBook {projects: [
+        new ProjectTab {project: clone(first)}, new ProjectTab {project: first},
+    ]};
+    const snapshot = session.book.value;
+    const readX = computedLazy(() => fromBook<float>(session, book => book.projects[0].project.graphs[0].nodes[0].x));
+    const revision = session.book.revision.peek();
+    expect(readX.peek()).toBe(0.0);
+    moveGraphNode(session, 4, 50.0, 15.0);
+    expect(session.book.revision.peek()).toBe(revision + 1);
+    expect(readX.peek()).toBe(50.0);
+    selectGraphNode(session, 4);
+    const after = session.book.value;
+    expect(after.projects[0].project.graphs[0].selected).toBe(4);
+    expect(after.projects[0].project.graphs[1].selected).toBe(0);
+    expect(after.projects[1].project.graphs[0].nodes[0].x).toBe(0.0);
+    expect(after.projects[1].dirty).toBe(false);
+    expect(snapshot.projects[0].dirty).toBe(false);
+    expect(snapshot.projects[0].project.graphs[0].nodes[0].x).toBe(0.0);
+    const edited = session.book.revision.peek();
+    switchProject(session, -1);
+    switchGraph(session, 2);
+    selectGraphNode(session, 100);
+    moveGraphNode(session, 100, 200.0, 100.0);
+    expect(session.book.revision.peek()).toBe(edited);
+    session.book.value = snapshot;
+    expect(readX.peek()).toBe(0.0);
 }

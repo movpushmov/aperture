@@ -1,0 +1,46 @@
+import {clone, read, replace, share, write} from "std/memory";
+import {Node, Slider} from "std/ui";
+
+// One captured pointer per window. Keep the destination independent of the
+// widget tree so rebuilding the panel cannot retain its old controls.
+export struct SliderSample {
+    key: u64;
+    value: float;
+    send: fn(float): void;
+}
+
+export fn flushSlider(pending: &Shared<SliderSample | null>) {
+    if !read(pending, sample => sample != null) { return; }
+    const next = write(pending, sample => replace(sample, null));
+    if next != null { next.send(next.value); }
+}
+
+export fn discardSlider(pending: &Shared<SliderSample | null>) {
+    write(pending, sample => { sample = null; });
+}
+
+// A slider reports absolute snapped positions. Keep just the latest one
+// until draw, but commit release and keyboard actions synchronously.
+export fn frameSlider(pending: &Shared<SliderSample | null>, slider: Slider): Node {
+    let control = slider;
+    const target = clone(pending);
+    const key = control.key;
+    const last = share(clone(control.value));
+    const change = clone(control.onChange);
+    const commit = clone(control.onCommit);
+    const send: fn(float): void = value => {
+        if write(last, previous => replace(previous, clone(value))) != value { change(value); }
+    };
+    control.onChange = value => {
+        if read(target, sample => sample != null && sample.key != key) { flushSlider(target); }
+        write(target, sample => {
+            if sample == null { sample = new SliderSample {key: key, value: value, send: clone(send)}; }
+            else { sample.value = value; }
+        });
+    };
+    control.onCommit = value => {
+        flushSlider(target);
+        match &commit { save: fn(float): void => { save(value); }, null => {}, }
+    };
+    return control.render();
+}

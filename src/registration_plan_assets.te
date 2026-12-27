@@ -26,13 +26,28 @@ export fn imageDigest(buffer: &Shared<u8[]>): Result<string, string> {
     return Ok(read(buffer, bytes => encodeHex(sha256(bytes))));
 }
 
-@cfg(os == "windows") {
-    import {Pointer, free, fromAddress, readBytes, utf16} from "std/ffi";
+fn portableFingerprint(path: &string, size: int): Result<string, string> {
+    if size > digestBufferLimit { return Err("Use streaming for large files"); }
+    const bytes = readFileBounded(path, size)?;
+    if bytes.length != size { return Err("Image file changed while reading"); }
+    return imageDigest(share(bytes));
+}
+
+@cfg(os == "windows" || os == "macos" || os == "linux") {
+    import {free, fromAddress, readBytes} from "std/ffi";
     import {allocate} from "std/raw";
-    import native fn fileHash(path: Pointer, length: int, out: Pointer): int from "aperture_compute.dll" as "ap_sha256_file";
+    @cfg(os == "windows") {
+        import {Pointer, utf16 as nativePath} from "std/ffi";
+        import native fn fileHash(path: Pointer, length: int, out: Pointer): int from "aperture_compute.dll" as "ap_sha256_file";
+        fn packedReady(): bool => true;
+    } else {
+        import {utf8 as nativePath} from "std/ffi";
+        import {packedReady, fileHash} from "./posix_fits";
+    }
 
     fn fastFingerprint(path: &string, size: int): Result<string, string> {
-        const name = utf16(path)?.address();
+        if !packedReady() { return portableFingerprint(path, size); }
+        const name = nativePath(path)?.address();
         defer { unsafe free(unsafe fromAddress(name)); }
         const out = unsafe allocate(32);
         const address = out.address();
@@ -44,12 +59,7 @@ export fn imageDigest(buffer: &Shared<u8[]>): Result<string, string> {
         return Ok(encodeHex(unsafe readBytes(&out, 32)?));
     }
 } else {
-    fn fastFingerprint(path: &string, size: int): Result<string, string> {
-        if size > digestBufferLimit { return Err("Use streaming for large files"); }
-        const bytes = readFileBounded(path, size)?;
-        if bytes.length != size { return Err("Image file changed while reading"); }
-        return imageDigest(share(bytes));
-    }
+    fn fastFingerprint(path: &string, size: int): Result<string, string> => portableFingerprint(path, size);
 }
 
 export struct ImageAsset {

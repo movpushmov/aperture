@@ -1,4 +1,4 @@
-import {InteractionDelay, postpone, remainingMillis} from "../interaction";
+import {InteractionDelay, postpone, remainingMillis, InputActivity, inputWait, noteInput, waitForInputPause} from "../interaction";
 import {tr} from "../localization";
 import {PreviewNav} from "./preview-nav";
 import {ViewportPointer, newViewportPointer} from "../viewport_geometry";
@@ -16,32 +16,33 @@ import {canonicalize, metadata} from "std/fs";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {TempEntry, TempOptions, createDirectory} from "std/fs/temp";
 import {absFloat, max, min} from "std/math";
-import {clone, read, share, write} from "std/memory";
-import {fileName} from "std/path";
+import {clone, read, readWith, replace, share, write} from "std/memory";
+import {fileName, isFullyQualified} from "std/path";
 import {Signal, Store, computed, computedLazy, store} from "std/reactivity";
 import {DocumentDialogError} from "std/system/documents/dialogs";
 import {documentDialogs} from "../file_panels";
 import {Future, ownFuture, sleep} from "std/tasks";
 import {endsWith, replaceAll, toString, trim} from "std/text";
+import {Map} from "std/maps";
 import {Instant, monotonicNanos, unixMillis} from "std/time";
 import {Canvas, UiPoint, UiRect} from "std/ui";
 import {TextEditor} from "std/ui/input";
 import {ImageView} from "std/ui/image";
 import {BatchArtifact, loadBatchArtifact} from "../batch_cache";
 import {batchJson, parseBatchJson} from "../batch_manifest";
-import {AstroFrame, astroSource} from "../formats";
+import {AstroFrame} from "../formats";
 import {ProcessChoice, parametersFor, processByCommand} from "../processes";
 import {supportsImage} from "../plugins/admission";
 import {PluginInfo, listPlugins} from "../plugins/catalog";
 import {ToolDemo, makeToolDemo} from "./demo";
-import {GraphReport, GraphResult, graphResult, retainedResults} from "./evaluate";
-import {SourceInput, orderChannels, canStack, suggestedComposition, withSources, sourceName} from "./sources";
+import {GraphReport, GraphResult, graphResult, mergeGraphReports, retainedResults} from "./evaluate";
+import {SourceInput, SourceScan, scanSources, orderChannels, canStack, suggestedComposition, withSources} from "./sources";
 import {Socket, Link} from "./wiring";
-import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeightFor, multiInput, imagePorts, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
+import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
     ProcessingGraph, arrangeGraph, blankGraph, blankProject, connectGraph, disconnectGraph, graphInput, groupMembers, parameterValues, stepSettings,
     maskResult, producesMask, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
     removeGraphNode, saveGraphProject, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
-import {FoldOffset, CameraMotion, GraphAppearance, cameraMoving} from "./graph_motion";
+import {FoldOffset, FocusLayout, CameraMotion, GraphAppearance, cameraMoving} from "./graph_motion";
 import {suggestedImageName} from "./image_export";
 import {readProject} from "./documents";
 import {Studio, newStudio, persist} from "./studio_state";
@@ -49,10 +50,35 @@ import {fetchDelivery} from "./repository";
 import {Delivery, loadDelivery} from "./packages";
 import {LibraryNode, installLibraryNode, listLibrary, loadNodeManifest, useLibraryNode, useWasmNode} from "./library";
 import {RailMotion, elapsedMillis, nodeSelectMillis, railFadeMillis, retargetRail} from "./motion";
-import {GraphPreview, PreviewInfo, draftInWorker, graphInWorker, ThumbnailRequest, thumbnailBatchLimit, thumbnailsInWorker, toolInWorker} from "./worker";
+import {PreviewRaster, loadPreviewRaster} from "./preview-raster";
+import {sourcesInWorker, GraphPreview, takePreviewPath, PreviewInfo, draftInWorker, graphInWorker, ThumbnailRequest, thumbnailBatchLimit, thumbnailsInWorker, toolInWorker} from "./worker";
 
 export struct ProjectTab {path: string = ""; project: GraphProject; dirty: bool = false;}
 export struct GraphBook {active: int = 0; projects: ProjectTab[];}
+// The workspace owns one mutable book. Store.update would deep-copy every
+// inactive graph and every undo revision even for a single coordinate.
+// Only the revision is reactive. Publish it after releasing the write borrow.
+export struct ProjectBook {
+    private contents: Shared<GraphBook>;
+    revision: Store<u64>;
+}
+
+export fn ProjectBook.mutate(self: &Self, change: &fn(&mut GraphBook): void) {
+    write(self.contents, change);
+    self.revision.value = self.revision.peek() + 1;
+}
+
+// Explicit snapshots remain independent of subsequent edits.
+export fn ProjectBook.get_value(self: &Self): GraphBook {
+    const revision = self.revision.value;
+    return read(self.contents, book => clone(book));
+}
+
+export fn ProjectBook.set_value(self: &Self, next: GraphBook) {
+    const snapshot = share(next);
+    self.mutate(book => { book = write(snapshot, value => replace(value, new GraphBook {projects: []})); });
+}
+
 export struct GraphNavigation {zoom: float = 0.0; centerX: float = 0.0; centerY: float = 0.0; focus: bool = false; fold: float = -1.0;}
 export struct GraphCompare {a: int = 0; b: int = 0; mode: string = "off";}
 export struct GraphDrag {mode: string = ""; id: int = 0; startX: float = 0.0; startY: float = 0.0; anchorX: float = 0.0; anchorY: float = 0.0;
@@ -63,25 +89,41 @@ export struct GraphFrameChoice {
     picked: SourceInput[] = []; remaining: string[] = [];
 }
 import {SnrArea, validSnr} from "./snr";
-export struct RegionPick {mode: int = 0; x: float = -1.0; y: float = -1.0; pending: SnrArea | null = null;}
-export struct GraphThumbnail {info: PreviewInfo; raster: ImageView; histogram: Shared<int[]> | null = null;}
+export struct RegionPick {mode: int = 0; x: float = -1.0; y: float = -1.0; pending: Shared<SnrArea | null> = share<SnrArea | null>(null);}
+export struct GraphThumbnail {info: PreviewInfo; raster: PreviewRaster; histogram: Shared<int[]> | null = null;}
 export struct PreviewSlot {digest: string; anchor: string; mask: bool; image: GraphThumbnail;}
 export struct GraphToolHover {kind: string; anchor: UiPoint; started: u64 = 0;}
 export enum GraphMenu {Closed, Commands, More, Inspector, Projects}
 
 export struct SceneCard {
+    stack: int[] = [];
     phase: string = "idle";
     thumbnail: GraphThumbnail | null = null;
     inRange: bool = false;
 }
 
+export struct SceneWire {
+    fromY: float = 0.5;
+    toY: float = 0.5;
+    tint: u32 = 0;
+    mask: bool = false;
+}
+
 export struct CanvasScene {
+    layoutRevision: u64 = 0;
+    wires: SceneWire[] = [];
+    appearance: GraphAppearance = new GraphAppearance {};
     revision: u64 = 0;
     index: CanvasIndex = new CanvasIndex {};
     cards: SceneCard[] = [];
     branch: int[] = [];
     sourceCount: int = 0;
-    flat: bool = false;
+    // Boxes store the graph anchor (before centring taller image cards)
+    // and the actual card dimensions, all in world coordinates.
+    focus: FocusLayout = new FocusLayout {};
+    fold: float = 0.0;
+    focusAmount: float = 0.0;
+    dragIndex: int = -1;
     bounds: UiRect | null = null;
     boxes: UiRect[] = [];
     reverse: bool[] = [];
@@ -93,10 +135,22 @@ struct DraftActivity {
     runningSince: u64 = 0;
 }
 
+export struct GridDots {
+    attempted: bool = false;
+    raster: ImageView | null = null;
+}
+
+import {SheetLayer, releaseLayer} from "./sheet-backdrop";
 export struct GraphWorkspace {
+    backdrop: Shared<SheetLayer> = share(new SheetLayer {});
+    backdropRevision: Signal<u64>;
+    sheetDiagram: Shared<SheetLayer> = share(new SheetLayer {});
+    editingDiagram: Store<bool> = store(false);
+    nameEdits: InputActivity = new InputActivity {};
+    filePreviewRow: Store<bool> = store(false);
     workers: WorkerPool;
     studio: Studio;
-    book: Store<GraphBook>;
+    book: ProjectBook;
     modal: Store<string>;
     menu: Store<GraphMenu>;
     tab: Store<int>;
@@ -109,13 +163,16 @@ export struct GraphWorkspace {
     focused: Signal<bool>;
     camera: Shared<CameraMotion>;
     foldOffsets: Store<FoldOffset[]>;
-    appearance: Shared<GraphAppearance>;
     topology: Shared<int>;
     scene: Shared<CanvasScene>;
+    dots: Shared<GridDots>;
+    layoutRevision: Signal<u64>;
     sceneRevision: Signal<u64>;
     drag: Shared<GraphDrag>;
     link: Store<Link>;
     picker: Store<Socket>;
+    listOffset: Store<float>;
+    stackOffset: Store<float>;
     lastCanvas: Shared<Canvas | null>;
     report: Store<GraphReport | null>;
     previews: Store<PreviewSlot[]>;
@@ -143,6 +200,7 @@ export struct GraphWorkspace {
     gitCommit: Store<TextEditor>;
     library: Store<LibraryNode[]>;
     plugins: Store<PluginInfo[]>;
+    sourceTask: Store<Future<null> | null>;
     retryFrame: Store<GraphFrameChoice | null>;
     channels: Store<SourceInput[]>;
     referenceChannel: Store<string>;
@@ -186,16 +244,26 @@ export fn newGraphWorkspace(): GraphWorkspace {
         return write(serial, generation => { generation += 1; return generation; });
     });
     const studio = newStudio();
-    const book = store(new GraphBook {projects: [new ProjectTab {project: blankProject("Новый проект")}]});
+    const book = new ProjectBook {revision: store(u64(0)),
+        contents: share(new GraphBook {projects: [new ProjectTab {project: blankProject("Новый проект")}]})};
     const previews = store<PreviewSlot[]>([]);
     const report = store<GraphReport | null>(null);
     const compare = store(new GraphCompare {});
+    const currentTask = store<Future<null> | null>(null);
     const previewTask = store<Future<null> | null>(null);
     const reducedMotion = store(false);
     const prefs = clone(studio.prefs);
     const rangeStart = clone(studio.rangeStart);
+    // A new thumbnail or progress snapshot updates card contents without
+    // invalidating the port geometry, focus projection or graph bounds.
+    const offsets = store<FoldOffset[]>([]);
+    const layoutRevision = computedLazy(() => {
+        reportFailure(book.revision.inspect(_ => {}));
+        reportFailure(offsets.inspect(_ => {}));
+        return write(canvasSequence, sequence => { sequence += 1; return sequence; });
+    });
     const sceneRevision = computedLazy(() => {
-        reportFailure(book.inspect(_ => {}));
+        const layout = layoutRevision.value;
         reportFailure(previews.inspect(_ => {}));
         reportFailure(report.inspect(_ => {}));
         reportFailure(compare.inspect(_ => {}));
@@ -208,15 +276,24 @@ export fn newGraphWorkspace(): GraphWorkspace {
             return sequence;
         });
     });
-    return new GraphWorkspace {workers: newWorkerPool(), studio: studio, book: clone(book),
+    // Camera edits invalidate a sheet image without rebuilding the graph's
+    // layout, sockets or preview index on every pan.
+    const backdropRevision = computedLazy(() => {
+        const version = sceneRevision.value;
+        reportFailure(nav.inspect(_ => {}));
+        reportFailure(currentTask.inspect(_ => {}));
+        return write(canvasSequence, sequence => { sequence += 1; return sequence; });
+    });
+    return new GraphWorkspace {backdropRevision: backdropRevision, workers: newWorkerPool(), studio: studio, book: clone(book),
         modal: store(""), menu: store(GraphMenu.Closed), tab: store(0), compare: clone(compare),
         compareDrag: store(false), compareSplit: store(0.52),
         zoomDelay: share(new InteractionDelay {}), zoomTask: store<Future<null> | null>(null), nav: clone(nav), focused: computed(() => nav.value.focus),
-        camera: share(new CameraMotion {}), foldOffsets: store<FoldOffset[]>([]), appearance: share(new GraphAppearance {}),
-        topology: share(0), scene: share(new CanvasScene {}), sceneRevision: sceneRevision,
-        drag: share(new GraphDrag {}), link: store(new Link {}), picker: store(new Socket {}), lastCanvas: share<Canvas | null>(null), report: clone(report),
+        camera: share(new CameraMotion {}), foldOffsets: offsets, layoutRevision: layoutRevision,
+        topology: share(0), scene: share(new CanvasScene {}), dots: share(new GridDots {}), sceneRevision: sceneRevision,
+        drag: share(new GraphDrag {}), link: store(new Link {}), picker: store(new Socket {}),
+        listOffset: store(0.0), stackOffset: store(0.0), lastCanvas: share<Canvas | null>(null), report: clone(report),
         previews: clone(previews), notice: store(""),
-        currentTask: store<Future<null> | null>(null), previewTask: clone(previewTask),
+        currentTask: currentTask, previewTask: clone(previewTask),
         importTask: store<Future<null> | null>(null), revision: store(0), previewRevision: store(0),
         stf: store(false), region: store(new RegionPick {}), pointer: newViewportPointer(), previewNav: store(new PreviewNav {}), previewPending: store(false),
         cache: store<TempEntry | null>(null), tone: share(toneEditor(parameters)), parameters: clone(parameters), number: clone(number),
@@ -224,7 +301,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         projectName: editor(), nodeName: editor(), nodeId: editor(),
         expression: editor("$T * amount"), gitAddress: editor(),
         gitCommit: editor(), library: store<LibraryNode[]>([]), plugins: store<PluginInfo[]>([]),
-        referenceChannel: store(""), channels: store<SourceInput[]>([]), retryFrame: store<GraphFrameChoice | null>(null), transferTarget: store(-1), currentCode: store(0),
+        sourceTask: store<Future<null> | null>(null), referenceChannel: store(""), channels: store<SourceInput[]>([]), retryFrame: store<GraphFrameChoice | null>(null), transferTarget: store(-1), currentCode: store(0),
         reducedMotion: clone(reducedMotion), lastSave: share(monotonicNanos()), railMotion: share(new RailMotion {}), selectionStart: share(u64(0)),
         hoveredTool: store<GraphToolHover | null>(null), toolDemos: store<ToolDemo[]>([]),
         draftImage: store<GraphThumbnail | null>(null), draftInputs: draftInputs, draftActivity: share(new DraftActivity {}), draftTask: store<Future<null> | null>(null),
@@ -236,26 +313,48 @@ export fn toggleGraphMenu(session: &GraphWorkspace, menu: GraphMenu) {
     session.menu.value = session.menu.value == menu ? GraphMenu.Closed : menu;
 }
 
-// Store.value owns a snapshot. Borrow the book instead and copy only the
-// result requested by the caller, even if several large projects are open.
+export fn fromBook<T>(session: &GraphWorkspace, select: &fn(&GraphBook): T): T {
+    const revision = session.book.revision.value;
+    return read(session.book.contents, select);
+}
+
 export fn fromGraph<T>(session: &GraphWorkspace, select: &fn(&ProcessingGraph): T): T {
-    match session.book.readWith<fn(&ProcessingGraph): T, T>(select, (book, projectGraph) => {
+    const revision = session.book.revision.value;
+    return readWith(session.book.contents, select, (book, projectGraph) => {
         const project = &book.projects[book.active].project;
         return projectGraph(project.graphs[project.active]);
-    }) {
-        Ok(value) => { return value; },
-        Err(error) => { panic(error); },
-    }
+    });
 }
 
 export fn activeGraph(session: &GraphWorkspace): ProcessingGraph =>
     fromGraph<ProcessingGraph>(session, graph => clone(graph));
 
+export struct ProjectLabels {active: int; titles: string[]; dirty: bool[];}
+
+export fn projectLabels(session: &GraphWorkspace): ProjectLabels =>
+    fromBook<ProjectLabels>(session, book => {
+        let labels = new ProjectLabels {active: book.active, titles: [], dirty: []};
+        for (let i = 0; i < book.projects.length; i += 1) {
+            labels.titles.pushMove(clone(book.projects[i].project.title));
+            labels.dirty.push(book.projects[i].dirty);
+        }
+        return labels;
+    });
+
+// A missing target is distinct from an existing project with no input yet.
+export fn firstProjectSource(session: &GraphWorkspace, index: int): string | null =>
+    fromBook<string | null>(session, book => {
+        if index < 0 || index >= book.projects.length { return null; }
+        const project = &book.projects[index].project;
+        const nodes = &project.graphs[project.active].nodes;
+        for (let i = 0; i < nodes.length; i += 1) {
+            if nodes[i].kind == "source" { return clone(nodes[i].path); }
+        }
+        return "";
+    });
+
 export fn activeGraphTab(session: &GraphWorkspace): ProjectTab {
-    match session.book.read<ProjectTab>(book => clone(book.projects[book.active])) {
-        Ok(tab) => { return tab; },
-        Err(error) => { panic(error); },
-    }
+    return fromBook<ProjectTab>(session, book => clone(book.projects[book.active]));
 }
 
 export fn currentGraphNode(session: &GraphWorkspace): GraphNode | null =>
@@ -275,13 +374,22 @@ fn stopPreviewQueue(session: &GraphWorkspace) {
     cancelZoomDelay(session);
 }
 
+import {discardSlider} from "./slider";
 export fn stopGraphWorkspace(session: &GraphWorkspace) {
+    releaseLayer(session.backdrop);
+    releaseLayer(session.sheetDiagram);
+    discardSlider(session.studio.slider);
     cancelGraphRun(session);
     stopPreviewQueue(session);
     cancelTask(session.importTask);
+    cancelSourceScan(session);
     hideToolHint(session);
     stopWorkers(session.workers);
     clearPreviews(session);
+    write(session.dots, tile => {
+        match &tile.raster { image: ImageView => { reportFailure(image.close()); }, null => {}, };
+        tile = new GridDots {};
+    });
     const demos = session.toolDemos.value;
     session.toolDemos.value = [];
     for (let i = 0; i < demos.length; i += 1) { reportFailure(demos[i].before.close()); reportFailure(demos[i].after.close()); }
@@ -325,17 +433,20 @@ export fn dialogStatus(session: &GraphWorkspace, result: Result<null, DocumentDi
 }
 
 fn resetGraphPresentation(session: &GraphWorkspace) {
+    session.listOffset.value = 0.0;
+    session.stackOffset.value = 0.0;
     session.foldOffsets.value = [];
     session.studio.rangeStart.value = 0;
     session.nav.value = new GraphNavigation {};
     cancelZoomDelay(session);
     session.previewNav.value = new PreviewNav {};
     write(session.camera, current => { current = new CameraMotion {}; });
-    write(session.appearance, current => { current = new GraphAppearance {}; });
+    write(session.scene, current => { current = new CanvasScene {}; });
     write(session.drag, current => { current = new GraphDrag {}; });
 }
 
 export fn resetGraph(session: &GraphWorkspace) {
+    cancelSourceScan(session);
     cancelGraphRun(session);
     stopPreviewQueue(session);
     session.report.value = null;
@@ -353,26 +464,32 @@ export fn resetGraph(session: &GraphWorkspace) {
     syncParameters(session);
 }
 
+fn selectionChanged(session: &GraphWorkspace) {
+    session.stackOffset.value = 0.0;
+    session.studio.rangeStart.value = 0;
+    const now = monotonicNanos();
+    write(session.selectionStart, current => { current = now; });
+}
+
 export fn publishGraph(session: &GraphWorkspace, graph: ProcessingGraph, dirty: bool, rewired: bool = false) {
-    let book = session.book.value;
-    const index = book.active;
-    const active = book.projects[index].project.active;
-    const previous = &book.projects[index].project.graphs[active];
-    if previous.selected != graph.selected {
-        session.studio.rangeStart.value = 0;
-        const now = monotonicNanos();
-        write(session.selectionStart, current => { current = now; });
-    }
-    if rewired || previous.nodes.length != graph.nodes.length || previous.edges.length != graph.edges.length {
+    const selected = graph.selected;
+    const nodes = graph.nodes.length;
+    const edges = graph.edges.length;
+    if fromGraph<bool>(session, old => old.selected != selected) { selectionChanged(session); }
+    if rewired || fromGraph<bool>(session, old => old.nodes.length != nodes || old.edges.length != edges) {
         session.link.value = new Link {};
         session.studio.rangeStart.value = 0;
         session.foldOffsets.value = [];
         write(session.topology, current => { current += 1; });
-        if graph.nodes.length == 0 { resetGraphPresentation(session); }
+        if nodes == 0 { resetGraphPresentation(session); }
     }
-    book.projects[index].project.graphs[active] = graph;
-    if dirty { book.projects[index].dirty = true; }
-    session.book.value = book;
+    const next = share(graph);
+    session.book.mutate(book => {
+        const tab = &mut book.projects[book.active];
+        const index = tab.project.active;
+        tab.project.graphs[index] = write(next, entry => replace(entry, blankGraph("")));
+        if dirty { tab.dirty = true; }
+    });
 }
 
 fn invalidateLane(session: &GraphWorkspace, graph: &ProcessingGraph, id: int, lane: int) {
@@ -384,19 +501,6 @@ fn invalidateLane(session: &GraphWorkspace, graph: &ProcessingGraph, id: int, la
 
 export fn invalidate(session: &GraphWorkspace, graph: &ProcessingGraph, id: int) {
     invalidateLane(session, graph, id, -1);
-}
-
-fn mergeProgress(session: &GraphWorkspace, report: &GraphReport, previous: &GraphReport | null) {
-    let merged = clone(report);
-    match &previous {
-        saved: GraphReport => {
-            for (let i = 0; i < saved.results.length; i += 1) {
-                const result = &saved.results[i];
-                if graphResult(report, result.id, result.lane) == null { merged.results.pushMove(clone(result)); }
-            }
-        }, null => {},
-    };
-    session.report.value = merged;
 }
 
 fn graphCache(session: &GraphWorkspace): Result<string, string> {
@@ -413,9 +517,10 @@ async fn executeGraph(session: GraphWorkspace, graph: ProcessingGraph, target: i
     await sleep(1);
     const initial = session.report.value;
     const progress = clone(session);
-    const result = await ownFuture(graphInWorker(clone(session.workers.graph), graph, target, cache, session.studio.prefs.value, report => {
+    const result = await ownFuture(graphInWorker(clone(session.workers.graph), graph, target, cache, session.studio.prefs.value,
+        clone(session.nameEdits), report => {
         if progress.revision.value == revision {
-            mergeProgress(progress, report, initial);
+            progress.report.value = mergeGraphReports(report, initial);
             refreshAvailablePreview(progress);
         }
     }));
@@ -423,11 +528,14 @@ async fn executeGraph(session: GraphWorkspace, graph: ProcessingGraph, target: i
     reportFailure(session.currentTask.set(null));
     match result {
         Ok(report) => {
-            mergeProgress(session, report, initial);
-            reportFailure(session.notice.set(report.failed > 0 ? tr("Ошибок в графе · ") + toString(report.failed) :
-                report.waiting > 0 ? tr("Готово · ") + toString(report.finished) + tr("   Ждут входов · ") + toString(report.waiting) :
-                report.reused == report.finished ? tr("В кэше · ") + toString(report.finished) :
-                tr("Пересчитано ") + toString(report.finished - report.reused) + tr(" · из кэша ") + toString(report.reused)));
+            session.report.value = mergeGraphReports(report, initial);
+            // A later action (e.g. validation of a file name) owns its notice.
+            if report.failed > 0 || session.notice.peek() == tr("Пересчёт графа") {
+                reportFailure(session.notice.set(report.failed > 0 ? tr("Ошибок в графе · ") + toString(report.failed) :
+                    report.waiting > 0 ? tr("Готово · ") + toString(report.finished) + tr("   Ждут входов · ") + toString(report.waiting) :
+                    report.reused == report.finished ? tr("В кэше · ") + toString(report.finished) :
+                    tr("Пересчитано ") + toString(report.finished - report.reused) + tr(" · из кэша ") + toString(report.reused)));
+            }
             refreshGraphPreview(session);
         },
         Err(error) => { cancelGraphRun(session); reportFailure(session.notice.set(error)); },
@@ -455,21 +563,58 @@ export fn runGraph(session: &GraphWorkspace, target: int = 0) {
 
 const previewSlots = 24;
 
-fn desiredPreviews(session: &GraphWorkspace): int[] {
-    const compare = session.compare.value;
-    const graph = activeGraph(session);
+struct PreviewTarget {
+    id: int;
+    mask: bool = false;
+    anchor: string = "";
+    item: BatchArtifact | null = null;
+}
+
+// Capture only the visible artifacts. No active graph, undo histories or
+// unrelated result rows cross a worker await or get copied during eviction.
+fn desiredPreviews(session: &GraphWorkspace): PreviewTarget[] {
+    const compare = session.compare.peek();
+    const report = clone(session.report);
+    return fromGraph<PreviewTarget[]>(session, graph => {
+        const ids = previewIds(session, graph, compare);
+        return match report.readWith<ProcessingGraph, PreviewTarget[]>(graph, (snapshot, data) => {
+            let targets: PreviewTarget[] = [];
+            targets.reserve(ids.length);
+            for (let i = 0; i < ids.length; i += 1) {
+                let target = new PreviewTarget {id: ids[i]};
+                const pos = nodeIndex(data, target.id);
+                if pos >= 0 {
+                    const node = &data.nodes[pos];
+                    target.mask = producesMask(node);
+                    target.item = graphResult(snapshot, target.id, shownLane(node))?.artifact;
+                    target.anchor = previewAnchor(data, snapshot, compare, target.id, target.mask);
+                }
+                targets.pushMove(target);
+            }
+            return targets;
+        }) { Ok(targets) => targets, Err(error) => { panic(error); }, };
+    });
+}
+
+fn previewPosition(targets: &PreviewTarget[], digest: &string, mask: bool, anchor: &string): int {
+    for (let i = 0; i < targets.length; i += 1) {
+        const target = &targets[i];
+        if target.mask != mask || target.anchor != anchor { continue; }
+        match &target.item {
+            item: BatchArtifact => { if item.sha256 == digest { return i; } },
+            null => {},
+        }
+    }
+    return -1;
+}
+
+fn previewIds(session: &GraphWorkspace, graph: &ProcessingGraph, compare: &GraphCompare): int[] {
     let ids = compare.mode != "off" && compare.a != 0 && compare.b != 0 ? [compare.a, compare.b] : [graph.selected];
     const selected = nodeIndex(graph, graph.selected);
     if selected >= 0 && graph.nodes[selected].kind == "snr" {
-        const ports = imagePorts("snr", graph.nodes[selected].slots);
+        const sources = stackSources(graph, graph.nodes[selected]);
         const reference = session.parameters.value.snr?.reference ?? 0;
-        let index = 0;
-        for (let i = 0; i < ports.length; i += 1) {
-            const input = graphInput(graph, graph.selected, ports[i]);
-            if input == 0 { continue; }
-            if index == reference { ids.push(input); break; }
-            index += 1;
-        }
+        if reference >= 0 && reference < sources.length { ids.push(sources[reference]); }
     }
     if selected >= 0 && (toneTool(graph.nodes[selected].kind) || graph.nodes[selected].kind == "ghs") {
         const source = graphInput(graph, graph.selected, "image");
@@ -505,12 +650,19 @@ export fn shownResult(session: &GraphWorkspace, id: int): GraphResult | null {
 }
 
 export fn selectLane(session: &GraphWorkspace, id: int, lane: int) {
-    let graph = activeGraph(session);
-    const at = nodeIndex(graph, id);
-    if at < 0 || lane < 0 || lane >= outputCount(graph.nodes[at]) { return; }
-    graph.selected = id;
-    graph.nodes[at].view = lane;
-    publishGraph(session, graph, true);
+    const at = fromGraph<int>(session, graph => {
+        const row = nodeIndex(graph, id);
+        return row < 0 || lane < 0 || lane >= outputCount(graph.nodes[row]) ? -1 : row;
+    });
+    if at < 0 { return; }
+    if fromGraph<bool>(session, graph => graph.selected != id) { selectionChanged(session); }
+    session.book.mutate(book => {
+        const tab = &mut book.projects[book.active];
+        const index = tab.project.active;
+        tab.project.graphs[index].selected = id;
+        tab.project.graphs[index].nodes[at].view = lane;
+        tab.dirty = true;
+    });
     syncParameters(session);
     refreshGraphPreview(session);
 }
@@ -570,9 +722,9 @@ fn clearPreviews(session: &GraphWorkspace) {
     for (let i = 0; i < memo.length; i += 1) { reportFailure(memo[i].image.raster.close()); }
 }
 
-fn cachePreview(session: &GraphWorkspace, digest: &string, mask: bool, anchor: &string, image: &GraphPreview): Result<null, string> {
+fn cachePreview(memo: &mut PreviewSlot[], visible: &PreviewTarget[], digest: &string, mask: bool,
+    anchor: &string, image: &GraphPreview): Result<null, string> {
     const thumbnail = createThumbnail(image)?;
-    let memo = session.previews.value;
     for (let i = memo.length - 1; i >= 0; i -= 1) {
         if memo[i].digest == digest && memo[i].mask == mask && memo[i].anchor == anchor {
             reportFailure(memo[i].image.raster.close());
@@ -580,42 +732,21 @@ fn cachePreview(session: &GraphWorkspace, digest: &string, mask: bool, anchor: &
         }
     }
     if memo.length >= previewSlots {
-        // A refresh can find the selected image in slot zero before fetching
-        // the output. Keep all displayed images, including both sides of A/B.
-        const visible = desiredPreviews(session);
-        const report = session.report.value;
-        const graph = activeGraph(session);
-        const compare = session.compare.value;
-        let pinned: bool[] = [];
-        for (let i = 0; i < memo.length; i += 1) { pinned.push(false); }
-        for (let j = 0; j < visible.length; j += 1) {
-            const pos = nodeIndex(graph, visible[j]);
-            if pos < 0 { continue; }
-            const node = &graph.nodes[pos];
-            const artifact = graphResult(report, node.id, shownLane(node))?.artifact;
-            if artifact == null { continue; }
-            const mask = producesMask(node);
-            const anchor = previewAnchor(graph, report, compare, node.id, mask);
-            for (let i = 0; i < memo.length; i += 1) {
-                if memo[i].digest == artifact.sha256 && memo[i].mask == mask && memo[i].anchor == anchor {
-                    pinned[i] = true;
-                }
-            }
-        }
+        // Keep all requested identities, including both sides of A/B.
         let evict = 0;
-        while evict < pinned.length && pinned[evict] { evict += 1; }
-        if evict == pinned.length { evict = 0; }
-
+        while evict < memo.length && previewPosition(visible, memo[evict].digest, memo[evict].mask, memo[evict].anchor) >= 0 {
+            evict += 1;
+        }
+        if evict == memo.length { return thumbnail.raster.close(); }
         reportFailure(memo[evict].image.raster.close());
         memo.splice(evict, 1);
     }
     memo.pushMove(new PreviewSlot {digest: digest, mask: mask, anchor: anchor, image: thumbnail});
-    session.previews.value = memo;
     return Ok(null);
 }
 
 fn createThumbnail(image: &GraphPreview): Result<GraphThumbnail, string> {
-    const raster = read(image.pixels, pixels => ImageView.fromRgba(image.info.width, image.info.height, clone(pixels)))?;
+    const raster = loadPreviewRaster(takePreviewPath(image), image.info.width, image.info.height)?;
     let info = clone(image.info);
     const histogram = share(clone(info.bins) ?? []);
     info.bins = null;
@@ -623,11 +754,12 @@ fn createThumbnail(image: &GraphPreview): Result<GraphThumbnail, string> {
 }
 
 fn refreshAvailablePreview(session: &GraphWorkspace) {
-    if session.previewTask.value != null { return; }
+    if session.previewPending.peek() { return; }
     const desired = desiredPreviews(session);
     for (let i = 0; i < desired.length; i += 1) {
-        const candidate = shownResult(session, desired[i]);
-        if candidate != null && candidate.artifact != null && nodePreview(session, desired[i]) == null {
+        const target = &desired[i];
+        const digest = target.item?.sha256;
+        if digest != null && previewSlot(session, digest, target.mask, target.anchor) == null {
             refreshGraphPreview(session);
             return;
         }
@@ -644,7 +776,7 @@ export fn toolDemoFor(session: &GraphWorkspace, kind: &string): ToolDemo | null 
 
 export fn graphFrameInterval(session: &GraphWorkspace, now: u64): float {
     if session.reducedMotion.value || !session.studio.prefs.value.motion || session.modal.value != "" || session.studio.page.value != "" { return 0.0; }
-    if read(session.camera, value => cameraMoving(value, now)) || read(session.appearance, value => value.until > now) { return 12.0; }
+    if read(session.camera, value => cameraMoving(value, now)) || read(session.scene, value => value.appearance.until > now) { return 12.0; }
     if session.currentTask.value != null { return 24.0; }
     if read(session.railMotion, value => value.start != 0 && elapsedMillis(value.start, now) < railFadeMillis) ||
         read(session.selectionStart, start => start != 0 && elapsedMillis(start, now) < nodeSelectMillis) { return 24.0; }
@@ -671,7 +803,12 @@ export fn hideToolHint(session: &GraphWorkspace) {
 async fn toolPreview(session: GraphWorkspace, artifact: BatchArtifact, kind: string): null {
     await sleep(155);
     const digest = artifact.sha256;
-    const display = await ownFuture(toolInWorker(clone(session.workers.preview), artifact, kind));
+    const temporary = match createDirectory(new TempOptions {prefix: "aperture-preview-"}) {
+        Ok(folder) => folder,
+        Err(_) => { reportFailure(session.toolTask.set(null)); return null; },
+    };
+    defer { reportFailure(temporary.cleanup()); }
+    const display = await ownFuture(toolInWorker(clone(session.workers.preview), clone(temporary), artifact, kind));
     const hover = session.hoveredTool.value;
     if hover == null || hover.kind != kind { return null; }
     reportFailure(session.toolTask.set(null));
@@ -762,43 +899,38 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
     await sleep(1);
     while revision == session.previewRevision.value {
         reportFailure(session.previewPending.set(false));
-        const ids = desiredPreviews(session);
-        const graph = activeGraph(session);
+        let desired = desiredPreviews(session);
+        const priority = session.compare.peek().mode == "off" ? 1 : 2;
         // Large textures are retained only for the active view or comparison.
         // Refill other thumbnails at normal resolution in the background.
         let memo = session.previews.value;
         let removed = false;
         for (let k = memo.length - 1; k >= 0; k -= 1) {
             if !memo[k].image.info.detail { continue; }
-            const active = shownResult(session, ids[0])?.artifact?.sha256 ?? "";
-            const other = session.compare.value.mode == "off" || ids.length < 2 ? "" : (shownResult(session, ids[1])?.artifact?.sha256 ?? "");
-            if (memo[k].digest == active || memo[k].digest == other) && session.previewNav.value.factor > 1.0 { continue; }
+            const position = previewPosition(desired, memo[k].digest, memo[k].mask, memo[k].anchor);
+            if position >= 0 && position < priority && session.previewNav.peek().factor > 1.0 { continue; }
             reportFailure(memo[k].image.raster.close());
             memo.splice(k, 1);
             removed = true;
         }
-        if removed { session.previews.value = memo; }
+        if removed { session.previews.value = clone(memo); }
         let cursor = 0;
         // Always show the selected result and the A/B reference first.
         // The background queue shares process startup for up to four files.
-        const priority = session.compare.value.mode == "off" ? 1 : 2;
-        while cursor < ids.length {
+        while cursor < desired.length {
             let jobs: ThumbnailRequest[] = [];
-            let targets: int[] = [];
             let anchors: string[] = [];
             let total: i64 = 0;
-            while cursor < ids.length && jobs.length < thumbnailBatchLimit {
-                const id = ids[cursor];
+            while cursor < desired.length && jobs.length < thumbnailBatchLimit {
+                const item = clone(desired[cursor].item);
+                const mask = desired[cursor].mask;
+                const anchor = desired[cursor].anchor;
                 cursor += 1;
-                const node = nodeIndex(graph, id);
-                const item = shownResult(session, id)?.artifact;
-                if node < 0 || item == null { continue; }
-                const mask = producesMask(graph.nodes[node]);
-                const anchor = comparisonAnchor(session, id, mask);
+                if item == null { continue; }
                 const detail = cursor <= priority && session.previewNav.peek().factor > 1.0 && session.zoomTask.peek() == null;
-                const cached = previewSlot(session, item.sha256, mask, anchor);
+                const cached = cachedThumbnail(memo, item.sha256, mask, anchor);
                 if cached != null && (!detail || cached.info.detail) { continue; }
-                const reference: GraphThumbnail | null = anchor == "" ? null : previewSlot(session, anchor, false, "");
+                const reference: GraphThumbnail | null = anchor == "" ? null : cachedThumbnail(memo, anchor, false, "");
                 if anchor != "" && reference == null { continue; }
                 let duplicate = false;
                 for (let j = 0; j < jobs.length; j += 1) {
@@ -807,26 +939,47 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
                 if duplicate { continue; }
                 total += i64(item.bytes);
                 if jobs.length > 0 && total > 33554432 { cursor -= 1; break; }
-                targets.push(id);
                 anchors.push(anchor);
                 jobs.pushMove(new ThumbnailRequest {item: item, mask: mask, stf: session.stf.value, detail: detail, scale: reference?.info.scale});
                 if cursor <= priority || total >= 33554432 { break; }
             }
             if jobs.length == 0 { break; }
-            const result = await ownFuture(thumbnailsInWorker(clone(session.workers.preview), clone(jobs)));
+            const temporary = match createDirectory(new TempOptions {prefix: "aperture-thumbnails-"}) {
+                Ok(folder) => folder,
+                Err(error) => { reportFailure(session.notice.set(error)); break; },
+            };
+            defer { reportFailure(temporary.cleanup()); }
+            const result = await ownFuture(thumbnailsInWorker(clone(session.workers.preview), clone(temporary), clone(jobs)));
+            const finished = monotonicNanos();
+            if inputWait(session.nameEdits, finished, finished) > 0 {
+                await ownFuture(waitForInputPause(clone(session.nameEdits), finished));
+            }
             if revision != session.previewRevision.value { return null; }
             match result {
                 Ok(replies) => {
+                    // A report, selection or comparison can change in flight.
+                    // Drop stale replies before importing their native textures.
+                    desired = desiredPreviews(session);
+                    const focused = session.compare.peek().mode == "off" ? 1 : 2;
+                    let changed = false;
+                    let failure = "";
                     for (let i = 0; i < jobs.length; i += 1) {
-                        if jobs[i].detail && session.previewNav.peek().factor <= 1.0 { continue; }
-                        const current = shownResult(session, targets[i])?.artifact;
-                        if current == null || current.sha256 != jobs[i].item.sha256 ||
-                            comparisonAnchor(session, targets[i], jobs[i].mask) != anchors[i] { continue; }
+                        const digest = jobs[i].item.sha256;
+                        const at = previewPosition(desired, digest, jobs[i].mask, anchors[i]);
+                        if at < 0 || (jobs[i].detail && (at >= focused || session.previewNav.peek().factor <= 1.0)) { continue; }
                         match &replies[i] {
-                            Ok(image) => { status(session, cachePreview(session, current.sha256, jobs[i].mask, anchors[i], image)); },
-                            Err(error) => { reportFailure(session.notice.set(clone(error))); },
+                            Ok(image) => {
+                                match cachePreview(memo, desired, digest, jobs[i].mask, anchors[i], image) {
+                                    Ok(_) => { changed = true; },
+                                    Err(error) => { failure = error; },
+                                }
+                            },
+                            Err(error) => { failure = clone(error); },
                         };
                     }
+                    // A background batch publishes at most one scene change.
+                    if changed { session.previews.value = clone(memo); }
+                    if failure != "" { reportFailure(session.notice.set(failure)); }
                 },
                 Err(error) => { reportFailure(session.notice.set(error)); },
             };
@@ -907,6 +1060,68 @@ fn draftSignature(settingsStore: &Store<NodeSettings>, number: &Field<string>, c
 fn draftEnabled(session: &GraphWorkspace): bool =>
     session.tab.peek() == 1 && session.studio.page.peek() == "" && session.studio.prefs.peek().livePreview;
 
+export struct DraftSources {
+    node: GraphNode;
+    inputs: BatchArtifact[];
+    mask: BatchArtifact | null;
+    connected: int;
+}
+
+fn collectDraft(graph: &ProcessingGraph, report: &GraphReport | null): DraftSources | null {
+    if report == null { return null; }
+    const at = nodeIndex(graph, graph.selected);
+    if at < 0 { return null; }
+    const node = &graph.nodes[at];
+    const rows = imageInputRows(graph, node);
+    // Large stacks have one source image per connected F slot. Source
+    // images have only lane zero. For small signatures a scan costs less.
+    let byId = Map<int,int>.make();
+    if rows.length > 4 {
+        for (let i = 0; i < report.results.length; i += 1) {
+            const row = &report.results[i];
+            if row.lane == 0 && !byId.has(row.id) { byId.set(row.id, i); }
+        }
+    }
+    let connected = 0;
+    let inputs: BatchArtifact[] = [];
+    inputs.reserve(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+        if rows[i] < 0 {
+            if node.kind == "lrgb-combine" || node.kind == "snr" { continue; }
+            return null;
+        }
+        const edge = &graph.edges[rows[i]];
+        if node.kind != "snr" { connected = connected | (1 << i); }
+        let input: BatchArtifact | null = null;
+        if rows.length > 4 && edgeOutput(edge) == 0 {
+            const result = byId.get(edge.from) ?? -1;
+            if result < 0 { return null; }
+            input = clone(report.results[result].artifact);
+        } else {
+            input = graphResult(report, edge.from, edgeOutput(edge))?.artifact;
+        }
+        if input == null { return null; }
+        inputs.pushMove(input);
+    }
+    if inputs.length == 0 { return null; }
+    const maskEdge = inputEdge(graph, node.id, "mask", 0);
+    const mask: BatchArtifact | null = maskEdge == null ? null : graphResult(report, maskEdge.from, edgeOutput(maskEdge))?.artifact;
+    if maskEdge != null && mask == null { return null; }
+    return new DraftSources {node: clone(node), inputs: inputs, mask: mask, connected: connected};
+}
+
+// Keep both large objects borrowed for the synchronous lookup. Only the
+// selected node and its connected artifact descriptions enter the task.
+export fn draftSources(session: &GraphWorkspace): DraftSources | null {
+    const reports = clone(session.report);
+    return fromGraph<DraftSources | null>(session, graph => {
+        match reports.readWith<ProcessingGraph, DraftSources | null>(graph, (report, data) => collectDraft(data, report)) {
+            Ok(value) => { return value; },
+            Err(error) => { panic(error); },
+        }
+    });
+}
+
 async fn renderDraft(session: GraphWorkspace): null {
     // Reuse this one sleeper while the user is typing or dragging. Upper
     // bound the delay so long gestures still produce intermediate previews.
@@ -923,39 +1138,32 @@ async fn renderDraft(session: GraphWorkspace): null {
     });
     const key = session.draftSignature.peek();
     if key == session.draftKey.peek() { reportFailure(session.draftTask.set(null)); return null; }
-    const graph = activeGraph(session);
-    const at = nodeIndex(graph, graph.selected);
-    if at < 0 { reportFailure(session.draftTask.set(null)); return null; }
-    let node = clone(graph.nodes[at]);
-    const report = session.report.value;
-    let connected = 0;
-    const ports = imagePorts(node.kind, node.slots);
-    let inputs: BatchArtifact[] = [];
-    for (let i = 0; i < ports.length; i += 1) {
-        const edge = inputEdge(graph, node.id, ports[i], 0);
-        if edge == null && (node.kind == "lrgb-combine" || node.kind == "snr") { continue; }
-        if node.kind != "snr" { connected = connected | (1 << i); }
-        if edge == null { reportFailure(session.draftTask.set(null)); return null; }
-        const input = graphResult(report, edge.from, edgeOutput(edge))?.artifact;
-        if input == null { reportFailure(session.draftTask.set(null)); return null; }
-        inputs.pushMove(input);
-    }
-    if inputs.length == 0 { reportFailure(session.draftTask.set(null)); return null; }
-    const maskEdge = inputEdge(graph, node.id, "mask", 0);
-    const mask: BatchArtifact | null = maskEdge == null ? null : graphResult(report, maskEdge.from, edgeOutput(maskEdge))?.artifact;
-    if maskEdge != null && mask == null { reportFailure(session.draftTask.set(null)); return null; }
-    node.settings = match readParameters(session) {
+    let draft = match draftSources(session) {
+        value: DraftSources => value,
+        null => { reportFailure(session.draftTask.set(null)); return null; },
+    };
+    draft.node.settings = match readParameters(session) {
         Ok(settings) => settings, Err(_) => { reportFailure(session.draftTask.set(null)); return null; },
     };
-    if node.kind == "builtin" {
+    if draft.node.kind == "builtin" {
         let args: string[] = [];
         const fields = session.fields.value;
         for (let i = 0; i < fields.length; i += 1) { args.push(fields[i].input.value); }
-        node.arguments = args;
+        draft.node.arguments = args;
     }
-    const isMask = producesMask(node);
+    const isMask = producesMask(draft.node);
+    const temporary = match createDirectory(new TempOptions {prefix: "aperture-preview-"}) {
+        Ok(folder) => folder,
+        Err(error) => {
+            reportFailure(session.draftError.set(error));
+            reportFailure(session.draftTask.set(null));
+            return null;
+        },
+    };
+    defer { reportFailure(temporary.cleanup()); }
     write(session.draftActivity, state => { state.runningSince = monotonicNanos(); });
-    const value = await ownFuture(draftInWorker(clone(session.workers.draft), inputs, mask, node, isMask, session.studio.prefs.value, connected, session.stf.value));
+    const value = await ownFuture(draftInWorker(clone(session.workers.draft), clone(temporary), replace(draft.inputs, []),
+        clone(draft.mask), clone(draft.node), isMask, session.studio.prefs.value, draft.connected, session.stf.value));
     write(session.draftActivity, state => { state.runningSince = u64(0); });
     // Also guard edits not yet seen by the next Draw event.
     if version != session.draftInputs.peek() && draftEnabled(session) {
@@ -1014,37 +1222,45 @@ export fn checkDraft(session: &GraphWorkspace) {
 export fn toneControls(session: &GraphWorkspace): ToneEditor => read(session.tone, editor => clone(editor));
 
 export fn syncParameters(session: &GraphWorkspace) {
+    discardSlider(session.studio.slider);
     clearDraft(session);
-    const graph = activeGraph(session);
-    const at = nodeIndex(graph, graph.selected);
-    if at < 0 { session.fields.value = []; return; }
-    const owner = &graph.nodes[at];
+    const owner = currentGraphNode(session);
+    if owner == null { session.fields.value = []; return; }
     session.parameters.value = clone(owner.settings);
     session.region.value = new RegionPick {mode: owner.settings.snr?.background == null ? 0 : 1};
     resetToneEditor(toneControls(session), owner.kind);
     session.number.value = numberText(owner.settings.value);
-    session.fields.value = parameterFields(owner, nodePreview(session, graphInput(graph, owner.id, "image")));
+    const source = owner.kind == "builtin" ?
+        fromGraph<int>(session, graph => graphInput(graph, graph.selected, "image")) : 0;
+    session.fields.value = parameterFields(owner, source == 0 ? null : nodePreview(session, source));
     session.draftKey.value = session.draftSignature.peek();
     const version = session.draftInputs.peek();
     write(session.draftActivity, state => { state.seen = version; });
 }
 
 export fn selectGraphNode(session: &GraphWorkspace, id: int) {
-    let graph = activeGraph(session);
-    if graph.selected == id || nodeIndex(graph, id) < 0 { return; }
-    graph.selected = id;
-    publishGraph(session, graph, true);
+    if !fromGraph<bool>(session, graph => graph.selected != id && nodeIndex(graph, id) >= 0) { return; }
+    selectionChanged(session);
+    session.book.mutate(book => {
+        const index = book.active;
+        const active = book.projects[index].project.active;
+        book.projects[index].project.graphs[active].selected = id;
+        book.projects[index].dirty = true;
+    });
     syncParameters(session);
     refreshGraphPreview(session);
 }
 
 export fn moveGraphNode(session: &GraphWorkspace, id: int, x: float, y: float) {
-    let graph = activeGraph(session);
-    const at = nodeIndex(graph, id);
+    const at = fromGraph<int>(session, graph => nodeIndex(graph, id));
     if at < 0 { return; }
-    graph.nodes[at].x = max(-90000.0, min(90000.0, x));
-    graph.nodes[at].y = max(-90000.0, min(90000.0, y));
-    publishGraph(session, graph, true);
+    session.book.mutate(book => {
+        const index = book.active;
+        const active = book.projects[index].project.active;
+        book.projects[index].project.graphs[active].nodes[at].x = max(-90000.0, min(90000.0, x));
+        book.projects[index].project.graphs[active].nodes[at].y = max(-90000.0, min(90000.0, y));
+        book.projects[index].dirty = true;
+    });
 }
 
 export fn autoArrange(session: &GraphWorkspace) {
@@ -1295,6 +1511,17 @@ export fn commitGraphParameters(session: &GraphWorkspace) => status(session, upd
 export fn restoreGraphParameters(session: &GraphWorkspace, revision: &NodeRevision) =>
     status(session, applyParameters(session, revision.settings, revision.arguments, tr("Восстановлены параметры")));
 
+export fn openNameSheet(session: &GraphWorkspace, kind: &string) {
+    // A late thumbnail may update an existing row, never move the field.
+    if kind == "save-project" || kind == "export-image" {
+        const id = fromGraph<int>(session, graph => graph.selected);
+        session.filePreviewRow.value = nodePreview(session, id) != null;
+    }
+    noteInput(session.nameEdits, monotonicNanos());
+    session.notice.value = "";
+    session.modal.value = kind;
+}
+
 export fn startImageExport(session: &GraphWorkspace) {
     const graph = activeGraph(session);
     let current = graph.selected;
@@ -1317,8 +1544,7 @@ export fn startImageExport(session: &GraphWorkspace) {
     session.studio.exportProfile.value = "sRGB";
     session.studio.exportDepth.value = prefs.depth;
     resetEditor(session.studio.saveName, suggestedImageName(source));
-    session.notice.value = "";
-    session.modal.value = "export-image";
+    openNameSheet(session, "export-image");
 }
 
 export fn assignCompare(session: &GraphWorkspace, id: int, first: bool) {
@@ -1343,43 +1569,43 @@ export fn setCompareMode(session: &GraphWorkspace, mode: &string) {
     refreshGraphPreview(session);
 }
 
-export fn switchProject(session: &GraphWorkspace, index: int) {
-    let book = session.book.value;
-    if index < 0 || index >= book.projects.length { return; }
-    book.active = index;
-    session.book.value = book;
+fn showActiveProject(session: &GraphWorkspace) {
     session.modal.value = "";
     resetGraph(session);
     runGraph(session);
 }
 
+export fn switchProject(session: &GraphWorkspace, index: int) {
+    if !fromBook<bool>(session, book => index >= 0 && index < book.projects.length) { return; }
+    session.book.mutate(book => { book.active = index; });
+    showActiveProject(session);
+}
+
 export fn switchGraph(session: &GraphWorkspace, index: int) {
-    let book = session.book.value;
-    const project = &mut book.projects[book.active].project;
-    if index < 0 || index >= project.graphs.length { return; }
-    project.active = index;
-    session.book.value = book;
-    session.modal.value = "";
-    resetGraph(session);
-    runGraph(session);
+    if !fromBook<bool>(session, book => index >= 0 && index < book.projects[book.active].project.graphs.length) { return; }
+    session.book.mutate(book => { book.projects[book.active].project.active = index; });
+    showActiveProject(session);
 }
 
 export fn createGraphProject(session: &GraphWorkspace, additional: bool) {
     const title = trim(session.projectName.value.text());
     if !validNodeTitle(title) { session.notice.value = tr("Введите название длиной до 120 символов"); return; }
-    let book = session.book.value;
-    if additional {
-        if book.projects.length >= 32 { session.notice.value = tr("Открыто слишком много проектов"); return; }
-        book.projects.pushMove(new ProjectTab {project: blankProject(title), dirty: true});
-        book.active = book.projects.length - 1;
-    } else {
-        const tab = &mut book.projects[book.active];
-        if tab.project.graphs.length >= 32 { session.notice.value = tr("В проекте уже 32 графа"); return; }
-        tab.project.graphs.pushMove(blankGraph(title));
-        tab.project.active = tab.project.graphs.length - 1;
-        tab.dirty = true;
+    const count = fromBook<int>(session, book => additional ? book.projects.length : book.projects[book.active].project.graphs.length);
+    if count >= 32 {
+        session.notice.value = additional ? tr("Открыто слишком много проектов") : tr("В проекте уже 32 графа");
+        return;
     }
-    session.book.value = book;
+    session.book.mutate(book => {
+        if additional {
+            book.projects.pushMove(new ProjectTab {project: blankProject(title), dirty: true});
+            book.active = book.projects.length - 1;
+        } else {
+            const tab = &mut book.projects[book.active];
+            tab.project.graphs.pushMove(blankGraph(title));
+            tab.project.active = tab.project.graphs.length - 1;
+            tab.dirty = true;
+        }
+    });
     session.modal.value = "";
     resetGraph(session);
 }
@@ -1387,36 +1613,38 @@ export fn createGraphProject(session: &GraphWorkspace, additional: bool) {
 export fn createTransferTarget(session: &GraphWorkspace) {
     const title = trim(session.projectName.value.text());
     if !validNodeTitle(title) { session.notice.value = tr("Введите название длиной до 120 символов"); return; }
-    let book = session.book.value;
-    if book.projects.length >= 32 { session.notice.value = tr("Открыто слишком много проектов"); return; }
-    book.projects.pushMove(new ProjectTab {project: blankProject(title), dirty: true});
-    session.transferTarget.value = book.projects.length - 1;
-    session.book.value = book;
+    const count = fromBook<int>(session, book => book.projects.length);
+    if count >= 32 { session.notice.value = tr("Открыто слишком много проектов"); return; }
+    session.book.mutate(book => { book.projects.pushMove(new ProjectTab {project: blankProject(title), dirty: true}); });
+    session.transferTarget.value = count;
     session.notice.value = "";
 }
 
 export fn openGraphProject(session: &GraphWorkspace, path: &string): Result<null, string> {
     const resolved = canonicalize(path)?;
-    let book = session.book.value;
-    for (let i = 0; i < book.projects.length; i += 1) {
-        if book.projects[i].path == resolved { switchProject(session, i); return Ok(null); }
-    }
-    if book.projects.length >= 32 { return Err(tr("Открыто слишком много проектов")); }
-    const project = readProject(resolved)?;
+    const existing = fromBook<int>(session, book => {
+        for (let i = 0; i < book.projects.length; i += 1) {
+            if book.projects[i].path == resolved { return i; }
+        }
+        return -1;
+    });
+    if existing >= 0 { switchProject(session, existing); return Ok(null); }
+    if fromBook<bool>(session, book => book.projects.length >= 32) { return Err(tr("Открыто слишком много проектов")); }
+    const project = share(readProject(resolved)?);
     const packed = endsWith(resolved, ".aproj") || endsWith(resolved, ".zip");
-    const entry = new ProjectTab {path: packed ? "" : resolved, project: project, dirty: packed};
     rememberProject(session, resolved);
-    if book.projects.length == 1 && book.projects[0].path == "" && !book.projects[0].dirty &&
-        book.projects[0].project.graphs[0].nodes.length == 0 {
-        book.projects[0] = entry;
-    } else {
-        book.projects.pushMove(entry);
-        book.active = book.projects.length - 1;
-    }
-    session.book.value = book;
-    session.modal.value = "";
-    resetGraph(session);
-    runGraph(session);
+    session.book.mutate(book => {
+        const entry = new ProjectTab {path: packed ? "" : resolved, dirty: packed,
+            project: write(project, current => replace(current, blankProject("")))};
+        if book.projects.length == 1 && book.projects[0].path == "" && !book.projects[0].dirty &&
+            book.projects[0].project.graphs[0].nodes.length == 0 {
+            book.projects[0] = entry;
+        } else {
+            book.projects.pushMove(entry);
+            book.active = book.projects.length - 1;
+        }
+    });
+    showActiveProject(session);
     return Ok(null);
 }
 
@@ -1425,60 +1653,42 @@ export fn chooseGraphProject(session: &GraphWorkspace) {
     dialogStatus(session, documentDialogs().withOpenFile(path => openGraphProject(target, path)));
 }
 
-fn writeProject(session: &GraphWorkspace, path: &string, mode: AtomicWriteMode): Result<null, string> {
-    let book = session.book.value;
-    const owner = &mut book.projects[book.active];
-    const file = endsWith(path, projectExtension) ? path : path + projectExtension;
-    saveGraphProject(file, owner.project, mode)?;
-    owner.path = canonicalize(file)?;
-    owner.dirty = false;
-    const saved = owner.path;
-    session.book.value = book;
-    rememberProject(session, saved);
+export fn markProjectSaved(session: &GraphWorkspace, file: &string, title: string = "") {
+    session.book.mutate(book => {
+        const tab = &mut book.projects[book.active];
+        if title != "" { tab.project.title = title; }
+        tab.path = file;
+        tab.dirty = false;
+    });
+    rememberProject(session, file);
     session.notice.value = tr("Проект сохранён");
+}
+
+fn writeProject(session: &GraphWorkspace, path: &string, mode: AtomicWriteMode): Result<null, string> {
+    const file = endsWith(path, projectExtension) ? path : path + projectExtension;
+    fromBook<Result<null, string>>(session, book => saveGraphProject(file, book.projects[book.active].project, mode))?;
+    markProjectSaved(session, canonicalize(file)?);
     return Ok(null);
 }
 
 export fn chooseSaveGraph(session: &GraphWorkspace, saveAs: bool = false) {
-    const owner = activeGraphTab(session);
-    if owner.path != "" && !saveAs { status(session, writeProject(session, owner.path, AtomicWriteMode.Replace)); return; }
+    if !saveAs {
+        const path = fromBook<string>(session, book => clone(book.projects[book.active].path));
+        if path != "" { status(session, writeProject(session, path, AtomicWriteMode.Replace)); return; }
+    }
     const target = clone(session);
-    dialogStatus(session, documentDialogs().withSaveFile(owner.project.title + projectExtension,
+    const title = fromBook<string>(session, book => clone(book.projects[book.active].project.title));
+    dialogStatus(session, documentDialogs().withSaveFile(title + projectExtension,
         path => writeProject(target, path, AtomicWriteMode.CreateNew)));
 }
 
-fn transferSource(session: &GraphWorkspace, path: &string, frame: int | null): Result<null, string> {
-    let book = session.book.value;
-    const index = session.transferTarget.value;
-    if index < 0 || index == book.active || index >= book.projects.length { return Err(tr("Выберите целевой проект")); }
-    const copied = transferGraph(activeGraph(session), path, frame)?;
-    const project = &mut book.projects[index];
-    if project.project.graphs.length >= 32 { return Err(tr("В целевом проекте уже 32 графа")); }
-    if project.project.graphs.length == 1 && project.project.graphs[0].nodes.length == 0 {
-        project.project.graphs[0] = copied;
-    } else {
-        project.project.graphs.pushMove(copied);
-        project.project.active = project.project.graphs.length - 1;
-    }
-    project.dirty = true;
-    session.book.value = book;
-    switchProject(session, index);
-    return Ok(null);
-}
-
-fn applySource(session: &GraphWorkspace, path: &string, frame: int | null, transfer: bool): Result<null, string> {
-    if transfer { return transferSource(session, path, frame); }
-    const template = session.studio.graph.value;
-    if template != null && (session.studio.page.value == "shelf" || session.studio.page.value == "import") {
-        let book = session.book.value;
-        const destination = session.studio.templateTarget.value;
-        if destination >= book.projects.length { return Err(tr("Выберите доступный проект")); }
-        // Change the active project only once the input and graph are valid.
-        if destination >= 0 { book.active = destination; }
-        const tab = &mut book.projects[book.active];
-        if tab.project.graphs.length >= 32 { return Err(tr("В проекте уже 32 графа")); }
-        let copy = transferGraph(template, path, frame)?;
-        copy.title = template.title;
+// Validate and prepare the complete graph before switching the target tab.
+fn installGraph(session: &GraphWorkspace, index: int, graph: ProcessingGraph) {
+    const prepared = share(graph);
+    session.book.mutate(book => {
+        book.active = index;
+        const tab = &mut book.projects[index];
+        const copy = write(prepared, value => replace(value, blankGraph("")));
         if tab.project.graphs.length == 1 && tab.project.graphs[0].nodes.length == 0 {
             tab.project.graphs[0] = copy;
         } else {
@@ -1486,12 +1696,37 @@ fn applySource(session: &GraphWorkspace, path: &string, frame: int | null, trans
             tab.project.active = tab.project.graphs.length - 1;
         }
         tab.dirty = true;
-        session.book.value = book;
+    });
+}
+
+fn transferSource(session: &GraphWorkspace, path: &string, frame: int | null): Result<null, string> {
+    const index = session.transferTarget.value;
+    const count = fromBook<int>(session, book => index < 0 || index == book.active || index >= book.projects.length ?
+        -1 : book.projects[index].project.graphs.length);
+    if count < 0 { return Err(tr("Выберите целевой проект")); }
+    if count >= 32 { return Err(tr("В целевом проекте уже 32 графа")); }
+    const copied = fromGraph<Result<ProcessingGraph, string>>(session, graph => transferGraph(graph, path, frame))?;
+    installGraph(session, index, copied);
+    showActiveProject(session);
+    return Ok(null);
+}
+
+fn applySource(session: &GraphWorkspace, path: &string, frame: int | null, transfer: bool): Result<null, string> {
+    if transfer { return transferSource(session, path, frame); }
+    const template = session.studio.graph.value;
+    if template != null && (session.studio.page.value == "shelf" || session.studio.page.value == "import") {
+        const destination = session.studio.templateTarget.value;
+        const index = fromBook<int>(session, book => destination < 0 ? book.active : destination);
+        const count = fromBook<int>(session, book => index >= book.projects.length ? -1 : book.projects[index].project.graphs.length);
+        if count < 0 { return Err(tr("Выберите доступный проект")); }
+        if count >= 32 { return Err(tr("В проекте уже 32 графа")); }
+        let copy = read(template, diagram => transferGraph(diagram.graph, path, frame))?;
+        copy.title = read(template, diagram => clone(diagram.graph.title));
+        installGraph(session, index, copy);
         session.studio.graph.value = null;
+        session.studio.shelf.value = [];
         session.studio.page.value = "";
-        session.modal.value = "";
-        resetGraph(session);
-        runGraph(session);
+        showActiveProject(session);
         return Ok(null);
     }
     return Err(tr("Выберите граф для переноса"));
@@ -1519,29 +1754,82 @@ export fn installSources(session: &GraphWorkspace, inputs: &SourceInput[], compo
 fn applyingTemplate(session: &GraphWorkspace): bool => session.studio.graph.value != null &&
     (session.studio.page.value == "shelf" || session.studio.page.value == "import");
 
-// Keep the entire file selection pending until every ambiguous HDU has
-// been resolved. Dismissing any picker leaves the current graph untouched.
+export fn cancelSourceScan(session: &GraphWorkspace) {
+    cancelTask(session.sourceTask);
+    if session.modal.peek() == "scan-sources" {
+        session.modal.value = "";
+        session.retryFrame.value = null;
+    }
+}
+
+// Keep the entire selection pending until every ambiguous HDU has been
+// resolved. Dismissing a picker leaves the current project untouched.
 export fn openGraphSources(session: &GraphWorkspace, paths: &string[], transfer: bool, replaceId: int,
     previous: SourceInput[]): Result<null, string> {
-    let selected = previous;
     const single = transfer || applyingTemplate(session) || replaceId != 0;
-    if single && paths.length + selected.length != 1 { return Err(tr("Выберите один кадр")); }
-    if paths.length + selected.length > maximumGraphNodes { return Err(tr("Слишком много кадров")); }
-    for (let i = 0; i < paths.length; i += 1) {
-        const path = canonicalize(paths[i])?;
-        const frames = astroSource(path)?.images()?;
-        if frames.length == 0 { return Err(tr("Нет доступных кадров в ") + sourceName(path)); }
-        if frames.length > 1 {
-            let remaining: string[] = [];
-            for (let j = i + 1; j < paths.length; j += 1) { remaining.push(paths[j]); }
-            session.retryFrame.value = new GraphFrameChoice {path: path, frames: frames, transfer: transfer, replaceId: replaceId,
-                picked: selected, remaining: remaining};
-            session.notice.value = "";
-            session.modal.value = "frames";
-            return Ok(null);
-        }
-        selected.pushMove(new SourceInput {path: path, frame: clone(frames[0])});
+    if single && paths.length + previous.length != 1 { return Err(tr("Выберите один кадр")); }
+    if paths.length + previous.length > maximumGraphNodes { return Err(tr("Слишком много кадров")); }
+    cancelSourceScan(session);
+    // Opening a few RGB channels is cheaper than starting a new process.
+    // Relative paths must be interpreted in the caller's working directory.
+    let background = paths.length >= 32;
+    for (let i = 0; background && i < paths.length; i += 1) { background = isFullyQualified(paths[i])?; }
+    if background {
+        session.notice.value = "";
+        session.modal.value = "scan-sources";
+        session.sourceTask.value = scanInBackground(clone(session), clone(paths), previous, session.layoutRevision.peek());
+        return Ok(null);
     }
+    return finishSelection(session, paths, transfer, replaceId, previous, scanSources(paths)?);
+}
+
+async fn scanInBackground(session: GraphWorkspace, paths: string[], previous: SourceInput[], revision: u64): null {
+    await sleep(1);
+    const result = await ownFuture(sourcesInWorker(clone(session.workers.preview), clone(paths)));
+    reportFailure(session.sourceTask.set(null));
+    if session.modal.peek() != "scan-sources" { return null; }
+    session.modal.value = "";
+    if session.layoutRevision.peek() != revision {
+        session.retryFrame.value = null;
+        session.notice.value = tr("Импорт остановлен");
+        return null;
+    }
+    const applied = match result {
+        Ok(scan) => finishSelection(session, paths, false, 0, previous, scan),
+        Err(reason) => Err(reason),
+    };
+    match applied {
+        Ok(_) => {},
+        Err(reason) => {
+            if session.retryFrame.peek() != null { session.modal.value = "frames"; }
+            session.notice.value = reason;
+        },
+    }
+    return null;
+}
+
+fn finishSelection(session: &GraphWorkspace, paths: &string[], transfer: bool, replaceId: int,
+    previous: SourceInput[], scan: SourceScan): Result<null, string> {
+    const count = scan.inputs.length;
+    const choice = scan.choices.length > 1;
+    if count + (choice ? 1 : 0) > paths.length || (!choice && count != paths.length) {
+        return Err(tr("Некорректный запрос графа"));
+    }
+    let found = scan;
+    let selected = previous;
+    if selected.length == 0 { selected = replace(found.inputs, []); }
+    else { selected.pushAll(found.inputs); }
+    if choice {
+        let remaining: string[] = [];
+        for (let j = count + 1; j < paths.length; j += 1) { remaining.push(paths[j]); }
+        session.retryFrame.value = new GraphFrameChoice {path: found.path, frames: replace(found.choices, []), transfer: transfer, replaceId: replaceId,
+            picked: selected, remaining: remaining};
+        session.notice.value = "";
+        session.listOffset.value = 0.0;
+        session.modal.value = "frames";
+        return Ok(null);
+    }
+    const single = transfer || applyingTemplate(session) || replaceId != 0;
     if selected.length == 0 { return Err(tr("Выберите кадры")); }
     if transfer || applyingTemplate(session) {
         applySource(session, selected[0].path, selected[0].frame.index, transfer)?;
@@ -1553,6 +1841,7 @@ export fn openGraphSources(session: &GraphWorkspace, paths: &string[], transfer:
         session.referenceChannel.value = "";
         session.channels.value = orderChannels(selected);
         session.notice.value = "";
+        session.listOffset.value = 0.0;
         session.modal.value = "channels";
         return Ok(null);
     }
@@ -1728,9 +2017,9 @@ export fn autosave(s: &GraphWorkspace) {
     const now = monotonicNanos();
     if read(s.lastSave, value => elapsedMillis(value, now)) < float(prefs.interval) * 60000.0 { return; }
     write(s.lastSave, value => { value = now; });
-    const path = match s.book.read<string>(book => {
+    const path = fromBook<string>(s, book => {
         const tab = &book.projects[book.active];
         return tab.dirty ? tab.path : "";
-    }) { Ok(value) => value, Err(_) => "" };
+    });
     if endsWith(path, projectExtension) { status(s, writeProject(s, path, AtomicWriteMode.Replace)); }
 }

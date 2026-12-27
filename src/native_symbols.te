@@ -1,0 +1,10 @@
+import {free, fromAddress, utf8} from "std/ffi";
+import {findSymbol} from "./native_codec";
+
+export fn resolve(handle: u64, symbol: &string): Result<u64, string> {
+    const name = utf8(symbol)?.address();
+    defer { unsafe free(unsafe fromAddress(name)); }
+    const address = (unsafe findSymbol(unsafe fromAddress(handle), unsafe fromAddress(name))).address();
+    if address == 0 { return Err("Missing native function " + symbol); }
+    return Ok(address);
+}

@@ -1,0 +1,59 @@
+// std/process gives an interactive child blocking stdin/stdout endpoints.
+// Each exchange carries one bounded JSON line. No file names are shared
+// between requests and there is never a listener or named endpoint.
+import {Pointer, bytes, free, fromAddress, readBytes} from "std/ffi";
+import {allocate, loadU8} from "std/raw";
+import {environment} from "std/platform";
+import {utf8, fromUtf8} from "std/text";
+import native fn receiveBytes(fd: int, data: Pointer, length: u64): i64 from "c" as "read";
+import native fn sendBytes(fd: int, data: Pointer, length: u64): i64 from "c" as "write";
+import native fn terminal(fd: int): int from "c" as "isatty";
+
+const limit = 65535;
+
+// Leave full graph runs and extensions in their own working directories.
+export fn reuseProcess(preview: bool): bool {
+    if !preview { return false; }
+    return match environment("APERTURE_LIVE") { Ok(value) => (value ?? "") != "0", Err(_) => false };
+}
+
+export fn receive(): string | null {
+    if unsafe terminal(0) != 0 { return null; }
+    const buffer = (unsafe allocate(u64(limit))).address();
+    if buffer == 0 { return null; }
+    defer { unsafe free(unsafe fromAddress(buffer)); }
+    let used = 0;
+    while used < limit {
+        const n = unsafe receiveBytes(0, unsafe fromAddress(buffer + u64(used)), u64(limit - used));
+        if n <= 0 { return null; }
+        const end = used + int(n);
+        while used < end {
+            const byte = unsafe loadU8(unsafe fromAddress(buffer + u64(used)));
+            if byte == u8(0) { return null; }
+            if byte == u8(10) {
+                if used + 1 != end { return null; }
+                const line = match unsafe readBytes(unsafe fromAddress(buffer), used) {
+                    Ok(value) => value, Err(_) => { return null; },
+                };
+                return match fromUtf8(line) { Ok(value) => value, Err(_) => null };
+            }
+            used += 1;
+        }
+    }
+    return null;
+}
+
+export fn respond(result: &string): bool {
+    const line = match utf8(result + "\n") { Ok(value) => value, Err(_) => { return false; } };
+    if line.length > limit { return false; }
+    const buffer = bytes(line).address();
+    if buffer == 0 { return false; }
+    defer { unsafe free(unsafe fromAddress(buffer)); }
+    let at = 0;
+    while at < line.length {
+        const n = unsafe sendBytes(1, unsafe fromAddress(buffer + u64(at)), u64(line.length - at));
+        if n <= 0 { return false; }
+        at += int(n);
+    }
+    return true;
+}

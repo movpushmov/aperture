@@ -3,14 +3,14 @@ import {sortBy} from "std/collections";
 import {sha256} from "std/crypto/sha256_stream";
 import {encodeHex} from "std/encoding";
 import {canonicalize, metadata, readDirectory, readFileBounded, readFileTextBounded} from "std/fs";
-import {AtomicWriteMode, writeBytesAtomic, writeTextAtomic} from "std/fs/atomic";
-import {clone} from "std/memory";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {clone, replace} from "std/memory";
 import {join} from "std/path";
 import {endsWith, fromUtf8, toLowerCase, toString, utf8} from "std/text";
 import {batchSubdirectory} from "../batch_cache";
 import {batchJson, parseBatchJson} from "../batch_manifest";
 import {Member, packFiles, unpackFiles} from "./archives";
-import {GraphProject, ProcessingGraph, upgradeGraph, upgradeProject, loadGraphProject, maximumProjectBytes, validateGraph, validateGraphProject} from "./graph";
+import {GraphProject, ProcessingGraph, blankGraph, upgradeGraph, upgradeProject, loadGraphProject, maximumProjectBytes, validateGraph, validateGraphProject} from "./graph";
 import {starterGraphs} from "./graph_presets";
 import {dataRoot} from "./studio_state";
 
@@ -45,10 +45,14 @@ export fn templateGraph(graph: &ProcessingGraph, keepPreview: bool): Result<Proc
     return Ok(copy);
 }
 
+fn templateBytes(graph: &ProcessingGraph, keep: bool): Result<u8[], string> {
+    const data = utf8(batchJson(templateGraph(graph, keep)?)?)?;
+    if data.length > maximumProjectBytes { return Err(tr("Граф превышает 8 МиБ")); }
+    return Ok(data);
+}
+
 export fn saveTemplate(path: &string, graph: &ProcessingGraph, keep: bool): Result<null, string> {
-    const text = batchJson(templateGraph(graph, keep)?)?;
-    if utf8(text)?.length > maximumProjectBytes { return Err(tr("Граф превышает 8 МиБ")); }
-    writeTextAtomic(path, text, AtomicWriteMode.CreateNew)?;
+    writeBytesAtomic(path, templateBytes(graph, keep)?, AtomicWriteMode.CreateNew)?;
     return Ok(null);
 }
 
@@ -57,11 +61,12 @@ export fn readTemplate(path: &string): Result<ProcessingGraph, string> =>
 
 export fn addTemplate(graph: &ProcessingGraph): Result<null, string> {
     const root = batchSubdirectory(dataRoot()?, "Graphs")?;
-    const copy = templateGraph(graph, true)?;
-    const key = encodeHex(sha256(utf8(batchJson(copy)?)?));
+    const data = templateBytes(graph, true)?;
+    const key = encodeHex(sha256(data));
     const path = join(root, key + ".agraph")?;
     if metadata(path)? != null { return Err(tr("Этот граф уже есть в библиотеке")); }
-    return saveTemplate(path, copy, true);
+    writeBytesAtomic(path, data, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
 }
 
 struct SavedGraph {stamp: i64; graph: ProcessingGraph;}
@@ -93,7 +98,7 @@ export fn readShelf(byName: bool = false): Result<ProcessingGraph[], string> {
         return a.graph.title < b.graph.title ? -1 : a.graph.title == b.graph.title ? 0 : 1;
     });
     let graphs: ProcessingGraph[] = [];
-    for (let i = 0; i < records.length; i += 1) { graphs.push(clone(records[i].graph)); }
+    for (let i = 0; i < records.length; i += 1) { graphs.pushMove(replace(records[i].graph, blankGraph(""))); }
     return Ok(graphs);
 }
 

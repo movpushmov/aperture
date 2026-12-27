@@ -1,10 +1,11 @@
 import {ceil, floor, isFinite, max, min} from "std/math";
-import {read, same} from "std/memory";
+import {read, readWith, same, write, clone} from "std/memory";
 import {ImageView} from "std/ui/image";
 import {UiRect} from "std/ui";
 import {Image, rowsTopDown, validateImage} from "./image";
 import {PreviewRect, validatePreviewRect} from "./image_view_state";
 import {maskCompatible} from "./image_views";
+import {packedRgbaReady, renderPackedRgba} from "./packed_rgba";
 import {DisplayRange, midtonesTransfer} from "./tone";
 import {ViewportGeometry, ViewportPointer, intersectViewport, projectViewportRect, sameViewportRegion, visibleViewport}
     from "./viewport_geometry";
@@ -148,6 +149,18 @@ fn renderedSamples(image: &Image, mask: &Image, overlay: bool, inverted: bool, r
     return Ok(rgba);
 }
 
+// Render directly into the native image upload buffer. The source borrows
+// end before uploading, even when the mask aliases the displayed image.
+export unsafe fn fillViewportTile(frame: &ViewportFrame, tile: &ViewportTile, data: u64, length: int): bool {
+    if !packedRgbaReady() || tile.width < 1 || tile.height < 1 || tile.width > tileEdge || tile.height > tileEdge { return false; }
+    const weights = clone(frame.mask);
+    const alias = weights != null && same(frame.source, weights.source);
+    const overlay: Shared<Image> | null = weights == null || alias ? null : clone(weights.source);
+    const inverted = weights?.inverted ?? false;
+    return write(frame.source, image => unsafe renderPackedRgba(data, length, image, tile.region, tile.width, tile.height,
+        frame.range, frame.midtone, clone(overlay), inverted, alias));
+}
+
 export fn renderViewportTile(frame: &ViewportFrame, tile: &ViewportTile): Result<u8[], string> {
     if tile.width < 1 || tile.height < 1 || tile.width > tileEdge || tile.height > tileEdge {
         return Err("Viewport tile exceeds the raster limit");
@@ -161,8 +174,10 @@ export fn renderViewportTile(frame: &ViewportFrame, tile: &ViewportTile): Result
             if same(frame.source, weights.source) {
                 return read(frame.source, input => renderedSamples(input, input, true, weights.inverted, frame.range, frame.midtone, tile));
             }
-            return read(frame.source, input => read(weights.source,
-                mask => renderedSamples(input, mask, true, weights.inverted, frame.range, frame.midtone, tile)));
+            // The tile needs only sampled columns. Capturing input in the
+            // mask callback would copy the complete image on every tile.
+            return read(frame.source, input => readWith(weights.source, input,
+                (mask, science) => renderedSamples(science, mask, true, weights.inverted, frame.range, frame.midtone, tile)));
         },
         null => read(frame.source, input => renderedSamples(input, input, false, false, frame.range, frame.midtone, tile)),
     };

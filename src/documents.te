@@ -1,6 +1,6 @@
 import {reportFailure} from "./diagnostics";
 import {splice} from "std/collections";
-import {clone, read, replace, share} from "std/memory";
+import {clone, read, readWith, replace, share} from "std/memory";
 import {Store, store} from "std/reactivity";
 import {Future} from "std/tasks";
 import {documentId} from "./documents_ids";
@@ -104,8 +104,8 @@ export fn refreshMaskOverlay(book: &Documents, doc: &OpenDocument, reuseCoverage
         coverage = share(read(weights.source, other => maskCoverage(other, targetTopDown, previewEdge, mask.inverted))?);
     }
     const protection = match coverage { value: Shared<f32[]> => value, null => { return Err("Missing mask coverage"); } };
-    const raster = read(protection, weights => read(image.reduced,
-        reduced => overlayRaster(reduced, image.range, image.linear ? 0.5 : image.midtone, weights)))?;
+    const raster = read(protection, weights => readWith(image.reduced, weights,
+        (reduced, coverage) => overlayRaster(reduced, image.range, image.linear ? 0.5 : image.midtone, coverage)))?;
     doc.overlay.value = new MaskOverlay {protection: protection, raster: raster};
     doc.displayRevision.value += 1;
     match &old { item: MaskOverlay => { reportFailure(item.raster.close()); }, null => {} };

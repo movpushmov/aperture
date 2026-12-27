@@ -1,12 +1,13 @@
 import {tr} from "../localization";
 import {reportFailure} from "../diagnostics";
-import {canonicalize, readFileBounded, readFileTextBounded} from "std/fs";
+import {InputActivity, inputWait, waitForInputPause} from "../interaction";
+import {canonicalize, readFileTextBounded} from "std/fs";
 import {AtomicWriteMode, writeBytesAtomic, writeTextAtomic} from "std/fs/atomic";
-import {TempOptions, createDirectory} from "std/fs/temp";
+import {TempEntry, TempOptions, createDirectory} from "std/fs/temp";
 import {monotonicNanos} from "std/time";
 import {eprint} from "std/io";
 import {FitsReadPlan} from "../fits";
-import {clone, share, read, write} from "std/memory";
+import {clone, replace, share, read, write, writeWith} from "std/memory";
 import {join} from "std/path";
 import {liveFlag, JobWatch, WorkerLane, dispatchJob, serve} from "./live-worker";
 import {ownFuture, sleep} from "std/tasks";
@@ -15,11 +16,13 @@ import {BatchCache, BatchArtifact, ensureBatchDirectory, loadBatchFrame, openBat
 import {batchJson, parseBatchJson} from "../batch_manifest";
 import {sampleBins} from "./tone-histogram";
 import {renderPreview} from "../tone";
+import {writePackedPreview} from "../packed_rgba";
 import {PreviewScale, displayLevels, displayScale} from "./preview_scale";
 import {NamedImage, blendWithMask} from "../image_views";
 import {Image} from "../image";
 import {combineImages} from "./composite";
 import {multiInput} from "./graph";
+import {SourceScan, scanSources} from "./sources";
 import {BranchLimits, branchFlag, runBranchWorker, GraphReport, evaluateGraph, previewOperation} from "./evaluate";
 import {GraphNode, ProcessingGraph, graphTool, maskResult, maximumProjectBytes, toolDefaults, toolName, validateGraph} from "./graph";
 import {runOperation} from "./operations";
@@ -27,6 +30,7 @@ import {runOperation} from "./operations";
 const workerFlag = "--aperture-graph-worker";
 const previewFlag = "--aperture-graph-preview";
 const thumbnailsFlag = "--aperture-thumbnails";
+const scanFlag = "--aperture-scan-sources";
 import {integrateSnr, SnrOptions, snrSummary} from "./snr";
 import {autoStf} from "./preview_scale";
 export const thumbnailBatchLimit = 4;
@@ -40,7 +44,6 @@ export struct ThumbnailRequest {
 
 const previewEdge = 720;
 const detailEdge = 2560;
-const previewLimit = detailEdge * detailEdge * 4;
 
 import {configureWorker, finishWorker} from "./compute";
 import {diskCache, pruneCache} from "./storage";
@@ -59,7 +62,23 @@ struct PreviewRequest {
     prefs: Preferences | null = null;
 }
 export struct PreviewInfo {snr: string = ""; detail: bool = false; bins: int[] | null = null; width: int; height: int; sourceWidth: int; sourceHeight: int; channels: int; scale: PreviewScale;}
-export struct GraphPreview {info: PreviewInfo; pixels: Shared<u8[]>;}
+// The awaiting UI task owns the temporary directory. A stale reply can
+// be discarded without reading the RGBA file or allocating an image handle.
+export struct GraphPreview {info: PreviewInfo; file: Shared<string>;}
+
+export fn takePreviewPath(image: &GraphPreview): string =>
+    write(image.file, file => replace(file, ""));
+
+// The UI reads progress once per 150 ms. Avoid serializing all results
+// twice per node, while publishing the first running state and the terminal
+// report even when an entire cached graph completes between polls.
+export fn progressDue(next: &mut u64, report: &GraphReport, now: u64): bool {
+    if report.complete { return true; }
+    if now < next || report.results.length == 0 || report.finished >= report.total ||
+        (report.finished == 0 && report.results[0].state == "queued") { return false; }
+    next = now + u64(75000000);
+    return true;
+}
 
 fn writeProgress(path: &string, report: &GraphReport): Result<null, string> {
     writeTextAtomic(path, batchJson(report)?, AtomicWriteMode.Replace)?;
@@ -69,9 +88,30 @@ fn writeProgress(path: &string, report: &GraphReport): Result<null, string> {
 fn loadGraphReport(path: &string): Result<GraphReport, string> =>
     parseBatchJson<GraphReport>(readFileTextBounded(path, maximumProjectBytes)?);
 
-fn stackSample(item: &BatchArtifact, plan: &FitsReadPlan): Result<Image,string> {
-    let local = clone(plan);
-    return loadBatchFrame(item, local);
+fn stackSample(item: &BatchArtifact, plan: &Shared<FitsReadPlan>): Result<Image,string> {
+    let local = read(plan, current => clone(current));
+    const w = local.sourceWidth;
+    const h = local.sourceHeight;
+    const frame = loadBatchFrame(item, local)?;
+    if w == 0 {
+        write(plan, current => { current = clone(local); });
+    } else if w != local.sourceWidth || h != local.sourceHeight {
+        return Err(tr("Сначала выровняйте кадры"));
+    }
+    return Ok(frame);
+}
+
+// Let the integrator choose its first frame. Preloading inputs[0] here
+// would read, verify and downsample the same object a third time.
+fn stackPreview(request: &PreviewRequest, draft: &GraphNode, frame: &mut FitsReadPlan): Result<Image,string> {
+    const inputs = clone(request.inputs) ?? [];
+    if inputs.length == 0 || inputs[0].path != request.item.path || inputs[0].sha256 != request.item.sha256 ||
+        inputs[0].bytes != request.item.bytes { return Err(tr("Некорректный запрос графа")); }
+    const options = clone(draft.settings.snr) ?? new SnrOptions {};
+    const dimensions = share(clone(frame));
+    const combined = integrateSnr(inputs.length, options, i => stackSample(inputs[i], dimensions))?;
+    frame = read(dimensions, current => clone(current));
+    return Ok(combined);
 }
 
 fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Result<null, string> {
@@ -80,14 +120,10 @@ fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Resu
     else { configureWorker(1, 0, 1)?; }
     let frame = new FitsReadPlan {edge: request.detail ? detailEdge : prefs != null || request.tool == "" ? previewEdge : 240,
         scale: prefs != null ? prefs.previewScale : 0};
-    let small = loadBatchFrame(request.item, frame)?;
-    let extra = clone(frame);
     const draft = clone(request.draft);
-    if draft != null && draft.kind == "snr" {
-        const inputs = clone(request.inputs) ?? [];
-        const options = clone(draft.settings.snr) ?? new SnrOptions {};
-        small = integrateSnr(inputs.length, options, i => stackSample(inputs[i], frame))?;
-    } else if draft != null && multiInput(draft.kind) {
+    let small = draft != null && draft.kind == "snr" ? stackPreview(request, draft, frame)? : loadBatchFrame(request.item, frame)?;
+    let extra = clone(frame);
+    if draft != null && draft.kind != "snr" && multiInput(draft.kind) {
         const inputs = clone(request.inputs) ?? [];
         let planes: Image[] = [];
         planes.pushMove(small);
@@ -97,7 +133,7 @@ fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Resu
             planes.pushMove(other);
         }
         small = combineImages(draft.kind, planes, draft.settings.value, request.connected, draft.settings.mode)?;
-    } else if draft != null {
+    } else if draft != null && draft.kind != "snr" {
         let views: NamedImage[] = [];
         const overlay = clone(request.overlay);
         if overlay != null {
@@ -116,8 +152,11 @@ fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Resu
     }
     const mask = request.mask || maskResult(request.tool);
     const scale = clone(request.scale) ?? (request.stf && !mask ? autoStf(small) : displayScale(small, mask));
-    const product = renderPreview(small, displayLevels(scale), scale.midtone)?;
-    writeBytesAtomic(data, product.rgba, AtomicWriteMode.CreateNew)?;
+    const levels = displayLevels(scale);
+    if !writePackedPreview(data, small, levels, scale.midtone)? {
+        const product = renderPreview(small, levels, scale.midtone)?;
+        writeBytesAtomic(data, product.rgba, AtomicWriteMode.CreateNew)?;
+    }
     const info = new PreviewInfo {snr: snrSummary(small.cards), detail: request.detail, bins: sampleBins(small), width: small.width, height: small.height, sourceWidth: frame.sourceWidth,
         sourceHeight: frame.sourceHeight, channels: small.channels, scale: scale};
     writeTextAtomic(metadata, batchJson(info)?, AtomicWriteMode.CreateNew)?;
@@ -144,7 +183,7 @@ fn makeThumbnails(directory: &string): Result<null, string> {
 }
 
 export fn isGraphWorker(args: &string[]): bool =>
-    args.length > 0 && (args[0] == liveFlag || args[0] == workerFlag || args[0] == branchFlag || args[0] == previewFlag || args[0] == thumbnailsFlag);
+    args.length > 0 && (args[0] == liveFlag || args[0] == workerFlag || args[0] == branchFlag || args[0] == previewFlag || args[0] == thumbnailsFlag || args[0] == scanFlag);
 
 // Cache accounting is local to a persistent worker. New objects give an
 // upper bound until the next sweep. A periodic rescan picks up other windows.
@@ -171,6 +210,13 @@ fn maintain(ledger: &Shared<CacheLedger>): Result<null, string> {
 }
 
 fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> {
+    if args.length == 2 && args[0] == scanFlag {
+        const input = join(args[1], "sources.json")?;
+        const paths = parseBatchJson<string[]>(readFileTextBounded(input, maximumProjectBytes)?)?;
+        const result = scanSources(paths)?;
+        writeTextAtomic(join(args[1], "frames.json")?, batchJson(result)?, AtomicWriteMode.CreateNew)?;
+        return Ok(null);
+    }
     if args.length == 2 && args[0] == thumbnailsFlag { return makeThumbnails(args[1]); }
     if args.length == 3 && args[0] == branchFlag { return runBranchWorker(args[1], args[2]); }
     if args.length != 4 || (args[0] != workerFlag && args[0] != previewFlag) { return Err(tr("Некорректный запрос графа")); }
@@ -190,8 +236,12 @@ fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> 
     defer { reportFailure(temporary.cleanup()); }
     const limits = new BranchLimits {directory: canonicalize(temporary.path())?, backend: prefs.backend,
         threads: prefs.threads, memory: prefs.memoryGB};
+    const deadline = share(u64(0));
     const report = evaluateGraph(request.graph, request.target, openBatchCache(ensureBatchDirectory(args[2])?)?,
-        report => writeProgress(output, report), clone(disk), mode, prefs.reuse, -1, limits, request.editing)?;
+        update => {
+            if !writeWith(deadline, update, (next, value) => progressDue(next, value, monotonicNanos())) { return Ok(null); }
+            return writeProgress(output, update);
+        }, clone(disk), mode, prefs.reuse, -1, limits, request.editing)?;
     if disk != null {
         let added = i64(0);
         for (let i = 0; i < report.results.length; i += 1) {
@@ -221,14 +271,16 @@ export fn runGraphWorker(args: &string[]): int {
     return match maintain(ledger) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
 }
 
-async fn runWorker(lane: WorkerLane, arguments: string[], directory: string, watch: Shared<JobWatch> | null = null): Result<null, string> {
-    return await ownFuture(dispatchJob(lane, arguments, directory, watch));
-}
-
-async fn follow(path: string, callback: fn(&GraphReport): void): null {
+async fn follow(path: string, edits: InputActivity, callback: fn(&GraphReport): void): null {
     let previous = "";
+    let last = monotonicNanos();
     while true {
         await sleep(150);
+        const now = monotonicNanos();
+        // The worker atomically replaces one progress file. Skip obsolete
+        // versions before doing any file I/O or decoding large result arrays.
+        if inputWait(edits, last, now) > 0 { continue; }
+        last = now;
         match readFileTextBounded(path, maximumProjectBytes) {
             Ok(value) => {
                 if value == previous { continue; }
@@ -244,9 +296,17 @@ async fn follow(path: string, callback: fn(&GraphReport): void): null {
     return null;
 }
 
-export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: int, cache: string, prefs: Preferences,
-    callback: fn(&GraphReport): void): Result<GraphReport, string> {
+export fn evaluationPayload(graph: ProcessingGraph, target: int, prefs: Preferences): Result<string, string> {
+    // Validate the original, including revisions. Only the current node
+    // settings participate in evaluation, cache keys and branch requests.
     validateGraph(graph)?;
+    let snapshot = graph;
+    for (let i = 0; i < snapshot.nodes.length; i += 1) { snapshot.nodes[i].history = null; }
+    return batchJson(new EvaluationRequest {editing: true, graph: snapshot, target: target, prefs: prefs});
+}
+
+export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: int, cache: string, prefs: Preferences,
+    edits: InputActivity, callback: fn(&GraphReport): void): Result<GraphReport, string> {
     const temporary = createDirectory(new TempOptions {prefix: "aperture-run-"})?;
     defer { reportFailure(temporary.cleanup()); }
     const directory = canonicalize(temporary.path())?;
@@ -257,48 +317,60 @@ export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: 
         const kind = &graph.nodes[i].kind;
         if kind == "plugin" || kind == "custom" || kind == "builtin" { replayable = false; break; }
     }
-    writeTextAtomic(input, batchJson(new EvaluationRequest {editing: true, graph: graph, target: target, prefs: prefs})?, AtomicWriteMode.CreateNew)?;
+    writeTextAtomic(input, evaluationPayload(graph, target, prefs)?, AtomicWriteMode.CreateNew)?;
     const watch = share(new JobWatch {last: monotonicNanos(), replayable: replayable});
-    const monitor = follow(progress, report => {
+    const monitor = follow(progress, clone(edits), report => {
         write(watch, job => { job.last = monotonicNanos(); job.complete = report.complete; });
         // The complete report is returned by graphInWorker. Publishing it
         // here as well would refresh the scene and thumbnail queue twice.
         if !report.complete { callback(report); }
     });
     defer { monitor.cancel(); }
-    (await ownFuture(runWorker(lane, [workerFlag, input, cache, progress], directory, watch)))?;
+    (await ownFuture(dispatchJob(lane, [workerFlag, input, cache, progress], directory, watch)))?;
+    // The result is complete on disk. Stop the poller before yielding, so
+    // it cannot decode or publish anything while the final read is deferred.
+    monitor.cancel();
+    const finished = monotonicNanos();
+    if inputWait(edits, finished, finished) > 0 { await ownFuture(waitForInputPause(edits, finished)); }
     const report = loadGraphReport(progress)?;
     if !report.complete { return Err(tr("Неполный отчёт графа")); }
     return Ok(report);
 }
 
-async fn imagePreview(lane: WorkerLane, request: PreviewRequest): Result<GraphPreview, string> {
-    const temporary = createDirectory(new TempOptions {prefix: "aperture-preview-"})?;
+export async fn sourcesInWorker(lane: WorkerLane, paths: string[]): Result<SourceScan, string> {
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-sources-"})?;
     defer { reportFailure(temporary.cleanup()); }
+    const directory = canonicalize(temporary.path())?;
+    writeTextAtomic(join(directory, "sources.json")?, batchJson(paths)?, AtomicWriteMode.CreateNew)?;
+    (await ownFuture(dispatchJob(lane, [scanFlag, directory], directory, null, true)))?;
+    return parseBatchJson<SourceScan>(readFileTextBounded(join(directory, "frames.json")?, maximumProjectBytes)?);
+}
+
+async fn imagePreview(lane: WorkerLane, temporary: TempEntry, request: PreviewRequest): Result<GraphPreview, string> {
     const directory = canonicalize(temporary.path())?;
     const input = join(directory, "request.json")?;
     const metadata = join(directory, "info.json")?;
     const data = join(directory, "preview.rgba")?;
     writeTextAtomic(input, batchJson(request)?, AtomicWriteMode.CreateNew)?;
-    (await ownFuture(runWorker(lane, [previewFlag, input, metadata, data], directory)))?;
+    const kind = request.draft?.kind ?? "";
+    const reusable = kind != "plugin" && kind != "custom" && kind != "builtin";
+    (await ownFuture(dispatchJob(lane, [previewFlag, input, metadata, data], directory, null, reusable)))?;
     return readPreview(metadata, data);
 }
 
 fn readPreview(metadata: &string, data: &string): Result<GraphPreview, string> {
     const info = parseBatchJson<PreviewInfo>(readFileTextBounded(metadata, 100000)?)?;
-    const pixels = readFileBounded(data, previewLimit)?;
-    if info.width < 1 || info.width > detailEdge || info.height < 1 || info.height > detailEdge ||
-        pixels.length != info.width * info.height * 4 { return Err(tr("Некорректный буфер предпросмотра")); }
-    return Ok(new GraphPreview {info: info, pixels: share(pixels)});
+    if info.width < 1 || info.width > detailEdge || info.height < 1 || info.height > detailEdge {
+        return Err(tr("Некорректный буфер предпросмотра"));
+    }
+    return Ok(new GraphPreview {info: info, file: share(clone(data))});
 }
 
-export async fn thumbnailsInWorker(lane: WorkerLane, jobs: ThumbnailRequest[]): Result<Result<GraphPreview, string>[], string> {
+export async fn thumbnailsInWorker(lane: WorkerLane, temporary: TempEntry, jobs: ThumbnailRequest[]): Result<Result<GraphPreview, string>[], string> {
     if jobs.length < 1 || jobs.length > thumbnailBatchLimit { return Err(tr("Некорректная группа миниатюр")); }
-    const temporary = createDirectory(new TempOptions {prefix: "aperture-thumbnails-"})?;
-    defer { reportFailure(temporary.cleanup()); }
     const directory = canonicalize(temporary.path())?;
     writeTextAtomic(join(directory, "request.json")?, batchJson(jobs)?, AtomicWriteMode.CreateNew)?;
-    (await ownFuture(runWorker(lane, [thumbnailsFlag, directory], directory)))?;
+    (await ownFuture(dispatchJob(lane, [thumbnailsFlag, directory], directory, null, true)))?;
     const errors = parseBatchJson<string[]>(readFileTextBounded(join(directory, "errors.json")?, 65536)?)?;
     if errors.length != jobs.length { return Err(tr("Неполный ответ при подготовке миниатюр")); }
     let replies: Result<GraphPreview, string>[] = [];
@@ -310,9 +382,13 @@ export async fn thumbnailsInWorker(lane: WorkerLane, jobs: ThumbnailRequest[]): 
     return Ok(replies);
 }
 
-export async fn toolInWorker(lane: WorkerLane, item: BatchArtifact, tool: string): Result<GraphPreview, string> =>
-    await ownFuture(imagePreview(lane, new PreviewRequest {item: item, mask: false, tool: tool}));
+export async fn toolInWorker(lane: WorkerLane, temporary: TempEntry, item: BatchArtifact, tool: string): Result<GraphPreview, string> =>
+    await ownFuture(imagePreview(lane, temporary, new PreviewRequest {item: item, mask: false, tool: tool}));
 
-export async fn draftInWorker(lane: WorkerLane, inputs: BatchArtifact[], overlay: BatchArtifact | null, node: GraphNode,
-    mask: bool, prefs: Preferences, connected: int, stf: bool = false): Result<GraphPreview, string> =>
-    await ownFuture(imagePreview(lane, new PreviewRequest {item: clone(inputs[0]), mask: mask, stf: stf, draft: node, overlay: overlay, prefs: prefs, inputs: inputs, connected: connected}));
+export async fn draftInWorker(lane: WorkerLane, temporary: TempEntry, inputs: BatchArtifact[], overlay: BatchArtifact | null, node: GraphNode,
+    mask: bool, prefs: Preferences, connected: int, stf: bool = false): Result<GraphPreview, string> {
+    let draft = node;
+    draft.history = null;
+    return await ownFuture(imagePreview(lane, temporary, new PreviewRequest {item: clone(inputs[0]), mask: mask,
+        stf: stf, draft: draft, overlay: overlay, prefs: prefs, inputs: inputs, connected: connected}));
+}

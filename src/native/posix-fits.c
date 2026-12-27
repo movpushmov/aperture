@@ -1,0 +1,144 @@
+// Bounded cache I/O for the macOS and Linux desktop workers. The Teyra
+// reader still selects and validates HDUs and interprets FITS headers.
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#else
+// The Linux release bundles the same pinned mbed TLS runtime as libgit2.
+extern int mbedtls_sha256(const unsigned char *, size_t, unsigned char *, int);
+#endif
+
+#define API __attribute__((visibility("default")))
+
+static int digest(const unsigned char *src, int length, unsigned char *out) {
+#ifdef __APPLE__
+    return CC_SHA256(src, (CC_LONG)length, out) != NULL;
+#else
+    return mbedtls_sha256(src, (size_t)length, out, 0) == 0;
+#endif
+}
+
+#include "packed-fits.h"
+#include "packed-rgba.h"
+
+static int regular_size(int fd, int expected) {
+    struct stat st;
+    return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == expected;
+}
+
+static int open_expected(const char *path, int expected) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0 && !regular_size(fd, expected)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int read_all(int fd, unsigned char *data, int length, int offset) {
+    for (int at = 0; at < length;) {
+        int n = length - at;
+        if (n > 4194304) n = 4194304;
+        ssize_t got = pread(fd, data + at, (size_t)n, (off_t)offset + at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return 0;
+        at += (int)got;
+    }
+    return 1;
+}
+
+// No digest is reused across graph runs. For a large input on systems
+// without a native streaming provider, ask Teyra to use its bounded reader.
+API int ap_sha256_file(const char *path, int expected, unsigned char *out) {
+    if (!path || !out || expected <= 0) return 0;
+#ifndef __APPLE__
+    if (expected > 32 * 1024 * 1024) return 0;
+#endif
+    int fd = open_expected(path, expected);
+    if (fd < 0) return 0;
+#ifdef __APPLE__
+    CC_SHA256_CTX ctx;
+    int n = expected < 262144 ? expected : 262144;
+    unsigned char *buf = malloc((size_t)n);
+    int ok = buf && CC_SHA256_Init(&ctx);
+    for (int at = 0; ok && at < expected;) {
+        if (n > expected - at) n = expected - at;
+        ok = read_all(fd, buf, n, at) && CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+        at += n;
+    }
+    ok = ok && CC_SHA256_Final(out, &ctx);
+#else
+    unsigned char *buf = malloc((size_t)expected);
+    int ok = buf && read_all(fd, buf, expected, 0) && digest(buf, expected, out);
+#endif
+    free(buf);
+    ok = ok && regular_size(fd, expected);
+    close(fd);
+    return ok;
+}
+
+// Verify the entire cache object, padding included, before decoding any
+// of its samples. A plain, user-selected HDU can be read as a range.
+API int ap_fits_read(const char *path, unsigned char *data, int length,
+                     int expected, int offset, const unsigned char *hash) {
+    if (!path || !data || length < 1 || offset < 0 || expected < length ||
+        offset > expected - length || (hash && (offset || expected != length))) return 0;
+    int fd = open_expected(path, expected);
+    if (fd < 0) return 0;
+    int ok = read_all(fd, data, length, offset) && regular_size(fd, expected);
+    close(fd);
+    if (!ok || !hash) return ok;
+    unsigned char actual[32];
+    if (!digest(data, length, actual) || memcmp(actual, hash, sizeof(actual))) return 0;
+    for (int at = 0; at < length && at < MAX_HEADER; at += 80) {
+        if (length - at >= 80 && !memcmp(data + at, "END     ", 8)) return (at / BLOCK + 1) * BLOCK;
+    }
+    return 0;
+}
+
+static int publish_pixels(const char *path, const unsigned char *data, int length, int create_new) {
+    if (!path || !*path || !data || length < 1) return 0;
+    struct stat st;
+    if (lstat(path, &st) == 0 ? !S_ISREG(st.st_mode) : errno != ENOENT) return 0;
+    size_t n = strlen(path);
+    if (n > 32700) return 0;
+    char *stage = malloc(n + sizeof(".XXXXXX"));
+    if (!stage) return 0;
+    memcpy(stage, path, n);
+    memcpy(stage + n, ".XXXXXX", sizeof(".XXXXXX"));
+    int fd = mkstemp(stage);
+    if (fd < 0) { free(stage); return 0; }
+    int ok = fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0;
+    for (int at = 0; ok && at < length;) {
+        int nbytes = length - at;
+        if (nbytes > 4194304) nbytes = 4194304;
+        ssize_t wrote = write(fd, data + at, (size_t)nbytes);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) { ok = 0; break; }
+        at += (int)wrote;
+    }
+    if (close(fd) != 0) ok = 0;
+    // Preview paths are single-use. An existing destination must win even
+    // if it appeared while the staging file was being filled.
+    if (ok) ok = (create_new ? link(stage, path) : rename(stage, path)) == 0;
+    if (create_new || !ok) unlink(stage);
+    free(stage);
+    return ok;
+}
+
+API int ap_fits_publish(const char *path, const unsigned char *data, int length) {
+    if (length < BLOCK || length % BLOCK) return 0;
+    return publish_pixels(path, data, length, 0);
+}
+
+API int ap_preview_publish(const char *path, const unsigned char *data, int length) {
+    if (length <= 0 || length > 4096 * 4096 * 4 || length % 4) return 0;
+    return publish_pixels(path, data, length, 1);
+}

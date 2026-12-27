@@ -7,8 +7,8 @@ import {expect} from "std/testing";
 import {BatchArtifact, loadBatchArtifact, openBatchCache} from "../src/batch_cache";
 import {saveFits} from "../src/fits";
 import {Image} from "../src/image";
-import {CameraMotion, CameraPose, FoldOffset, advanceCamera, focusMember, projectFocus, projectRows} from "../src/aperture/graph_motion";
-import {GraphReport, evaluateGraph, graphResult} from "../src/aperture/evaluate";
+import {CameraMotion, CameraPose, FoldOffset, advanceCamera, focusLayout, focusMember, projectFocus, projectRows} from "../src/aperture/graph_motion";
+import {GraphReport, GraphResult, evaluateGraph, graphResult, mergeGraphReports, retainedResults} from "../src/aperture/evaluate";
 import {GraphEdge, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeSettings, ProcessingGraph, arrangeGraph,
     appendOperation, upgradeGraph, resultImage, nodeIndex, connectGraph, graphInput, groupMembers, loadGraphProject, newSourceNode, saveGraphProject, transferGraph, validateGraph} from "../src/aperture/graph";
 import {starterGraphs} from "../src/aperture/graph_presets";
@@ -398,4 +398,54 @@ test "A damaged cache object is rejected and repaired without corrupting its mir
     expect(reusedBatchArtifact(local, key) != null).toBe(true);
     const frame = loadBatchArtifact(repaired)?;
     expect(frame.samples[0]).toBe(sampleImage().samples[0]);
+}
+
+test "Focus orders LRGB neighbours by port and consumers by document order" {
+    const graph = new ProcessingGraph {title: "LRGB", nodes: [
+        operation(60, "source"), operation(2, "source"), operation(15, "source"), operation(1, "source"),
+        operation(44, "lrgb-combine"), operation(9, "image"), operation(90, "stretch"), operation(3, "detail")],
+        edges: [new GraphEdge {from: 60, to: 44, port: "b"}, new GraphEdge {from: 1, to: 44, port: "l"},
+            new GraphEdge {from: 2, to: 44, port: "g"}, new GraphEdge {from: 15, to: 44, port: "r"},
+            new GraphEdge {from: 44, to: 9}, new GraphEdge {from: 9, to: 3}, new GraphEdge {from: 9, to: 90}]};
+    const combine = focusLayout(graph, 44);
+    expect(combine.visible).toBe([true, true, true, true, true, true, false, false]);
+    expect(combine.targets.length).toBe(5);
+    expect(combine.targets[0].index).toBe(3);
+    expect(combine.targets[1].index).toBe(2);
+    expect(combine.targets[2].index).toBe(1);
+    expect(combine.targets[3].index).toBe(0);
+    expect(combine.targets[0].y).toBe(-336.0);
+    expect(combine.targets[4].x).toBe(288.0);
+    const fanout = focusLayout(graph, 9);
+    expect(fanout.visible).toBe([false, false, false, false, true, true, true, true]);
+    expect(fanout.targets[1].index).toBe(6);
+    expect(fanout.targets[2].index).toBe(7);
+    let stage = clone(graph);
+    projectFocus(stage, 44, 0.25);
+    expect(stage.nodes[3].y).toBe(-84.0);
+    expect(stage.nodes[5].x).toBe(72.0);
+    expect(stage.nodes[6].x).toBe(0.0);
+}
+
+test "Partial reports merge by output and invalidate only downstream results" {
+    const prior = new GraphReport {results: [
+        new GraphResult {id: 10, state: "cached"}, new GraphResult {id: 27, lane: 1, state: "ready"},
+        new GraphResult {id: 27, lane: 0, state: "failed"}, new GraphResult {id: 30, state: "ready"},
+        new GraphResult {id: 32, state: "ready"}, new GraphResult {id: 42, state: "ready"}]};
+    const update = new GraphReport {total: 1, results: [new GraphResult {id: 27, state: "running"}]};
+    const merged = mergeGraphReports(update, prior);
+    expect(merged.total).toBe(1);
+    expect(merged.results.length).toBe(6);
+    expect(merged.results[0].state).toBe("running");
+    expect(graphResult(merged, 27, 1)?.state ?? "").toBe("ready");
+    expect(prior.results[2].state).toBe("failed");
+    const graph = new ProcessingGraph {title: "Split", nodes: [
+        operation(10, "source"), operation(27, "remove-stars"), operation(30, "image"),
+        operation(32, "image"), operation(42, "curves")], edges: [
+        new GraphEdge {from: 10, to: 27}, new GraphEdge {from: 27, to: 30, output: 0},
+        new GraphEdge {from: 27, to: 32, output: 1}, new GraphEdge {from: 10, to: 42}]};
+    const kept = retainedResults(graph, merged, 27, 0);
+    expect(kept.results.length).toBe(2);
+    expect(kept.results[0].id).toBe(10);
+    expect(kept.results[1].id).toBe(42);
 }

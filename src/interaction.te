@@ -20,3 +20,33 @@ export fn remainingMillis(delay: &InteractionDelay, now: u64, quiet: int, maximu
     const due = idle < limit ? idle : limit;
     return now >= due ? 0 : int((due - now + 999999) / 1000000);
 }
+
+import {read, share, write} from "std/memory";
+import {sleep} from "std/tasks";
+import {monotonicNanos} from "std/time";
+
+// An edit must not enqueue a task per key or subscribe the window to its own
+// activity. Each consumer has a separate deadline so neither a thumbnail nor a
+// progress update can starve the other during continuous input.
+export struct InputActivity {
+    private latest: Shared<u64> = share(u64(0));
+}
+
+export fn noteInput(activity: &InputActivity, now: u64) {
+    write(activity.latest, timestamp => { timestamp = now; });
+}
+
+export fn inputWait(activity: &InputActivity, since: u64, now: u64): int {
+    const latest = read(activity.latest, timestamp => timestamp);
+    if latest == 0 { return 0; }
+    return remainingMillis(new InteractionDelay {pending: true, first: since, latest: latest}, now, 180, 1200);
+}
+
+export async fn waitForInputPause(activity: InputActivity, since: u64): null {
+    while true {
+        const delay = inputWait(activity, since, monotonicNanos());
+        if delay == 0 { break; }
+        await sleep(delay);
+    }
+    return null;
+}

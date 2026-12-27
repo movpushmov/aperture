@@ -1,0 +1,265 @@
+// Compile this as a desktop executable next to the UI library. Run with
+// one test FITS file. No open user project or existing cache is required.
+// Add --sources with a prefix followed by 510 numbered FITS files to measure import responsiveness.
+// Add --capacity with a small FITS (e.g. 320x320) to exercise eviction and A/B.
+import {args, stopGroup} from "std/process";
+import {canonicalize, writeBytes} from "std/fs";
+import {createFile, TempOptions} from "std/fs/temp";
+import multi from "./fixtures/xisf-r2-mixed.xisf" with {type: "bytes"};
+import {environment} from "std/platform";
+import {eprint} from "std/io";
+import {sleep, ownFuture} from "std/tasks";
+import {clone, read, share, write} from "std/memory";
+import {createScope, scoped} from "std/reactivity";
+import {toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {UiPoint} from "std/ui";
+import {isGraphWorker, runGraphWorker} from "../src/aperture/worker";
+import {GraphNode, GraphEdge, NodeSettings} from "../src/aperture/graph";
+import {PreviewNav} from "../src/aperture/preview-nav";
+import {GraphToolHover, GraphWorkspace, activeGraph, assignCompare, setCompareMode, checkDraft, hideToolHint, newGraphWorkspace, nodePreview,
+    acceptFrames, cancelSourceScan, openGraphSources, publishGraph, resetGraph, refreshGraphPreview, runGraph, selectGraphNode, setPreviewNavigation, showToolHint, stopGraphWorkspace,
+    syncParameters, toggleStf} from "../src/aperture/session";
+
+async fn settled(s: GraphWorkspace): Result<null, string> {
+    for (let tick = 0; tick < 15000; tick += 1) {
+        if s.currentTask.peek() == null && s.previewTask.peek() == null && s.zoomTask.peek() == null &&
+            s.draftTask.peek() == null && s.toolTask.peek() == null { return Ok(null); }
+        await sleep(2);
+    }
+    return Err("Preview timeout: " + s.notice.peek());
+}
+
+async fn checkCapacity(s: GraphWorkspace): Result<null,string> {
+    if s.previews.peek().length != 24 || nodePreview(s, 3) == null || nodePreview(s, 61) != null {
+        return Err("Unexpected initial cache membership: " + toString(s.previews.peek().length) + " " + s.notice.peek());
+    }
+    const revision = s.revision.peek();
+    const count = share(0);
+    const stop = s.previews.subscribe((items, _) => {
+        if items.length > 0 { write(count, n => { n += 1; }); }
+    });
+    defer { stop(); }
+    write(count, n => { n = 0; });
+    toggleStf(s);
+    (await ownFuture(settled(clone(s))))?;
+    const updates = read(count, n => n);
+    eprint("Cache publications for 24 images: " + toString(updates));
+    if updates == 0 || s.previews.peek().length != 24 { return Err("Incomplete refill"); }
+    const report = s.report.peek();
+    if report == null { return Err("Missing report after refill"); }
+    let fitsBatch = true;
+    for (let i = 0; i < report.results.length; i += 1) {
+        if (report.results[i].artifact?.bytes ?? 0) > 8388608 { fitsBatch = false; }
+    }
+    // Priority image first, then ceil(23 / 4) grouped updates.
+    if fitsBatch && updates != 7 { return Err("Unexpected number of preview notifications"); }
+    selectGraphNode(s, 61);
+    assignCompare(s, 61, true);
+    assignCompare(s, 59, false);
+    (await ownFuture(settled(clone(s))))?;
+    if s.previews.peek().length != 24 || nodePreview(s, 61) == null || nodePreview(s, 59) == null {
+        return Err("Comparison images were evicted: " + s.notice.peek());
+    }
+    setCompareMode(s, "off");
+    for (let i = 0; i < 32; i += 1) { selectGraphNode(s, 51 + ((i % 5) * 2)); }
+    selectGraphNode(s, 61);
+    (await ownFuture(settled(clone(s))))?;
+    if s.previews.peek().length != 24 || nodePreview(s, 61) == null || s.revision.peek() != revision {
+        return Err("Selection burst invalidated the cache or ran the graph");
+    }
+    eprint("Eviction, A/B and 32 rapid selections passed");
+    return Ok(null);
+}
+
+async fn probe(path: string, capacity: bool): Result<null, string> {
+    const scope = createScope();
+    defer { const _ = scope.dispose(); }
+    const s = scoped<GraphWorkspace>(scope, () => newGraphWorkspace());
+    defer { stopGraphWorkspace(s); }
+    s.studio.prefs.value.backend = 1;
+    s.studio.prefs.value.threads = 1;
+    s.studio.prefs.value.disk = false;
+    s.studio.prefs.value.hints = true;
+    s.studio.prefs.value.livePreview = true;
+    let graph = activeGraph(s);
+    graph.nodes.pushMove(new GraphNode {id: 1, kind: "source", title: "Field", path: path,
+        settings: new NodeSettings {}});
+    for (let i = 0; i < (capacity ? 30 : 5); i += 1) {
+        const op = 2 + i * 2;
+        graph.nodes.pushMove(new GraphNode {id: op, kind: "stretch", title: "Levels",
+            settings: new NodeSettings {value: capacity ? 0.12 + 0.025 * float(i) : 0.2 + 0.09 * float(i)}});
+        graph.nodes.pushMove(new GraphNode {id: op + 1, kind: "image", title: "Result", settings: new NodeSettings {}});
+        graph.edges.pushMove(new GraphEdge {from: 1, to: op});
+        graph.edges.pushMove(new GraphEdge {from: op, to: op + 1});
+    }
+    graph.selected = 3;
+    publishGraph(s, graph, false, true);
+    syncParameters(s);
+    runGraph(s);
+    (await ownFuture(settled(clone(s))))?;
+    if capacity { return await ownFuture(checkCapacity(clone(s))); }
+    if nodePreview(s, 3) == null || s.previews.peek().length != 6 {
+        return Err("Initial queue: " + toString(s.previews.peek().length) + " " + s.notice.peek());
+    }
+    const revision = s.revision.peek();
+    eprint("Six graph images ready");
+    for (let i = 1; i <= 120; i += 1) { setPreviewNavigation(s, new PreviewNav {factor: 1.0 + float(i) / 40.0}); }
+    (await ownFuture(settled(clone(s))))?;
+    if !(nodePreview(s, 3)?.info.detail ?? false) { return Err("Missing detail: " + s.notice.peek()); }
+    setPreviewNavigation(s, new PreviewNav {});
+    // Abort the in-flight queue and replace its outputs before they can display.
+    toggleStf(s);
+    await sleep(5);
+    toggleStf(s);
+    for (let i = 0; i < 40; i += 1) { refreshGraphPreview(s); }
+    (await ownFuture(settled(clone(s))))?;
+    if s.previews.peek().length != 6 || (nodePreview(s, 3)?.info.detail ?? true) {
+        return Err("Stale preview after zoom: " + s.notice.peek());
+    }
+    eprint("Zoom, cancellation and redisplay passed");
+    for (let i = 0; i < 6; i += 1) {
+        const start = monotonicNanos();
+        toggleStf(s);
+        (await ownFuture(settled(clone(s))))?;
+        if s.previews.peek().length != 6 { return Err("Incomplete thumbnail group: " + s.notice.peek()); }
+        eprint("STF " + toString((monotonicNanos() - start) / 1000) + " microseconds");
+    }
+    const mode = environment("APERTURE_LIVE")? ?? "";
+    const idle = read(s.workers.preview.idle, child => clone(child));
+    if mode == "0" && idle != null { return Err("Standalone mode retained a worker"); }
+    if mode == "1" && idle == null { return Err("No preview worker was retained"); }
+    if idle != null {
+        // Terminate only this probe's parked process. The lane must detect
+        // the stopped child before writing the next job to its input.
+        stopGroup(idle)?;
+        toggleStf(s);
+        (await ownFuture(settled(clone(s))))?;
+        if s.previews.peek().length != 6 { return Err("Worker did not recover: " + s.notice.peek()); }
+        eprint("Replaced a stopped preview worker");
+    }
+    showToolHint(s, new GraphToolHover {kind: "stretch", anchor: new UiPoint {x: 1.0, y: 1.0}});
+    (await ownFuture(settled(clone(s))))?;
+    if s.toolPreview.peek() == null { return Err("Missing hover preview"); }
+    hideToolHint(s);
+    selectGraphNode(s, 2);
+    s.tab.value = 1;
+    for (let i = 0; i < 50; i += 1) {
+        s.parameters.value.value = 0.25 + 0.01 * float(i);
+        checkDraft(s);
+    }
+    (await ownFuture(settled(clone(s))))?;
+    if s.draftImage.peek() == null { return Err("Missing draft: " + s.draftError.peek()); }
+    if s.revision.peek() != revision { return Err("A preview edit reran the graph"); }
+    eprint("Tool preview and 50 edits passed without a new graph run");
+    return Ok(null);
+}
+
+async fn waitForScan(s: GraphWorkspace): Result<null, string> {
+    for (let tick = 0; tick < 15000; tick += 1) {
+        if s.sourceTask.peek() == null { return Ok(null); }
+        await sleep(2);
+    }
+    return Err("Timed out waiting for source scan");
+}
+
+async fn checkSourceLifecycle(s: GraphWorkspace, prefix: string): Result<null, string> {
+    s.modal.value = "";
+    s.channels.value = [];
+    let paths: string[] = [];
+    for (let i = 0; i < 510; i += 1) { paths.pushMove(prefix + toString(i) + ".fits"); }
+    const revision = s.layoutRevision.peek();
+    openGraphSources(s, paths, false, 0, [])?;
+    if s.sourceTask.peek() == null { return Err("The large import did not yield"); }
+    await sleep(4);
+    cancelSourceScan(s);
+    if s.modal.peek() != "" || s.sourceTask.peek() != null { return Err("Selection did not cancel"); }
+    // A later worker error cannot publish a prefix, even if a previous
+    // successful scan is finishing at the same time.
+    paths[197] = prefix + "missing.fits";
+    openGraphSources(s, paths, false, 0, [])?;
+    (await ownFuture(waitForScan(clone(s))))?;
+    if s.notice.peek() == "" || s.channels.peek().length != 0 || s.layoutRevision.peek() != revision {
+        return Err("Import error leaked a partial graph");
+    }
+    paths[197] = prefix + "197.fits";
+    const file = createFile(new TempOptions {suffix: ".xisf"})?;
+    defer { const _ = file.cleanup(); }
+    const mixed = canonicalize(file.path())?;
+    writeBytes(mixed, multi)?;
+    paths[9] = mixed;
+    paths[68] = mixed;
+    openGraphSources(s, paths, false, 0, [])?;
+    (await ownFuture(waitForScan(clone(s))))?;
+    const first = s.retryFrame.peek();
+    if first == null || first.picked.length != 9 || first.remaining.length != 500 || s.modal.peek() != "frames" {
+        return Err("First multi-image source lost its place: " + s.notice.peek());
+    }
+    acceptFrames(s, 6)?;
+    (await ownFuture(waitForScan(clone(s))))?;
+    const second = s.retryFrame.peek();
+    if second == null || second.picked.length != 68 || second.picked[9].frame.index != 8 ||
+        second.picked[67].path != paths[67] || second.remaining.length != 441 || s.modal.peek() != "frames" {
+        return Err("Resuming source scan changed the HDU order");
+    }
+    acceptFrames(s, 0)?;
+    await sleep(3);
+    resetGraph(s);
+    await sleep(12);
+    if s.sourceTask.peek() != null || s.retryFrame.peek() != null || s.modal.peek() != "" ||
+        s.channels.peek().length != 0 || activeGraph(s).nodes.length != 0 {
+        return Err("Import survived a project reset");
+    }
+    eprint("Scan cancellation, errors, XISF ordinal and project reset passed");
+    return Ok(null);
+}
+
+async fn probeSources(prefix: string): Result<null, string> {
+    const scope = createScope();
+    defer { const _ = scope.dispose(); }
+    const s = scoped<GraphWorkspace>(scope, () => newGraphWorkspace());
+    defer { stopGraphWorkspace(s); }
+    const sizes = [4, 32, 128, 510];
+    const revision = s.layoutRevision.peek();
+    for (let test = 0; test < sizes.length; test += 1) {
+        const count = sizes[test];
+        s.modal.value = "";
+        s.channels.value = [];
+        let paths: string[] = [];
+        for (let i = 0; i < count; i += 1) { paths.pushMove(prefix + toString(i) + ".fits"); }
+        const start = monotonicNanos();
+        openGraphSources(s, paths, false, 0, [])?;
+        const initial = monotonicNanos() - start;
+        let longest = initial;
+        let previous = start + initial;
+        let ticks = 0;
+        while s.modal.peek() != "channels" {
+            if ticks > 10000 || s.modal.peek() == "" { return Err("Source list missing: " + s.notice.peek()); }
+            await sleep(1);
+            const now = monotonicNanos();
+            if now - previous > longest { longest = now - previous; }
+            previous = now;
+            ticks += 1;
+        }
+        const elapsed = monotonicNanos() - start;
+        const items = s.channels.peek();
+        if items.length != count || revision != s.layoutRevision.peek() { return Err("Source list changed the graph"); }
+        for (let i = 0; i < count; i += 1) {
+            if items[i].path != paths[i] || items[i].frame.index != 0 { return Err("Unordered import"); }
+        }
+        eprint("Files " + toString(count) + " initialUs " + toString(initial / 1000) + " longestUs " +
+            toString(longest / 1000) + " elapsedUs " + toString(elapsed / 1000) + " ticks " + toString(ticks));
+    }
+    return await ownFuture(checkSourceLifecycle(clone(s), prefix));
+}
+
+async fn main(): int {
+    const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
+    if isGraphWorker(input) { return runGraphWorker(input); }
+    if input.length == 2 && input[1] == "--sources" {
+        return match await ownFuture(probeSources(input[0])) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+    }
+    const capacity = input.length == 2 && input[1] == "--capacity";
+    if !capacity && input.length != 1 { eprint("Supply a test FITS file and optional --capacity"); return 1; }
+    return match await ownFuture(probe(input[0], capacity)) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+}

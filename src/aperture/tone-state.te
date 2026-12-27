@@ -72,8 +72,11 @@ export fn ghsValues(s: &GhsSettings): float[] => [s.strength, s.intensity, s.sym
 
 fn showGhs(editor: &ToneEditor, s: &GhsSettings) {
     const fields = ghsValues(s);
-    for (let i = 0; i < fields.length; i += 1) { editor.inputs[i].value = numberText(fields[i]); }
-    editor.issue.value = "";
+    for (let i = 0; i < fields.length; i += 1) {
+        const text = numberText(fields[i]);
+        if editor.inputs[i].value != text { editor.inputs[i].value = text; }
+    }
+    if editor.issue.value != "" { editor.issue.value = ""; }
 }
 
 export fn setGhs(editor: &ToneEditor, s: &GhsSettings) {

@@ -1,0 +1,152 @@
+// The preview worker writes opaque RGBA8. ABI 1 copies the packed bytes
+// before returning, so they never need to expand into one Teyra cell per byte.
+import {Canvas} from "std/ui";
+import {ImageView} from "std/ui/image";
+import {clone, read, write, share, replace} from "std/memory";
+import {readFileBounded} from "std/fs";
+import {Pointer, free, fromAddress, nullPointer} from "std/ffi";
+import {allocate} from "std/raw";
+import {environment, executablePath} from "std/platform";
+import {join, parent} from "std/path";
+import {codecHandle, closeLibrary} from "../native_codec";
+import {resolve} from "../native_symbols";
+import {tr} from "../localization";
+
+@cfg(os == "windows") {
+    import {utf16 as nativePath} from "std/ffi";
+    import native fn readPacked(path: Pointer, data: Pointer, length: int, size: int, offset: int, digest: Pointer): int
+        from "aperture_compute.dll" as "ap_fits_read";
+    fn packedReady(): bool => true;
+    fn providerName(): string => "teyra_ui_native.dll";
+} else {
+    import {utf8 as nativePath} from "std/ffi";
+    import {packedReady, readPacked} from "../posix_fits";
+    @cfg(os == "macos") {
+        fn providerName(): string => "libteyra_ui_native.dylib";
+    } else {
+        fn providerName(): string => "libteyra_ui_native.so";
+    }
+}
+
+import native fn version(fnAddress: Pointer): u32 from "pointer";
+import native fn create(fnAddress: Pointer, pixels: Pointer, size: u64, width: u64, height: u64): u64 from "pointer";
+import native fn drawImage(fnAddress: Pointer, image: u64, x: float, y: float, width: float, height: float): int from "pointer";
+import native fn closeImage(fnAddress: Pointer, image: u64): int from "pointer";
+
+struct Service {create: u64; draw: u64; release: u64;}
+let service: Service | null = null;
+
+fn bind(handle: u64): Result<Service, string> {
+    const abi = resolve(handle, "ui_image_abi_version")?;
+    if unsafe version(unsafe fromAddress(abi)) != u32(1) { return Err("Unsupported image ABI"); }
+    return Ok(new Service {create: resolve(handle, "ui_image_create")?, draw: resolve(handle, "ui_image_draw")?,
+        release: resolve(handle, "ui_image_release")?});
+}
+
+fn imageService(): Result<Service, string> {
+    match service { cached: Service => { return Ok(clone(cached)); }, null => {}, }
+    // Use the same provider as std/ui/image. Keep it open for all live handles.
+    let path = environment("TEYRA_UI_LIBRARY")? ?? "";
+    if path == "" { path = join(parent(executablePath()?)? ?? "", providerName())?; }
+    const handle = codecHandle(path)?;
+    if handle == 0 { return Err("No desktop image provider"); }
+    match bind(handle) {
+        Ok(api) => { service = clone(api); return Ok(api); },
+        Err(message) => {
+            const ignored = unsafe closeLibrary(unsafe fromAddress(handle));
+            return Err(message);
+        },
+    };
+}
+
+struct NativeImage {handle: u64; api: Service;}
+export struct PreviewRaster {
+    private nativeImage: Shared<NativeImage> | null = null;
+    private view: ImageView | null = null;
+}
+
+export fn displayRaster(image: ImageView): PreviewRaster => new PreviewRaster {view: image};
+
+export fn PreviewRaster.draw(self: &Self, canvas: &Canvas): Result<null, string> {
+    const image = clone(self.nativeImage);
+    if image == null {
+        const view = clone(self.view);
+        if view == null { return Err(tr("Нет изображения для предпросмотра")); }
+        return view.draw(canvas);
+    }
+    const result = read(image, entry => entry.handle == 0 ? 0 :
+        unsafe drawImage(unsafe fromAddress(entry.api.draw), entry.handle, canvas.x, canvas.y, canvas.width, canvas.height));
+    if result != 1 { return Err(tr("Не удалось отобразить предпросмотр")); }
+    return Ok(null);
+}
+
+export fn PreviewRaster.close(self: &Self): Result<null, string> {
+    const image = clone(self.nativeImage);
+    if image == null {
+        const view = clone(self.view);
+        if view == null { return Ok(null); }
+        return view.close();
+    }
+    const result = write(image, entry => {
+        const handle = replace(entry.handle, u64(0));
+        return handle == 0 ? 1 : unsafe closeImage(unsafe fromAddress(entry.api.release), handle);
+    });
+    if result != 1 { return Err(tr("Не удалось освободить память предпросмотра")); }
+    return Ok(null);
+}
+
+fn upload(api: &Service, data: u64, width: int, height: int, length: int): Result<PreviewRaster, string> {
+    const image = unsafe create(unsafe fromAddress(api.create), unsafe fromAddress(data), u64(length), u64(width), u64(height));
+    if image == 0 { return Err(tr("Не удалось создать предпросмотр")); }
+    return Ok(new PreviewRaster {nativeImage: share(new NativeImage {handle: image, api: clone(api)})});
+}
+
+fn loadPacked(api: &Service, path: &string, width: int, height: int, length: int): Result<PreviewRaster, string> {
+    const name = nativePath(path)?.address();
+    defer { unsafe free(unsafe fromAddress(name)); }
+    const data = (unsafe allocate(u64(length))).address();
+    if data == 0 { return Err(tr("Недостаточно памяти для предпросмотра")); }
+    defer { unsafe free(unsafe fromAddress(data)); }
+    if unsafe readPacked(unsafe fromAddress(name), unsafe fromAddress(data), length, length, 0, nullPointer()) != 1 {
+        return Err(tr("Некорректный буфер предпросмотра"));
+    }
+    return upload(api, data, width, height, length);
+}
+
+import {ViewportFrame, ViewportTile, fillViewportTile, renderViewportTile} from "../viewport_pixels";
+import {packedRgbaReady} from "../packed_rgba";
+
+export fn viewportRaster(frame: &ViewportFrame, tile: &ViewportTile): Result<PreviewRaster, string> {
+    const width = tile.width;
+    const height = tile.height;
+    if width > 0 && width <= 512 && height > 0 && height <= 512 && packedRgbaReady() {
+        match imageService() {
+            Ok(api) => {
+                const length = width * height * 4;
+                const data = (unsafe allocate(u64(length))).address();
+                if data == 0 { return Err(tr("Недостаточно памяти для предпросмотра")); }
+                defer { unsafe free(unsafe fromAddress(data)); }
+                if unsafe fillViewportTile(frame, tile, data, length) {
+                    return upload(api, data, width, height, length);
+                }
+            },
+            Err(_) => {},
+        };
+    }
+    return Ok(displayRaster(ImageView.fromRgba(width, height, renderViewportTile(frame, tile)?)?));
+}
+
+export fn loadPreviewRaster(path: &string, width: int, height: int): Result<PreviewRaster, string> {
+    if width < 1 || width > 2560 || height < 1 || height > 2560 {
+        return Err(tr("Некорректный буфер предпросмотра"));
+    }
+    const length = width * height * 4;
+    if packedReady() {
+        match imageService() {
+            Ok(api) => { return loadPacked(api, path, width, height, length); },
+            Err(_) => {},
+        };
+    }
+    const pixels = readFileBounded(path, length)?;
+    return Ok(displayRaster(ImageView.fromRgba(width, height, pixels)?));
+}

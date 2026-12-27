@@ -1,3 +1,4 @@
+import {beginPanelResize, queuePanelResize, finishPanelResize} from "./studio_state";
 import {extensionLabel, tr} from "../localization";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {resetEditor} from "std/ui/forms";
@@ -8,11 +9,11 @@ import {enabled, dependency, preferences} from "./extensions";
 import {authorView, trackAuthorDrag} from "./author_view";
 import {openAuthor, leavePage} from "./author";
 import {max, min} from "std/math";
-import {clone, read} from "std/memory";
+import {clone, read, share} from "std/memory";
 import {fileName} from "std/path";
 import {indexOf, toLowerCase, toString, trim} from "std/text";
 import {Align, Button, Column, Custom, Dialog, Event, EventKind, Font, Node, Overflow, Popup, Row, Scroll, ScrollAxis, Text, TextInput,
-    UiPoint, UiRenderer, WindowSize, path, rect, styledText, withClip} from "std/ui";
+    UiPoint, UiRenderer, WindowSize, path, rect, requestRedraw, styledText, withClip} from "std/ui";
 import {documentDialogs} from "../file_panels";
 import {currentTheme, withTheme} from "std/ui/theme";
 import {supportsImage} from "../plugins/admission";
@@ -22,17 +23,17 @@ import {ViewportPointer} from "../viewport_geometry";
 import {portTint, header, raised, sheet, accent, amber, blue, fault, field, green, ink, muted, outline, paper, secondary, surface, tint} from "./appearance";
 import {trackGraphSockets, grid, changeGraphZoom, navigateGraph, graphCanvas, nodeSummary, zoomLabel} from "./canvas";
 import {ToolDemo, toolDemoHeight, toolDemoView} from "./demo";
-import {shownResult} from "./session";
-import {Socket, linkProblem, socketName} from "./wiring";
-import {isImage, inputEdge, GraphNode, apertureName, imagePorts, portLabel, nodeIndex, toolName} from "./graph";
+import {openNameSheet, shownResult} from "./session";
+import {inputChoices, socketName} from "./wiring";
+import {graphInput, GraphNode, apertureName, imagePorts, portLabel, nodeIndex, toolName} from "./graph";
 import {suggestedComposition, sourceLabelText, sourceName, sourceDisplay} from "./sources";
 import {inspectorPane} from "./inspector";
 import {panelMotion} from "./motion";
-import {fromGraph, rewireGraph, GraphFrameChoice, GraphMenu, GraphNavigation, GraphToolHover, GraphWorkspace, acceptFrames, installSources, activeGraph, activeGraphTab, addBuiltin,
-    addLibraryNode, addTool, addWasmNode, autoArrange, cancelGitImport, cancelGraphRun, chooseGraphProject, chooseGraphSource, chooseLocalNode,
+import {fromBook, firstProjectSource, projectLabels, fromGraph, rewireGraph, GraphMenu, GraphNavigation, GraphToolHover, GraphWorkspace, acceptFrames, installSources, addBuiltin,
+    addLibraryNode, addTool, addWasmNode, autoArrange, cancelSourceScan, cancelGitImport, cancelGraphRun, chooseGraphProject, chooseGraphSource, chooseLocalNode,
     status, dialogStatus, openGraphSource, chooseSaveGraph, hideToolHint, commitCodeNode, commitGroupNode, createGraphProject, createTransferTarget, importFromGit, nodePreview, runGraph, selectGraphNode,
     savePreferences, showCodeEditor, showToolHint, showLibrary, switchGraph, switchProject, toggleGraphMenu, toolDemoFor} from "./session";
-import {panelShadow, iconButton, rule, action, bar, caption, fieldEditor, gap, glyph, iconAction, iconPath, menuItem, spacer} from "./widgets";
+import {windowedRows, panelShadow, iconButton, rule, action, bar, caption, fieldEditor, gap, glyph, iconAction, iconPath, menuItem, spacer} from "./widgets";
 
 const toolbarHeight = 60.0;
 const projectRowHeight = 36.0;
@@ -49,6 +50,7 @@ export struct GraphHost {
 fn close(session: &GraphWorkspace) {
     hideToolHint(session);
     if session.modal.value == "git" { cancelGitImport(session); }
+    if session.modal.value == "scan-sources" { cancelSourceScan(session); }
     if session.studio.page.value == "import" { session.studio.page.value = ""; session.studio.graph.value = null; }
     session.studio.pending.value = null;
     session.modal.value = "";
@@ -63,14 +65,21 @@ fn dialogPadding(kind: &string): float {
     return 16.0;
 }
 
+import {diagramSheet, nameSheet, releaseLayer} from "./sheet-backdrop";
+
 fn withDialog(session: &GraphWorkspace, modal: &string, width: float, children: Node[]): Node {
     const target = clone(session);
     const flow = modal == "export-image" || modal == "save-project" || modal == "export-project" || modal == "export-graph" || modal == "apply-graph" || modal == "import-graph" || modal == "export-node";
     const card = (new Column {width: width, gap: modal == "install" ? 19.0 : flow ? 16.0 : 14.0, radius: 22.0, padding: dialogPadding(modal),
         background: u32(0), drawBackground: c => panelShadow(c, 22.0, sheet, true), children: children}).render();
+    // Keeping a bitmap for an exit animation re-rasterizes a text field
+    // on every edit. Preserve the entrance and stop capturing once focused.
+    // A diagram can then own its snapshot without nesting two captures.
+    const content = diagramSheet(modal) && session.editingDiagram.value ? card :
+        panelMotion("graph-dialog", modal, card, nameSheet(modal) || modal == "replace-plugin" || modal == "scan-sources");
     return (new Dialog {key: 610400, open: true, width: width, padding: 0.0, margin: 14.0,
         background: u32(0), borderWidth: 0.0, dim: 0xaa06070a,
-        onDismiss: () => close(target), children: [panelMotion("graph-dialog", modal, card, modal == "replace-plugin")]}).render();
+        onDismiss: () => close(target), children: [content]}).render();
 }
 
 fn navigation(session: &GraphWorkspace, width: float, height: float): Node {
@@ -99,9 +108,16 @@ fn navigation(session: &GraphWorkspace, width: float, height: float): Node {
         children: [bar(buttons, 3.0)]}).render();
 }
 
+struct StatusCounts {complete: bool; total: int; finished: int; reused: int;}
+
 fn statusLabel(session: &GraphWorkspace, width: float): Node {
     const busy = session.currentTask.value != null;
-    const report = session.report.value;
+    const report = match session.report.read<StatusCounts | null>(current => {
+        if current == null { return null; }
+        return new StatusCounts {complete: current.complete, total: current.total, finished: current.finished, reused: current.reused};
+    }) {
+        Ok(counts) => counts, Err(reason) => { panic(reason); },
+    };
     let message = session.notice.value;
     if busy {
         message = tr("Пересчёт графа…");
@@ -167,7 +183,7 @@ fn commandList(session: &GraphWorkspace, host: &GraphHost, width: float, height:
             commandGroup(tr("Рабочая область"), [
                 command(610456, tr("Сохранить проект как…"), width, session, () => startFile(target, "save-project")),
                 command(610010, tr("Графы проекта…"), width, session, () => { target.modal.value = "graphs"; }),
-                command(610011, tr("Список нод…"), width, session, () => { target.modal.value = "nodes"; }),
+                command(610011, tr("Список нод…"), width, session, () => { target.listOffset.value = 0.0; target.modal.value = "nodes"; }),
                 command(610008, processing ? tr("Остановить пересчёт") : tr("Пересчитать граф"), width, session, () => {
                     if processing { cancelGraphRun(target); target.notice.value = tr("Пересчёт остановлен"); }
                     else { runGraph(target, 0); }
@@ -181,7 +197,7 @@ fn commandList(session: &GraphWorkspace, host: &GraphHost, width: float, height:
         ] : [
             command(610002, tr("Добавить исходники FITS/XISF…"), width, session, () => chooseGraphSource(target, false, 0)),
             command(610003, tr("Сохранить проект"), width, session, () => {
-                if activeGraphTab(target).path != "" { chooseSaveGraph(target, false); }
+                if fromBook<bool>(target, book => book.projects[book.active].path != "") { chooseSaveGraph(target, false); }
                 else { startFile(target, "save-project"); }
             }),
             command(610460, tr("Экспорт проекта…"), width, session, () => startFile(target, "export-project")),
@@ -234,13 +250,12 @@ fn projectMenuRow(key: u64, title: &string, width: float, symbol: &string, selec
 
 fn projectOptions(session: &GraphWorkspace, width: float, height: float): Node[] {
     const target = clone(session);
-    const book = session.book.value;
+    const book = projectLabels(session);
     let items: Node[] = [];
-    for (let i = 0; i < book.projects.length; i += 1) {
+    for (let i = 0; i < book.titles.length; i += 1) {
         const index = i;
         const active = i == book.active;
-        const owner = &book.projects[i];
-        items.pushMove(projectMenuRow(u64(610420) + u64(i), projectLabel(owner.project.title) + (owner.dirty ? " •" : ""), width,
+        items.pushMove(projectMenuRow(u64(610420) + u64(i), projectLabel(book.titles[i]) + (book.dirty[i] ? " •" : ""), width,
             active ? "check" : "", active, () => {
                 if active { target.menu.value = GraphMenu.Closed; }
                 else { switchProject(target, index); }
@@ -254,8 +269,7 @@ fn projectOptions(session: &GraphWorkspace, width: float, height: float): Node[]
         projectMenuRow(610452, tr("Создать проект…"), width, "plus", false, () => {
             target.menu.value = GraphMenu.Closed;
             resetEditor(target.projectName);
-            target.notice.value = "";
-            target.modal.value = "new-project";
+            openNameSheet(target, "new-project");
         }),
         projectMenuRow(610455, tr("Открыть проект…"), width, "folder", false, () => {
             target.menu.value = GraphMenu.Closed;
@@ -266,13 +280,10 @@ fn projectOptions(session: &GraphWorkspace, width: float, height: float): Node[]
 
 fn projectPicker(session: &GraphWorkspace, width: float, height: float, allowed: bool): Node {
     const target = clone(session);
-    const label = match session.book.read<string>(book => {
+    const label = fromBook<string>(session, book => {
         const owner = &book.projects[book.active];
         return projectLabel(owner.project.title) + (owner.dirty ? " •" : "");
-    }) {
-        Ok(title) => title,
-        Err(error) => { panic(error); },
-    };
+    });
     const triggerWidth: float = min(min(236.0, max(126.0, float(label.length) * 8.2 + 28.0)), max(126.0, width - 244.0));
     const open = allowed && session.menu.value == GraphMenu.Projects;
     return (new Popup {key: 610015, open: open, width: triggerWidth, popupWidth: 248.0,
@@ -406,7 +417,7 @@ fn emptyCanvas(session: &GraphWorkspace, width: float, height: float): Node {
     const style = session.studio.prefs.value.grid;
     return (new Custom {key: 610137, label: tr("Холст"), width: width, height: height,
         drawResult: canvas => withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => {
-            grid(canvas, style);
+            grid(canvas, style, clone(target.dots));
             return Ok(null);
         })}).render();
 }
@@ -423,11 +434,11 @@ fn sourceButton(session: &GraphWorkspace, width: float, height: float): Node {
     ]}).render();
 }
 
-fn graphBody(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading, width: float, height: float): Node {
+fn graphBody(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading, width: float, height: float, scale: float): Node {
     const status = host.decorate("status", [], width, 44.0);
     const h = height - (status.length > 0 ? 44.0 : 0.0);
     const empty = graph.empty;
-    const area = empty ? emptyCanvas(session, width, h) : graphCanvas(session, host.pointer, width, h);
+    const area = empty ? emptyCanvas(session, width, h) : graphCanvas(session, host.pointer, width, h, scale);
     let rows = [(new Column {width: width, height: h, gap: 0.0, overflow: Overflow.Hidden,
         children: host.decorate("preview", [area], width, h)}).render()];
     if status.length > 0 { rows.pushMove((new Row {width: width, height: 44.0, background: header, children: status}).render()); }
@@ -436,9 +447,9 @@ fn graphBody(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeadin
     return (new Column {width: width, height: height, gap: 0.0, background: paper, children: rows}).render();
 }
 
-fn divider(session: &GraphWorkspace, width: float, height: float): Node {
+fn divider(session: &GraphWorkspace, width: float, height: float, panel: float): Node {
     const target = clone(session);
-    const dragging = session.studio.resizing.value;
+    const dragging = session.studio.liveWidth.value != null;
     return (new Custom {key: 610018, width: 12.0, height: height, capturePointer: true, label: tr("Изменить ширину превью"),
         drawResult: canvas => {
             rect(canvas.x + 6.0, canvas.y, 6.0, canvas.height, 0.0, surface);
@@ -446,15 +457,18 @@ fn divider(session: &GraphWorkspace, width: float, height: float): Node {
             rect(canvas.x + 4.0, canvas.y + (canvas.height - 36.0) * 0.5, 4.0, 36.0, 2.0, dragging ? accent : u32(0xff686c76));
             return Ok(null);
         }, handle: (event, canvas) => {
-            if event.kind == EventKind.PointerDown { target.studio.resizing.value = true; return true; }
-            if !target.studio.resizing.value { return false; }
+            if event.kind == EventKind.PointerDown && event.code == 0 {
+                beginPanelResize(target.studio, panel, event.x);
+                return true;
+            }
+            if target.studio.liveWidth.peek() == null { return false; }
             if event.kind == EventKind.PointerMove {
-                const next = max(270.0, min(width - 352.0, width - event.x - 6.0));
-                if target.studio.prefs.peek().width != next { target.studio.prefs.value.width = next; }
+                if queuePanelResize(target.studio, width, event.x) { requestRedraw(); }
                 return true;
             }
             if event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel {
-                target.studio.resizing.value = false; savePreferences(target); return true;
+                if finishPanelResize(target.studio, width, event.x, event.kind == EventKind.PointerCancel) { savePreferences(target); }
+                return true;
             }
             return false;
         }}).render();
@@ -479,13 +493,16 @@ fn newProjectDialog(session: &GraphWorkspace, width: float): Node[] {
 
 fn graphList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
     const target = clone(session);
-    const owner = activeGraphTab(session);
-    let items: Node[] = [];
-    for (let i = 0; i < owner.project.graphs.length; i += 1) {
-        const index = i;
-        items.pushMove(action(u64(610460) + u64(i), graphLabel(owner.project.graphs[i].title), width,
-            () => switchGraph(target, index), false, i == owner.project.active));
-    }
+    const items = fromBook<Node[]>(session, book => {
+        const project = &book.projects[book.active].project;
+        let rows: Node[] = [];
+        for (let i = 0; i < project.graphs.length; i += 1) {
+            const index = i;
+            rows.pushMove(action(u64(610460) + u64(i), graphLabel(project.graphs[i].title), width,
+                () => switchGraph(target, index), false, i == project.active));
+        }
+        return rows;
+    });
     return [caption(tr("Графы проекта"), 19.0, ink, true),
         scrollDialog(610459, width, min(size.height * 0.35, float(items.length) * 39.0), items),
         fieldEditor(610493, tr("Название графа"), session.projectName, width, tr("Проявка M42")),
@@ -494,16 +511,17 @@ fn graphList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] 
 
 fn nodesList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
     const target = clone(session);
-    const graph = activeGraph(session);
-    let items: Node[] = [];
-    for (let i = 0; i < graph.nodes.length; i += 1) {
-        const id = graph.nodes[i].id;
-        items.pushMove(action(u64(610800) + u64(i), nodeLabel(graph.nodes[i]) + " · " + nodeSummary(graph.nodes[i]), width,
-            () => { selectGraphNode(target, id); close(target); }, false, id == graph.selected));
-    }
-    if items.length == 0 { items.pushMove(caption(tr("Добавьте исходник"), 13.0, muted)); }
-    return [caption(tr("Ноды графа"), 19.0, ink, true),
-        scrollDialog(610499, width, min(size.height * 0.5, max(40.0, float(items.length) * 39.0)), items),
+    const count = fromGraph<int>(session, graph => graph.nodes.length);
+    const height = min(size.height * 0.5, max(40.0, float(count) * 39.0));
+    const list = count == 0 ? scrollDialog(610499, width, height, [caption(tr("Добавьте исходник"), 13.0, muted)]) :
+        windowedRows(610499, 610800, width, height, count, 39.0, session.listOffset, (i, key) =>
+            fromGraph<Node>(target, graph => {
+                const node = &graph.nodes[i];
+                const id = node.id;
+                return action(key, nodeLabel(node) + " · " + nodeSummary(node), width,
+                    () => { selectGraphNode(target, id); close(target); }, false, id == graph.selected);
+            }));
+    return [caption(tr("Ноды графа"), 19.0, ink, true), list,
         dialogActions(session, [action(610500, tr("Добавить ноду"), 127.0, () => showLibrary(target), true)])];
 }
 
@@ -629,19 +647,17 @@ fn gitDialog(session: &GraphWorkspace, width: float): Node[] {
 
 fn transferDialog(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
     const target = clone(session);
-    const book = session.book.value;
+    const book = projectLabels(session);
     const selected = session.transferTarget.value;
     let projects: Node[] = [];
-    for (let i = 0; i < book.projects.length; i += 1) {
+    for (let i = 0; i < book.titles.length; i += 1) {
         if i == book.active { continue; }
         const index = i;
-        projects.pushMove(action(u64(610540) + u64(i), projectLabel(book.projects[i].project.title), width,
+        projects.pushMove(action(u64(610540) + u64(i), projectLabel(book.titles[i]), width,
             () => {
+                const path = firstProjectSource(target, index);
+                if path == null { return; }
                 target.transferTarget.value = index;
-                const project = clone(target.book.value.projects[index].project);
-                const nodes = &project.graphs[project.active].nodes;
-                let path = "";
-                for (let j = 0; j < nodes.length; j += 1) { if nodes[j].kind == "source" { path = nodes[j].path; break; } }
                 target.studio.inputFile.value = path;
             }, false, i == selected));
     }
@@ -671,76 +687,93 @@ fn transferDialog(session: &GraphWorkspace, size: &WindowSize, width: float): No
 
 fn outputDialog(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
     const target = clone(session);
-    const graph = activeGraph(session);
     const site = session.picker.value;
-    const current = inputEdge(graph, site.id, site.port, site.lane);
-    let rows: Node[] = [];
-    for (let i = 0; i < graph.nodes.length; i += 1) {
-        const node = &graph.nodes[i];
-        const id = node.id;
-        const active = current != null && current.from == id;
-        if !isImage(node) || (!active && linkProblem(graph, new Socket {id: id}, site, true) != "") { continue; }
-        const label = node.kind == "source" ? sourceDisplay(node) : nodeLabel(node) + "  ·  #" + toString(id);
-        const key = u64(675000 + rows.length);
-        rows.pushMove(menuItem(key, label, width - 12.0, () => {
-            target.modal.value = "";
-            if !active { rewireGraph(target, id, site.id, site.port, 0, 0, true); }
-        }, active));
-    }
-    if rows.length == 0 { rows.pushMove(caption(tr("Нет совместимых выходов. Добавьте исходник или ноду."), 13.0, muted, false, 3)); }
-    return [caption(tr("Подключить · ") + socketName(graph, site), 18.0, ink, true),
-        scrollDialog(618228, width, max(68.0, min(size.height * 0.50, 34.0 * float(rows.length))), rows),
-        dialogActions(session, [])];
+    const current = fromGraph<int>(session, graph => graphInput(graph, site.id, site.port, site.lane));
+    const title = fromGraph<string>(session, graph => socketName(graph, site));
+    const choices = share(fromGraph<int[]>(session, graph => inputChoices(graph, site)));
+    const count = read(choices, items => items.length);
+    const height = max(68.0, min(size.height * 0.50, 34.0 * float(count)));
+    const list = count == 0 ? scrollDialog(618228, width, height,
+        [caption(tr("Нет совместимых выходов. Добавьте исходник или ноду."), 13.0, muted, false, 3)]) :
+        windowedRows(618228, 675000, width, height, count, 33.0, session.listOffset, (i, key) => {
+            const position = read(choices, items => items[i]);
+            return fromGraph<Node>(target, graph => {
+                const node = &graph.nodes[position];
+                const id = node.id;
+                const active = current == id;
+                const label = node.kind == "source" ? sourceDisplay(node) : nodeLabel(node) + "  ·  #" + toString(id);
+                return menuItem(key, label, width - 12.0, () => {
+                    target.modal.value = "";
+                    if !active { rewireGraph(target, id, site.id, site.port, 0, 0, true); }
+                }, active);
+            });
+        });
+    return [caption(tr("Подключить · ") + title, 18.0, ink, true), list, dialogActions(session, [])];
 }
 
-fn framesDialog(session: &GraphWorkspace, size: &WindowSize, width: float, picker: &GraphFrameChoice): Node[] {
+struct ImportList {count: int; title: string; all: bool = false;}
+
+fn framesDialog(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
     const target = clone(session);
-    let rows: Node[] = [];
-    for (let i = 0; i < picker.frames.length; i += 1) {
-        const frame = &picker.frames[i];
-        const index = i;
-        rows.pushMove(action(u64(612000) + u64(i), frame.name + " · " + toString(frame.width) + " × " + toString(frame.height),
-            width, () => status(target, acceptFrames(target, index))));
-    }
+    const header = match session.retryFrame.read<ImportList | null>(picker => {
+        if picker == null { return null; }
+        return new ImportList {count: picker.frames.length, title: sourceName(picker.path),
+            all: !picker.transfer && picker.replaceId == 0};
+    }) { Ok(value) => value, Err(error) => { panic(error); }, };
+    if header == null { return [dialogActions(session, [])]; }
+    const count = header.count;
+    const list = windowedRows(610582, 612000, width, min(size.height * 0.46, float(count) * 39.0), count, 39.0,
+        session.listOffset, (index, key) => {
+            const label = match target.retryFrame.read<string>(choice => {
+                if choice == null || index >= choice.frames.length { return ""; }
+                const frame = &choice.frames[index];
+                return frame.name + " · " + toString(frame.width) + " × " + toString(frame.height);
+            }) { Ok(text) => text, Err(error) => { panic(error); }, };
+            return action(key, label, width, () => status(target, acceptFrames(target, index)));
+        });
     let actions: Node[] = [];
-    if !picker.transfer && picker.replaceId == 0 && session.studio.page.value == "" {
+    if header.all && session.studio.page.value == "" {
         actions.pushMove(action(618208, tr("Добавить все кадры"), 165.0, () => status(target, acceptFrames(target, -1)), true));
     }
-    return [caption(tr("Выбрать кадр FITS или XISF"), 19.0, ink, true), caption(sourceName(picker.path)),
-        scrollDialog(610582, width, min(size.height * 0.46, float(rows.length) * 39.0), rows), dialogActions(session, actions)];
+    return [caption(tr("Выбрать кадр FITS или XISF"), 19.0, ink, true), caption(header.title),
+        list, dialogActions(session, actions)];
 }
 
 fn swapChannels(session: &GraphWorkspace, i: int, j: int) {
-    let items = session.channels.value;
-    if i < 0 || j < 0 || i >= items.length || j >= items.length { return; }
-    const saved = clone(items[i]);
-    items[i] = clone(items[j]);
-    items[j] = saved;
-    session.channels.value = items;
+    session.channels.mutate(items => {
+        if i < 0 || j < 0 || i >= items.length || j >= items.length { return; }
+        const saved = clone(items[i]);
+        items[i] = clone(items[j]);
+        items[j] = saved;
+    });
 }
 
 fn channelsDialog(session: &GraphWorkspace, size: &WindowSize, width: float): Node[] {
     const target = clone(session);
-    const items = session.channels.value;
-    const kind = suggestedComposition(items);
-    const ports = kind == "" ? imagePorts("snr", items.length) : imagePorts(kind);
-    let rows: Node[] = [];
-    for (let i = 0; i < items.length; i += 1) {
-        const index = i;
-        const label = portLabel(ports[i]);
+    const count = match session.channels.read<int>(items => items.length) { Ok(n) => n, Err(error) => { panic(error); }, };
+    const kind = match session.channels.read<string>(items => suggestedComposition(items)) {
+        Ok(value) => value, Err(error) => { panic(error); },
+    };
+    const ports: string[] = kind == "" ? [] : imagePorts(kind);
+    const height = min(max(44.0, size.height - 310.0), 36.0 * float(count));
+    const list = windowedRows(618220, 692000, width, height, count, 36.0, session.listOffset, (i, _key) => {
+        const port = kind == "" ? "F" + toString(i + 1) : ports[i];
         const labelWidth = kind == "" ? 40.0 : 22.0;
         const remaining = max(45.0, width - labelWidth - 92.0);
-        let row = [(new Text {value: label, size: 14.0, bold: true, width: labelWidth, color: portTint(ports[i])}).render(),
-            (new Text {value: sourceLabelText(items[i]), size: 14.0, width: remaining, maxLines: 1, color: ink}).render(), spacer()];
-        if i > 0 { row.pushMove(iconButton(u64(690000 + i * 2), tr("Вверх"), "up", 30.0, () => swapChannels(target, index, index - 1))); }
-        if i + 1 < items.length { row.pushMove(iconButton(u64(690001 + i * 2), tr("Вниз"), "down", 30.0, () => swapChannels(target, index, index + 1))); }
-        rows.pushMove(bar(row));
-    }
+        const label = match target.channels.read<string>(items => i < items.length ? sourceLabelText(items[i]) : "") {
+            Ok(value) => value, Err(error) => { panic(error); },
+        };
+        let row = [(new Text {value: portLabel(port), size: 14.0, bold: true, width: labelWidth, color: portTint(port)}).render(),
+            (new Text {value: label, size: 14.0, width: remaining, maxLines: 1, color: ink}).render(), spacer()];
+        if i > 0 { row.pushMove(iconButton(u64(690000 + i * 2), tr("Вверх"), "up", 30.0, () => swapChannels(target, i, i - 1))); }
+        if i + 1 < count { row.pushMove(iconButton(u64(690001 + i * 2), tr("Вниз"), "down", 30.0, () => swapChannels(target, i, i + 1))); }
+        return bar(row);
+    });
     const stack = action(684218, tr("Усреднить по SNR²"), width, () => status(target, installSources(target, target.channels.value, true, 0, true)), kind == "");
     if kind == "" {
         return [bar([caption(tr("Импорт кадров"), 19.0, ink, true), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target))]),
             caption(tr("Для общей сцены можно выровнять звёзды по первому кадру и сложить серию. Порядок можно менять."), 13.0, muted, false, 3),
-            scrollDialog(618220, width, min(max(44.0, size.height - 310.0), 36.0 * float(items.length)), rows),
+            list,
             action(618221, tr("Только исходники"), width, () => status(target, installSources(target, target.channels.value, false, 0))), stack];
     }
     let reference = [action(684210, tr("Нет"), (width + 6.0) / float(ports.length + 1) - 6.0,
@@ -752,7 +785,7 @@ fn channelsDialog(session: &GraphWorkspace, size: &WindowSize, width: float): No
     }
     return [bar([caption(tr(toolName(kind)), 19.0, ink, true), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target))]),
         caption(tr("Проверьте порядок каналов. Если звёзды смещены, выберите опорный канал."), 13.0, muted, false, 3),
-        scrollDialog(618220, width, min(max(44.0, size.height - 310.0), 36.0 * float(items.length)), rows),
+        list,
         caption(tr("Опора для сборки каналов"), 13.0, ink, true), bar(reference),
         bar([action(618221, tr("Только исходники"), (width - 8.0) * 0.5, () => status(target, installSources(target, target.channels.value, false, 0))),
             action(618222, kind == "rgb-combine" ? tr("Собрать RGB") : tr("Собрать LRGB"), (width - 8.0) * 0.5,
@@ -845,12 +878,14 @@ fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string):
         "git" => gitDialog(session, inside),
         "transfer" => transferDialog(session, size, inside),
         "pick-output" => outputDialog(session, size, inside),
-        "channels" => channelsDialog(session, size, inside),
-        "frames" => match session.retryFrame.value {
-            picker: GraphFrameChoice => framesDialog(session, size, inside, picker),
-            null => [dialogActions(session, [])],
+        "scan-sources" => {
+            const target = clone(session);
+            [caption(tr("Чтение заголовков FITS/XISF…"), 16.0, ink),
+                action(610401, tr("Отмена"), 96.0, () => close(target))]
         },
-        _ => fileDialog(session, modal, inside),
+        "channels" => channelsDialog(session, size, inside),
+        "frames" => framesDialog(session, size, inside),
+        _ => fileDialog(session, modal, inside, size.scale),
     };
     const notice = session.notice.value;
     if notice != "" { body.pushMove(caption(notice, 12.0, accent, false, 3)); }
@@ -858,6 +893,9 @@ fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string):
 }
 
 export fn graphWorkspaceView(session: &GraphWorkspace, host: &GraphHost, size: &WindowSize, allowDialog: bool): Node {
+    const modal = allowDialog ? session.modal.value : "";
+    if !diagramSheet(modal) || !session.editingDiagram.value { releaseLayer(session.sheetDiagram); }
+    if !nameSheet(modal) { releaseLayer(session.backdrop); }
     let theme = currentTheme();
     theme.motion.reduced = session.reducedMotion.value || !session.studio.prefs.value.motion;
     return withTheme(theme, () => renderGraphWorkspace(session, host, size, allowDialog));
@@ -869,7 +907,8 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
     const prefs = session.studio.prefs.value;
     const compare = session.compare.value.mode != "off" && session.tab.value == 0;
     const standard = compare ? max(400.0, min(680.0, width * 0.4)) : max(320.0, min(520.0, width * 0.294));
-    const right = max(232.0, min(width - 352.0, prefs.width > 0.0 ? prefs.width : standard));
+    const panel = session.studio.liveWidth.value ?? prefs.width;
+    const right = max(232.0, min(width - 352.0, panel > 0.0 ? panel : standard));
     if session.studio.page.value == "author" { return authorView(session, width, height); }
     if session.studio.page.value == "settings" || session.studio.page.value == "shelf" {
         let panels = [session.studio.page.value == "shelf" ? shelfView(session, width, height) : settingsView(session, width, height, clone(host.plugins))];
@@ -883,9 +922,9 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
     const inspector: Node[] = graph.empty ? [] : [inspectorPane(session, right, pageHeight, allowMenu)];
     const side = host.decorate("inspector", inspector, right, pageHeight);
     const sideWidth = side.length == 0 ? 0.0 : right + 12.0;
-    let page = [graphBody(session, host, graph, width - sideWidth, pageHeight)];
+    let page = [graphBody(session, host, graph, width - sideWidth, pageHeight, size.scale)];
     if side.length > 0 {
-        page.pushMove(divider(session, width, pageHeight));
+        page.pushMove(divider(session, width, pageHeight, right));
         page.pushMove((new Column {width: right, height: pageHeight, overflow: Overflow.Hidden, background: surface,
             children: side}).render());
     }

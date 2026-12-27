@@ -1,0 +1,91 @@
+// Borrow planar inputs for one synchronous call. A packed output holds
+// four bytes per pixel, independent of the runtime's array cell size.
+import {Pointer, free, fromAddress} from "std/ffi";
+import {addressOf, allocate, sizeOf} from "std/raw";
+import {write} from "std/memory";
+import {Image, rowsTopDown, validateImage} from "./image";
+import {PreviewRect} from "./image_view_state";
+import {DisplayRange} from "./tone";
+import {tr} from "./localization";
+
+@cfg(os == "windows") {
+    import {utf16 as nativePath} from "std/ffi";
+    import native fn render(out: Pointer, length: int, science: Pointer, count: int, mask: Pointer, maskCount: int,
+        layout: Pointer, n: int): int from "aperture_compute.dll" as "ap_preview_rgba";
+    import native fn publish(name: Pointer, data: Pointer, length: int): int from "aperture_compute.dll" as "ap_preview_publish";
+    fn available(): bool => true;
+} else {
+    import {utf8 as nativePath} from "std/ffi";
+    import {rgbaReady as available, renderRgba as render, publishRgba as publish} from "./posix_fits";
+}
+
+export fn packedRgbaReady(): bool => unsafe sizeOf<f32>() == 8 && unsafe sizeOf<float>() == 8 && available();
+
+struct Plane {
+    data: u64 = 0;
+    count: int = 0;
+    width: int = 0;
+    height: int = 0;
+    topDown: bool = false;
+}
+
+fn cells(samples: &mut f32[]): u64 {
+    const first = (unsafe addressOf(samples[0])).address();
+    const last = (unsafe addressOf(samples[samples.length - 1])).address();
+    return last == first + u64(samples.length - 1) * 8 ? first : u64(0);
+}
+
+fn plane(image: &mut Image): Plane {
+    match validateImage(image) { Err(_) => { return new Plane {}; }, Ok(_) => {}, }
+    return new Plane {data: cells(image.samples), count: image.samples.length, width: image.width,
+        height: image.height, topDown: rowsTopDown(image)};
+}
+
+fn convert(out: u64, length: int, src: &Plane, mask: &Plane, inverted: bool, region: &PreviewRect,
+    cols: int, rows: int, range: &DisplayRange, midtone: float): bool {
+    if mask.data != 0 && (mask.width != src.width || mask.height != src.height) { return false; }
+    const flags = (src.topDown ? 1 : 0) + (mask.topDown ? 2 : 0) + (inverted ? 4 : 0);
+    // Order is part of ap_preview_rgba in native/packed-rgba.h.
+    let args = [range.black, range.white, midtone, float(src.width), float(src.height), float(region.x),
+        float(region.y), float(region.width), float(region.height), float(cols), float(rows), float(flags)];
+    const first = (unsafe addressOf(args[0])).address();
+    if (unsafe addressOf(args[args.length - 1])).address() != first + u64(args.length - 1) * 8 { return false; }
+    return unsafe render(unsafe fromAddress(out), length, unsafe fromAddress(src.data), src.count,
+        unsafe fromAddress(mask.data), mask.count, unsafe fromAddress(first), args.length) == 1;
+}
+
+// The caller owns a writable buffer of length bytes until this returns.
+// The exclusive image borrow permits addressOf, but the native inputs are const.
+export unsafe fn renderPackedRgba(out: u64, length: int, image: &mut Image, region: &PreviewRect,
+    cols: int, rows: int, range: &DisplayRange, midtone: float, weights: Shared<Image> | null = null,
+    inverted: bool = false, selfMask: bool = false): bool {
+    if !packedRgbaReady() { return false; }
+    const source = plane(image);
+    if source.data == 0 { return false; }
+    if selfMask { return convert(out, length, source, source, inverted, region, cols, rows, range, midtone); }
+    if weights == null { return convert(out, length, source, new Plane {}, false, region, cols, rows, range, midtone); }
+    return write(weights, mask => {
+        const overlay = plane(mask);
+        return overlay.data != 0 && convert(out, length, source, overlay, inverted, region, cols, rows, range, midtone);
+    });
+}
+
+export fn writePackedPreview(path: &string, image: &mut Image, range: &DisplayRange, midtone: float): Result<bool, string> {
+    if !packedRgbaReady() || image.width < 1 || image.width > 4096 || image.height < 1 || image.height > 4096 {
+        return Ok(false);
+    }
+    const width = image.width;
+    const height = image.height;
+    const length = width * height * 4;
+    const data = (unsafe allocate(u64(length))).address();
+    if data == 0 { return Err(tr("Недостаточно памяти для предпросмотра")); }
+    defer { unsafe free(unsafe fromAddress(data)); }
+    const full = new PreviewRect {x: 0, y: 0, width: width, height: height};
+    if !unsafe renderPackedRgba(data, length, image, full, width, height, range, midtone) { return Ok(false); }
+    const name = nativePath(path)?.address();
+    defer { unsafe free(unsafe fromAddress(name)); }
+    if unsafe publish(unsafe fromAddress(name), unsafe fromAddress(data), length) != 1 {
+        return Err(tr("Не удалось записать ") + path);
+    }
+    return Ok(true);
+}

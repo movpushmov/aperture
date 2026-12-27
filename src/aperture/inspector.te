@@ -1,3 +1,4 @@
+import {frameSlider, SliderSample} from "./slider";
 import {tr} from "../localization";
 import {nodeLabel} from "./graph";
 import {signalIndex, signalTools, signalValue} from "./signal_tools";
@@ -20,7 +21,7 @@ import {panelMotion} from "./motion";
 import {toneControls, shownResult, selectLane, GraphCompare, GraphMenu, GraphThumbnail, GraphWorkspace, fromGraph, currentGraphNode, assignCompare, chooseGraphSource,
     selectGraphNode, commitGraphParameters, cutGraphInput, deleteGraphNode, nodePreview, restoreGraphParameters, setCompareMode,
     showCodeEditor, startImageExport, toggleGraphMenu} from "./session";
-import {glyph, roundPhoto, rule, iconButton, action, bar, caption, gap, menuItem, spacer} from "./widgets";
+import {windowedRows, glyph, roundPhoto, rule, iconButton, action, bar, caption, gap, menuItem, spacer} from "./widgets";
 
 import {Event, requestRedraw} from "std/ui";
 import {viewportPointerLocation} from "../viewport_geometry";
@@ -270,12 +271,12 @@ fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, 
     return rows;
 }
 
-fn sliderField(key: u64, label: &string, spelling: &string, value: float, low: float, high: float, step: float,
+fn sliderField(slider: &Shared<SliderSample | null>, key: u64, label: &string, spelling: &string, value: float, low: float, high: float, step: float,
     width: float, change: fn(float): void): Node =>
     (new Column {gap: 4.0, width: width, children: [
         bar([caption(label, 12.0, muted), spacer(), caption(spelling, 12.0, ink)]),
-        (new Slider {key: key, label: label, min: low, max: high, step: step, value: max(low, min(high, value)),
-            accent: accent, track: field, width: width, onChange: change}).render(),
+        frameSlider(slider, new Slider {key: key, label: label, min: low, max: high, step: step, value: max(low, min(high, value)),
+            accent: accent, track: field, width: width, onChange: change}),
     ]}).render();
 
 fn parameterInput(key: u64, label: &string, input: &Field<string>, width: float): Node => (
@@ -296,11 +297,11 @@ fn parameterInput(key: u64, label: &string, input: &Field<string>, width: float)
     </Column>
 );
 
-fn groupControl(key: u64, label: &string, editor: &Field<string>, width: float): Node {
+fn groupControl(slider: &Shared<SliderSample | null>, key: u64, label: &string, editor: &Field<string>, width: float): Node {
     const value = match parseValue(editor.value) { Ok(v) => v, Err(_) => -1.0 };
     if value < 0.0 || value > 1.0 { return parameterInput(key, label, editor, width); }
     const target = clone(editor);
-    return sliderField(key, label, intensityText(value), value, 0.0, 1.0, 0.01, width, amount => {
+    return sliderField(slider, key, label, intensityText(value), value, 0.0, 1.0, 0.01, width, amount => {
         target.value = numberText(round(amount * 100.0) / 100.0);
     });
 }
@@ -318,7 +319,8 @@ import {ghsPanel} from "./ghs-panel";
 import {currentGhs} from "./tone-state";
 fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
     const target = clone(session);
-    const draft = session.parameters.value;
+    const parameters = clone(session.parameters);
+    const draft = parameters.value;
     const signal = signalIndex(node.kind);
     let rows: Node[] = [];
     if node.kind == "snr" {
@@ -329,7 +331,7 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float)
     if node.kind == "ghs" {
         const id = fromGraph<int>(session, graph => graphInput(graph, node.id, "image"));
         const editor = toneControls(session);
-        rows = ghsPanel(editor, width, histogram(nodePreview(session, id), currentGhs(editor).channel));
+        rows = ghsPanel(session.studio.slider, editor, width, histogram(nodePreview(session, id), currentGhs(editor).channel));
         rows.pushMove(action(610243, tr("Применить"), width, () => commitGraphParameters(target), true));
         return rows;
     }
@@ -380,11 +382,11 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float)
         rows.pushMove(bar([action(610231, tr("По звёздам"), cell,
             () => { target.parameters.value.mode = "stars"; }, false, draft.mode == "stars"),
             action(610232, tr("Ручная PSF"), cell, () => { target.parameters.value.mode = "manual"; }, false, draft.mode != "stars")]));
-        rows.pushMove(sliderField(610233, tr("Итерации"), toString(draft.iterations), float(draft.iterations), 1.0, 64.0, 1.0,
-            width, value => { target.parameters.value.iterations = int(round(value)); }));
-        rows.pushMove(sliderField(610234, tr("Регуляризация"), numberText(round(draft.regularization * 1000.0) / 1000.0),
+        rows.pushMove(sliderField(session.studio.slider, 610233, tr("Итерации"), toString(draft.iterations), float(draft.iterations), 1.0, 64.0, 1.0,
+            width, value => { parameters.value.iterations = int(round(value)); }));
+        rows.pushMove(sliderField(session.studio.slider, 610234, tr("Регуляризация"), numberText(round(draft.regularization * 1000.0) / 1000.0),
             draft.regularization, 0.0, 0.25, 0.005, width,
-            value => { target.parameters.value.regularization = value; }));
+            value => { parameters.value.regularization = value; }));
     }
     if node.kind == "background" {
         const cell = (width - 12.0) / 3.0;
@@ -418,11 +420,11 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float)
             rows.pushMove(caption(tr("Или дважды щёлкните по ноде"), 12.0));
         }
         const group = definition != null && definition.kind == "group";
-        rows.pushMove(group ? groupControl(610239, label, session.number, width) : parameterInput(610239, label, session.number, width));
+        rows.pushMove(group ? groupControl(session.studio.slider, 610239, label, session.number, width) : parameterInput(610239, label, session.number, width));
         const more = session.fields.value;
         for (let i = 0; i < more.length; i += 1) {
             const key = u64(618100) + u64(i);
-            rows.pushMove(group ? groupControl(key, more[i].name, more[i].input, width) :
+            rows.pushMove(group ? groupControl(session.studio.slider, key, more[i].name, more[i].input, width) :
                 parameterInput(key, more[i].name, more[i].input, width));
         }
         if definition != null && definition.kind == "expression" {
@@ -435,17 +437,17 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float)
     } else if node.kind != "deconvolution" && node.kind != "soften-mask" {
         const label = node.kind == "mix" ? tr("Доля B") : node.kind == "lrgb-combine" ? tr("Доля L") : signal >= 0 ? tr(signalTools[signal].parameter) : (node.kind == "star-mask" || node.kind == "remove-stars") ? tr("Порог выделения") :
             node.kind == "background" ? tr("Сила коррекции") : tr("Интенсивность");
-        rows.pushMove(sliderField(610241, label, signalValue(node.kind, draft.value),
+        rows.pushMove(sliderField(session.studio.slider, 610241, label, signalValue(node.kind, draft.value),
             draft.value, 0.0, 1.0, 0.01, width, value => {
-                target.parameters.value.value = value;
+                parameters.value.value = value;
             }));
     }
     if (signal >= 0 && signalTools[signal].radius) || node.kind == "soften-mask" || node.kind == "detail" || node.kind == "denoise" || node.kind == "star-mask" || node.kind == "remove-stars" ||
         node.kind == "range-mask" || (node.kind == "deconvolution" && draft.mode != "stars") {
         const lower = node.kind == "deconvolution" ? 0.35 : 0.0;
-        rows.pushMove(sliderField(610242, tr("Радиус"), numberText(round(draft.radius * 10.0) / 10.0) + " px",
+        rows.pushMove(sliderField(session.studio.slider, 610242, tr("Радиус"), numberText(round(draft.radius * 10.0) / 10.0) + " px",
             draft.radius, lower, 12.0, 0.1, width, value => {
-                target.parameters.value.radius = value;
+                parameters.value.radius = value;
             }));
     }
     rows.pushMove(action(610243, tr("Применить"), width, () => commitGraphParameters(target), true));
@@ -464,47 +466,56 @@ fn laneSelector(session: &GraphWorkspace, node: &GraphNode, width: float): Node 
         iconButton(618225, tr("Следующий выход"), "right", 31.0, () => selectLane(target, id, (lane + 1) % count))]);
 }
 
-fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] =>
-    fromGraph<Node[]>(session, graph => portRows(session, graph, node, width));
-
-fn portRows(session: &GraphWorkspace, graph: &ProcessingGraph, node: &GraphNode, width: float): Node[] {
+fn inputRow(session: &GraphWorkspace, graph: &ProcessingGraph, id: int, optional: bool,
+    name: &string, i: int, key: u64, width: float): Node {
     const target = clone(session);
-    const ports = inputPorts(node);
-    const lane = 0;
-    const id = node.id;
-    let rows: Node[] = [caption(tr("Входы"), 13.0, ink, true)];
-    for (let i = 0; i < ports.length; i += 1) {
-        const name = ports[i];
-        const edge = inputEdge(graph, id, name, lane);
-        const idx = nodeIndex(graph, edge?.from ?? 0);
-        let text = node.kind == "lrgb-combine" || name == "mask" ? tr("Необязательно…") : tr("Подключить…");
-        if idx >= 0 && edge != null {
-            const other = &graph.nodes[idx];
-            text = other.kind == "source" ? sourceDisplay(other) : nodeLabel(other) + "  ·  #" + toString(other.id);
-        }
-        const socket = new Socket {id: id, port: name, lane: lane};
-        let row = [(new Text {value: portLabel(name), width: 47.0, color: portTint(name), size: 13.0, bold: true}).render(),
-            action(u64(693000 + i), text, width - (idx < 0 ? 53.0 : 89.0), () => {
-                target.picker.value = clone(socket); target.modal.value = "pick-output"; target.notice.value = "";
-            })];
-        if idx >= 0 {
-            row.pushMove(iconButton(u64(694000 + i), tr("Отсоединить ") + portLabel(name), "close", 30.0,
-                () => cutGraphInput(target, id, name, lane), 15.0));
-        }
-        rows.pushMove(bar(row));
+    const source = graphInput(graph, id, name);
+    const idx = source == 0 ? -1 : nodeIndex(graph, source);
+    let text = optional || name == "mask" ? tr("Необязательно…") : tr("Подключить…");
+    if idx >= 0 {
+        const other = &graph.nodes[idx];
+        text = other.kind == "source" ? sourceDisplay(other) : nodeLabel(other) + "  ·  #" + toString(other.id);
     }
-    rows.pushMove(rule(width));
-    return rows;
+    const socket = new Socket {id: id, port: name};
+    let row = [(new Text {value: portLabel(name), width: 47.0, color: portTint(name), size: 13.0, bold: true}).render(),
+        action(key, text, width - (idx < 0 ? 53.0 : 89.0), () => {
+            target.listOffset.value = 0.0;
+            target.picker.value = clone(socket); target.modal.value = "pick-output"; target.notice.value = "";
+        })];
+    if idx >= 0 {
+        row.pushMove(iconButton(u64(694000 + i), tr("Отсоединить ") + portLabel(name), "close", 30.0,
+            () => cutGraphInput(target, id, socket.port, 0), 15.0));
+    }
+    return bar(row);
+}
+
+fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+    const id = node.id;
+    const heading = caption(tr("Входы"), 13.0, ink, true);
+    if node.kind == "snr" && node.slots > 5 {
+        const target = clone(session);
+        const list = windowedRows(696013, 693000, width, 135.0, node.slots, 40.0, session.stackOffset,
+            (i, key) => fromGraph<Node>(target, graph =>
+                inputRow(target, graph, id, false, "F" + toString(i + 1), i, key, width - 8.0)));
+        return [(new Column {width: width, gap: 6.0, children: [heading, list, rule(width - 8.0)]}).render()];
+    }
+    const ports = inputPorts(node);
+    const optional = node.kind == "lrgb-combine";
+    return fromGraph<Node[]>(session, graph => {
+        let rows: Node[] = [clone(heading)];
+        for (let i = 0; i < ports.length; i += 1) {
+            rows.pushMove(inputRow(session, graph, id, optional, ports[i], i, u64(693000 + i), width));
+        }
+        rows.pushMove(rule(width));
+        return rows;
+    });
 }
 
 fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
     const target = clone(session);
     const id = node.id;
     let rows: Node[] = [];
-    if node.kind == "snr" && node.slots > 5 {
-        rows.pushMove((new Scroll {key: 696013, width: width, height: 165.0, padding: 0.0, children: [
-            (new Column {width: width - 8.0, gap: 6.0, children: inputRows(session, node, width - 8.0)}).render()]}).render());
-    } else if !isImage(node) { rows.pushAll(inputRows(session, node, width)); }
+    if !isImage(node) { rows.pushAll(inputRows(session, node, width)); }
     if node.kind == "source" {
         rows.pushMove(caption(node.path, 12.0, muted, false, 3));
         rows.pushMove(action(618223, tr("Добавить исходники…"), width, () => chooseGraphSource(target, false, 0)));

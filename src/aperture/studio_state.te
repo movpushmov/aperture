@@ -1,11 +1,12 @@
+import {max, min} from "std/math";
 import {tr, preference} from "../localization";
 import {editor} from "std/ui/forms";
 import {metadata, readFileTextBounded} from "std/fs";
 import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
 import {join} from "std/path";
 import {environment} from "std/platform";
-import {share} from "std/memory";
-import {Store, store} from "std/reactivity";
+import {clone, read, replace, share, write} from "std/memory";
+import {Signal, Store, store, computedLazy} from "std/reactivity";
 import {UiPoint} from "std/ui";
 import {TextEditor} from "std/ui/input";
 import {batchJson, parseBatchJson} from "../batch_manifest";
@@ -13,8 +14,12 @@ import {batchSubdirectory, ensureBatchDirectory} from "../batch_cache";
 import {BundledExample} from "../plugins/examples";
 import {PluginReplacement} from "../plugins/catalog";
 import {Delivery} from "./packages";
-import {GraphStep, ProcessingGraph} from "./graph";
+import {GraphStep} from "./graph";
+import {Diagram} from "./canvas-index";
+import {sortBy} from "std/collections";
+import {indexOf, toLowerCase, trim} from "std/text";
 import {CacheUsage} from "./storage";
+import {SliderSample} from "./slider";
 import {gainSource} from "./compiler";
 
 export struct Preferences {
@@ -101,7 +106,14 @@ export fn persist(prefs: &Preferences): Result<null, string> {
 export struct ParameterEditor {step: int; label: Store<TextEditor>; initial: Store<TextEditor>;}
 export struct DropArea {view: float = 0.0; x: float = 0.0; y: float = 0.0; width: float = 0.0; height: float = 0.0;}
 
+struct DividerDrag {
+    initialWidth: float = 0.0;
+    startX: float = 0.0;
+    pending: float | null = null;
+}
+
 export struct Studio {
+    slider: Shared<SliderSample | null>;
     menuX: Store<float>;
     menuY: Store<float>;
     groupControls: Store<ParameterEditor[]>;
@@ -144,13 +156,16 @@ export struct Studio {
     selected: Store<int>;
     exposed: Store<int>;
     prefs: Store<Preferences>;
-    resizing: Store<bool>;
-    shelf: Store<ProcessingGraph[]>;
+    liveWidth: Store<float | null>;
+    divider: Shared<DividerDrag>;
+    shelf: Store<Shared<Diagram>[]>;
+    shelfOrder: Signal<Shared<int[]>>;
+    shelfOffset: Store<float>;
     shelfZoom: Store<float>;
     shelfCenter: Store<UiPoint>;
     shelfDrag: Store<UiPoint | null>;
     inputFormat: Store<string>;
-    graph: Store<ProcessingGraph | null>;
+    graph: Store<Shared<Diagram> | null>;
     byName: Store<bool>;
     destination: Store<string>;
     saveName: Store<TextEditor>;
@@ -160,18 +175,88 @@ export struct Studio {
     savePreview: Store<bool>;
 }
 
+struct ShelfTitle {index: int; title: string;}
+
+// Keep the library in date order. Filtering and switching sort order only
+// change a list of indices, so even duplicate titles keep distinct identities.
+fn shelfIndices(entries: &Shared<Diagram>[], query: &string, byName: bool): Shared<int[]> {
+    let rows: int[] = [];
+    let names: ShelfTitle[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+        if query == "" && !byName { rows.push(i); continue; }
+        const title = read(entries[i], diagram => clone(diagram.graph.title));
+        if query != "" && indexOf(toLowerCase(title), query, 0) < 0 { continue; }
+        if byName { names.pushMove(new ShelfTitle {index: i, title: title}); }
+        else { rows.push(i); }
+    }
+    if byName {
+        sortBy(names, (a, b) => a.title == b.title ? a.index - b.index : a.title < b.title ? -1 : 1);
+        for (let i = 0; i < names.length; i += 1) { rows.push(names[i].index); }
+    }
+    return share(rows);
+}
+
 export fn newStudio(): Studio {
+    const shelf = store<Shared<Diagram>[]>([]);
+    const byName = store(false);
+    const query = editor();
+    const shelfOrder = computedLazy(() => {
+        const name = byName.value;
+        const text = toLowerCase(trim(query.value.text()));
+        return match shelf.read<Shared<int[]>>(entries => shelfIndices(entries, text, name)) {
+            Ok(order) => order, Err(error) => { panic(error); },
+        };
+    });
     const prefs = match loadPreferences() { Ok(value) => value, Err(_) => new Preferences {} };
-    return new Studio {menuX: store(0.0), menuY: store(0.0), groupControls: store<ParameterEditor[]>([]), wasmControls: store<ParameterEditor[]>([]),
+    return new Studio {slider: share<SliderSample | null>(null), menuX: store(0.0), menuY: store(0.0), groupControls: store<ParameterEditor[]>([]), wasmControls: store<ParameterEditor[]>([]),
         dragging: store(""), insertion: store(-1), chainZoom: store(1.0), insertMenu: store(-1), showIdentifier: store(false), dropArea: share(new DropArea {}), usage: store(new CacheUsage {}), dropdown: store(u64(0)),
         rangeStart: store(0), lastCard: store(0), lastClick: store(u64(0)), page: store(""), section: store(0), catalog: store(false), filter: store(0), installedFilter: store(0), enableAfterInstall: store(true),
-        query: editor(), examples: store<BundledExample[]>([]), detail: store(-1),
+        query: query, examples: store<BundledExample[]>([]), detail: store(-1),
         freshPlugin: store(""), replacement: store<PluginReplacement | null>(null), pending: store<Delivery | null>(null), picked: store<string[]>([]),
         mode: store(1), source: editor(gainSource), parameter: editor(tr("Усиление")),
         initial: editor("1.2"), sample: editor("0.40"), trial: store(""), listing: store<string[]>([]),
         inputFile: store(""), templateFile: store(""), templateTarget: store(-1), steps: store<GraphStep[]>([]), selected: store(-1), exposed: store(-1),
-        prefs: store(prefs), resizing: store(false), shelf: store<ProcessingGraph[]>([]),
+        prefs: store(prefs), liveWidth: store<float | null>(null), divider: share(new DividerDrag {}),
+        shelf: shelf, shelfOrder: shelfOrder, shelfOffset: store(0.0),
         shelfZoom: store(1.0), shelfCenter: store(new UiPoint {x: 0.0, y: 0.0}),
-        shelfDrag: store<UiPoint | null>(null), inputFormat: store(""), graph: store<ProcessingGraph | null>(null),
-        byName: store(false), destination: store(""), saveName: editor(), exportFormat: store("FITS"), exportProfile: store("sRGB"), exportDepth: store(16), savePreview: store(true)};
+        shelfDrag: store<UiPoint | null>(null), inputFormat: store(""), graph: store<Shared<Diagram> | null>(null),
+        byName: byName, destination: store(""), saveName: editor(), exportFormat: store("FITS"), exportProfile: store("sRGB"), exportDepth: store(16), savePreview: store(true)};
+}
+
+// The divider owns its transient geometry. Preferences also drive graph
+// appearance, so publish them only when a resize actually commits.
+export fn beginPanelResize(studio: &Studio, current: float, x: float) {
+    write(studio.divider, drag => { drag = new DividerDrag {initialWidth: current, startX: x}; });
+    studio.liveWidth.value = current;
+}
+
+fn resizeWidth(drag: &DividerDrag, width: float, x: float): float =>
+    max(270.0, min(width - 352.0, drag.initialWidth + (drag.startX - x)));
+
+// Only the first pointer sample between frames needs a redraw request.
+export fn queuePanelResize(studio: &Studio, width: float, x: float): bool {
+    if studio.liveWidth.peek() == null { return false; }
+    return write(studio.divider, drag => {
+        const request = drag.pending == null;
+        drag.pending = resizeWidth(drag, width, x);
+        return request;
+    });
+}
+
+export fn flushPanelResize(studio: &Studio) {
+    const current = studio.liveWidth.peek();
+    if current == null { return; }
+    const next = write(studio.divider, drag => replace(drag.pending, null));
+    if next != null && current != next { studio.liveWidth.value = next; }
+}
+
+export fn finishPanelResize(studio: &Studio, width: float, x: float, cancel: bool): bool {
+    if studio.liveWidth.peek() == null { return false; }
+    const drag = write(studio.divider, drag => replace(drag, new DividerDrag {}));
+    studio.liveWidth.value = null;
+    if cancel || x == drag.startX { return false; }
+    const next = resizeWidth(drag, width, x);
+    if next == drag.initialWidth || next == studio.prefs.peek().width { return false; }
+    studio.prefs.value.width = next;
+    return true;
 }

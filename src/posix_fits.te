@@ -1,0 +1,118 @@
+// Workers keep one reference to the bundled codec for the process lifetime.
+// Standalone tools and tests without this optional library use the portable I/O.
+import {Pointer, fromAddress} from "std/ffi";
+import {clone} from "std/memory";
+import {join} from "std/path";
+import {appContents} from "./aperture/resources";
+import {codecHandle, closeLibrary} from "./native_codec";
+import {resolve} from "./native_symbols";
+
+@cfg(os == "macos") {
+    fn codecPath(): string => "MacOS/libaperture_native.dylib";
+} else {
+    fn codecPath(): string => "Resources/Runtime/libaperture_fits.so";
+}
+
+struct FitsLibrary {
+    hash: u64 = 0;
+    load: u64 = 0;
+    unpack: u64 = 0;
+    pack: u64 = 0;
+    publish: u64 = 0;
+    rgba: u64 = 0;
+    preview: u64 = 0;
+}
+let library: FitsLibrary | null = null;
+
+fn functions(handle: u64): Result<FitsLibrary, string> {
+    return Ok(new FitsLibrary {
+        hash: resolve(handle, "ap_sha256_file")?,
+        load: resolve(handle, "ap_fits_read")?,
+        unpack: resolve(handle, "ap_fits_unpack")?,
+        pack: resolve(handle, "ap_fits_pack")?,
+        publish: resolve(handle, "ap_fits_publish")?,
+        rgba: match resolve(handle, "ap_preview_rgba") { Ok(value) => value, Err(_) => u64(0) },
+        preview: match resolve(handle, "ap_preview_publish") { Ok(value) => value, Err(_) => u64(0) },
+    });
+}
+
+fn bindLibrary(): Result<FitsLibrary, string> {
+    const handle = codecHandle(join(appContents()?, codecPath())?)?;
+    if handle == 0 { return Err("Bundled FITS library is unavailable"); }
+    match functions(handle) {
+        Ok(value) => { return Ok(value); },
+        Err(error) => {
+            const ignored = unsafe closeLibrary(unsafe fromAddress(handle));
+            return Err(error);
+        },
+    };
+}
+
+fn api(): FitsLibrary {
+    match library {
+        cached: FitsLibrary => { return clone(cached); },
+        null => {},
+    }
+    const loaded = match bindLibrary() { Ok(value) => value, Err(_) => new FitsLibrary {}, };
+    library = clone(loaded);
+    return loaded;
+}
+
+export fn packedReady(): bool => api().load != 0;
+
+import native fn hashFile(fnAddress: Pointer, path: Pointer, size: int, hash: Pointer): int from "pointer";
+import native fn readFile(fnAddress: Pointer, path: Pointer, data: Pointer, length: int, size: int, offset: int,
+    digest: Pointer): int from "pointer";
+import native fn decode(fnAddress: Pointer, out: Pointer, count: int, data: Pointer, length: int, offset: int,
+    width: int, height: int, channels: int, cols: int, rows: int, step: int): int from "pointer";
+import native fn encode(fnAddress: Pointer, out: Pointer, size: int, samples: Pointer, count: int, offset: int,
+    hash: Pointer): int from "pointer";
+import native fn publishFile(fnAddress: Pointer, name: Pointer, data: Pointer, length: int): int from "pointer";
+
+export unsafe fn fileHash(path: Pointer, size: int, hash: Pointer): int {
+    const address = api().hash;
+    if address == 0 { return 0; }
+    return hashFile(fromAddress(address), path, size, hash);
+}
+export unsafe fn readPacked(path: Pointer, data: Pointer, length: int, size: int, offset: int, digest: Pointer): int {
+    const address = api().load;
+    if address == 0 { return 0; }
+    return readFile(fromAddress(address), path, data, length, size, offset, digest);
+}
+export unsafe fn unpackPlane(out: Pointer, count: int, data: Pointer, length: int, offset: int,
+    width: int, height: int, channels: int, cols: int, rows: int, step: int): int {
+    const address = api().unpack;
+    if address == 0 { return 0; }
+    return decode(fromAddress(address), out, count, data, length, offset, width, height, channels, cols, rows, step);
+}
+export unsafe fn packFits(out: Pointer, size: int, samples: Pointer, count: int, offset: int, hash: Pointer): int {
+    const address = api().pack;
+    if address == 0 { return 0; }
+    return encode(fromAddress(address), out, size, samples, count, offset, hash);
+}
+export unsafe fn writePacked(name: Pointer, data: Pointer, length: int): int {
+    const address = api().publish;
+    if address == 0 { return 0; }
+    return publishFile(fromAddress(address), name, data, length);
+}
+
+import native fn rgba(fnAddress: Pointer, out: Pointer, length: int, science: Pointer, count: int, mask: Pointer,
+    maskCount: int, layout: Pointer, n: int): int from "pointer";
+
+export fn rgbaReady(): bool {
+    const functions = api();
+    return functions.rgba != 0 && functions.preview != 0;
+}
+
+export unsafe fn renderRgba(out: Pointer, length: int, science: Pointer, count: int, mask: Pointer,
+    maskCount: int, layout: Pointer, n: int): int {
+    const address = api().rgba;
+    if address == 0 { return 0; }
+    return rgba(fromAddress(address), out, length, science, count, mask, maskCount, layout, n);
+}
+
+export unsafe fn publishRgba(name: Pointer, data: Pointer, length: int): int {
+    const address = api().preview;
+    if address == 0 { return 0; }
+    return publishFile(fromAddress(address), name, data, length);
+}

@@ -1,13 +1,14 @@
+import {frameSlider} from "./slider";
 import {extensionLabel, tr} from "../localization";
 import {graphLabel} from "./graph";
 import {reportFailure} from "../diagnostics";
-import {chainLayout, chainSlot, chainGap, chainCenter, chainOffset, chainHit} from "./author_layout";
+import {editorLineCount, chainLayout, chainSlot, chainGap, chainCenter, chainOffset, chainHit} from "./author_layout";
 import {signalIndex, signalTools, signalValue} from "./signal_tools";
 import {absFloat, max, min, round} from "std/math";
 import {clone, read, write} from "std/memory";
 import {fileName} from "std/path";
-import {slice, startsWith, indexOf, split, toLowerCase, toString, trim} from "std/text";
-import {Align, Button, Column, Custom, Dialog, Font, Node, Popup, Row, UiPoint, Scroll, ScrollAxis, Slider, Text, TextInput, TextInputMode,
+import {slice, startsWith, indexOf, TextBuilder, toLowerCase, toString, trim} from "std/text";
+import {jsxNode, Align, Button, Column, Custom, Dialog, Font, Node, Popup, Row, UiPoint, Scroll, ScrollAxis, Slider, Text, TextInput, TextInputMode,
     Event, EventKind, UiRenderer, line, path, rect, strokeRect, styledText} from "std/ui";
 import {accent, activeWire, field, green, header, ink, muted, outline, paper, raised, secondary, surface, tint} from "./appearance";
 import {supportsImage} from "../plugins/admission";
@@ -351,11 +352,16 @@ fn codePanel(s: &GraphWorkspace, w: float, h: float): Node {
             }
         }
     } else {
-        let numbers = "";
-        const count = min(500, max(14, split(a.source.value.text(), "\n").length));
-        for (let i = 0; i < count; i += 1) { numbers += toString(i + 1) + "\n"; }
+        const sourceField = clone(a.source);
         source.pushMove((new Row {width: w - 40.0, gap: 20.0, align: Align.Start, children: [
-            (new Text {value: numbers, width: 35.0, size: 14.0, font: Font.Mono, color: muted, align: Align.End, maxLines: count}).render(),
+            jsxNode(() => {
+                const code = match sourceField.read(editor => editor.text()) { Ok(value) => value, Err(_) => "" };
+                const count = editorLineCount(code);
+                let numbers = TextBuilder.make();
+                for (let i = 0; i < count; i += 1) { numbers.append(toString(i + 1)); numbers.appendUnit(10); }
+                return (new Text {value: numbers.finish(), width: 35.0, size: 14.0,
+                    font: Font.Mono, color: muted, align: Align.End, maxLines: count}).render();
+            }),
             (new TextInput {key: 640034, label: tr("Код Teyra"), model: clone(a.source), mode: TextInputMode.Multiline, disabled: busy,
                 width: w - 96.0, padding: 2.0, size: 15.0, color: u32(0xffc4cbd8), background: u32(0xff15161a), radius: 4.0, focusColor: outline}).render(),
         ]}).render());
@@ -466,9 +472,10 @@ fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
                     }
                 }
             }
-            rows.pushMove((new Slider {key: 640043, label: tr("Сила"), width: w, min: low, max: high,
+            const stepStore = clone(a.steps);
+            rows.pushMove(frameSlider(a.slider, new Slider {key: 640043, label: tr("Сила"), width: w, min: low, max: high,
                 step: 0.01, value: min(high, max(low, op.settings.value)), accent: accent, track: field,
-                onChange: value => { reportFailure(target.studio.steps.update(ops => { if index < ops.length { ops[index].settings.value = round(value * 100.0) / 100.0; } })); }}).render());
+                onChange: value => { reportFailure(stepStore.update(ops => { if index < ops.length { ops[index].settings.value = round(value * 100.0) / 100.0; } })); }}));
             if !primary {
                 rows.pushMove(action(640044, tr("Сделать основным параметром"), w, () => makePrimary(target, index)));
             }
@@ -480,8 +487,9 @@ fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
                 rows.pushMove(caption(edit ? tr("Внешние параметры") : tr("Основной параметр"), 14.0, ink));
                 if exposed >= 0 && exposed < steps.length {
                     const base = &steps[exposed];
-                    rows.pushMove(bar([glyph(base.kind, 16.0), menuItem(640071, a.parameter.value.text(), w - 103.0,
-                        () => { target.studio.selected.value = exposed; }), spacer(),
+                    const field = clone(a.parameter);
+                    rows.pushMove(bar([glyph(base.kind, 16.0), jsxNode(() => menuItem(640071, field.value.text(), w - 103.0,
+                        () => { target.studio.selected.value = exposed; })), spacer(),
                         caption(signalValue(base.kind, base.settings.value), 13.0, secondary)]));
                 }
             }
@@ -552,8 +560,11 @@ export fn authorView(s: &GraphWorkspace, width: float, height: float): Node {
     const w = max(862.0, width);
     const h = height - 66.0;
     const titleWidth: float = min(470.0, w - 420.0);
+    const prefix = edit ? fromGraph<string>(s, graph => graphLabel(graph.title)) + "   /   " : "";
+    const name = clone(s.nodeName);
     let headerItems = [iconButton(640001, tr("Отмена"), "back", 36.0, () => leavePage(target)),
-        (new Text {value: edit ? fromGraph<string>(s, graph => graphLabel(graph.title)) + "   /   " + s.nodeName.value.text() : tr("Новая нода"), width: edit ? titleWidth : 142.0, size: 16.0, color: ink}).render(), spacer()];
+        jsxNode(() => (new Text {value: edit ? prefix + name.value.text() : tr("Новая нода"),
+            width: edit ? titleWidth : 142.0, size: 16.0, color: ink}).render()), spacer()];
     const names = [tr("Конструктор"), "Teyra", "WASM"];
     if !edit {
         let switches: Node[] = [];

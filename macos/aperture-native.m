@@ -5,9 +5,10 @@
 #import <mach/mach.h>
 #import <math.h>
 #import <unistd.h>
+#import <stdatomic.h>
 
 static int backend = 1, threads;
-static BOOL englishUI;
+static _Atomic BOOL englishUI;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> kernel;
@@ -46,6 +47,9 @@ static BOOL prepareMetal(void) {
 
 static void watchMemory(uint64_t limit) {
     static dispatch_source_t timer;
+    static _Atomic uint64_t currentLimit;
+    // A reused preview process may receive new preferences for each job.
+    atomic_store(&currentLimit, limit);
     if (timer) return;
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                    dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
@@ -54,7 +58,7 @@ static void watchMemory(uint64_t limit) {
         task_vm_info_data_t info;
         mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS &&
-            info.phys_footprint > limit) {
+            info.phys_footprint > atomic_load(&currentLimit)) {
             const char *message = englishUI
                 ? "The graph worker exceeded its memory limit. Adjust the limit in Processing settings.\n"
                 : "Превышен лимит памяти процесса графа. Измените его в настройках вычислений.\n";

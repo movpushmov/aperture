@@ -1,7 +1,7 @@
 import {canonicalize} from "std/fs";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {TempOptions, createDirectory} from "std/fs/temp";
-import {absFloat} from "std/math";
+import {absFloat, isFinite} from "std/math";
 import {clone} from "std/memory";
 import {join} from "std/path";
 import {expect} from "std/testing";
@@ -10,14 +10,14 @@ import {loadBatchArtifact, openBatchCache} from "../src/batch_cache";
 import {parseBatchJson} from "../src/batch_manifest";
 import {saveFits} from "../src/fits";
 import {astroSource} from "../src/formats";
-import {Image} from "../src/image";
+import {Image, missingSample} from "../src/image";
 import {combineImages} from "../src/aperture/composite";
 import {JobWatch, stalled} from "../src/aperture/live-worker";
 import {evaluateGraph, graphResult, GraphReport, retainedResults} from "../src/aperture/evaluate";
 import {GraphEdge, GraphNode, GraphProject, ProcessingGraph, blankGraph, connectGraph, disconnectGraph, edgeInput, edgeOutput,
-    appendOperation, inputPorts, nextNodeId, nodeIndex, outputCount, producesMask, removeGraphNode, resultImage, upgradeGraph, graphInput, inputEdge, loadGraphProject, saveGraphProject, shownLane, toolDefaults, validateGraph} from "../src/aperture/graph";
+    appendOperation, isImage, stackRows, stackSources, inputPorts, nextNodeId, nodeIndex, outputCount, producesMask, removeGraphNode, resultImage, upgradeGraph, graphInput, inputEdge, loadGraphProject, saveGraphProject, shownLane, toolDefaults, validateGraph} from "../src/aperture/graph";
 import {SourceInput, orderChannels, suggestedComposition, withSources} from "../src/aperture/sources";
-import {Socket, linkEdge, linkProblem, portY, socketAt} from "../src/aperture/wiring";
+import {Socket, inputChoices, linkEdge, linkProblem, portY, socketAt} from "../src/aperture/wiring";
 
 fn mono(value: f32): Image => new Image {width: 2, height: 1, channels: 1,
     samples: [value, f32(0.25)], cards: ["CRPIX1  = 1.0", "FILTER  = 'red'"]};
@@ -322,10 +322,34 @@ test "only a stalled replayable worker or a final report with a lost reply may r
     expect(stalled(job, u64(193000000001))).toBe(false);
 }
 
-import {SnrOptions, snrSummary} from "../src/aperture/snr";
+import {SnrArea, SnrOptions, integrateSnr, snrSummary} from "../src/aperture/snr";
 import {GhsSettings} from "../src/aperture/ghs";
 import {missingInputs} from "../src/aperture/graph";
 import {indexOf} from "std/text";
+
+fn manualFrame(i: int, holes: int): Image {
+    const sample = f32(1 + i * 2);
+    return new Image {width: 8, height: 1, channels: 1, samples: [
+        f32(0.0), f32(0.25), f32(0.625), f32(0.625),
+        sample, holes > 0 && i == 1 ? missingSample() : sample,
+        holes > 1 ? missingSample() : sample, holes > 0 && i == 2 ? missingSample() : sample
+    ]};
+}
+
+test "SNR first missing pixel preserves earlier weights and pixels that never received data" {
+    const options = new SnrOptions {align: false, reference: 1,
+        background: new SnrArea {x: 0.0, y: 0.0, w: 0.25, h: 1.0},
+        signal: new SnrArea {x: 0.25, y: 0.0, w: 0.25, h: 1.0}};
+    for (let holes = 0; holes < 3; holes += 1) {
+        const kind = holes;
+        const result = integrateSnr(3, options, i => Ok(manualFrame(i, kind)))?;
+        expect(result.samples[4]).toBe(f32(3.0));
+        expect(result.samples[5]).toBe(f32(3.0));
+        if holes == 2 { expect(isFinite(float(result.samples[6]))).toBe(false); }
+        else { expect(result.samples[6]).toBe(f32(3.0)); }
+        expect(result.samples[7]).toBe(holes == 0 ? f32(3.0) : f32(2.0));
+    }
+}
 
 fn stackFixture(dir: &string, name: &string, sigma: float): Result<SourceInput,string> {
     const path = join(dir, name)?;
@@ -387,4 +411,87 @@ test "Dynamic input ids are bounded and have one canonical spelling" {
     expect(stackSlot("F100", 100)).toBe(100);
     expect(stackSlot("F3", 2)).toBe(0);
     expect(stackSlot("F2x", 20)).toBe(0);
+}
+
+test "Sparse stack slots preserve the reference order and distinguish a socket from a body drop" {
+    const node = new GraphNode {id: 90, kind: "snr", title: "Stack", settings: toolDefaults("snr"), slots: 5};
+    let graph = blankGraph("Test");
+    graph.nodes.pushMove(clone(node));
+    graph.edges = [new GraphEdge {from: 63, to: 90, port: "F5"}, new GraphEdge {from: 15, to: 90, port: "F1"},
+        new GraphEdge {from: 25, to: 90, port: "F3"}];
+    expect(stackRows(graph, node)).toBe([1, -1, 2, -1, 0]);
+    expect(stackSources(graph, node)).toBe([15, 25, 63]);
+    const source = new Socket {id: 44};
+    const area = new UiRect {x: 90.0, y: 40.0, width: 174.0, height: 180.0};
+    expect(socketAt(graph, node, area, false, 90.0, 141.0, source).port).toBe("F3");
+    expect(socketAt(graph, node, area, false, 175.0, 141.0, source).port).toBe("F2");
+    expect(socketAt(graph, node, area, false, 175.0, 142.0, source).port).toBe("F4");
+    expect(socketAt(graph, node, area, true, 264.0, 193.0, source).port).toBe("F5");
+    expect(socketAt(graph, node, area, true, 263.0, 65.0, new Socket {}).id).toBe(0);
+}
+
+fn compareInputChoices(graph: &ProcessingGraph): Result<null, string> {
+    for (let at = 0; at < graph.nodes.length; at += 1) {
+        const node = &graph.nodes[at];
+        if isImage(node) { continue; }
+        const ports = inputPorts(node);
+        for (let slot = 0; slot < ports.length; slot += 1) {
+            const site = new Socket {id: node.id, port: ports[slot]};
+            const choices = inputChoices(graph, site);
+            const current = graphInput(graph, node.id, ports[slot]);
+            let row = 0;
+            for (let i = 0; i < graph.nodes.length; i += 1) {
+                const source = &graph.nodes[i];
+                if !isImage(source) { continue; }
+                let candidate = clone(graph);
+                const valid = match connectGraph(candidate, source.id, site.id, site.port, 0, 0, true) {
+                    Ok(_) => true, Err(_) => false,
+                };
+                expect(linkProblem(graph, new Socket {id: source.id}, site, true) == "").toBe(valid);
+                if source.id == current || valid {
+                    if row >= choices.length || choices[row] != i { return Err("Picker disagrees with connection on " + site.port); }
+                    row += 1;
+                }
+            }
+            expect(choices.length).toBe(row);
+        }
+    }
+    return Ok(null);
+}
+
+test "Input picker matches full validation through masks, cycles, channel extraction and sparse stacks" {
+    let graph = blankGraph("Picker");
+    graph.nodes = [operation(1, "source"), operation(2, "source"), operation(3, "source"), operation(4, "source")];
+    graph.nodes[0].channels = 1;
+    graph.nodes[1].channels = 3;
+    graph.nodes[2].channels = 1;
+    const stretch = appendOperation(graph, operation(5, "stretch"));
+    const darks = appendOperation(graph, operation(7, "darks-mask"));
+    const stars = appendOperation(graph, operation(9, "remove-stars"));
+    const red = appendOperation(graph, operation(12, "red-plane"));
+    const rgb = appendOperation(graph, operation(14, "lrgb-combine"));
+    const mix = appendOperation(graph, operation(16, "mix"));
+    let stack = operation(18, "snr");
+    stack.slots = 6;
+    const result = appendOperation(graph, stack);
+    connectGraph(graph, 1, 5, "image")?;
+    connectGraph(graph, 2, 7, "image")?;
+    connectGraph(graph, darks, 5, "mask")?;
+    connectGraph(graph, stretch, 9, "image")?;
+    connectGraph(graph, 2, 12, "image")?;
+    connectGraph(graph, red, 14, "r")?;
+    connectGraph(graph, stars + 1, 14, "b")?;
+    connectGraph(graph, rgb, 16, "first")?;
+    connectGraph(graph, 3, 16, "second")?;
+    connectGraph(graph, mix, 18, "F6")?;
+    connectGraph(graph, 1, 18, "F2")?;
+    compareInputChoices(graph)?;
+    expect(graph.nodes[nodeIndex(graph, 18)].slots).toBe(7);
+    expect(inputChoices(graph, new Socket {id: 14, port: "r", lane: 2}).length).toBe(0);
+    expect(inputChoices(graph, new Socket {id: 14, port: "invalid"}).length).toBe(0);
+    expect(inputChoices(graph, new Socket {id: result, port: "image"}).length).toBe(0);
+    disconnectGraph(graph, 18, "F6");
+    expect(graph.nodes[nodeIndex(graph, 18)].slots).toBe(3);
+    disconnectGraph(graph, 5, "image");
+    compareInputChoices(graph)?;
 }

@@ -545,16 +545,23 @@ export fn decodeFitsImage(bytes: &u8[], index: int): Result<Image, string> {
     return decodeFitsSelected(bytes, index);
 }
 
-@cfg(os == "windows") {
-    import {Pointer, free, fromAddress, readBytes, utf16, bytes as packedBytes, nullPointer} from "std/ffi";
+@cfg(os == "windows" || os == "macos" || os == "linux") {
+    import {free, fromAddress, readBytes, bytes as packedBytes, nullPointer} from "std/ffi";
     import {canonicalize} from "std/fs";
     import {decodeHex} from "std/encoding";
     import {addressOf, allocate, sizeOf} from "std/raw";
-    import native fn readPacked(path: Pointer, data: Pointer, length: int, size: int, offset: int, digest: Pointer): int
-        from "aperture_compute.dll" as "ap_fits_read";
-    import native fn unpackPlane(out: Pointer, count: int, data: Pointer, length: int, offset: int,
-        width: int, height: int, channels: int, cols: int, rows: int, step: int): int
-        from "aperture_compute.dll" as "ap_fits_unpack";
+    @cfg(os == "windows") {
+        import {Pointer, utf16 as nativePath} from "std/ffi";
+        import native fn readPacked(path: Pointer, data: Pointer, length: int, size: int, offset: int, digest: Pointer): int
+            from "aperture_compute.dll" as "ap_fits_read";
+        import native fn unpackPlane(out: Pointer, count: int, data: Pointer, length: int, offset: int,
+            width: int, height: int, channels: int, cols: int, rows: int, step: int): int
+            from "aperture_compute.dll" as "ap_fits_unpack";
+        fn packedReady(): bool => true;
+    } else {
+        import {utf8 as nativePath} from "std/ffi";
+        import {packedReady, readPacked, unpackPlane} from "./posix_fits";
+    }
 
     fn plainFloat(header: &Header): bool =>
         !header.compressed && !header.hasChecksum && header.frame.bitpix == -32 &&
@@ -583,12 +590,12 @@ export fn decodeFitsImage(bytes: &u8[], index: int): Result<Image, string> {
     }
 
     fn fastPlane(path: &string, size: int, header: &Header): Result<Image | null, string> {
-        if !plainFloat(header) || unsafe sizeOf<f32>() != 8 { return Ok(null); }
+        if !plainFloat(header) || unsafe sizeOf<f32>() != 8 || !packedReady() { return Ok(null); }
         const length = header.dataBytes;
         const data = (unsafe allocate(u64(length))).address();
         if data == 0 { return Err("Cannot allocate FITS plane"); }
         defer { unsafe free(unsafe fromAddress(data)); }
-        const name = utf16(path)?.address();
+        const name = nativePath(path)?.address();
         defer { unsafe free(unsafe fromAddress(name)); }
         if unsafe readPacked(unsafe fromAddress(name), unsafe fromAddress(data), length, size,
             header.dataOffset, nullPointer()) != 1 { return Ok(null); }
@@ -598,12 +605,12 @@ export fn decodeFitsImage(bytes: &u8[], index: int): Result<Image, string> {
     // Parse only the header bytes from the same buffer that passed the digest check.
     // Unusual HDUs and compressed or checksummed inputs keep their original readers.
     export fn verifiedFloatFits(path: &string, size: int, digest: &string, plan: &mut FitsReadPlan): Result<Image | null, string> {
-        if unsafe sizeOf<f32>() != 8 || size < blockSize || size % blockSize != 0 ||
+        if !packedReady() || unsafe sizeOf<f32>() != 8 || size < blockSize || size % blockSize != 0 ||
             size > maximumHeaderBytes + paddedLength(maximumSamples * 4) { return Ok(null); }
         if canonicalize(path)? != path { return Err("Unexpected batch artifact link"); }
         const expected = decodeHex(digest)?;
         if expected.length != 32 { return Err("Invalid batch digest"); }
-        const name = utf16(path)?.address();
+        const name = nativePath(path)?.address();
         defer { unsafe free(unsafe fromAddress(name)); }
         const hash = packedBytes(expected).address();
         defer { unsafe free(unsafe fromAddress(hash)); }

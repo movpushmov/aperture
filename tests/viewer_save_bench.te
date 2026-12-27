@@ -1,0 +1,66 @@
+// Opt-in macOS integration test. Compile the AppKit fixture beside this program
+// as described in save_name_events.m. The test creates its own profile and FITS.
+// It exercises the viewer, including keyboard routing and real graph workers.
+import {args} from "std/process";
+import {eprint, print} from "std/io";
+import {isGraphWorker, runGraphWorker} from "../src/aperture/worker";
+
+@cfg(os == "macos") {
+    import {canonicalize} from "std/fs";
+    import {createDirectory, TempOptions} from "std/fs/temp";
+    import {AtomicWriteMode} from "std/fs/atomic";
+    import {Pointer, fromAddress, free, utf8} from "std/ffi";
+    import {executablePath, environment} from "std/platform";
+    import {parent, join} from "std/path";
+    import {codecHandle} from "../src/native_codec";
+    import {resolve} from "../src/native_symbols";
+    import {runViewerPaths} from "../src/viewer";
+    import {applyLanguage} from "../src/system_language";
+    import {Preferences, persist} from "../src/aperture/studio_state";
+    import {GraphProject, loadGraphProject, projectExtension} from "../src/aperture/graph";
+    import {exportProject} from "../src/aperture/documents";
+    import {saveFits} from "../src/fits";
+    import {Image} from "../src/image";
+    import {fieldGraph} from "./save_graph_fixture";
+    import native fn prepare(callback: Pointer, directory: Pointer): int from "pointer";
+
+    fn exercise(): Result<null, string> {
+        const work = createDirectory(new TempOptions {prefix: "aperture-save-viewer-"})?;
+        defer { const _ = work.cleanup(); }
+        const root = canonicalize(work.path())?;
+        const path = join(parent(executablePath()?)? ?? "", "save_name_events.dylib")?;
+        const handle = codecHandle(path)?;
+        if handle == 0 { return Err("Compile tests/save_name_events.m beside the benchmark first"); }
+        const start = resolve(handle, "ap_viewer_save_begin")?;
+        const profile = utf8(root)?.address();
+        defer { unsafe free(unsafe fromAddress(profile)); }
+        if unsafe prepare(unsafe fromAddress(start), unsafe fromAddress(profile)) != 1 ||
+            (environment("APERTURE_HOME")? ?? "") != root { return Err("Cannot isolate the test profile"); }
+        applyLanguage("ru");
+        persist(new Preferences {language: "ru", projectFolder: root, backend: 1, threads: 2, memoryGB: 3})?;
+        const source = join(root, "field.fits")?;
+        let pixels: f32[] = [];
+        for (let i = 0; i < 192 * 192; i += 1) { pixels.push(f32(float(i % 127) / 127.0)); }
+        saveFits(source, new Image {width: 192, height: 192, channels: 1, samples: pixels, cards: []}, AtomicWriteMode.CreateNew)?;
+        let graph = fieldGraph(511);
+        graph.nodes[0].path = source;
+        const pathToOpen = join(root, "viewer.aproj")?;
+        exportProject(pathToOpen, new GraphProject {version: 2, title: "Орион", graphs: [graph]}, true)?;
+        if runViewerPaths([pathToOpen], false) != 0 { return Err("Viewer exited with an error"); }
+        const saved = loadGraphProject(join(root, "Звёзды" + projectExtension)?)?;
+        if saved.title != "Звёзды" || saved.graphs.length != 1 || saved.graphs[0].nodes.length != 511 ||
+            (saved.graphs[0].nodes[1].history ?? []).length != 8 {
+            return Err("Save through the viewer lost the name, graph or history");
+        }
+        print("DONE viewer");
+        return Ok(null);
+    }
+} else {
+    fn exercise(): Result<null, string> => Err("This optional benchmark requires AppKit");
+}
+
+async fn main(): int {
+    const arguments = match args() { Ok(list) => list, Err(error) => { eprint(error); return 1; } };
+    if isGraphWorker(arguments) { return runGraphWorker(arguments); }
+    return match exercise() { Ok(_) => 0, Err(reason) => { eprint(reason); return 1; } };
+}

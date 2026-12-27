@@ -30,6 +30,8 @@ sdk="$out/Resources/NodeSDK/bin"
 wasm="$APERTURE_SYSROOT/wasmtime"
 cc="$TEYRA_CLANG"
 "$cc" -O2 -shared -fPIC linux/desktop.c -o "$runtime/libaperture_desktop.so" -lSDL3
+"$cc" -O3 -shared -fPIC -ffp-contract=off src/native/posix-fits.c -o "$runtime/libaperture_fits.so" \
+    -Wl,-rpath,'$ORIGIN/../NodeSDK/lib' -l:libmbedcrypto.so.16
 "$cc" -O2 -shared -fPIC windows/export.c -o "$runtime/libaperture_export.so" -lpng16 -ljpeg -lz
 "$cc" -O2 -shared -fPIC windows/wasm.c -I"$wasm/include" -L"$wasm/lib" -lwasmtime -o "$runtime/libaperture_wasm.so"
 "$cc" -O2 macos/git-reader.c -o "$sdk/git-reader" -lgit2

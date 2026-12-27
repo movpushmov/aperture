@@ -30,6 +30,40 @@ export fn wireVisible(canvas: &Canvas, from: &UiRect, to: &UiRect, reverseFrom: 
     return max(max(x, end), max(a, b)) >= canvas.x - 18.0 && min(min(x, end), min(a, b)) <= canvas.x + canvas.width + 18.0;
 }
 
+// Subdivide a solid cubic only where its control hull departs from the
+// chord. Checking the extents as well as perpendicular distance preserves
+// the loops of nearly horizontal links with reversed ports.
+fn solidWire(x: float, y: float, ax: float, ay: float, bx: float, by: float,
+    endX: float, endY: float, width: float, color: u32, depth: int) {
+    const error = 0.2;
+    const dx = endX - x;
+    const dy = endY - y;
+    const length = max(absFloat(dx), absFloat(dy));
+    if depth >= 8 || (min(ax, bx) >= min(x, endX) - error && max(ax, bx) <= max(x, endX) + error &&
+        min(ay, by) >= min(y, endY) - error && max(ay, by) <= max(y, endY) + error &&
+        absFloat(dx * (ay - y) - dy * (ax - x)) <= error * length &&
+        absFloat(dx * (by - y) - dy * (bx - x)) <= error * length) {
+        // Overlap adjacent strokes to avoid pinholes on shallow curves.
+        const overlap = min(0.30, 0.5 / max(0.1, length));
+        line(x - dx * overlap, y - dy * overlap, endX, endY, width, color);
+        return;
+    }
+    const x01 = (x + ax) * 0.5;
+    const y01 = (y + ay) * 0.5;
+    const x12 = (ax + bx) * 0.5;
+    const y12 = (ay + by) * 0.5;
+    const x23 = (bx + endX) * 0.5;
+    const y23 = (by + endY) * 0.5;
+    const x012 = (x01 + x12) * 0.5;
+    const y012 = (y01 + y12) * 0.5;
+    const x123 = (x12 + x23) * 0.5;
+    const y123 = (y12 + y23) * 0.5;
+    const midX = (x012 + x123) * 0.5;
+    const midY = (y012 + y123) * 0.5;
+    solidWire(x, y, x01, y01, x012, y012, midX, midY, width, color, depth + 1);
+    solidWire(midX, midY, x123, y123, x23, y23, endX, endY, width, color, depth + 1);
+}
+
 export fn wire(from: &UiRect, to: &UiRect, fromY: float, toY: float, branch: bool, selected: bool, progress: float,
     reverseFrom: bool, reverseTo: bool, opacity: float, tint: u32) {
     if opacity <= 0.0 || progress <= 0.0 { return; }
@@ -44,11 +78,18 @@ export fn wire(from: &UiRect, to: &UiRect, fromY: float, toY: float, branch: boo
     const a = reverseFrom ? -bend : bend;
     const b = reverseTo ? bend : -bend;
     const stroke = selected ? 2.25 : 1.85;
-    if mesh(x, y, dx, dy, a, b, progress, stroke, color, branch) {
+    const submitted = mesh(x, y, dx, dy, a, b, progress, stroke, color, branch);
+    if submitted || !branch {
         const t = min(1.0, progress);
         oldX = x + dx * ease(t) + 3.0 * t * (1.0 - t) * (a * (1.0 - t) + b * t);
         oldY = y + dy * ease(t);
+        if !submitted {
+            // The animated prefix is itself a cubic, split at t.
+            solidWire(x, y, x + a * t, y, x + t * (2.0 * a * (1.0 - t) + (dx + b) * t),
+                y + dy * t * t, oldX, oldY, stroke, color, 0);
+        }
     } else {
+        // Keep the existing sampling and dash phase for mask connections.
         let distance = 0.0;
         const segments = int(max(24.0, min(192.0, (absFloat(dx) + absFloat(dy)) / 5.0)));
         for (let i = 1; i <= segments; i += 1) {
@@ -56,11 +97,8 @@ export fn wire(from: &UiRect, to: &UiRect, fromY: float, toY: float, branch: boo
             const nextX = x + dx * ease(t) + 3.0 * bend * t * (1.0 - t) * ((reverseFrom ? -1.0 : 1.0) * (1.0 - t) + (reverseTo ? t : -t));
             const nextY = y + dy * ease(t);
             const length = max(absFloat(nextX - oldX), absFloat(nextY - oldY));
-            if !branch || distance - floor(distance / 11.0) * 11.0 < 5.5 {
-                // Overlap adjacent strokes to avoid pinholes on shallow curves.
-                const overlap = branch ? 0.0 : min(0.30, 0.5 / max(0.1, length));
-                line(oldX - (nextX - oldX) * overlap, oldY - (nextY - oldY) * overlap,
-                    nextX, nextY, stroke, color);
+            if distance - floor(distance / 11.0) * 11.0 < 5.5 {
+                line(oldX, oldY, nextX, nextY, stroke, color);
             }
             distance += length;
             oldX = nextX;
