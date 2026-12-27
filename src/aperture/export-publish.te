@@ -1,5 +1,5 @@
 // The worker closes and flushes each output in a private staging directory.
-// Publish it once, without replacing an existing file. The directory owner
+// Only an existing project save can request a replacement. The directory owner
 // removes the stage on return. Copy only when a volume cannot publish directly.
 import {Pointer, free, fromAddress} from "std/ffi";
 import {canonicalize, FileKind, metadata} from "std/fs";
@@ -8,19 +8,22 @@ import {tr} from "../localization";
 
 @cfg(os == "windows") {
     import {utf16} from "std/ffi";
-    import native fn moveNew(source: Pointer, dest: Pointer, flags: u32): int from "kernel32.dll" as "MoveFileExW";
+    import native fn movePrepared(source: Pointer, dest: Pointer, flags: u32): int from "kernel32.dll" as "MoveFileExW";
 
-    fn install(source: &string, target: &string): Result<bool, string> {
+    fn install(source: &string, target: &string, mode: AtomicWriteMode): Result<bool, string> {
         const a = utf16(source)?.address();
         defer { unsafe free(unsafe fromAddress(a)); }
         const b = utf16(target)?.address();
         defer { unsafe free(unsafe fromAddress(b)); }
-        // MOVEFILE_WRITE_THROUGH, without REPLACE_EXISTING or COPY_ALLOWED.
-        return Ok(unsafe moveNew(unsafe fromAddress(a), unsafe fromAddress(b), u32(8)) != 0);
+        // No COPY_ALLOWED. A different volume falls back to a bounded
+        // atomic copy at the destination. Always request WRITE_THROUGH.
+        const flags = mode == AtomicWriteMode.Replace ? u32(9) : u32(8);
+        return Ok(unsafe movePrepared(unsafe fromAddress(a), unsafe fromAddress(b), flags) != 0);
     }
 } else {
     import {utf8} from "std/ffi";
     import {parent} from "std/path";
+    import native fn replaceProject(source: Pointer, dest: Pointer): int from "c" as "rename";
     import native fn linkNew(source: Pointer, dest: Pointer): int from "c" as "link";
     import native fn directoryFd(path: Pointer, flags: int): int from "c" as "open";
     import native fn syncFd(fd: int): int from "c" as "fsync";
@@ -33,7 +36,7 @@ import {tr} from "../localization";
         else { const directoryFlags = 0x00080000 | 0x00010000; }
     }
 
-    fn install(source: &string, target: &string): Result<bool, string> {
+    fn install(source: &string, target: &string, mode: AtomicWriteMode): Result<bool, string> {
         const a = utf8(source)?.address();
         defer { unsafe free(unsafe fromAddress(a)); }
         const b = utf8(target)?.address();
@@ -45,7 +48,9 @@ import {tr} from "../localization";
         const fd = unsafe directoryFd(unsafe fromAddress(dir), directoryFlags);
         if fd < 0 { return Ok(false); }
         defer { const _ = unsafe closeFd(fd); }
-        if unsafe linkNew(unsafe fromAddress(a), unsafe fromAddress(b)) != 0 { return Ok(false); }
+        if mode == AtomicWriteMode.Replace {
+            if unsafe replaceProject(unsafe fromAddress(a), unsafe fromAddress(b)) != 0 { return Ok(false); }
+        } else if unsafe linkNew(unsafe fromAddress(a), unsafe fromAddress(b)) != 0 { return Ok(false); }
         if unsafe syncFd(fd) != 0 { return Err(tr("Файл создан, но не удалось синхронизировать папку")); }
         return Ok(true);
     }
@@ -56,16 +61,23 @@ export fn checkExportTarget(target: &string): Result<null, string> {
     return Ok(null);
 }
 
-// The picker may only grant access during its synchronous callback. The
-// metadata check improves diagnostics; both publication paths enforce CreateNew.
-export fn publishExport(source: &string, target: &string): Result<null, string> {
+// Only regular, closed files in a trusted worker directory may be handed
+// off. Both paths enforce the requested mode even if a file appears between
+// the earlier existence check and publication.
+export fn publishPrepared(source: &string, target: &string, mode: AtomicWriteMode, limit: int): Result<null, string> {
+    if source.includes("\0") || target.includes("\0") || source == target { return Err(tr("Проверьте название файла")); }
     const info = metadata(source)?;
-    if info == null || info.kind != FileKind.File || info.size <= 0 || canonicalize(source)? != source {
-        return Err(tr("Не удалось подготовить файл"));
-    }
-    checkExportTarget(target)?;
-    if !install(source, target)? {
-        copyFileAtomic(target, source, int(info.size), AtomicWriteMode.CreateNew)?;
+    if info == null || info.kind != FileKind.File || info.size <= 0 || (limit > 0 && info.size > i64(limit)) ||
+        canonicalize(source)? != source { return Err(tr("Не удалось подготовить файл")); }
+    if !install(source, target, mode)? {
+        copyFileAtomic(target, source, int(info.size), mode)?;
     }
     return Ok(null);
+}
+
+// A picker may grant access only for the duration of its callback. Exporting
+// or doing Save As always requires a new name, including after a collision.
+export fn publishExport(source: &string, target: &string): Result<null, string> {
+    checkExportTarget(target)?;
+    return publishPrepared(source, target, AtomicWriteMode.CreateNew, 0);
 }

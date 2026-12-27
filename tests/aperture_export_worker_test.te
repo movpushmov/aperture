@@ -1,4 +1,4 @@
-import {canonicalize, exists, readFileBounded, writeBytes} from "std/fs";
+import {canonicalize, exists, metadata, readFileBounded, writeBytes} from "std/fs";
 import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {join} from "std/path";
@@ -9,10 +9,10 @@ import {batchDigest, batchSubdirectory, openBatchCache, storeBatchImage} from ".
 import {batchJson} from "../src/batch_manifest";
 import {Image} from "../src/image";
 import {loadFits, saveFits} from "../src/fits";
-import {enqueueSave, finishSave, flushSaveQueue, needsSaveWorker, newSaveQueue, nextSave} from "../src/aperture/project-writer";
+import {enqueueSave, finishSave, flushSaveQueue, needsSaveWorker, newSaveQueue, nextSave, publishProject} from "../src/aperture/project-writer";
 import {SnapshotCursor, snapshotSlice} from "../src/aperture/project-snapshot";
 import {fieldGraph} from "./save_graph_fixture";
-import {publishExport} from "../src/aperture/export-publish";
+import {checkExportTarget, publishExport, publishPrepared} from "../src/aperture/export-publish";
 import {ImageExport, prepareExport} from "../src/aperture/export-worker";
 import {unpackFiles} from "../src/aperture/archives";
 import {GraphEdge, GraphNode, GraphProject, NodeSettings, NodeRevision,
@@ -145,4 +145,26 @@ test "A newer explicit save supersedes only its own file, with a stable snapshot
     expect(loadGraphProject(b)?.title).toBe("B");
     flushSaveQueue(queue);
     expect(loadGraphProject(a)?.title).toBe("A2");
+}
+
+test "Only a current project save may replace an existing destination with a flushed file" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-publish-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const root = canonicalize(temp.path())?;
+    const target = join(root, "current.aperture-project")?;
+    const source = join(root, "prepared")?;
+    checkExportTarget(target)?;
+    writeTextAtomic(target, "existing", AtomicWriteMode.CreateNew)?;
+    writeTextAtomic(source, "replacement", AtomicWriteMode.CreateNew)?;
+    expect(publishPrepared(source, target, AtomicWriteMode.CreateNew, 64)).toBeErr();
+    expect(fromUtf8(readFileBounded(target, 64)?)?).toBe("existing");
+    expect(publishPrepared(source, target, AtomicWriteMode.Replace, 4)).toBeErr();
+    expect(publishPrepared(target, target, AtomicWriteMode.Replace, 64)).toBeErr();
+    expect(fromUtf8(readFileBounded(target, 64)?)?).toBe("existing");
+    const before = metadata(target)?;
+    writeTextAtomic(target, "other", AtomicWriteMode.Replace)?;
+    expect(publishProject(source, target, before)).toBeErr();
+    expect(fromUtf8(readFileBounded(target, 64)?)?).toBe("other");
+    publishProject(source, target, metadata(target)?)?;
+    expect(fromUtf8(readFileBounded(target, 64)?)?).toBe("replacement");
 }
