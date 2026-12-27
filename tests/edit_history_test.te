@@ -1,7 +1,7 @@
 import {exists, writeBytes} from "std/fs";
 import {share} from "std/memory";
 import {expect} from "std/testing";
-import {EditHistory, appliedSteps, closeHistory, recordEdit, restoreCheckpoint} from "../src/edit_history";
+import {EditHistory, acceptEdit, appliedSteps, beginEdit, closeHistory, releaseEdit, recordEdit, restoreCheckpoint} from "../src/edit_history";
 import {Image, float32Bits, float32FromBits} from "../src/image";
 import {ProcessStep, RecipeStep, decodeRecipe, encodeRecipe} from "../src/recipe";
 
@@ -71,4 +71,26 @@ test "recipes round trip validated process parameters and optional WASM version 
     expect(failed(decodeRecipe("{\"version\":1,\"steps\":[{\"process\":\"crop\",\"parameters\":[2]}]}"))).toBe(true);
     expect(failed(decodeRecipe("{\"version\":1,\"steps\":[{\"plugin\":\"linear-gain\",\"moduleSha256\":\"bad\"}]}"))).toBe(true);
     expect(failed(decodeRecipe("{\"version\":1,\"steps\":[{\"process\":\"flip-x\",\"plugin\":\"linear-gain\"}]}"))).toBe(true);
+}
+
+test "an unfilled edit cannot replace redo or leave a partial checkpoint in the active history" {
+    let history = new EditHistory {};
+    const input = frame(f32(1.25));
+    const after = frame(f32(0.25));
+    const aborted = beginEdit(history, input, after, "Undo", [], false)?;
+    expect(failed(acceptEdit(history, aborted))).toBe(true);
+    releaseEdit(aborted);
+    expect(history.entries.length).toBe(0);
+    recordEdit(history, input, after, "Redo", [], true)?;
+    defer { closeHistory(history); }
+    history.cursor = 0;
+    const a = history.entries[0].file.path();
+    const b = history.entries[1].file.path();
+    const next = beginEdit(history, input, after, "New edit", [], false)?;
+    expect(failed(acceptEdit(history, next))).toBe(true);
+    releaseEdit(next);
+    expect(history.entries.length).toBe(2);
+    expect(history.cursor).toBe(0);
+    expect(exists(a)? && exists(b)?).toBe(true);
+    expect(restoreCheckpoint(history, 1)?.samples[0]).toBe(f32(0.25));
 }

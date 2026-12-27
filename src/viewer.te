@@ -56,7 +56,7 @@ import {openProjectDocuments, snapshotProject} from "./documents_project";
 import {saveProject} from "./project";
 import {IntensityChannel, IntensityHistogram, intensityHistogram, parseIntensityChannel} from "./intensity";
 import {intensityPlot} from "./intensity_plot";
-import {EditHistory, appliedSteps, recordEdit, restoreCheckpoint} from "./edit_history";
+import {EditHistory, acceptEdit, appliedSteps, beginEdit, readRevision, releaseEdit, writeEdit} from "./edit_history";
 import {PluginStep, ProcessStep, RecipeStep, defaultMask, loadRecipe, referencedViews, resolveProcess, saveRecipe} from "./recipe";
 import {RecipeResult, runRecipeInWindowWithViews} from "./recipe_runner";
 import {DrizzleResult} from "./drizzle";
@@ -1366,12 +1366,17 @@ fn finishCatalogChange(viewer: &Viewer, selection: &string, status: &string, cha
     };
 }
 
-fn commitEdit(viewer: &Viewer, owner: &OpenDocument, original: &Shared<Image>, output: &RecipeResult, edit: &ImageEdit, caption: &string): Result<null, string> {
+async fn commitEdit(viewer: Viewer, owner: OpenDocument, original: Shared<Image>, output: RecipeResult,
+    edit: ImageEdit, caption: string, revision: int): Result<null, string> {
+    let history = edit.newFrame ? new EditHistory {} : owner.history.value;
+    const draft = beginEdit(history, original, output.image, edit.label, output.steps, edit.plugin)?;
+    defer { releaseEdit(draft); }
+    (await ownFuture(writeEdit(clone(draft), original, clone(output.image))))?;
+    if owner.closed.value || owner.generation.value != revision { return Ok(null); }
     const previous = owner.image.value;
     const title = edit.newFrame ? previous.title + " · " + edit.label : previous.title;
     const document = prepareImage(clone(output.image), title, previous.linear, previous.midtone)?;
-    let history = edit.newFrame ? new EditHistory {} : owner.history.value;
-    match recordEdit(history, original, document.source, edit.label, output.steps, edit.plugin) {
+    match acceptEdit(history, draft) {
         Ok(_) => {},
         Err(error) => { reportFailure(document.raster.close()); return Err(error); },
     };
@@ -1393,15 +1398,18 @@ async fn applyInViewer(viewer: Viewer, owner: OpenDocument, edit: ImageEdit, sou
     const caption = edit.plugin ? tr("Плагин применён") : edit.label + tr(" · результат готов");
     const result = await ownFuture(runRecipeInWindowWithViews(clone(edit.steps), clone(source), views, owner.id, clone(viewer.graph.workers.editor)));
     if owner.closed.value || owner.generation.value != revision { return null; }
-    reportFailure(owner.task.set(null));
+    let reason = "";
     match result {
         Ok(output) => {
-            match commitEdit(viewer, owner, source, output, edit, caption) {
-                Ok(_) => {}, Err(error) => { setDocumentStatus(viewer, owner, error); },
-            };
+            const committed = await ownFuture(commitEdit(clone(viewer), clone(owner), source, output, edit, caption, revision));
+            match committed { Ok(_) => {}, Err(error) => { reason = error; } }
         },
-        Err(error) => { setDocumentStatus(viewer, owner, error); },
+        Err(error) => { reason = error; },
     };
+    if !owner.closed.value && owner.generation.value == revision {
+        reportFailure(owner.task.set(null));
+        if reason != "" { setDocumentStatus(viewer, owner, reason); }
+    }
     return null;
 }
 
@@ -1457,31 +1465,59 @@ fn cancelPlugin(viewer: &Viewer) {
     };
 }
 
-fn goToRevision(viewer: &Viewer, index: int) {
-    const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return; } };
+async fn restoreInViewer(viewer: Viewer, owner: OpenDocument, index: int, revision: int): null {
+    await sleep(1);
+    if owner.closed.value || owner.generation.value != revision { return null; }
     let history = owner.history.value;
-    if index < 0 || index >= history.entries.length || index == history.cursor { return; }
-    const active = owner.image.value;
     const backwards = index < history.cursor;
     const caption = backwards ? (history.entries[history.cursor].plugin ? tr("Действие плагина отменено") : tr("Обработка отменена"))
         : tr("Восстановлено · ") + history.entries[index].label;
-    match restoreCheckpoint(history, index) {
+    const loaded = await ownFuture(readRevision(clone(history.entries[index])));
+    if owner.closed.value || owner.generation.value != revision { return null; }
+    reportFailure(owner.task.set(null));
+    owner.requestedRevision.value = -1;
+    match loaded {
         Ok(image) => {
-            match prepareImage(share(image), active.title, active.linear, active.midtone) {
+            const active = owner.image.value;
+            match prepareImage(image, active.title, active.linear, active.midtone) {
                 Ok(document) => {
-                    cancelDocumentJob(owner);
                     history.cursor = index;
                     owner.history.value = history;
                     presentDocument(viewer, owner, document, caption);
                 },
-                Err(reason) => { viewer.status.value = reason; },
+                Err(reason) => { setDocumentStatus(viewer, owner, reason); },
             };
-        }, Err(reason) => { viewer.status.value = reason; },
+        }, Err(reason) => { setDocumentStatus(viewer, owner, reason); },
     };
+    return null;
 }
 
-fn undoPlugin(viewer: &Viewer) { goToRevision(viewer, activeHistory(viewer).cursor - 1); }
-fn redoEdit(viewer: &Viewer) { goToRevision(viewer, activeHistory(viewer).cursor + 1); }
+fn goToRevision(viewer: &Viewer, index: int) {
+    const owner = match activeDocument(viewer) { doc: OpenDocument => doc, null => { return; } };
+    const summary = historySummary(viewer);
+    const requested = owner.requestedRevision.value;
+    if index < 0 || index >= summary.count || index == requested || (index == summary.cursor && requested < 0) { return; }
+    cancelDocumentJob(owner);
+    if index == summary.cursor {
+        setDocumentStatus(viewer, owner, tr("Восстановлено · ") + owner.history.value.entries[index].label);
+        return;
+    }
+    owner.requestedRevision.value = index;
+    setDocumentStatus(viewer, owner, tr("Загрузка кадра…"));
+    owner.task.value = restoreInViewer(clone(viewer), clone(owner), index, owner.generation.value);
+}
+
+// Repeated shortcuts advance from the latest requested position. Only the
+// completed revision updates the committed cursor, pixels and mask.
+fn stepHistory(viewer: &Viewer, delta: int) {
+    const owner = activeDocument(viewer);
+    if owner == null { return; }
+    const index = owner.requestedRevision.value;
+    goToRevision(viewer, (index < 0 ? historySummary(viewer).cursor : index) + delta);
+}
+
+fn undoPlugin(viewer: &Viewer) { stepHistory(viewer, -1); }
+fn redoEdit(viewer: &Viewer) { stepHistory(viewer, 1); }
 
 fn showHistory(viewer: &Viewer) {
     if selectedImage(viewer) == null { viewer.status.value = tr("Откройте изображение для просмотра истории"); return; }

@@ -1,0 +1,104 @@
+// The caller owns a private, closed file. Read only the expected range
+// and keep packed data alive until its last managed sample has been copied.
+// A block can end anywhere in a row or a plane.
+import {free, fromAddress, nullPointer} from "std/ffi";
+import {readFileRange} from "std/fs";
+import {min} from "std/math";
+import {share, write, writeWith} from "std/memory";
+import {addressOf, allocate, loadF32, loadU8, sizeOf} from "std/raw";
+import {sleep} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {Image, float32FromBits, missingSample, sampleCount} from "./image";
+import {transferBlock} from "./packed_file";
+
+@cfg(os == "windows") {
+    import {Pointer, utf16 as nativePath} from "std/ffi";
+    import native fn readPacked(path: Pointer, data: Pointer, length: int, size: int, offset: int, digest: Pointer): int
+        from "aperture_compute.dll" as "ap_fits_read";
+    import native fn unpackPlane(out: Pointer, count: int, data: Pointer, length: int, offset: int,
+        width: int, height: int, channels: int, cols: int, rows: int, step: int): int
+        from "aperture_compute.dll" as "ap_fits_unpack";
+    fn packedReady(): bool => true;
+} else {
+    import {utf8 as nativePath} from "std/ffi";
+    import {packedReady, readPacked, unpackPlane} from "./posix_fits";
+}
+
+fn littleEndian(): bool {
+    let one = u32(1);
+    return unsafe loadU8(unsafe addressOf(one)) == u8(1);
+}
+
+fn fillBlock(samples: &mut f32[], data: u64, n: int, raw: bool): Result<null, string> {
+    if raw {
+        for (let i = 0; i < n; i += 1) {
+            samples.push(unsafe loadF32(unsafe fromAddress(data + u64(i) * 4)));
+        }
+        return Ok(null);
+    }
+    const start = samples.length;
+    for (let i = 0; i < n; i += 1) { samples.push(f32(0.0)); }
+    const first = (unsafe addressOf(samples[start])).address();
+    if (unsafe addressOf(samples[start + n - 1])).address() != first + u64(n - 1) * 8 ||
+        unsafe unpackPlane(unsafe fromAddress(first), n, unsafe fromAddress(data), n * 4, 0,
+            n, 1, 1, n, 1, 1) != 1 { return Err("Invalid FITS Float32 plane"); }
+    return Ok(null);
+}
+
+export fn appendRaw(samples: &mut f32[], bytes: &u8[]) {
+    for (let i = 0; i < bytes.length; i += 4) {
+        const bits = u32(bytes[i]) | (u32(bytes[i + 1]) << 8) | (u32(bytes[i + 2]) << 16) | (u32(bytes[i + 3]) << 24);
+        samples.push(float32FromBits(bits));
+    }
+}
+
+// Offset zero denotes raw little-endian, unfiltered history samples.
+// Worker FITS has at least one header record and normalizes infinities.
+export async fn readPrivateFrame(path: string, size: int, offset: int, shape: Image): Result<Shared<Image>, string> {
+    const count = sampleCount(shape.width, shape.height, shape.channels)?;
+    if shape.samples.length != 0 || offset < 0 || size < count * 4 || offset > size - count * 4 ||
+        path.includes("\0") { return Err("Invalid private frame"); }
+    const raw = offset == 0;
+    const native = unsafe sizeOf<f32>() == 8 && littleEndian() && packedReady();
+    const capacity = min(count, native ? 131072 : 32768);
+    const data = (unsafe allocate(u64(capacity * 4))).address();
+    if data == 0 { return Err("Cannot allocate transfer buffer"); }
+    defer { unsafe free(unsafe fromAddress(data)); }
+    const name = nativePath(path)?.address();
+    defer { unsafe free(unsafe fromAddress(name)); }
+    const destination = share(shape);
+    write(destination, image => { image.samples.reserve(count); });
+    let started = monotonicNanos();
+    let block = min(8192, capacity);
+    let first = 0;
+    while first < count {
+        const tick = monotonicNanos();
+        const n = min(block, count - first);
+        const at = offset + first * 4;
+        if native && unsafe readPacked(unsafe fromAddress(name), unsafe fromAddress(data), n * 4, size,
+            at, nullPointer()) == 1 {
+            write(destination, image => fillBlock(image.samples, data, n, raw))?;
+        } else {
+            const part = readFileRange(path, at, n * 4)?;
+            if part.length != n * 4 { return Err("Incomplete frame block"); }
+            writeWith(destination, part, (image, bytes) => {
+                if raw { appendRaw(image.samples, bytes); }
+                else {
+                    for (let i = 0; i < n * 4; i += 4) {
+                        const word = (u32(bytes[i]) << 24) | (u32(bytes[i + 1]) << 16) |
+                            (u32(bytes[i + 2]) << 8) | u32(bytes[i + 3]);
+                        image.samples.push((word & u32(0x7fffffff)) == u32(0x7f800000) ? missingSample() : float32FromBits(word));
+                    }
+                }
+            });
+        }
+        first += n;
+        const now = monotonicNanos();
+        block = min(capacity, transferBlock(block, now - tick));
+        if first < count && now - started >= 1500000 {
+            await sleep(1);
+            started = monotonicNanos();
+        }
+    }
+    return Ok(destination);
+}

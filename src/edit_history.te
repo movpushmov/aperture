@@ -3,8 +3,11 @@ import {reportFailure} from "./diagnostics";
 import {FileKind, FileMetadata, appendBytes, canonicalize, metadata, readFileRange} from "std/fs";
 import {TempEntry, TempOptions, createDirectory, createFile} from "std/fs/temp";
 import {min} from "std/math";
-import {clone, read, share} from "std/memory";
-import {Image, float32Bits, float32FromBits, sampleCount, validateImage} from "./image";
+import {clone, read, share, write} from "std/memory";
+import {ownFuture} from "std/tasks";
+import {appendRaw, readPrivateFrame} from "./packed_reader";
+import {sendCheckpoint} from "./packed_file";
+import {Image, float32Bits, sampleCount, validateImage} from "./image";
 import {RecipeStep} from "./recipe";
 
 export struct Checkpoint {
@@ -39,12 +42,7 @@ export fn checkpointPixelBytes(image: &Image, start: int, length: int): u8[] {
     return bytes;
 }
 
-export fn appendCheckpointPixels(samples: &mut f32[], bytes: &u8[]) {
-    for (let i = 0; i < bytes.length; i += 4) {
-        const bits = u32(bytes[i]) | (u32(bytes[i + 1]) << 8) | (u32(bytes[i + 2]) << 16) | (u32(bytes[i + 3]) << 24);
-        samples.push(float32FromBits(bits));
-    }
-}
+export {appendRaw as appendCheckpointPixels} from "./packed_reader";
 
 fn writePixels(path: &string, image: &Image, count: int): Result<null, string> {
     let start = 0;
@@ -56,65 +54,122 @@ fn writePixels(path: &string, image: &Image, count: int): Result<null, string> {
     return Ok(null);
 }
 
+// The active history stays untouched while a new frame is being written.
+// Only the first edit owns a fresh directory. Later drafts own one new file.
+export struct PendingEdit {
+    private root: TempEntry;
+    private original: Checkpoint | null;
+    private result: Checkpoint;
+    private accepted: Shared<bool>;
+}
+
 fn checkpoint(root: &TempEntry, image: &Image, label: &string, steps: &RecipeStep[], plugin: bool): Result<Checkpoint, string> {
-    const count = validateImage(image)?;
+    validateImage(image)?;
     const entry = createFile(new TempOptions {directory: canonicalize(root.path())?, prefix: "revision-", suffix: ".f32"})?;
-    match writePixels(entry.path(), image, count) {
-        Ok(_) => {},
-        Err(reason) => { reportFailure(entry.cleanup()); return Err(reason); },
-    };
     return Ok(new Checkpoint {file: entry, width: image.width, height: image.height, channels: image.channels,
         cards: share(clone(image.cards)), label: label, steps: clone(steps), plugin: plugin});
 }
 
-fn firstCheckpoints(root: &TempEntry, before: &Shared<Image>, after: &Shared<Image>, label: &string,
-    steps: &RecipeStep[], plugin: bool): Result<Checkpoint[], string> {
-    const original = read(before, image => checkpoint(root, image, tr("Исходное изображение"), [], false))?;
+fn prepareEdit(root: &TempEntry, first: bool, before: &Shared<Image>, after: &Shared<Image>, label: &string,
+    steps: &RecipeStep[], plugin: bool): Result<PendingEdit, string> {
+    let original: Checkpoint | null = null;
+    if first {
+        const checkpointBefore = read(before, image => checkpoint(root, image, tr("Исходное изображение"), [], false))?;
+        original = checkpointBefore;
+    }
     const result = read(after, image => checkpoint(root, image, label, steps, plugin))?;
-    return Ok([original, result]);
+    return Ok(new PendingEdit {root: clone(root), original: original, result: result, accepted: share(false)});
 }
 
-// Publish both files before releasing a redo branch. A failed edit leaves the cursor and branch intact.
-export fn recordEdit(history: &mut EditHistory, before: &Shared<Image>, after: &Shared<Image>, label: &string,
-    steps: &RecipeStep[], plugin: bool): Result<null, string> {
-    if history.directory == null {
-        const root = createDirectory(new TempOptions {prefix: "yasip-history-"})?;
-        match firstCheckpoints(root, before, after, label, steps, plugin) {
-            Ok(entries) => { history.entries = entries; },
-            Err(reason) => { reportFailure(root.cleanup()); return Err(reason); },
-        };
-        history.directory = root;
-        history.cursor = 1;
-        return Ok(null);
+export fn beginEdit(history: &EditHistory, before: &Shared<Image>, after: &Shared<Image>, label: &string,
+    steps: &RecipeStep[], plugin: bool): Result<PendingEdit, string> {
+    match &history.directory {
+        root: TempEntry => { return prepareEdit(root, false, before, after, label, steps, plugin); },
+        null => {},
+    };
+    const root = createDirectory(new TempOptions {prefix: "yasip-history-"})?;
+    const draft = prepareEdit(root, true, before, after, label, steps, plugin);
+    match &draft { Err(_) => { reportFailure(root.cleanup()); }, Ok(_) => {} }
+    return draft;
+}
+
+export fn releaseEdit(draft: &PendingEdit) {
+    if read(draft.accepted, bit => bit) { return; }
+    if draft.original != null { reportFailure(draft.root.cleanup()); }
+    else { reportFailure(draft.result.file.cleanup()); }
+}
+
+export async fn writeEdit(draft: PendingEdit, before: Shared<Image>, after: Shared<Image>): Result<null, string> {
+    const original = clone(draft.original);
+    if original != null { (await ownFuture(sendCheckpoint(clone(original.file), before)))?; }
+    return await ownFuture(sendCheckpoint(clone(draft.result.file), after));
+}
+
+// No suspension between accepting the draft, retiring redo and updating
+// the document. If interrupted before this point releaseEdit rolls back.
+export fn acceptEdit(history: &mut EditHistory, draft: &PendingEdit): Result<null, string> {
+    if read(draft.accepted, bit => bit) || (draft.original == null) != (history.directory != null) {
+        return Err("Stale image checkpoint");
     }
-    const root = match &history.directory { entry: TempEntry => clone(entry), null => { return Err("No history directory"); } };
-    const result = read(after, image => checkpoint(root, image, label, steps, plugin))?;
-    if history.cursor + 1 == history.entries.length {
-        history.entries.pushMove(result);
-        history.cursor += 1;
-        return Ok(null);
+    checkpointSize(draft.result)?;
+    match &draft.original { original: Checkpoint => { checkpointSize(original)?; }, null => {} }
+    write(draft.accepted, bit => { bit = true; });
+    match &draft.original {
+        original: Checkpoint => {
+            history.directory = clone(draft.root);
+            history.entries = [clone(original), clone(draft.result)];
+            history.cursor = 1;
+            return Ok(null);
+        },
+        null => {},
     }
-    let retained: Checkpoint[] = [];
-    retained.reserve(history.cursor + 2);
-    for (let i = 0; i < history.entries.length; i += 1) {
-        if i <= history.cursor { retained.pushMove(clone(history.entries[i])); }
-        else { reportFailure(history.entries[i].file.cleanup()); }
+    if history.cursor + 1 != history.entries.length {
+        let retained: Checkpoint[] = [];
+        retained.reserve(history.cursor + 2);
+        for (let i = 0; i < history.entries.length; i += 1) {
+            if i <= history.cursor { retained.pushMove(clone(history.entries[i])); }
+            else { reportFailure(history.entries[i].file.cleanup()); }
+        }
+        history.entries = retained;
     }
-    retained.pushMove(result);
-    history.entries = retained;
+    history.entries.pushMove(clone(draft.result));
     history.cursor += 1;
     return Ok(null);
+}
+
+export fn recordEdit(history: &mut EditHistory, before: &Shared<Image>, after: &Shared<Image>, label: &string,
+    steps: &RecipeStep[], plugin: bool): Result<null, string> {
+    const draft = beginEdit(history, before, after, label, steps, plugin)?;
+    defer { releaseEdit(draft); }
+    match &draft.original {
+        original: Checkpoint => { read(before, image => writePixels(original.file.path(), image, image.samples.length))?; },
+        null => {},
+    }
+    read(after, image => writePixels(draft.result.file.path(), image, image.samples.length))?;
+    return acceptEdit(history, draft);
+}
+
+fn checkpointSize(revision: &Checkpoint): Result<int, string> {
+    const count = sampleCount(revision.width, revision.height, revision.channels)?;
+    const file = match metadata(revision.file.path())? {
+        info: FileMetadata => info, null => { return Err("This image checkpoint is missing"); },
+    };
+    if file.kind != FileKind.File || file.size != i64(count) * 4 { return Err("Incomplete image checkpoint"); }
+    return Ok(count);
+}
+
+export async fn readRevision(revision: Checkpoint): Result<Shared<Image>, string> {
+    const count = checkpointSize(revision)?;
+    const shape = new Image {width: revision.width, height: revision.height, channels: revision.channels,
+        cards: read(revision.cards, cards => clone(cards)), samples: []};
+    return await ownFuture(readPrivateFrame(revision.file.path(), count * 4, 0, shape));
 }
 
 export fn restoreCheckpoint(history: &EditHistory, index: int): Result<Image, string> {
     if index < 0 || index >= history.entries.length { return Err("Unknown image revision"); }
     const revision = &history.entries[index];
-    const count = sampleCount(revision.width, revision.height, revision.channels)?;
+    const count = checkpointSize(revision)?;
     const path = revision.file.path();
-    const file = match metadata(path)? {
-        info: FileMetadata => info, null => { return Err("This image checkpoint is missing"); },
-    };
-    if file.kind != FileKind.File || file.size != i64(count) * 4 { return Err("Incomplete image checkpoint"); }
     let samples: f32[] = [];
     samples.reserve(count);
     let start = 0;
@@ -122,7 +177,7 @@ export fn restoreCheckpoint(history: &EditHistory, index: int): Result<Image, st
         const length = min(checkpointBlockSamples, count - start) * 4;
         const bytes = readFileRange(path, start * 4, length)?;
         if bytes.length != length { return Err("Incomplete image checkpoint block"); }
-        appendCheckpointPixels(samples, bytes);
+        appendRaw(samples, bytes);
         start += length / 4;
     }
     return Ok(new Image {width: revision.width, height: revision.height, channels: revision.channels,

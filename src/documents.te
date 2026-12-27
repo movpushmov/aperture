@@ -43,6 +43,7 @@ export struct OpenDocument {
     overlay: Store<MaskOverlay | null>;
     task: Store<Future<null> | null>;
     generation: Store<int>;
+    requestedRevision: Store<int>;
     closed: Store<bool>;
     caption: Store<string>;
     viewState: Store<ViewState>;
@@ -72,7 +73,7 @@ export fn prepareImage(source: Shared<Image>, title: &string, linear: bool, midt
 
 export fn openImage(id: &string, image: Document, history: EditHistory, mask: DocumentMask, status: &string): OpenDocument {
     return new OpenDocument {id: id, image: store(image), history: store(history), mask: store(mask),
-        overlay: store<MaskOverlay | null>(null), task: store<Future<null> | null>(null), generation: store(0),
+        overlay: store<MaskOverlay | null>(null), task: store<Future<null> | null>(null), generation: store(0), requestedRevision: store(-1),
         closed: store(false), caption: store(status), viewState: store(new ViewState {}), displayRevision: store(0)};
 }
 
@@ -121,6 +122,7 @@ export fn findDocument(documents: &Documents, id: &string): OpenDocument | null 
 
 export fn cancelDocumentJob(doc: &OpenDocument) {
     doc.generation.value += 1;
+    doc.requestedRevision.value = -1;
     match doc.task.value {
         job: Future<null> => { doc.task.value = null; job.cancel(); }, null => {},
     };

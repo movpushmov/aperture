@@ -3,14 +3,14 @@
 // Never open a user-selected path here, even when it does not exist yet.
 import {Pointer, bytes, free, fromAddress} from "std/ffi";
 import {min, max} from "std/math";
-import {canonicalize} from "std/fs";
+import {FileKind, canonicalize, metadata} from "std/fs";
 import {AtomicWriteMode} from "std/fs/atomic";
-import {createDirectory, TempOptions} from "std/fs/temp";
+import {createDirectory, TempEntry, TempOptions} from "std/fs/temp";
 import {join} from "std/path";
 import {storeU8} from "std/raw";
 import {Image, float32Bits, validateImage} from "./image";
 import {read, share, write} from "std/memory";
-import {sleep} from "std/tasks";
+import {ownFuture, sleep} from "std/tasks";
 import {monotonicNanos} from "std/time";
 import {reportFailure} from "./diagnostics";
 import {publishPrepared} from "./atomic_publish";
@@ -208,22 +208,50 @@ export fn transferBlock(previous: int, elapsed: u64): int {
     return previous;
 }
 
+// History files use raw little-endian IEEE 754 words. Preserve all bits,
+// including infinities, signed zero and NaN payloads, unlike FITS I/O.
+unsafe fn checkpointBlock(frame: &Image, address: u64, first: int, end: int) {
+    let out = address;
+    for (let i = first; i < end; i += 1) {
+        const bits = float32Bits(frame.samples[i]);
+        storeU8(fromAddress(out), u8(bits & u32(255)));
+        storeU8(fromAddress(out + 1), u8((bits >> 8) & u32(255)));
+        storeU8(fromAddress(out + 2), u8((bits >> 16) & u32(255)));
+        storeU8(fromAddress(out + 3), u8(bits >> 24));
+        out += 4;
+    }
+}
+
+export async fn sendFitsPixels(path: string, source: Shared<Image>, header: u8[]): Result<null, string> {
+    if header.length == 0 { return Err("Missing FITS header"); }
+    return await ownFuture(sendPrivatePixels(path, source, header, false));
+}
+
+export async fn sendCheckpoint(file: TempEntry, source: Shared<Image>): Result<null, string> {
+    const path = file.path();
+    const info = metadata(path)?;
+    if info == null || info.kind != FileKind.File || info.size != 0 { return Err("Expected a new checkpoint file"); }
+    return await ownFuture(sendPrivatePixels(path, source, [], true));
+}
+
 // Only use this for a fresh file inside a private job directory. The
 // reader runs after close. Do not hold image borrows during a suspension.
 // The parent may cancel and remove the directory before child cleanup.
-export async fn sendFitsPixels(path: string, source: Shared<Image>, header: u8[]): Result<null, string> {
+async fn sendPrivatePixels(path: string, source: Shared<Image>, header: u8[], raw: bool): Result<null, string> {
     const count = read(source, image => validateImage(image))?;
     const capacity = min(131072, count);
     const buffer = (unsafe allocateBlock(u64(max(2880, capacity * 4)))).address();
     if buffer == 0 { return Err(tr("Недостаточно памяти для экспорта")); }
     defer { unsafe free(unsafe fromAddress(buffer)); }
     if path.includes("\0") { return Err(tr("Проверьте название файла")); }
-    const file = unsafe openStage(path, true, true)?;
+    const file = unsafe openStage(path, !raw, true)?;
     const pending = share(true);
     defer { if read(pending, bit => bit) { const _ = unsafe closeStage(file, false); } }
-    const prefix = bytes(header).address();
-    defer { unsafe free(unsafe fromAddress(prefix)); }
-    unsafe appendPixels(file, prefix, header.length)?;
+    if !raw {
+        const prefix = bytes(header).address();
+        defer { unsafe free(unsafe fromAddress(prefix)); }
+        unsafe appendPixels(file, prefix, header.length)?;
+    }
     let started = monotonicNanos();
     let block = min(8192, capacity);
     let start = 0;
@@ -231,7 +259,10 @@ export async fn sendFitsPixels(path: string, source: Shared<Image>, header: u8[]
         const before = monotonicNanos();
         const end = min(count, start + block);
         const offset = start;
-        read(source, image => { unsafe fitsBlock(image, buffer, offset, end); });
+        read(source, image => {
+            if raw { unsafe checkpointBlock(image, buffer, offset, end); }
+            else { unsafe fitsBlock(image, buffer, offset, end); }
+        });
         unsafe appendPixels(file, buffer, (end - start) * 4)?;
         start = end;
         const now = monotonicNanos();
@@ -241,13 +272,13 @@ export async fn sendFitsPixels(path: string, source: Shared<Image>, header: u8[]
             started = monotonicNanos();
         }
     }
-    const padding = (2880 - count * 4 % 2880) % 2880;
+    const padding = raw ? 0 : (2880 - count * 4 % 2880) % 2880;
     if padding > 0 {
         for (let i = 0; i < padding; i += 1) { unsafe storeU8(unsafe fromAddress(buffer + u64(i)), u8(0)); }
         unsafe appendPixels(file, buffer, padding)?;
     }
     write(pending, bit => { bit = false; });
-    // These handoffs are consumed locally and deleted after each job.
+    // These handoffs and editor checkpoints live in private temporary storage.
     // Closing suffices for visibility. Published files are still synced.
     if !unsafe closeStage(file, true, false) { return Err(tr("Не удалось записать ") + path); }
     return Ok(null);

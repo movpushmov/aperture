@@ -12,9 +12,9 @@ import {monotonicNanos} from "std/time";
 import {configureRuntime} from "../src/aperture/resources";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {loadFits, loadWorkerFits, saveFits, stageWorkerFits} from "../src/fits";
-import {EditHistory, closeHistory, recordEdit, restoreCheckpoint} from "../src/edit_history";
+import {EditHistory, acceptEdit, beginEdit, closeHistory, readRevision, releaseEdit, writeEdit} from "../src/edit_history";
 import {defaultMidtone, prepareImage} from "../src/documents";
-import {float32Bits, Image} from "../src/image";
+import {float32Bits, float32FromBits, Image} from "../src/image";
 import {WorkerLane, liveFlag, newWorkerPool, stopWorkers} from "../src/aperture/live-worker";
 import {runGraphWorker} from "../src/aperture/worker";
 import {LiveImage, ViewMask} from "../src/image_views";
@@ -80,13 +80,21 @@ async fn transfer(input: Shared<Image>): Result<null, string> {
         original.width == output.width && original.height == output.height && original.channels == output.channels)) { return Err("Shape changed"); }
     if read(frame, image => image.samples.length) > 1048576 {
         const interrupted = join(root, "interrupted.fit")?;
+        const whole = metadata(path)?;
+        if whole == null { return Err("Missing transfer control file"); }
         const sending = ownFuture(stageWorkerFits(interrupted, clone(input)));
-        await sleep(2);
+        // On emulated or heavily loaded systems the first 2 ms may pass
+        // before the writer even opens its stream. Observe actual progress.
+        const deadline = monotonicNanos() + u64(10000000000);
+        while monotonicNanos() < deadline {
+            await sleep(1);
+            const progress = metadata(interrupted)?;
+            if progress != null && progress.size > 0 { break; }
+        }
         if !sending.cancel() { return Err("Transfer did not cancel"); }
         await sleep(1);
         const part = metadata(interrupted)?;
-        const whole = metadata(path)?;
-        if part == null || whole == null || part.size >= whole.size { return Err("Expected an interrupted write"); }
+        if part == null || part.size <= 0 || part.size >= whole.size { return Err("Expected an interrupted write"); }
         const receiving = ownFuture(loadWorkerFits(path));
         await sleep(2);
         if !receiving.cancel() { return Err("Read did not cancel"); }
@@ -132,24 +140,73 @@ async fn maskedEdits(lane: WorkerLane): Result<null, string> {
     return Ok(null);
 }
 
-fn checkpointRoundtrip(input: &Shared<Image>, frame: &Shared<Image>): Result<null, string> {
+async fn abandoned(history: EditHistory, after: Shared<Image>): Result<null, string> {
+    const draft = beginEdit(history, after, after, "Aborted", [], false)?;
+    defer { releaseEdit(draft); }
+    return await ownFuture(writeEdit(clone(draft), clone(after), after));
+}
+
+async fn testHistory(after: Shared<Image>): Result<null, string> {
+    const special = share(new Image {width: 5, height: 1, channels: 1, cards: ["COMMENT hello", "COMMENT again"],
+        samples: [float32FromBits(u32(0x80000000)), float32FromBits(u32(0x7fcabcde)),
+            float32FromBits(u32(0x7f800000)), float32FromBits(u32(0xff800000)), f32(-0.125)]});
+    let history = new EditHistory {};
+    const draft = beginEdit(history, special, after, "Large", [], false)?;
+    defer { releaseEdit(draft); }
+    (await ownFuture(writeEdit(clone(draft), clone(special), clone(after))))?;
+    acceptEdit(history, draft)?;
+    defer { closeHistory(history); }
+    history.cursor = 0;
+    if read(after, x => x.samples.length) > 1048576 {
+        const pending = ownFuture(abandoned(clone(history), clone(after)));
+        await sleep(2);
+        if !pending.cancel() { return Err("Could not cancel history creation"); }
+        await sleep(1);
+        const loading = ownFuture(readRevision(clone(history.entries[1])));
+        await sleep(2);
+        if !loading.cancel() { return Err("Could not cancel undo"); }
+        await sleep(1);
+    }
+    const old = (await ownFuture(readRevision(clone(history.entries[0]))))?;
+    const redo = (await ownFuture(readRevision(clone(history.entries[1]))))?;
+    if !read(old, a => readWith(special, a, (b, original) => equalWords(original, b))) ||
+        !read(redo, a => readWith(after, a, (b, original) => equalWords(original, b))) {
+        return Err("Cancelling history lost bits or redo");
+    }
+    eprint("History: exact words, metadata, undo and redo passed");
+    return Ok(null);
+}
+
+fn equalWords(a: &Image, b: &Image): bool {
+    if a.width != b.width || a.height != b.height || a.channels != b.channels ||
+        a.samples.length != b.samples.length || a.cards.length != b.cards.length { return false; }
+    for (let i = 0; i < a.cards.length; i += 1) { if a.cards[i] != b.cards[i] { return false; } }
+    for (let i = 0; i < a.samples.length; i += 1) {
+        if float32Bits(a.samples[i]) != float32Bits(b.samples[i]) { return false; }
+    }
+    return true;
+}
+
+async fn checkpointRoundtrip(input: Shared<Image>, frame: Shared<Image>): Result<Shared<Image>, string> {
     const start = monotonicNanos();
     const document = prepareImage(clone(frame), "Edit", false, defaultMidtone)?;
     defer { const _ = document.raster.close(); }
     const ready = monotonicNanos();
     let history = new EditHistory {};
-    recordEdit(history, input, frame, "flip-x", [], false)?;
+    const draft = beginEdit(history, input, frame, "flip-x", [], false)?;
+    defer { releaseEdit(draft); }
+    (await ownFuture(writeEdit(clone(draft), clone(input), clone(frame))))?;
+    acceptEdit(history, draft)?;
     defer { closeHistory(history); }
     const saved = monotonicNanos();
-    const original = share(restoreCheckpoint(history, 0)?);
+    const original = (await ownFuture(readRevision(clone(history.entries[0]))))?;
     const loaded = monotonicNanos();
     const undone = prepareImage(clone(original), "Undo", false, defaultMidtone)?;
     defer { const _ = undone.raster.close(); }
     const finished = monotonicNanos();
     eprint("prepareUs " + toString((ready - start) / 1000) + " recordUs " + toString((saved - ready) / 1000) +
         " restoreUs " + toString((loaded - saved) / 1000) + " undoUs " + toString((finished - loaded) / 1000));
-    if !read(original, src => readWith(frame, src, (dst, original) => flipped(original, dst))) { return Err("Undo changed input"); }
-    return Ok(null);
+    return Ok(original);
 }
 
 async fn measure(path: string, document: bool): Result<null, string> {
@@ -162,11 +219,15 @@ async fn measure(path: string, document: bool): Result<null, string> {
         const clock = share(new Ticks {last: start});
         const task = ownFuture(tick(clone(clock)));
         const frame = (await ownFuture(runImageProcess("flip-x", [], clone(input), clone(pool.editor))))?;
-        if document { checkpointRoundtrip(input, frame)?; }
+        // Compare pixels after stopping the clock. The UI never performs
+        // the extra full-frame verification pass during an undo.
+        const original = document ? (await ownFuture(checkpointRoundtrip(clone(input), clone(frame))))? : clone(input);
         const _ = task.cancel();
         result(clock, document ? "edit+undo" : "flip-x", start);
         if !read(input, src => readWith(frame, src, (dst, original) => flipped(original, dst))) { return Err("Frame differs after transfer"); }
+        if document && !read(input, src => readWith(original, src, (dst, input) => equalWords(input, dst))) { return Err("Undo changed input"); }
     }
+    (await ownFuture(testHistory(clone(input))))?;
     return await ownFuture(maskedEdits(clone(pool.editor)));
 }
 
