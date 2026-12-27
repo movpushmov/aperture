@@ -1,11 +1,11 @@
 import {tr} from "./localization";
 import {reportFailure} from "./diagnostics";
-import {FileKind, FileMetadata, appendBytes, canonicalize, metadata, readFileRange} from "std/fs";
+import {FileKind, FileMetadata, appendBytes, canonicalize, metadata} from "std/fs";
 import {TempEntry, TempOptions, createDirectory, createFile} from "std/fs/temp";
 import {min} from "std/math";
 import {clone, read, share, write} from "std/memory";
 import {ownFuture} from "std/tasks";
-import {appendRaw, readPrivateFrame} from "./packed_reader";
+import {readPrivateFrame, readRawSamples} from "./packed_reader";
 import {sendCheckpoint} from "./packed_file";
 import {Image, float32Bits, sampleCount, validateImage} from "./image";
 import {RecipeStep} from "./recipe";
@@ -170,16 +170,7 @@ export fn restoreCheckpoint(history: &EditHistory, index: int): Result<Image, st
     const revision = &history.entries[index];
     const count = checkpointSize(revision)?;
     const path = revision.file.path();
-    let samples: f32[] = [];
-    samples.reserve(count);
-    let start = 0;
-    while start < count {
-        const length = min(checkpointBlockSamples, count - start) * 4;
-        const bytes = readFileRange(path, start * 4, length)?;
-        if bytes.length != length { return Err("Incomplete image checkpoint block"); }
-        appendRaw(samples, bytes);
-        start += length / 4;
-    }
+    const samples = readRawSamples(path, count)?;
     return Ok(new Image {width: revision.width, height: revision.height, channels: revision.channels,
         cards: read(revision.cards, cards => clone(cards)), samples: samples});
 }

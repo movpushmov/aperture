@@ -3,7 +3,7 @@
 import {canonicalize, exists, metadata, readFileBounded, writeText} from "std/fs";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {eprint} from "std/io";
-import {clone, read} from "std/memory";
+import {clone, read, share} from "std/memory";
 import {join} from "std/path";
 import {args} from "std/process";
 import {createScope, scoped} from "std/reactivity";
@@ -13,8 +13,14 @@ import {monotonicNanos} from "std/time";
 import {resetEditor} from "std/ui/forms";
 import {batchDigest, batchSubdirectory, openBatchCache, storeBatchImage} from "../src/batch_cache";
 import {Image, rowsTopDown} from "../src/image";
-import {loadFits} from "../src/fits";
-import {loadXisf} from "../src/xisf_read";
+import {loadFits, loadFitsImage} from "../src/fits";
+import {loadXisf, loadXisfImage} from "../src/xisf_read";
+import {WorkerLane} from "../src/aperture/live-worker";
+import {stageEditorOutput} from "../src/aperture/export-worker";
+import {EditorExport} from "../src/aperture/editor-export";
+import {ExportParameters} from "../src/export_parameters";
+import {LiveImage} from "../src/image_views";
+import {DisplayRange, applyStretch} from "../src/tone";
 import {GraphReport, GraphResult} from "../src/aperture/evaluate";
 import {startFile, submitFile} from "../src/aperture/files_view";
 import {loadGraphProject, projectExtension} from "../src/aperture/graph";
@@ -67,6 +73,51 @@ fn open(s: &GraphWorkspace, root: &string, name: &string, format: &string) {
     s.studio.exportDepth.value = 16;
 }
 
+// Exercise the same staging path as the frame editor, including named
+// sets, compressed tiles, row order, screen stretch and undo-safe input.
+async fn editorExport(lane: WorkerLane, directory: string): Result<null, string> {
+    const red = share(new Image {width: 3, height: 2, channels: 1,
+        cards: ["ROWORDER= 'TOP-DOWN'", "OBJECT  = 'M42'", "HISTORY first", "HISTORY second"],
+        samples: [f32(-0.1), f32(0.17), f32(0.5), f32(1.72), f32(1), f32(0.0)]});
+    const blue = share(new Image {width: 1, height: 2, channels: 3,
+        samples: [f32(0.67), f32(0.2), f32(0.9), f32(0.33), f32(1.7), f32(0.01)]});
+    const range = new DisplayRange {black: -0.03, white: 1.04};
+    for (let index = 0; index < 8; index += 1) {
+        const tmp = createDirectory(new TempOptions {prefix: "aperture-test-frame-", directory: directory})?;
+        defer { const _ = tmp.cleanup(); }
+        const root = canonicalize(tmp.path())?;
+        const multiple = index >= 4;
+        const tiled = index == 5;
+        const xisf = index == 2 || index == 3 || index == 6 || index == 7;
+        const stretch = !multiple && index % 2 == 1;
+        let options = new ExportParameters {};
+        if tiled { options.tile = "2x1"; options.codec = "gzip2"; options.level = 4; }
+        if index == 6 { options.codec = "zstd"; options.shuffle = true; options.checksum = "sha-256"; }
+        if index == 7 { options.codec = "zlib"; options.shuffle = false; options.checksum = "sha-512"; }
+        let settings = new EditorExport {suffix: xisf ? ".xisf" : tiled ? ".fits.fz" : ".fits",
+            series: multiple, options: options, midtone: 0.175};
+        if stretch { settings.stretch = clone(range); }
+        let frames = [new LiveImage {id: "Ha", image: clone(red)}];
+        if multiple { frames.pushMove(new LiveImage {id: "OIII", image: clone(blue)}); }
+        const file = (await ownFuture(stageEditorOutput(clone(lane), root, frames, settings)))?;
+        if exists(join(root, "frame-0.f32")?)? { return Err("Stale frame input"); }
+        const after = xisf ? loadXisfImage(file, 0)? : loadFitsImage(file, multiple ? 1 : 0)?;
+        const expected = read(red, input => stretch ? applyStretch(input, range, 0.175) : Ok(clone(input)))?;
+        if !same(after, expected) { return Err("Editor pixels changed: " + toString(index)); }
+        let hasTitle = false;
+        for (let c = 0; c < after.cards.length; c += 1) {
+            if indexOf(after.cards[c], "M42", 0) >= 0 { hasTitle = true; }
+        }
+        if !hasTitle { return Err("Editor lost the OBJECT card"); }
+        if multiple {
+            const rgb = xisf ? loadXisfImage(file, 1)? : loadFitsImage(file, 2)?;
+            if !read(blue, original => same(original, rgb)) { return Err("Second image changed"); }
+        }
+    }
+    eprint("Eight editor and multi-frame exports preserved pixels, cards and orientation");
+    return Ok(null);
+}
+
 async fn run(path: string, size: int): Result<null, string> {
     const scope = createScope();
     defer { const _ = scope.dispose(); }
@@ -84,6 +135,7 @@ async fn run(path: string, size: int): Result<null, string> {
     s.report.value = new GraphReport {complete: true, total: 1, finished: 1,
         results: [new GraphResult {id: 1, state: "ready", artifact: item}]};
 
+    (await ownFuture(editorExport(clone(s.workers.files), root)))?;
     open(s, root, "..\\outside", "FITS");
     submitFile(s, "export-image", ".fits");
     if s.exportTask.peek() != null || s.notice.peek() == "" { return Err("Accepted a path in the name field"); }

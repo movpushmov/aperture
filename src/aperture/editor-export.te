@@ -1,0 +1,119 @@
+// The controller owns an isolated directory until the picker returns.
+// Frame IDs are metadata only. All filenames are generated from ordinals.
+// Preserve ordered cards and raw Float32 values across format changes.
+import {FileKind, metadata, readFileTextBounded, removeFile} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {clone, read} from "std/memory";
+import {join} from "std/path";
+import {ownFuture, sleep} from "std/tasks";
+import {toString} from "std/text";
+import {batchJson, parseBatchJson} from "../batch_manifest";
+import {ExportParameters, settingsFor} from "../export_parameters";
+import {saveTiledFitsSource} from "../fits_gzip_write";
+import {frameIds, saveFitsSource} from "../fits_write";
+import {ExportKind, writeExportImage} from "../format_export";
+import {Image, sampleCount} from "../image";
+import {LiveImage} from "../image_views";
+import {tr} from "../localization";
+import {monotonicNanos} from "std/time";
+import {frameSliceNanos, stageRawFrame} from "../packed_file";
+import {readRawSamples} from "../packed_reader";
+import {DisplayRange, applyStretch} from "../tone";
+import {saveXisfSourceWithOptions} from "../xisf_write";
+import {maximumProjectBytes} from "./graph";
+
+export struct EditorExport {
+    suffix: string;
+    options: ExportParameters;
+    series: bool = false;
+    stretch: DisplayRange | null = null;
+    midtone: float = 0.5;
+}
+
+struct Request {ids: string[]; settings: EditorExport;}
+struct FrameInfo {width: int; height: int; channels: int; cards: string[];}
+
+fn validate(request: &Request): Result<null, string> {
+    const suffix = request.settings.suffix;
+    if suffix != ".fits" && suffix != ".fits.fz" && suffix != ".xisf" { return Err(tr("Неизвестный формат изображения")); }
+    if request.ids.length == 0 || (!request.settings.series && request.ids.length != 1) ||
+        (request.settings.series && request.settings.stretch != null) { return Err(tr("Не удалось подготовить файл")); }
+    settingsFor(suffix, request.settings.options)?;
+    return Ok(null);
+}
+
+fn framePath(directory: &string, index: int): Result<string, string> => join(directory, "frame-" + toString(index));
+
+export async fn stageEditorFrames(directory: string, frames: LiveImage[], settings: EditorExport): Result<null, string> {
+    const request = new Request {ids: frameIds(frames), settings: settings};
+    validate(request)?;
+    for (let i = 0; i < frames.length; i += 1) {
+        if i > 0 { await sleep(1); }
+        const base = framePath(directory, i)?;
+        const image = clone(frames[i].image);
+        const info = read(image, value => batchJson(new FrameInfo {width: value.width, height: value.height,
+            channels: value.channels, cards: clone(value.cards)}))?;
+        writeTextAtomic(base + ".json", info, AtomicWriteMode.CreateNew)?;
+        (await ownFuture(stageRawFrame(base + ".f32", image)))?;
+    }
+    writeTextAtomic(join(directory, "request.json")?, batchJson(request)?, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+fn loadFrame(directory: &string, index: int): Result<Image, string> {
+    const base = framePath(directory, index)?;
+    const info = parseBatchJson<FrameInfo>(readFileTextBounded(base + ".json", maximumProjectBytes)?)?;
+    const count = sampleCount(info.width, info.height, info.channels)?;
+    const path = base + ".f32";
+    const entry = metadata(path)?;
+    if entry == null || entry.kind != FileKind.File || entry.size != i64(count) * 4 {
+        return Err(tr("Не удалось подготовить файл"));
+    }
+    return Ok(new Image {width: info.width, height: info.height, channels: info.channels, cards: clone(info.cards),
+        samples: readRawSamples(path, count)?});
+}
+
+export fn prepareEditorOutput(directory: &string): Result<null, string> {
+    const request = parseBatchJson<Request>(readFileTextBounded(join(directory, "request.json")?, maximumProjectBytes)?)?;
+    validate(request)?;
+    const spec = &request.settings;
+    const settings = settingsFor(spec.suffix, spec.options)?;
+    const path = join(directory, "prepared")?;
+    const mode = AtomicWriteMode.CreateNew;
+    if !spec.series {
+        const original = loadFrame(directory, 0)?;
+        match &spec.stretch {
+            range: DisplayRange => {
+                const result = applyStretch(original, range, spec.midtone)?;
+                return writeExportImage(path, result, mode, settings, directory);
+            },
+            null => { return writeExportImage(path, original, mode, settings, directory); },
+        }
+    }
+    // Preserve set semantics for a single named HDU as well. Load just
+    // one secondary copy at a time, even for a many-channel LRGB project.
+    return match settings.kind {
+        ExportKind.Fits => saveFitsSource(path, request.ids, mode, settings.fits.checksums,
+            i => loadFrame(directory, i), directory),
+        ExportKind.TiledFits => saveTiledFitsSource(path, request.ids, mode, settings.fits,
+            i => loadFrame(directory, i), directory),
+        ExportKind.Xisf => saveXisfSourceWithOptions(path, request.ids, mode, settings.xisf,
+            i => loadFrame(directory, i), () => Ok(null), directory),
+    };
+}
+
+// Retire only files created by this controller after the worker has
+// closed them. Bound cleanup across many large planes, including LRGB.
+export async fn releaseFrameInputs(directory: string, count: int): Result<null, string> {
+    let start = monotonicNanos();
+    for (let i = 0; i < count; i += 1) {
+        const base = framePath(directory, i)?;
+        const _ = removeFile(base + ".f32");
+        const _ = removeFile(base + ".json");
+        if monotonicNanos() - start >= frameSliceNanos {
+            await sleep(1);
+            start = monotonicNanos();
+        }
+    }
+    return Ok(null);
+}

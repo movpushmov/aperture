@@ -229,6 +229,10 @@ export async fn sendFitsPixels(path: string, source: Shared<Image>, header: u8[]
     return await ownFuture(sendPrivatePixels(path, source, header, false));
 }
 
+export async fn stageRawFrame(path: string, source: Shared<Image>): Result<null, string> {
+    return await ownFuture(sendPrivatePixels(path, source, [], false));
+}
+
 export async fn sendCheckpoint(file: TempEntry, source: Shared<Image>): Result<null, string> {
     const path = file.path();
     const info = metadata(path)?;
@@ -239,14 +243,15 @@ export async fn sendCheckpoint(file: TempEntry, source: Shared<Image>): Result<n
 // Only use this for a fresh file inside a private job directory. The
 // reader runs after close. Do not hold image borrows during a suspension.
 // The parent may cancel and remove the directory before child cleanup.
-async fn sendPrivatePixels(path: string, source: Shared<Image>, header: u8[], raw: bool): Result<null, string> {
+async fn sendPrivatePixels(path: string, source: Shared<Image>, header: u8[], existing: bool): Result<null, string> {
+    const raw = header.length == 0;
     const count = read(source, image => validateImage(image))?;
     const capacity = min(131072, count);
     const buffer = (unsafe allocateBlock(u64(max(2880, capacity * 4)))).address();
     if buffer == 0 { return Err(tr("Недостаточно памяти для экспорта")); }
     defer { unsafe free(unsafe fromAddress(buffer)); }
     if path.includes("\0") { return Err(tr("Проверьте название файла")); }
-    const file = unsafe openStage(path, !raw, true)?;
+    const file = unsafe openStage(path, !existing, true)?;
     const pending = share(true);
     defer { if read(pending, bit => bit) { const _ = unsafe closeStage(file, false); } }
     if !raw {

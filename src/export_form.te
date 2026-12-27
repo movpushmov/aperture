@@ -17,6 +17,8 @@ export struct ExportForm {
     xisfLevel: ProcessField;
     shuffle: ProcessField;
     error: Store<string>;
+    owner: Store<string>;
+    job: Store<int>;
 }
 
 export fn newExportForm(): ExportForm => new ExportForm {
@@ -34,7 +36,7 @@ export fn newExportForm(): ExportForm => new ExportForm {
     gzipLevel: processParameter(tr("Уровень gzip (0–9)"), "6"),
     xisfLevel: processParameter(tr("Уровень сжатия (1–100, пусто для авто)"), ""),
     shuffle: processParameter(tr("Группировать байты Float32"), "Да", ["Да", "Нет"]),
-    error: store(""),
+    error: store(""), owner: store(""), job: store(-1),
 };
 
 export fn ExportForm.extension(self: &Self): string {
@@ -57,7 +59,7 @@ fn levelOf(control: &ProcessField): Result<int | null, string> {
     };
 }
 
-export fn ExportForm.settings(self: &Self): Result<ExportSettings, string> {
+export fn ExportForm.parameters(self: &Self): Result<ExportParameters, string> {
     let params = new ExportParameters {};
 
     const ext = self.extension();
@@ -79,5 +81,9 @@ export fn ExportForm.settings(self: &Self): Result<ExportSettings, string> {
         }
     }
 
-    return settingsFor(ext, params);
+    settingsFor(ext, params)?;
+    return Ok(params);
 }
+
+export fn ExportForm.settings(self: &Self): Result<ExportSettings, string> =>
+    settingsFor(self.extension(), self.parameters()?);

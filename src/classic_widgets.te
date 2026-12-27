@@ -20,7 +20,8 @@ export fn processInput(
     key: u64,
     field: &ProcessField,
     width: float,
-    titleSize: float = 12.0
+    titleSize: float = 12.0,
+    readOnly: bool = false
 ): Node => (
     <Column gap={4.0}>
         {label(field.name, titleSize, muted)}
@@ -28,6 +29,7 @@ export fn processInput(
             background={control}
             color={ink}
             field={field.input}
+            readOnly={readOnly}
             key={key}
             label={field.name}
             padding={8.0}

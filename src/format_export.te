@@ -23,7 +23,7 @@ export fn writeExportImage(path: &string, image: &Image, mode: AtomicWriteMode, 
     scratch: string = ""): Result<null,string> {
     return match settings.kind {
         ExportKind.Fits => saveFitsWithChecksums(path, image, mode, settings.fits.checksums, scratch),
-        ExportKind.TiledFits => saveTiledFits(path,image,mode,settings.fits),
+        ExportKind.TiledFits => saveTiledFits(path,image,mode,settings.fits,scratch),
         ExportKind.Xisf => saveXisfWithOptions(path, image, mode, settings.xisf, scratch),
     };
 }

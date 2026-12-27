@@ -484,7 +484,7 @@ export fn saveXisf(path: &string, image: &Image, mode: AtomicWriteMode): Result<
 
 fn saveXisfFrames(path: &string, ids: &string[], mode: AtomicWriteMode, options: &XisfWriteOptions,
     stage: fn(int, &string, &string, &XisfWriteOptions, &XisfBlockEncoder): Result<OutputFrame, string>,
-    verify: fn(): Result<null, string>): Result<null, string> {
+    verify: fn(): Result<null, string>, scratch: string = ""): Result<null, string> {
     if ids.length == 0 { return Err("Choose at least one XISF image"); }
     let used = Map<string, bool>.make();
     for (let i = 0; i < ids.length; i += 1) {
@@ -495,7 +495,7 @@ fn saveXisfFrames(path: &string, ids: &string[], mode: AtomicWriteMode, options:
     }
     const encoder = XisfBlockEncoder.open(effectiveCodec(options), options.level)?;
     defer { encoder.close(); }
-    const temporary = createDirectory(new TempOptions {prefix: "yasip-xisf-"})?;
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-xisf-", directory: scratch})?;
     defer { const cleanup = temporary.cleanup(); }
     const directory = canonicalize(temporary.path())?;
     let planned: OutputFrame[] = [];
@@ -522,9 +522,9 @@ export fn saveXisfSetWithOptions(path: &string, frames: &LiveImage[], mode: Atom
 }
 
 export fn saveXisfSourceWithOptions(path: &string, ids: &string[], mode: AtomicWriteMode, options: &XisfWriteOptions,
-    load: fn(int): Result<Image, string>, verify: fn(): Result<null, string>): Result<null, string> {
+    load: fn(int): Result<Image, string>, verify: fn(): Result<null, string>, scratch: string = ""): Result<null, string> {
     return saveXisfFrames(path, ids, mode, options, (index, id, directory, settings, encoder) => {
         const image = load(index)?;
         return stageFrame(image, id, directory, index, settings, encoder);
-    }, verify);
+    }, verify, scratch);
 }

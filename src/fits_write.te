@@ -131,24 +131,24 @@ fn appendFrame(file: &string, image: &Image, name: &string, checksums: bool, spa
 
 export fn saveFitsWithChecksums(path: &string, image: &Image, mode: AtomicWriteMode, checksums: bool,
     scratch: string = ""): Result<null, string> {
-    if !checksums { return saveFits(path, image, mode); }
+    if !checksums { return saveFits(path, image, mode, scratch); }
     const header = checkedHeader(image, "", true, maximumFileBytes)?;
     const length = image.samples.length * 4;
     return unsafe saveFloatFile(path, image, mode, scratch, header, padded(length) - length,
         (frame, address, first, end) => unsafe fitsBlock(frame, address, first, end));
 }
 
-export fn validateFitsNames(frames: &LiveImage[]): Result<null, string> {
-    if frames.length == 0 { return Err("FITS image set is empty"); }
+export fn validateFitsIds(ids: &string[]): Result<null, string> {
+    if ids.length == 0 { return Err("FITS image set is empty"); }
     // Each nonempty image adds at least one header and one data record.
-    if frames.length > (maximumFileBytes - recordSize) / (2 * recordSize) {
+    if ids.length > (maximumFileBytes - recordSize) / (2 * recordSize) {
         return Err("FITS image set exceeds the file size limit");
     }
     let names: string[] = [];
-    names.reserve(frames.length);
-    for (let index = 0; index < frames.length; index += 1) {
+    names.reserve(ids.length);
+    for (let index = 0; index < ids.length; index += 1) {
         // CFITSIO's named HDU selection is case-insensitive.
-        names.push(toLowerCase(fitsNameAlias(frames[index].id)?));
+        names.push(toLowerCase(fitsNameAlias(ids[index])?));
     }
     sort(names);
     for (let index = 1; index < names.length; index += 1) {
@@ -157,23 +157,44 @@ export fn validateFitsNames(frames: &LiveImage[]): Result<null, string> {
     return Ok(null);
 }
 
-export fn saveFitsSet(path: &string, frames: &LiveImage[], mode: AtomicWriteMode, checksums: bool): Result<null, string> {
-    validateFitsNames(frames)?;
-    const staging = createFile(new TempOptions {prefix: "yasip-mef-", suffix: ".part"})?;
+export fn frameIds(frames: &LiveImage[]): string[] {
+    let ids: string[] = [];
+    ids.reserve(frames.length);
+    for (let i = 0; i < frames.length; i += 1) { ids.push(frames[i].id); }
+    return ids;
+}
+
+export fn validateFitsNames(frames: &LiveImage[]): Result<null, string> => validateFitsIds(frameIds(frames));
+
+// Share HDU validation, scratch ownership and final publication between
+// in-memory sets and the editor worker's one-at-a-time frame reader.
+export fn writeFitsSequence(path: &string, ids: &string[], mode: AtomicWriteMode, checksums: bool, scratch: &string,
+    append: &fn(&string, int, &string, int): Result<int, string>): Result<null, string> {
+    validateFitsIds(ids)?;
+    const staging = createFile(new TempOptions {prefix: "yasip-mef-", suffix: ".part", directory: scratch})?;
     defer { reportFailure(staging.cleanup()); }
     const temporary = canonicalize(staging.path())?;
     const primary = emptyFitsPrimary(checksums)?;
     appendBytes(temporary, primary)?;
     let bytes = primary.length;
-    for (let index = 0; index < frames.length; index += 1) {
-        const frame = &frames[index];
-        const name = frame.id;
-        const remaining = maximumFileBytes - bytes;
-        match read(frame.image, image => appendFrame(temporary, image, name, checksums, remaining)) {
+    for (let index = 0; index < ids.length; index += 1) {
+        const name = ids[index];
+        match append(temporary, index, name, maximumFileBytes - bytes) {
             Ok(length) => { bytes += length; },
             Err(error) => { return Err("FITS HDU " + toString(index + 1) + " (" + name + "): " + error); },
-        };
+        }
     }
     copyFileAtomic(path, temporary, bytes, mode)?;
     return Ok(null);
 }
+
+export fn saveFitsSet(path: &string, frames: &LiveImage[], mode: AtomicWriteMode, checksums: bool): Result<null, string> =>
+    writeFitsSequence(path, frameIds(frames), mode, checksums, "", (file, index, name, available) =>
+        read(frames[index].image, image => appendFrame(file, image, name, checksums, available)));
+
+export fn saveFitsSource(path: &string, ids: &string[], mode: AtomicWriteMode, checksums: bool,
+    load: &fn(int): Result<Image, string>, scratch: &string): Result<null, string> =>
+    writeFitsSequence(path, ids, mode, checksums, scratch, (file, index, name, available) => {
+        const frame = load(index)?;
+        return appendFrame(file, frame, name, checksums, available);
+    });

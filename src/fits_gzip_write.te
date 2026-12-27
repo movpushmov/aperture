@@ -5,10 +5,11 @@ import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
 import {TempOptions, createFile} from "std/fs/temp";
 import {min} from "std/math";
 import {read} from "std/memory";
+import {parent} from "std/path";
 import {codeUnitAt, padEnd, padStart, startsWith, toString} from "std/text";
 import {cardKey, maximumFileBytes, replacedCard} from "./fits";
 import {fitsChecksum, foldFitsChecksum} from "./fits_checksum_core";
-import {emptyFitsPrimary, encodeFitsHeader, fitsNameCards, validateFitsNames} from "./fits_write";
+import {emptyFitsPrimary, encodeFitsHeader, fitsNameCards, frameIds, writeFitsSequence} from "./fits_write";
 import {appendFitsMetadata} from "./fits_write_names";
 import {Image, float32Bits, validateImage} from "./image";
 import {LiveImage} from "./image_views";
@@ -141,7 +142,7 @@ fn appendImage(path: &string, image: &Image, id: &string, options: &FitsTileOpti
     const rows = across * down * image.channels;
     const tableBytes = i64(rows) * 8;
     if tableBytes + i64(block) > i64(remaining) { return Err("Compressed FITS tile table exceeds the file size limit"); }
-    const staging = createFile(new TempOptions {prefix:"yasip-heap-",suffix:".part"})?;
+    const staging = createFile(new TempOptions {prefix:"yasip-heap-",suffix:".part",directory:parent(path)? ?? ""})?;
     defer { reportFailure(staging.cleanup()); }
     let heap = new Heap {path:canonicalize(staging.path())?};
     let table: u8[] = []; table.reserve(int(tableBytes));
@@ -180,8 +181,9 @@ fn appendImage(path: &string, image: &Image, id: &string, options: &FitsTileOpti
     return Ok(int(total));
 }
 
-export fn saveTiledFits(path: &string, image: &Image, mode: AtomicWriteMode, options: &FitsTileOptions): Result<null,string> {
-    const staging = createFile(new TempOptions {prefix:"yasip-fz-",suffix:".part"})?;
+export fn saveTiledFits(path: &string, image: &Image, mode: AtomicWriteMode, options: &FitsTileOptions,
+    scratch: string = ""): Result<null,string> {
+    const staging = createFile(new TempOptions {prefix:"yasip-fz-",suffix:".part",directory:scratch})?;
     defer { reportFailure(staging.cleanup()); }
     const temp = canonicalize(staging.path())?;
     const primary = emptyFitsPrimary(options.checksums)?;
@@ -191,22 +193,13 @@ export fn saveTiledFits(path: &string, image: &Image, mode: AtomicWriteMode, opt
     return Ok(null);
 }
 
-export fn saveTiledFitsSet(path: &string, frames: &LiveImage[], mode: AtomicWriteMode, options: &FitsTileOptions): Result<null,string> {
-    validateFitsNames(frames)?;
-    const staging = createFile(new TempOptions {prefix:"yasip-fz-mef-",suffix:".part"})?;
-    defer { reportFailure(staging.cleanup()); }
-    const temp = canonicalize(staging.path())?;
-    const primary = emptyFitsPrimary(options.checksums)?;
-    appendBytes(temp,primary)?;
-    let written = primary.length;
-    for (let i = 0; i < frames.length; i += 1) {
-        const id = frames[i].id;
-        const remaining = maximumFileBytes - written;
-        match read(frames[i].image, image => appendImage(temp,image,id,options,remaining)) {
-            Ok(size) => { written += size; },
-            Err(error) => { return Err("FITS HDU " + toString(i+1) + " (" + id + "): " + error); },
-        }
-    }
-    copyFileAtomic(path,temp,written,mode)?;
-    return Ok(null);
-}
+export fn saveTiledFitsSet(path: &string, frames: &LiveImage[], mode: AtomicWriteMode, options: &FitsTileOptions): Result<null,string> =>
+    writeFitsSequence(path, frameIds(frames), mode, options.checksums, "", (file, index, name, available) =>
+        read(frames[index].image, image => appendImage(file, image, name, options, available)));
+
+export fn saveTiledFitsSource(path: &string, ids: &string[], mode: AtomicWriteMode, options: &FitsTileOptions,
+    load: &fn(int): Result<Image, string>, scratch: &string): Result<null, string> =>
+    writeFitsSequence(path, ids, mode, options.checksums, scratch, (file, index, name, available) => {
+        const frame = load(index)?;
+        return appendImage(file, frame, name, options, available);
+    });

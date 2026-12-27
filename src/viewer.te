@@ -8,7 +8,11 @@ import {InteractionDelay, postpone, remainingMillis, noteInput} from "./interact
 import {nameSheet} from "./aperture/sheet-backdrop";
 import {checkDraft, cancelTask} from "./aperture/session";
 import {scaleWindow, localizeWindow} from "./aperture/compute";
-import {FileMetadata} from "std/fs";
+import {FileMetadata, canonicalize} from "std/fs";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {checkExportTarget, publishExport} from "./atomic_publish";
+import {EditorExport} from "./aperture/editor-export";
+import {stageEditorOutput} from "./aperture/export-worker";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {eprint} from "std/io";
 import {isFinite, max, min} from "std/math";
@@ -37,7 +41,7 @@ import {AstroFormat, AstroFrame, AstroSource, astroFormatName, astroSource, save
 import {embeddedViewId} from "./documents_ids";
 import {ExportForm, newExportForm} from "./export_form";
 import {ProcessField, processParameter} from "./process_field";
-import {writeExportFrames} from "./format_export";
+import {ExportParameters} from "./export_parameters";
 import {Image} from "./image";
 import {Document, DocumentMask, Documents, OpenDocument, RevisionPreview, availableId, canMask, cancelDocumentJob, clearMaskOverlay, closeDocuments,
     closeOpenDocument, defaultMidtone, displayImage, fileStem, findDocument, finishImage, makeBackdrop, openImage, otherViews, prepareImage, preparePixels,
@@ -70,7 +74,7 @@ import {loadQualityReport} from "./quality_report";
 import {QualityInput, QualityReport} from "./quality_report_types";
 import {QualityReview, newQualityReview, qualityReviewNode} from "./quality_review";
 import {ProcessChoice, ProcessId, builtInProcesses, parametersFor, parseImageProcess} from "./processes";
-import {applyStretch} from "./tone";
+import {DisplayRange, applyStretch} from "./tone";
 import {supportsImage, supportsWorkspace} from "./plugins/admission";
 import {PluginParameter, parameterValue} from "./plugins/bundle";
 import {ExampleSelection, PluginInfo, PluginReplacement, installPlugin, listPlugins, removePlugin,
@@ -526,6 +530,7 @@ fn showDocuments(viewer: &Viewer) {
     viewer.processes.value.visible = false;
     viewer.historyVisible.value = false;
     viewer.choosingMask.value = false;
+    match viewer.exportForm.value { form: ExportForm => { cancelFrameSave(viewer, form); }, null => {}, }
     viewer.exportForm.value = null;
     clearNavigation(viewer);
     viewer.documentsVisible.value = true;
@@ -849,31 +854,129 @@ fn stackDialog(viewer: &Viewer, form: &StackForm, size: &WindowSize): Node {
     }
 }
 
-fn saveDocumentAs(viewer: &Viewer, stretched: bool, format: AstroFormat) {
-    match selectedImage(viewer) {
-        active: Document => {
-            const range = clone(active.range);
-            const midtone = active.linear ? 0.5 : active.midtone;
-            const source = clone(active.source);
-            const suggested = (stretched ? "stretched" : "image-copy") + (format == AstroFormat.Fits ? ".fits" : ".xisf");
-            const result = documentDialogs().withSaveFile(suggested, path => {
-                const destination = clone(path);
-                return read(source, image => {
-                    if stretched {
-                        const output = applyStretch(image, range, midtone)?;
-                        return saveAstroImage(destination, output, format, AtomicWriteMode.CreateNew);
-                    }
-                    return saveAstroImage(destination, image, format, AtomicWriteMode.CreateNew);
-                });
-            });
-            match &result {
-                Ok(_) => { viewer.status.value = astroFormatName(format) + tr(" сохранён"); },
-                _ => {},
-            };
-            dialogStatus(viewer, result);
-        },
+struct FrameSave {
+    frames: LiveImage[];
+    options: EditorExport;
+    filename: string;
+    completed: string;
+    form: ExportForm | null = null;
+}
+
+fn clearPending(form: &(ExportForm | null), revision: int) {
+    match &form {
+        fields: ExportForm => { if fields.job.value == revision { fields.owner.value = ""; fields.job.value = -1; } },
         null => {},
+    }
+}
+
+fn cancelFrameSave(viewer: &Viewer, form: &ExportForm) {
+    const id = form.owner.value;
+    if id == "" { return; }
+    const doc = findDocument(viewer.documents.value, id);
+    if doc != null && form.job.value == doc.generation.value {
+        cancelDocumentJob(doc);
+        setDocumentStatus(viewer, doc, tr("Обработка отменена"));
+    }
+    form.owner.value = "";
+    form.job.value = -1;
+}
+
+fn publishFrameSave(file: &string, destination: &string, job: &FrameSave): Result<null, string> {
+    // A user can still type .fz in the single-frame FITS picker. Only
+    // this explicit format change after preparation needs recoding inside
+    // the picker's grant. The FITS.fz export form takes the worker path.
+    if !job.options.series && job.options.suffix == ".fits" && endsWith(toLowerCase(destination), ".fz") {
+        checkExportTarget(destination)?;
+        const spec = clone(job.options);
+        return read(job.frames[0].image, image => {
+            match &spec.stretch {
+                range: DisplayRange => {
+                    const stretched = applyStretch(image, range, spec.midtone)?;
+                    return saveAstroImage(destination, stretched, AstroFormat.Fits, AtomicWriteMode.CreateNew);
+                }, null => { return saveAstroImage(destination, image, AstroFormat.Fits, AtomicWriteMode.CreateNew); },
+            }
+        });
+    }
+    return publishExport(file, destination);
+}
+
+async fn writeFrameSave(viewer: Viewer, owner: OpenDocument, revision: int, job: FrameSave, graph: bool): Result<bool, string> {
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-editor-save-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const root = canonicalize(temporary.path())?;
+    const file = (await ownFuture(stageEditorOutput(clone(viewer.graph.workers.files), root, clone(job.frames), clone(job.options))))?;
+    // Don't open a late save panel over another image, project or graph.
+    if owner.closed.value || owner.generation.value != revision || viewer.documents.value.activeId != owner.id ||
+        viewer.graphVisible.value != graph { return Ok(false); }
+    match &job.form {
+        form: ExportForm => { if !viewer.documentsVisible.value || form.job.value != revision { return Ok(false); } },
+        null => {},
+    }
+    const result = documentDialogs().withSaveFile(job.filename, path => publishFrameSave(file, path, job));
+    return match result {
+        Ok(_) => Ok(true),
+        Err(reason) => match reason {
+            DocumentDialogError.Cancelled => Ok(false),
+            DocumentDialogError.Unavailable => Err(tr("Системный диалог недоступен")),
+            DocumentDialogError.Failed(message) => Err(message),
+        },
     };
+}
+
+async fn runFrameSave(viewer: Viewer, owner: OpenDocument, revision: int, job: FrameSave, graph: bool, previous: string): null {
+    defer { clearPending(job.form, revision); }
+    await sleep(1);
+    const result = await ownFuture(writeFrameSave(clone(viewer), clone(owner), revision, clone(job), graph));
+    if owner.closed.value || owner.generation.value != revision { return null; }
+    reportFailure(owner.task.set(null));
+    match result {
+        Ok(saved) => {
+            if saved && job.form != null {
+                viewer.exportForm.value = null;
+                viewer.documentsVisible.value = false;
+            }
+            setDocumentStatus(viewer, owner, saved ? job.completed : previous);
+        },
+        Err(reason) => {
+            match &job.form {
+                form: ExportForm => { form.error.value = reason; setDocumentStatus(viewer, owner, previous); },
+                null => { setDocumentStatus(viewer, owner, reason); },
+            }
+        },
+    }
+    return null;
+}
+
+fn startFrameSave(viewer: &Viewer, owner: &OpenDocument, job: FrameSave) {
+    if owner.closed.value { return; }
+    if owner.task.value != null {
+        match &job.form {
+            form: ExportForm => { if form.job.value < 0 { form.error.value = tr("Дождитесь завершения текущей операции"); } },
+            null => {},
+        }
+        return;
+    }
+    const revision = owner.generation.value + 1;
+    match &job.form {
+        form: ExportForm => { form.owner.value = owner.id; form.job.value = revision; form.error.value = ""; },
+        null => {},
+    }
+    const previous = owner.caption.value;
+    owner.generation.value = revision;
+    setDocumentStatus(viewer, owner, tr("Подготовка файла…"));
+    owner.task.value = runFrameSave(clone(viewer), clone(owner), revision, job, viewer.graphVisible.value, previous);
+}
+
+fn saveDocumentAs(viewer: &Viewer, stretched: bool, format: AstroFormat) {
+    const owner = activeDocument(viewer);
+    if owner == null { return; }
+    const active = owner.image.value;
+    const suffix = format == AstroFormat.Fits ? ".fits" : ".xisf";
+    let options = new EditorExport {suffix: suffix, options: new ExportParameters {}};
+    if stretched { options.stretch = clone(active.range); options.midtone = active.linear ? 0.5 : active.midtone; }
+    startFrameSave(viewer, owner, new FrameSave {
+        frames: [new LiveImage {id: owner.id, image: clone(active.source)}], options: options,
+        filename: (stretched ? "stretched" : "image-copy") + suffix, completed: astroFormatName(format) + tr(" сохранён")});
 }
 
 fn saveDocument(viewer: &Viewer, stretched: bool) { saveDocumentAs(viewer, stretched, AstroFormat.Fits); }
@@ -902,9 +1005,9 @@ fn changePreview(viewer: &Viewer, toggleMode: bool, midtone: float) {
     };
 }
 
-fn action(id: u64, value: string, width: float, emphasized: bool, click: fn(): void): Node {
+fn action(id: u64, value: string, width: float, emphasized: bool, click: fn(): void, disabled: bool = false): Node {
     return (new Button {
-        key: id, value: value, onClick: click, width: width,
+        key: id, value: value, onClick: click, width: width, disabled: disabled,
         size: 13.0, padding: 10.0, radius: 7.0, align: Align.Center,
         color: emphasized ? workspace : ink, background: emphasized ? primary : control,
     }).render();
@@ -1657,9 +1760,9 @@ fn parameterLabel(value: &string): string {
     };
 }
 
-fn processField(field: &ProcessField, index: int, width: float): Node {
+fn processField(field: &ProcessField, index: int, width: float, locked: bool = false): Node {
     if field.choices.length == 0 {
-        return processInput(u64(300 + index), field, width, 13.0);
+        return processInput(u64(300 + index), field, width, 13.0, locked);
     }
     const input = clone(field.input);
     let children: Node[] = [label(field.name, 13.0, muted)];
@@ -1675,7 +1778,7 @@ fn processField(field: &ProcessField, index: int, width: float): Node {
             used = 0.0;
         }
         options.pushMove(action(u64(320 + index * 8 + option), title, buttonWidth, value == selected,
-            () => { input.value = value; }));
+            () => { input.value = value; }, locked));
         used += buttonWidth + (used == 0.0 ? 0.0 : 4.0);
     }
     children.pushMove((new Row {gap: 4.0, children: options}).render());
@@ -1683,33 +1786,17 @@ fn processField(field: &ProcessField, index: int, width: float): Node {
 }
 
 fn exportDocuments(viewer: &Viewer, form: &ExportForm) {
-    const settings = match form.settings() { Ok(value) => value, Err(reason) => { form.error.value = reason; return; }, };
+    if form.job.value >= 0 { return; }
+    const options = match form.parameters() { Ok(value) => value, Err(reason) => { form.error.value = reason; return; }, };
     const book = viewer.documents.value;
-    let frames: LiveImage[] = [];
+    const owner = findDocument(book, book.activeId);
+    if owner == null { form.error.value = tr("Нет открытых кадров"); return; }
     const all = form.scope.input.value == "Все кадры";
-    if all { frames = otherViews(book, ""); }
-    else {
-        match findDocument(book, book.activeId) {
-            owner: OpenDocument => { frames.pushMove(new LiveImage {id:owner.id, image:owner.image.value.source}); }, null => {},
-        };
-    }
-    if frames.length == 0 { form.error.value = tr("Нет открытых кадров"); return; }
-    form.error.value = "";
-    const count = frames.length;
-    const filename = (all ? "images" : book.activeId) + form.extension();
-    const result = documentDialogs().withSaveFile(filename, path => writeExportFrames(path, frames, AtomicWriteMode.CreateNew, settings));
-    match result {
-        Ok(_) => {
-            viewer.exportForm.value = null;
-            viewer.documentsVisible.value = false;
-            viewer.status.value = tr("Экспортировано кадров · ") + toString(count);
-        },
-        Err(reason) => { match reason {
-            DocumentDialogError.Cancelled => {},
-            DocumentDialogError.Unavailable => { form.error.value = tr("Системный диалог недоступен"); },
-            DocumentDialogError.Failed(message) => { form.error.value = message; },
-        }; },
-    };
+    const frames = all ? otherViews(book, "") : [new LiveImage {id: owner.id, image: owner.image.value.source}];
+    const settings = new EditorExport {suffix: form.extension(), options: options, series: true};
+    startFrameSave(viewer, owner, new FrameSave {frames: clone(frames), options: settings, form: clone(form),
+        filename: (all ? "images" : book.activeId) + form.extension(),
+        completed: tr("Экспортировано кадров · ") + toString(frames.length)});
 }
 
 fn exportDialog(viewer: &Viewer, form: &ExportForm, size: &WindowSize): Node {
@@ -1717,21 +1804,26 @@ fn exportDialog(viewer: &Viewer, form: &ExportForm, size: &WindowSize): Node {
     const fields = clone(form);
     const width = min(672.0, size.width - 32.0);
     const inside = width - 48.0;
-    let controls: Node[] = [processField(form.scope, 180, inside), processField(form.format, 181, inside)];
+    const locked = form.job.value >= 0;
+    const back = () => {
+        if fields.job.value >= 0 { cancelFrameSave(target, fields); }
+        else { target.exportForm.value = null; }
+    };
+    let controls: Node[] = [processField(form.scope, 180, inside, locked), processField(form.format, 181, inside, locked)];
     const ext = form.extension();
     if ext == ".xisf" {
-        controls.pushMove(processField(form.xisfCodec, 182, inside));
-        controls.pushMove(processField(form.xisfChecksum, 183, inside));
+        controls.pushMove(processField(form.xisfCodec, 182, inside, locked));
+        controls.pushMove(processField(form.xisfChecksum, 183, inside, locked));
         if form.xisfCodec.input.value != "none" {
-            controls.pushMove(processField(form.shuffle, 184, inside));
-            controls.pushMove(processField(form.xisfLevel, 185, inside));
+            controls.pushMove(processField(form.shuffle, 184, inside, locked));
+            controls.pushMove(processField(form.xisfLevel, 185, inside, locked));
         }
     } else {
-        controls.pushMove(processField(form.fitsChecksum, 186, inside));
+        controls.pushMove(processField(form.fitsChecksum, 186, inside, locked));
         if ext == ".fits.fz" {
-            controls.pushMove(processField(form.gzipCodec, 187, inside));
-            controls.pushMove(processField(form.tile, 188, inside));
-            controls.pushMove(processField(form.gzipLevel, 189, inside));
+            controls.pushMove(processField(form.gzipCodec, 187, inside, locked));
+            controls.pushMove(processField(form.tile, 188, inside, locked));
+            controls.pushMove(processField(form.gzipLevel, 189, inside, locked));
         }
     }
     const error = form.error.value;
@@ -1741,10 +1833,11 @@ fn exportDialog(viewer: &Viewer, form: &ExportForm, size: &WindowSize): Node {
         (new Scroll {key:4031, height:height, gap:8.0, children:controls}).render()];
     if error != "" { nodes.pushMove((new Text {value:error, size:13.0, color:ink, maxLines:2}).render()); }
     nodes.pushMove((new Row {gap:8.0, height:38.0, children:[
-        action(4032, tr("Сохранить…"), 126.0, true, () => exportDocuments(target, fields)),
-        action(4033, tr("Назад"), 90.0, false, () => { target.exportForm.value = null; })]}).render());
+        action(4032, locked ? tr("Подготовка файла…") : tr("Сохранить…"), 171.0, true,
+            () => exportDocuments(target, fields), locked),
+        action(4033, locked ? tr("Отмена") : tr("Назад"), 90.0, false, clone(back))]}).render());
     return (new Dialog {key:4030, open:true, width:width, padding:16.0, gap:9.0, background:panel,
-        onDismiss:() => { target.exportForm.value = null; }, children:nodes}).render();
+        onDismiss:back, children:nodes}).render();
 }
 
 fn processDialog(viewer: &Viewer, state: &ProcessPanel, size: &WindowSize): Node {

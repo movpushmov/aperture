@@ -1841,6 +1841,8 @@ fn addStatisticsJob(messages: &mut Map<string, string>) {
 }
 
 fn addViewer(messages: &mut Map<string, string>) {
+    messages.set("Подготовка файла…", "Preparing file…");
+    messages.set("Дождитесь завершения текущей операции", "Wait for the current operation to finish");
     messages.set(" · отключены несовместимые маски: ", " · incompatible masks disabled · ");
     messages.set("Маска ", "Mask ");
     messages.set(" отключена · размеры или каналы изменились", " disabled · dimensions or channels changed");

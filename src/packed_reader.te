@@ -52,6 +52,22 @@ export fn appendRaw(samples: &mut f32[], bytes: &u8[]) {
     }
 }
 
+// Synchronous reader for worker and CLI paths. The caller checks the
+// exact file size against the validated image dimensions before loading.
+export fn readRawSamples(path: &string, count: int): Result<f32[], string> {
+    let samples: f32[] = [];
+    samples.reserve(count);
+    let start = 0;
+    while start < count {
+        const length = min(65536, count - start) * 4;
+        const bytes = readFileRange(path, start * 4, length)?;
+        if bytes.length != length { return Err("Incomplete image checkpoint block"); }
+        appendRaw(samples, bytes);
+        start += length / 4;
+    }
+    return Ok(samples);
+}
+
 // Offset zero denotes raw little-endian, unfiltered history samples.
 // Worker FITS has at least one header record and normalizes infinities.
 export async fn readPrivateFrame(path: string, size: int, offset: int, shape: Image): Result<Shared<Image>, string> {

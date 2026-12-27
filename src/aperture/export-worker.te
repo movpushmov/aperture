@@ -11,6 +11,8 @@ import {parseBatchJson} from "../batch_manifest";
 import {tr} from "../localization";
 import {dispatchJob, WorkerLane} from "./live-worker";
 import {exportProject} from "./documents";
+import {EditorExport, prepareEditorOutput, releaseFrameInputs, stageEditorFrames} from "./editor-export";
+import {LiveImage} from "../image_views";
 import {GraphProject, maximumProjectBytes, saveGraphProject} from "./graph";
 import {exportFrame, imageSuffix} from "./image_export";
 
@@ -26,6 +28,7 @@ export struct ImageExport {
 export fn prepareExport(directory: &string, mode: &string): Result<null, string> {
     const input = join(directory, "request.json")?;
     const output = join(directory, "prepared")?;
+    if mode == "document" { return prepareEditorOutput(directory); }
     if mode == "image" {
         const request = parseBatchJson<ImageExport>(readFileTextBounded(input, maximumProjectBytes)?)?;
         if imageSuffix(request.format) == "" { return Err(tr("Неизвестный формат изображения")); }
@@ -50,6 +53,15 @@ export async fn stageExport(lane: WorkerLane, directory: string, mode: string): 
     // A Windows child keeps an open handle to its working directory. The
     // fallback process must not pin the temporary folder during cancellation.
     const working = parent(executablePath()?)? ?? "";
-    (await ownFuture(dispatchJob(lane, [exportFlag, directory, mode], working, null, mode == "project")))?;
+    (await ownFuture(dispatchJob(lane, [exportFlag, directory, mode], working, null, mode == "project" || mode == "document")))?;
     return join(directory, "prepared");
+}
+
+export async fn stageEditorOutput(lane: WorkerLane, directory: string, frames: LiveImage[],
+    settings: EditorExport): Result<string, string> {
+    const count = frames.length;
+    (await ownFuture(stageEditorFrames(directory, frames, settings)))?;
+    const result = (await ownFuture(stageExport(lane, directory, "document")))?;
+    (await ownFuture(releaseFrameInputs(directory, count)))?;
+    return Ok(result);
 }
