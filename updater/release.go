@@ -52,7 +52,7 @@ func newer(candidate, current string) (bool, error) {
 	return false, nil
 }
 
-func selectAsset(info releaseInfo) (string, asset, error) {
+func selectAsset(info releaseInfo, kind string) (string, asset, error) {
 	if info.Draft || info.Prerelease || !strings.HasPrefix(info.Tag, "v") {
 		return "", asset{}, errors.New(localize("Релиз не является стабильным", "This is not a stable release"))
 	}
@@ -61,7 +61,7 @@ func selectAsset(info releaseInfo) (string, asset, error) {
 	if err != nil || !ok {
 		return "", asset{}, err
 	}
-	name := "Aperture-" + next + "-" + platform + ".zip"
+	name := "Aperture-" + next + "-" + platform + "." + kind
 	want := "https://github.com/" + repository + "/releases/download/" + info.Tag + "/" + name
 	var chosen asset
 	for _, a := range info.Assets {
@@ -123,7 +123,7 @@ func get(url string, metadata bool) (io.ReadCloser, error) {
 	}
 	return response.Body, nil
 }
-func latest() (string, asset, error) {
+func latest(kind string) (string, asset, error) {
 	body, err := get("https://api.github.com/repos/"+repository+"/releases/latest", true)
 	if err != nil {
 		return "", asset{}, err
@@ -134,7 +134,7 @@ func latest() (string, asset, error) {
 	if err != nil || len(data) > 2<<20 || json.Unmarshal(data, &info) != nil {
 		return "", asset{}, errors.New(localize("Не удалось прочитать описание релиза", "Could not read the release metadata"))
 	}
-	return selectAsset(info)
+	return selectAsset(info, kind)
 }
 func download(a asset, dest string) error {
 	body, err := get(a.URL, false)
@@ -153,7 +153,7 @@ func download(a asset, dest string) error {
 		return err
 	}
 	if copyErr != nil || n != a.Size || a.Digest != "sha256:"+hex.EncodeToString(sum.Sum(nil)) {
-		return errors.New(localize("Размер или SHA-256 архива не совпадает с данными GitHub", "The archive size or SHA-256 does not match GitHub"))
+		return errors.New(localize("Размер или SHA-256 файла не совпадает с данными GitHub", "The file size or SHA-256 does not match GitHub"))
 	}
 	return nil
 }

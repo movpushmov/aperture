@@ -20,7 +20,7 @@ case "$target" in
         if [[ "$target" = Windows-x64 ]]; then
             deps+=(gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 libcairo2-dev glslang-tools xxd zstd)
         else
-            deps+=(libarchive-tools)
+            deps+=(libarchive-tools dpkg-dev desktop-file-utils)
         fi
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends "${deps[@]}"
@@ -46,3 +46,15 @@ case "$target" in
     *) exit 1 ;;
 esac
 test -s "dist/Aperture-$version-$target.zip"
+if [[ "$target" = Windows-x64 ]]; then
+    # Use Debian 13's wixl for native Windows packages on a hosted Linux build.
+    docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/src/dist" -w /src \
+        -e DEBIAN_FRONTEND=noninteractive -e PYTHONDONTWRITEBYTECODE=1 debian:trixie-slim bash -ec '
+        apt-get update -qq
+        apt-get install -y --no-install-recommends python3 wixl msitools nsis
+        python3 scripts/installers.py Windows-x64
+    '
+else
+    if [[ "$target" = Linux-x64 ]]; then desktop-file-validate linux/aperture.desktop; fi
+    python3 scripts/installers.py "$target"
+fi

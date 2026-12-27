@@ -1,6 +1,7 @@
 """Publish only a complete, previously tested set of GitHub release assets."""
 from pathlib import Path
 from version import version
+from distribution import artifacts
 import hashlib
 import json
 import os
@@ -29,10 +30,9 @@ def check_version(tag, published):
             raise ValueError('Refusing to replace a newer or equal stable release')
 
 def checksums(folder):
-    names = [f'Aperture-{version}-{target}.zip' for target in
-             ['Linux-x64', 'Windows-x64', 'macOS-arm64', 'source']]
+    names = artifacts(version)
     if {p.name for p in folder.iterdir()} != set(names+['SHA256SUMS']):
-        raise ValueError('Release artifact must contain exactly four archives and SHA256SUMS')
+        raise ValueError('Release must contain four archives, four installers, and SHA256SUMS')
     hashes = {}
     for name in names+['SHA256SUMS']:
         file = folder/name

@@ -47,9 +47,9 @@ class PublishTests(TestCase):
         self.sha = 'e' * 40
         self.tag = 'v' + publish.version
         hashes = []
-        for kind in sorted([*release.targets, 'source']):
-            file = self.folder/f'Aperture-{publish.version}-{kind}.zip'
-            file.write_bytes(kind.encode())
+        for name in release.artifacts(publish.version):
+            file = self.folder/name
+            file.write_bytes(name.encode())
             hashes.append(hashlib.sha256(file.read_bytes()).hexdigest() + '  ' + file.name + '\n')
         (self.folder/'SHA256SUMS').write_text(''.join(hashes))
         self.assets = [dict(name=n, digest='sha256:'+h, state='uploaded', size=(self.folder/n).stat().st_size)
@@ -86,6 +86,12 @@ class PublishTests(TestCase):
         self.transaction(self.assets[:-1], False)
         self.assets[0]['digest'] = 'sha256:'+'0'*64
         self.transaction(self.assets, False)
+
+    def test_installer_required_and_no_unverified_extras(self):
+        msi = self.folder/f'Aperture-{publish.version}-Windows-x64.msi'
+        msi.rename(self.folder/'other.msi')
+        with self.assertRaises(ValueError):
+            publish.checksums(self.folder)
 
     def test_modified_artifact_fails_locally(self):
         (self.folder/self.assets[0]['name']).write_bytes(b'corrupt')

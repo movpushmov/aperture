@@ -47,6 +47,7 @@ cp source/examples/*/*.yasip-plugin source/examples/*/*.aplugin out/Resources/Ex
 cp source/src/aperture/assets/LICENSE-M42.txt out/Resources/
 clang source/windows/icon.c -I"$cairo/include/cairo" -L"$cairo/lib" -lcairo -o assets/icon
 (cd assets && ./icon && x86_64-w64-mingw32-windres -i ../source/windows/app.rc -O coff -o app.res)
+cp assets/aperture.ico out/Resources/aperture.ico
 clang source/windows/profiles.c -I"$cms/include" -L"$cms/lib" -llcms2 -o assets/profiles
 (cd out/Resources/Profiles && "$work/assets/profiles")
 "${APERTURE_MINGW_CC:-x86_64-w64-mingw32-gcc}" -municode -Wall -O2 -s source/macos/git-reader.c -Ideps/libgit2-winhttp/ucrt64/include -Ldeps/libgit2-winhttp/ucrt64/lib -lgit2 -o out/Resources/NodeSDK/bin/git-reader.exe

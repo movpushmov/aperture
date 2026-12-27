@@ -79,7 +79,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
-          path: dist/Aperture-${{ env.RELEASE_VERSION }}-${{ matrix.target }}.zip
+          path: dist/Aperture-${{ env.RELEASE_VERSION }}-${{ matrix.target }}.*
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
@@ -106,7 +106,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-macOS-arm64
-          path: dist/Aperture-${{ env.RELEASE_VERSION }}-macOS-arm64.zip
+          path: dist/Aperture-${{ env.RELEASE_VERSION }}-macOS-arm64.*
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
@@ -167,6 +167,8 @@ jobs:
         run: |
           $archive = Get-Item dist/release/Aperture-*-Windows-x64.zip
           python windows/verify.py $archive.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python windows/verify_installer.py $archive.FullName
 
   linux:
     needs: build
@@ -184,9 +186,10 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src -e DEBIAN_FRONTEND=noninteractive debian:trixie-slim bash -ec '
             apt-get update -qq
-            apt-get install -y --no-install-recommends unzip ca-certificates xvfb xauth x11-utils fonts-dejavu-core \
-              zenity libsdl3-0 libcurl3t64-gnutls libcurl4t64 libpangocairo-1.0-0 libgssapi-krb5-2
+            apt-get install -y --no-install-recommends unzip xvfb xauth x11-utils fonts-dejavu-core \
+              ./dist/release/Aperture-*-Linux-x64.deb
             bash linux/verify.sh dist/release/Aperture-*-Linux-x64.zip
+            bash linux/verify-installer.sh
           '
 
   publish:

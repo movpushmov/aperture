@@ -1,4 +1,4 @@
-"""Assemble the public source tree and the three verified release archives."""
+"""Assemble public source, portable archives, and clean-install packages."""
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from version import root, version
@@ -12,7 +12,8 @@ import subprocess
 import sys
 import zipfile
 
-targets = ('Windows-x64', 'Linux-x64', 'macOS-arm64')
+from distribution import artifacts, check_installer, installers, targets
+
 top_files = {'.gitattributes', '.gitignore', 'LICENSE', 'README.md', 'README.ru.md',
              'APERTURE-NODES.md', 'PLUGINS.md', 'project.json',
              'build-macos.sh', 'build-windows.sh', 'build-linux.sh'}
@@ -140,12 +141,18 @@ def main():
             check_build(target, dist/name)
             shutil.copyfile(dist/name, staging/name)
             print('Verified', name, flush=True)
-        lines = [hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in sorted(staging.glob('*.zip'))]
+            for package in installers(version, target):
+                check_installer(dist/package)
+                shutil.copyfile(dist/package, staging/package)
+                print('Verified', package, flush=True)
+        lines = [hashlib.sha256((staging/name).read_bytes()).hexdigest()+'  '+name+'\n'
+                 for name in artifacts(version)]
         (staging/'SHA256SUMS').write_text(''.join(lines))
         output = dist/'release'
         if output.exists():
-            if output.is_symlink() or any(not p.is_file() or not (p.name == 'SHA256SUMS' or
-                re.fullmatch(r'Aperture-\d+\.\d+\.\d+-(?:macOS-arm64|Windows-x64|Linux-x64|source)\.zip',p.name))
+            if output.is_symlink() or any(p.is_symlink() or not p.is_file() or not (p.name == 'SHA256SUMS' or
+                re.fullmatch(r'Aperture-\d+\.\d+\.\d+-(?:(?:macOS-arm64|Windows-x64|Linux-x64|source)\.zip|'
+                             r'Windows-x64\.(?:msi|exe)|Linux-x64\.deb|macOS-arm64\.dmg)', p.name))
                 for p in output.iterdir()):
                 raise ValueError('Move unrelated files out of dist/release before packaging')
             output.rename(Path(temp)/'previous')

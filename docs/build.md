@@ -68,6 +68,18 @@ export APERTURE_VERSION="$(python3 scripts/version.py)"
 
 On Windows, run `python windows/verify.py` followed by the Windows archive path. On Debian 13, install the [desktop dependencies](../README.md), `unzip`, `xvfb`, `xauth`, `x11-utils` and `fonts-dejavu-core`. Run `bash linux/verify.sh` followed by the Linux archive path.
 
+## Build clean-install packages
+
+Each installer is built from the corresponding tested ZIP in dist. Run the installer script on the host used to package that platform.
+
+| Output | Host | Command |
+| --- | --- | --- |
+| EXE and MSI | Debian 13 with Python, wixl, msitools and NSIS | `python3 scripts/installers.py Windows-x64` |
+| DEB | Linux with Python and dpkg-deb | `python3 scripts/installers.py Linux-x64` |
+| DMG | macOS with Python and hdiutil | `python3 scripts/installers.py macOS-arm64` |
+
+The Windows wizard embeds the same MSI offered to managed desktops. Windows Installer owns the files and Start menu shortcut in either case. The release job checks them by installing and removing each variant on a clean Windows runner. Debian installs dependencies through APT and verifies the CLI and compiler before removal. macOS mounts the image read-only, checks the application signature and verifies the Applications shortcut.
+
 ## Publish a stable release
 
 1. Open [Actions → Release](https://github.com/movpushmov/aperture/actions/workflows/release.yml), select **Run workflow** and keep the default branch selected.
@@ -76,8 +88,8 @@ On Windows, run `python windows/verify.py` followed by the Windows archive path.
 
 All jobs use GitHub-hosted machines. The [SDK setup](../scripts/hosted-sdk.sh) downloads Teyra from the pinned v0.3.10 assets and checks their SHA-256 digests before extraction. Keep that release available. To upgrade the compiler, update the SDK version and hashes together, then test with **Publish** cleared.
 
-The [workflow](../.github/workflows/release.yml) uses Apple Silicon for the macOS build and Ubuntu for the Windows and Linux builds. It runs Teyra tests, exercises the Windows build on Windows and opens the Linux build on Debian 13. The `aperture-release` artifact contains all three ZIPs, source and `SHA256SUMS` for 14 days.
+The [workflow](../.github/workflows/release.yml) uses Apple Silicon for the macOS build and Ubuntu for the Windows and Linux builds. It runs Teyra tests, exercises the Windows build on Windows and opens the Linux build on Debian 13. The `aperture-release` artifact contains the portable ZIPs, EXE, MSI, DMG, DEB, source archive and `SHA256SUMS` for 14 days.
 
-Only a manual run with **Publish** checked can update the branch or create a release. After the checks pass, the publishing job confirms that the branch still points to the tested commit. It commits the version files if necessary, uploads the five files to a draft, verifies their sizes and GitHub digests, then marks the release as latest. If the branch moved, start a fresh run. A failed upload leaves the draft available for inspection.
+Only a manual run with **Publish** checked can update the branch or create a release. After the checks pass, the publishing job confirms that the branch still points to the tested commit. It commits the version files if necessary, uploads all nine files to a draft, verifies their sizes and GitHub digests, then marks the release as latest. If the branch moved, start a fresh run. A failed upload leaves the draft available for inspection.
 
-Local builds use `movpushmov/aperture` by default. Set `APERTURE_REPOSITORY=owner/repository` at build time to select another public repository. Actions uses the current repository. The updater reads [the latest stable release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) and expects a tag like `v1.2.3` and an exact platform ZIP name. A checksum guards against download corruption. The current builds rely on the publishing repository for authenticity.
+Local builds use `movpushmov/aperture` by default. Set `APERTURE_REPOSITORY=owner/repository` at build time to select another public repository. Actions uses the current repository. The updater reads [the latest stable release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) and expects a tag like `v1.2.3` and a matching platform package. Portable installations and macOS use the ZIP. Windows Installer and Debian installations use MSI and DEB respectively. A checksum guards against download corruption. The current builds rely on the publishing repository for authenticity.

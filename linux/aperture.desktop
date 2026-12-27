@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Aperture
+Name[ru]=Апертура
+GenericName=Astrophotography editor
+GenericName[ru]=Редактор астрофотографий
+Comment=Process astronomical images with a node graph
+Comment[ru]=Обработка астрономических изображений с помощью графа
+Exec=/opt/aperture/Aperture %f
+Icon=aperture
+Terminal=false
+Categories=Graphics;Science;Astronomy;Photography;
+Keywords=FITS;XISF;Astrophotography;Stacking;
+StartupNotify=true

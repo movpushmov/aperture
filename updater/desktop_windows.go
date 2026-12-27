@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
@@ -33,3 +34,11 @@ func launch(root string) error {
 	return exec.Command(filepath.Join(root, "Aperture.exe")).Start()
 }
 func checkPackage(path string) error { return nil }
+
+func openInstaller(path string) error {
+	engine := filepath.Join(os.Getenv("SystemRoot"), "System32", "msiexec.exe")
+	if !filepath.IsAbs(engine) {
+		return os.ErrNotExist
+	}
+	return exec.Command(engine, "/i", path).Start()
+}

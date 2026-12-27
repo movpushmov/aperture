@@ -99,7 +99,7 @@ func TestReleaseValidation(t *testing.T) {
 	} {
 		r := release([]byte("data"))
 		change(&r)
-		if _, _, err := selectAsset(r); err == nil {
+		if _, _, err := selectAsset(r, "zip"); err == nil {
 			t.Errorf("accepted %+v", r)
 		}
 	}
@@ -142,7 +142,7 @@ func TestLatestAndInstall(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body))}, nil
 			})}
-			tag, a, err := latest()
+			tag, a, err := latest("zip")
 			if err != nil || tag != next {
 				t.Fatal(tag, err)
 			}
@@ -227,5 +227,46 @@ func TestUpdateLanguage(t *testing.T) {
 	english = true
 	if updateTitle() != "Aperture · Update" {
 		t.Fatal(updateTitle())
+	}
+}
+
+func TestManagedPackageSelection(t *testing.T) {
+	for _, example := range []struct{ platform, kind string }{{"Windows-x64", "msi"}, {"Linux-x64", "deb"}} {
+		t.Run(example.platform, func(t *testing.T) {
+			setup(t, example.platform)
+			root := t.TempDir()
+			resources := filepath.Join(root, "Resources")
+			if err := os.Mkdir(resources, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if kind, err := packageType(root); err != nil || kind != "zip" {
+				t.Fatal(kind, err)
+			}
+			file := filepath.Join(resources, "Installation")
+			if err := os.WriteFile(file, []byte(example.kind+"\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			kind, err := packageType(root)
+			if err != nil || kind != example.kind {
+				t.Fatal(kind, err)
+			}
+			info := release([]byte("test package"))
+			if _, _, err := selectAsset(info, kind); err == nil {
+				t.Fatal("a ZIP cannot replace a managed installation")
+			}
+			installer := info.Assets[0]
+			installer.Name = strings.TrimSuffix(installer.Name, "zip") + kind
+			installer.URL = strings.TrimSuffix(installer.URL, "zip") + kind
+			info.Assets = append(info.Assets, installer)
+			if _, got, err := selectAsset(info, kind); err != nil || got != installer {
+				t.Fatal(got, err)
+			}
+			if err := os.WriteFile(file, []byte("unknown"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := packageType(root); err == nil {
+				t.Fatal("unrecognized installation type")
+			}
+		})
 	}
 }

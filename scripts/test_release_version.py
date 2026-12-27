@@ -22,7 +22,7 @@ class ReleaseVersionTests(TestCase):
         self.assertEqual(choose('0.3.10', '', []), '0.3.10')
 
     def test_refuse_duplicate_downgrade_or_invalid_input(self):
-        for requested in ['0.3.10', '0.3.9', '0.03.12', '1.2.65536', '1.0', 'v1.2.3', '1.2.3\nref=main']:
+        for requested in ['0.3.10', '0.3.9', '0.03.12', '1.2.65536', '256.1.0', '1.256.0', '1.0', 'v1.2.3', '1.2.3\nref=main']:
             with self.subTest(requested=requested), self.assertRaises(ValueError):
                 choose('0.3.10', requested, self.published)
         self.published.append(dict(tag_name='v0.3.11', draft=True, prerelease=False))

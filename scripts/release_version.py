@@ -12,8 +12,8 @@ def parts(value):
     if not re.fullmatch(r'(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}', value):
         raise ValueError('Expected a stable x.y.z version')
     result = tuple(map(int, value.split('.')))
-    if max(result) > 65535:
-        raise ValueError('Version exceeds a Windows version field')
+    if max(result[:2]) > 255 or result[2] > 65535:
+        raise ValueError('Version exceeds the Windows Installer limit of 255.255.65535')
     return result
 
 

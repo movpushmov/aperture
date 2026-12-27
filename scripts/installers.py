@@ -1,0 +1,191 @@
+"""Build native installers from the exact portable ZIPs shipped in the release."""
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+
+from distribution import check_installer, installers, targets
+from version import root, version
+
+# Stable across releases. Different physical file paths get different component IDs.
+upgrade = uuid.UUID('4310fd4a-c83e-43af-98be-31bd2782a003')
+dist = root / 'dist'
+
+
+def run(*args, cwd=None):
+    subprocess.run(args, cwd=cwd, check=True)
+
+
+def unpack(archive, destination, top):
+    seen = set()
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            path = PurePosixPath(info.filename)
+            key = info.filename.casefold()
+            if (len(path.parts) < 2 or path.parts[0] != top or '..' in path.parts or
+                    path.as_posix() != info.filename or '\\' in info.filename or ':' in info.filename or
+                    key in seen or (info.external_attr >> 16) & 0o170000 != 0o100000):
+                raise ValueError('Invalid ZIP member: ' + info.filename)
+            seen.add(key)
+            target = Path(z.extract(info, destination))
+            target.chmod(0o755 if (info.external_attr >> 16) & 0o111 else 0o644)
+    return destination / top
+
+
+def macos(archive, work):
+    payload = work / 'volume'
+    app = unpack(archive, payload, 'Aperture.app')
+    if (app / 'Contents/Resources/Aperture.version').read_text().strip() != version:
+        raise ValueError('Unexpected macOS version')
+    run('codesign', '--verify', '--deep', '--strict', app)
+    (payload / 'Applications').symlink_to('/Applications')
+    image = work / 'install.dmg'
+    run('hdiutil', 'create', '-quiet', '-fs', 'HFS+', '-volname', 'Aperture',
+        '-srcfolder', payload, '-format', 'UDZO', image)
+    run('hdiutil', 'verify', '-quiet', image)
+    mount = work / 'mounted'
+    mount.mkdir()
+    run('hdiutil', 'attach', '-readonly', '-nobrowse', '-noautoopen', '-mountpoint', mount, image)
+    try:
+        run('codesign', '--verify', '--deep', '--strict', mount / 'Aperture.app')
+        if os.readlink(mount / 'Applications') != '/Applications':
+            raise ValueError('Missing Applications shortcut')
+    finally:
+        run('hdiutil', 'detach', mount)
+    return {'dmg': image}
+
+
+def desktop(archive, work, extension):
+    app = unpack(archive, work, 'Aperture')
+    resources = app / 'Resources'
+    if (resources / 'Aperture.version').read_text().strip() != version:
+        raise ValueError('Mismatched installer version')
+    with (resources / 'Installation').open('x', encoding='ascii') as marker:
+        marker.write(extension + '\n')
+    return app
+
+
+def linux(archive, work):
+    app = desktop(archive, work, 'deb')
+    package = work / 'package'
+    for directory in ('DEBIAN', 'opt', 'usr/bin', 'usr/share/applications',
+                      'usr/share/icons/hicolor/scalable/apps', 'usr/share/doc/aperture'):
+        (package / directory).mkdir(parents=True)
+    size = sum((p.stat().st_size + 1023) // 1024 for p in app.rglob('*') if p.is_file())
+    (package / 'DEBIAN/control').write_text(f"""Package: aperture
+Version: {version}
+Architecture: amd64
+Section: science
+Priority: optional
+Maintainer: Aperture contributors <49155506+movpushmov@users.noreply.github.com>
+Installed-Size: {size}
+Homepage: https://github.com/movpushmov/aperture
+Depends: ca-certificates, libc6, libstdc++6, libgcc-s1, zenity, libsdl3-0, libcurl3t64-gnutls, libcurl4t64, libpangocairo-1.0-0, libgssapi-krb5-2, xdg-utils
+Description: Graph-based astrophotography editor
+ Process FITS and XISF images in Float32, compare branches of a graph and
+ create custom WebAssembly processing nodes with the included Teyra SDK.
+""", encoding='utf-8')
+    app.rename(package / 'opt/aperture')
+    for link, binary in [('aperture', 'Aperture'), ('aperture-cli', 'aperture-cli')]:
+        (package / 'usr/bin' / link).symlink_to('../../opt/aperture/' + binary)
+    shutil.copyfile(root / '.github/assets/aperture.svg',
+                    package / 'usr/share/icons/hicolor/scalable/apps/aperture.svg')
+    shutil.copyfile(root / 'linux/aperture.desktop', package / 'usr/share/applications/aperture.desktop')
+    shutil.copyfile(root / 'LICENSE', package / 'usr/share/doc/aperture/copyright')
+    output = work / 'install.deb'
+    run('dpkg-deb', '--root-owner-group', '-Zxz', '-z4', '--build', package, output)
+    run('dpkg-deb', '--info', output)
+    return {'deb': output}
+
+
+def make_wxs(app, number):
+    major, minor, build = map(int, number.split('.'))
+    if not (0 <= major <= 255 and 0 <= minor <= 255 and 0 <= build <= 65535):
+        raise ValueError('Windows Installer supports versions up to 255.255.65535')
+    add = ET.SubElement
+    document = ET.Element('Wix', xmlns='http://schemas.microsoft.com/wix/2006/wi')
+    product = add(document, 'Product', Id=str(uuid.uuid5(upgrade, 'version/' + number)),
+                  UpgradeCode=str(upgrade), Name='Aperture', Version=number,
+                  Language='1033', Manufacturer='Aperture Contributors')
+    add(product, 'Package', InstallerVersion='500', Compressed='yes', InstallScope='perMachine')
+    add(product, 'MajorUpgrade', DowngradeErrorMessage='A newer version of Aperture is already installed.')
+    add(product, 'Media', Id='1', Cabinet='aperture.cab', EmbedCab='yes')
+    add(product, 'Icon', Id='Aperture.ico', SourceFile='Aperture/Resources/aperture.ico')
+    add(product, 'Property', Id='ARPPRODUCTICON', Value='Aperture.ico')
+    add(product, 'Property', Id='ARPURLINFOABOUT', Value='https://github.com/movpushmov/aperture')
+    feature = add(product, 'Feature', Id='Editor', Title='Aperture', Level='1')
+    target = add(product, 'Directory', Id='TARGETDIR', Name='SourceDir')
+    add(target, 'Directory', Id='ProgramMenuFolder')
+    programs = add(target, 'Directory', Id='ProgramFiles64Folder')
+    install = add(programs, 'Directory', Id='INSTALLDIR', Name='Aperture')
+    directories = {Path('.'): install}
+    for path in sorted(app.rglob('*')):
+        rel = path.relative_to(app)
+        parent = directories[rel.parent]
+        key = uuid.uuid5(upgrade, 'file/' + rel.as_posix().casefold())
+        if path.is_dir():
+            directories[rel] = add(parent, 'Directory', Id='D' + key.hex, Name=path.name)
+            continue
+        component = add(parent, 'Component', Id='C' + key.hex, Guid=str(key), Win64='yes')
+        add(component, 'File', Id='F' + key.hex, Name=path.name,
+            KeyPath='yes', Source='Aperture/' + rel.as_posix())
+        if rel.as_posix() == 'Aperture.exe':
+            add(component, 'Shortcut', Id='StartAperture', Directory='ProgramMenuFolder',
+                Name='Aperture', Target='[INSTALLDIR]Aperture.exe',
+                WorkingDirectory='INSTALLDIR', Icon='Aperture.ico')
+        add(feature, 'ComponentRef', Id=component.attrib['Id'])
+    return ET.ElementTree(document)
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            checksum.update(chunk)
+    return checksum.digest()
+
+
+def windows(archive, work):
+    app = desktop(archive, work, 'msi')
+    make_wxs(app, version).write(work / 'install.wxs', encoding='UTF-8', xml_declaration=True)
+    run('wixl', '-a', 'x64', '-o', 'Aperture.msi', 'install.wxs', cwd=work)
+    # Check the actual cabinet, including hidden files in the compiler SDK.
+    (work / 'check').mkdir()
+    subprocess.run(['msiextract', '-C', 'check', 'Aperture.msi'], cwd=work,
+                   check=True, stdout=subprocess.DEVNULL)
+    installed = list((work / 'check').rglob('Aperture.exe'))
+    if len(installed) != 1:
+        raise ValueError('Missing MSI application')
+    folder = installed[0].parent
+    for item in app.rglob('*'):
+        if item.is_file() and digest(item) != digest(folder / item.relative_to(app)):
+            raise ValueError(f'MSI payload mismatch: {item.name}')
+    shutil.copyfile(root / 'windows/installer.nsi', work / 'installer.nsi')
+    shutil.copyfile(root / 'LICENSE', work / 'LICENSE.txt')
+    run('makensis', '-V2', '-DVERSION=' + version, 'installer.nsi', cwd=work)
+    return {'msi': work / 'Aperture.msi', 'exe': work / 'Setup.exe'}
+
+
+def main(target):
+    if target not in targets:
+        raise ValueError('Unknown installer target')
+    archive = dist / f'Aperture-{version}-{target}.zip'
+    with TemporaryDirectory(dir=dist) as tmp:
+        work = Path(tmp)
+        output = {'macOS-arm64': macos, 'Windows-x64': windows, 'Linux-x64': linux}[target](archive, work)
+        names = installers(version, target)
+        for name in names:
+            check_installer(output[Path(name).suffix[1:]])
+        for name in names:
+            output[Path(name).suffix[1:]].replace(dist / name)
+            print('Verified', name, (dist / name).stat().st_size)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])

@@ -21,7 +21,11 @@ func run(pid int) error {
 	if err := verify(root, version); err != nil {
 		return err
 	}
-	next, asset, err := latest()
+	kind, err := packageType(root)
+	if err != nil {
+		return err
+	}
+	next, asset, err := latest(kind)
 	if err != nil {
 		return err
 	}
@@ -32,6 +36,9 @@ func run(pid int) error {
 	question := fmt.Sprintf(localize("Доступна Апертура %s. Установлена версия %s. Скачать обновление с GitHub (%d МБ)?", "Aperture %s is available. You have %s. Download the update from GitHub (%d MB)?"), next, version, (asset.Size+1048575)/1048576)
 	if !message(question, true) {
 		return nil
+	}
+	if kind != "zip" {
+		return handoffInstaller(pid, asset)
 	}
 	work, err := os.MkdirTemp(filepath.Dir(root), ".aperture-update-")
 	if err != nil {
@@ -57,6 +64,17 @@ func run(pid int) error {
 	if !message(localize("Архив проверен. Сохраните проект и закройте все окна Апертуры. Нажмите ОК, чтобы установить ", "Archive verified. Save your work and close all Aperture windows. Click OK to install version ")+next+localize(" и заново открыть приложение. Предыдущая версия останется рядом.", " and reopen the app. The previous version will remain next to it."), true) {
 		return nil
 	}
+	if err := waitForEditor(pid); err != nil {
+		return err
+	}
+	backup, err := replace(root, path, launch)
+	if err != nil && backup != "" {
+		clean = false
+	}
+	return err
+}
+
+func waitForEditor(pid int) error {
 	deadline := time.Now().Add(15 * time.Minute)
 	for alive(pid) {
 		if time.Now().After(deadline) {
@@ -64,11 +82,7 @@ func run(pid int) error {
 		}
 		time.Sleep(400 * time.Millisecond)
 	}
-	backup, err := replace(root, path, launch)
-	if err != nil && backup != "" {
-		clean = false
-	}
-	return err
+	return nil
 }
 
 // The editor passes its resolved display language, including a manual override.

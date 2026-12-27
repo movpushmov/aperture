@@ -34,6 +34,10 @@ func launch(root string) error {
 	}
 	return exec.Command(filepath.Join(root, "Aperture")).Start()
 }
+func openInstaller(path string) error {
+	return exec.Command("/usr/bin/xdg-open", path).Start()
+}
+
 func checkPackage(path string) error {
 	if runtime.GOOS != "darwin" {
 		return nil

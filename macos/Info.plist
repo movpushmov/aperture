@@ -4,6 +4,8 @@
 <dict>
     <key>CFBundleIdentifier</key>
     <string>local.yasip.desktop</string>
+    <key>CFBundleIconFile</key>
+    <string>Aperture.icns</string>
     <key>CFBundleName</key>
     <string>Aperture</string>
     <key>CFBundleDisplayName</key>
