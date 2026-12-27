@@ -256,3 +256,24 @@ test "XISF set export leaves the destination intact when IDs, geometry or option
     }).toBe(true);
     expect(encodeHex(readBytes(&path)?)).toBe("010203");
 }
+
+test "An uncompressed XISF block crossing a row and plane matches the reference payload" {
+    const folder = createDirectory(new TempOptions {prefix: "aperture-float-test-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const root = canonicalize(folder.path())?;
+    const path = join(root, "direct.xisf")?;
+    let image = new Image {width: 521, height: 173, channels: 3, samples: []};
+    const count = image.width * image.height * image.channels;
+    image.samples.reserve(count);
+    for (let i = 0; i < count; i += 1) { image.samples.push(f32(float(i - 128) / 121.0)); }
+    image.samples[262143] = missingSample();
+    image.samples[262144] = float32FromBits(u32(0xff800000));
+    const reference = encodeXisf(image)?;
+    saveXisfWithOptions(path, image, AtomicWriteMode.CreateNew, new XisfWriteOptions {}, root)?;
+    expect(readFileRange(path, 4096, count * 4 + 1)?).toBe(byteSpan(reference, 4096, reference.length));
+    const more = new Image {width: 1, height: 1, channels: 1, samples: [f32(0.375)]};
+    expect(saveXisf(path, more, AtomicWriteMode.CreateNew)).toBeErr();
+    expect(readFileRange(path, 4096, count * 4 + 1)?).toBe(byteSpan(reference, 4096, reference.length));
+    saveXisf(path, more, AtomicWriteMode.Replace)?;
+    expect(loadXisf(path)?.samples[0]).toBe(f32(0.375));
+}

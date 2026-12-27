@@ -19,11 +19,12 @@ export fn exportKind(path: &string): ExportKind {
     return endsWith(lower,".fz") ? ExportKind.TiledFits : ExportKind.Fits;
 }
 
-export fn writeExportImage(path: &string, image: &Image, mode: AtomicWriteMode, settings: &ExportSettings): Result<null,string> {
+export fn writeExportImage(path: &string, image: &Image, mode: AtomicWriteMode, settings: &ExportSettings,
+    scratch: string = ""): Result<null,string> {
     return match settings.kind {
-        ExportKind.Fits => saveFitsWithChecksums(path,image,mode,settings.fits.checksums),
+        ExportKind.Fits => saveFitsWithChecksums(path, image, mode, settings.fits.checksums, scratch),
         ExportKind.TiledFits => saveTiledFits(path,image,mode,settings.fits),
-        ExportKind.Xisf => saveXisfWithOptions(path,image,mode,settings.xisf),
+        ExportKind.Xisf => saveXisfWithOptions(path, image, mode, settings.xisf, scratch),
     };
 }
 

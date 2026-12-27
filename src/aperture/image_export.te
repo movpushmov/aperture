@@ -1,10 +1,10 @@
 import {tr} from "../localization";
 import {reportFailure} from "../diagnostics";
 import {canonicalize, FileKind, metadata, readFileBounded, readFileRange} from "std/fs";
-import {Pointer, bytes, free, fromAddress, readBytes} from "std/ffi";
+import {Pointer, free, fromAddress, readBytes} from "std/ffi";
 import {storeU8} from "std/raw";
-import {publishPrepared} from "./export-publish";
-import {appendPixels, flushEncoded, stagePixels} from "./packed-file";
+import {publishPrepared} from "../atomic_publish";
+import {flushEncoded, writeRaster} from "../packed_file";
 import native fn allocateStrip(bytes: u64): Pointer from "c" as "malloc";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {TempOptions, createDirectory} from "std/fs/temp";
@@ -174,25 +174,9 @@ fn withTiff<T>(image: &Image, depth: int, profile: &u8[], space: &string,
 // of pixel scratch space regardless of the frame dimensions.
 fn streamTiff(path: &string, image: &Image, depth: int, profile: &u8[], space: &string): Result<null, string> {
     const data = header(image, depth, profile, space)?;
-    const size = data.length;
-    const prefix = bytes(data).address();
-    defer { unsafe free(unsafe fromAddress(prefix)); }
-    const pixels = image.width * image.height;
-    const count = min(pixels, 262144);
-    const stride = 3 * (depth / 8);
-    const buffer = (unsafe allocateStrip(u64(count * stride))).address();
-    if buffer == 0 { return Err(tr("Недостаточно памяти для экспорта")); }
-    defer { unsafe free(unsafe fromAddress(buffer)); }
-    return stagePixels<Image>(path, image, (frame, file) => {
-        unsafe appendPixels(file, prefix, size)?;
-        const top = rowsTopDown(frame);
-        for (let start = 0; start < pixels; start += count) {
-            const end = min(pixels, start + count);
-            unsafe interleave(buffer, frame, start, end, top, depth, space);
-            unsafe appendPixels(file, buffer, (end - start) * stride)?;
-        }
-        return Ok(null);
-    });
+    const top = rowsTopDown(image);
+    return unsafe writeRaster(path, image, data, image.width * image.height, 3 * (depth / 8), 0,
+        (frame, buffer, start, end) => unsafe interleave(buffer, frame, start, end, top, depth, space));
 }
 
 unsafe fn strip16(target: u64, value: int) {
@@ -253,7 +237,7 @@ export fn withFileSuffix(path: &string, suffix: &string): string {
 export fn exportFrame(path: &string, image: &Image, format: &string, depth: int, space: string = "sRGB",
     scratch: string = ""): Result<null, string> {
     if format == "FITS" || format == "XISF" {
-        return saveAstroImage(path, image, format == "XISF" ? AstroFormat.Xisf : AstroFormat.Fits, AtomicWriteMode.CreateNew);
+        return saveAstroImage(path, image, format == "XISF" ? AstroFormat.Xisf : AstroFormat.Fits, AtomicWriteMode.CreateNew, scratch);
     }
     if imageSuffix(format) == "" { return Err(tr("Неизвестный формат изображения")); }
     const profilePath = colorProfile(space)?;

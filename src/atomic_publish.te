@@ -1,10 +1,10 @@
 // The worker closes and flushes each output in a private staging directory.
-// Only an existing project save can request a replacement. The directory owner
+// Only an explicit replace mode permits overwriting an existing file. The directory owner
 // removes the stage on return. Copy only when a volume cannot publish directly.
 import {Pointer, free, fromAddress} from "std/ffi";
 import {canonicalize, FileKind, metadata} from "std/fs";
 import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
-import {tr} from "../localization";
+import {tr} from "./localization";
 
 @cfg(os == "windows") {
     import {utf16} from "std/ffi";
@@ -23,7 +23,7 @@ import {tr} from "../localization";
 } else {
     import {utf8} from "std/ffi";
     import {parent} from "std/path";
-    import native fn replaceProject(source: Pointer, dest: Pointer): int from "c" as "rename";
+    import native fn replaceExisting(source: Pointer, dest: Pointer): int from "c" as "rename";
     import native fn linkNew(source: Pointer, dest: Pointer): int from "c" as "link";
     import native fn directoryFd(path: Pointer, flags: int): int from "c" as "open";
     import native fn syncFd(fd: int): int from "c" as "fsync";
@@ -49,7 +49,7 @@ import {tr} from "../localization";
         if fd < 0 { return Ok(false); }
         defer { const _ = unsafe closeFd(fd); }
         if mode == AtomicWriteMode.Replace {
-            if unsafe replaceProject(unsafe fromAddress(a), unsafe fromAddress(b)) != 0 { return Ok(false); }
+            if unsafe replaceExisting(unsafe fromAddress(a), unsafe fromAddress(b)) != 0 { return Ok(false); }
         } else if unsafe linkNew(unsafe fromAddress(a), unsafe fromAddress(b)) != 0 { return Ok(false); }
         if unsafe syncFd(fd) != 0 { return Err(tr("Файл создан, но не удалось синхронизировать папку")); }
         return Ok(true);

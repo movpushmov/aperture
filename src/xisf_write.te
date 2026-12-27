@@ -1,3 +1,6 @@
+import {fromAddress} from "std/ffi";
+import {storeU8} from "std/raw";
+import {saveFloatFile} from "./packed_file";
 import {XmlAttribute, XmlDocument, XmlError, XmlNode, XmlWriteOptions,
     attribute, document, element, textNode, write} from "std/data/xml";
 import {appendBytes, canonicalize, readFileRange, removeFile, writeBytes} from "std/fs";
@@ -443,10 +446,32 @@ fn publishFrames(path: &string, mode: AtomicWriteMode, directory: &string,
 }
 
 export fn saveXisfWithOptions(path: &string, image: &Image, mode: AtomicWriteMode,
-    options: &XisfWriteOptions): Result<null, string> {
-    const encoder = XisfBlockEncoder.open(effectiveCodec(options), options.level)?;
+    options: &XisfWriteOptions, scratch: string = ""): Result<null, string> {
+    const codec = effectiveCodec(options);
+    const encoder = XisfBlockEncoder.open(codec, options.level)?;
     defer { encoder.close(); }
-    const temporary = createDirectory(new TempOptions {prefix: "yasip-xisf-"})?;
+    if codec == XisfCompression.None && options.checksum == null {
+        // The uncompressed length is known before the first pixel. Emit
+        // the same aligned XML and top-down planes directly to the stage.
+        const count = validateImage(image)?;
+        const metadata = outputMetadata(image)?;
+        const flip = metadata.flipRows;
+        const frame = new OutputFrame {id: null, width: image.width, height: image.height, channels: image.channels,
+            metadata: metadata, attachment: new Attachment {length: count * 4}};
+        const prefix = filePrefix([frame], encoder.level)?;
+        return unsafe saveFloatFile(path, image, mode, scratch, prefix, 0, (source, address, first, end) => {
+            let out = address;
+            for (let i = first; i < end; i += 1) {
+                const bits = pixelBits(source, i, flip);
+                unsafe storeU8(unsafe fromAddress(out), u8(bits & u32(255)));
+                unsafe storeU8(unsafe fromAddress(out + 1), u8((bits >> 8) & u32(255)));
+                unsafe storeU8(unsafe fromAddress(out + 2), u8((bits >> 16) & u32(255)));
+                unsafe storeU8(unsafe fromAddress(out + 3), u8(bits >> 24));
+                out += 4;
+            }
+        });
+    }
+    const temporary = createDirectory(new TempOptions {prefix: "yasip-xisf-", directory: scratch})?;
     defer { const cleanup = temporary.cleanup(); }
     const directory = canonicalize(temporary.path())?;
     const frame = stageFrame(image, null, &directory, 0, options, &encoder)?;

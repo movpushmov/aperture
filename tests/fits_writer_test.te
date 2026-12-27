@@ -151,3 +151,26 @@ test "FITS file verifier includes a binary table heap and reports independent pr
         Ok(_) => false,
     }).toBe(true);
 }
+
+test "Streaming FITS spans a block, checksums the final record and preserves small Float32 differences" {
+    const folder = createDirectory(new TempOptions {prefix: "aperture-float-test-"})?;
+    defer { const cleanup = folder.cleanup(); }
+    const root = canonicalize(folder.path())?;
+    const path = join(root, "direct.fits")?;
+    let image = new Image {width: 1025, height: 257, channels: 1, samples: []};
+    const count = image.width * image.height;
+    image.samples.reserve(count);
+    for (let i = 0; i < count; i += 1) { image.samples.push(f32(float(i - 2) / 127.0)); }
+    image.samples[262143] = float32FromBits(u32(0x3f800001));
+    image.samples[262144] = float32FromBits(u32(0x3f800002));
+    saveFitsWithChecksums(path, image, AtomicWriteMode.CreateNew, true, root)?;
+    const reports = verifyFitsFile(path)?;
+    expect(reports[0].header).toBe(FitsChecksumStatus.Valid);
+    expect(reports[0].data).toBe(FitsChecksumStatus.Valid);
+    expect(loadFitsImage(path, 0)?.samples).toBe(image.samples);
+    const more = new Image {width: 1, height: 1, channels: 1, samples: [f32(1.25)]};
+    expect(saveFitsWithChecksums(path, more, AtomicWriteMode.CreateNew, true)).toBeErr();
+    expect(loadFitsImage(path, 0)?.width).toBe(1025);
+    saveFitsWithChecksums(path, more, AtomicWriteMode.Replace, true)?;
+    expect(loadFitsImage(path, 0)?.samples[0]).toBe(f32(1.25));
+}

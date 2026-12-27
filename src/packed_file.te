@@ -1,9 +1,18 @@
 // Only for files in a fresh, private export directory. Flush the packed
 // pixels (or a file closed by the native codec) before atomic publication.
 // Never open a user-selected path here, even when it does not exist yet.
-import {Pointer, free, fromAddress} from "std/ffi";
-import {min} from "std/math";
-import {tr} from "../localization";
+import {Pointer, bytes, free, fromAddress} from "std/ffi";
+import {min, max} from "std/math";
+import {canonicalize} from "std/fs";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {join} from "std/path";
+import {storeU8} from "std/raw";
+import {Image, validateImage} from "./image";
+import {reportFailure} from "./diagnostics";
+import {publishPrepared} from "./atomic_publish";
+import native fn allocateBlock(count: u64): Pointer from "c" as "malloc";
+import {tr} from "./localization";
 
 @cfg(os == "windows") {
     import {utf16, nullPointer} from "std/ffi";
@@ -99,8 +108,8 @@ import {tr} from "../localization";
 
 // Keep the input borrowed across synchronous writes. No pointer or OS
 // handle is retained by the callback. Close even if rendering fails.
-export fn stagePixels<T>(path: &string, input: &T,
-    render: &fn(&T, u64): Result<null, string>): Result<null, string> {
+fn stagePixels(path: &string, input: &Image,
+    render: &fn(&Image, u64): Result<null, string>): Result<null, string> {
     if path.includes("\0") { return Err(tr("Проверьте название файла")); }
     const file = unsafe openStage(path, true)?;
     const result = render(input, file);
@@ -113,7 +122,7 @@ export fn stagePixels<T>(path: &string, input: &T,
 }
 
 // Caller borrows file from stagePixels and owns size readable bytes.
-export unsafe fn appendPixels(file: u64, data: u64, size: int): Result<null, string> {
+unsafe fn appendPixels(file: u64, data: u64, size: int): Result<null, string> {
     if data == 0 || size <= 0 || !append(file, data, size) { return Err(tr("Не удалось подготовить файл")); }
     return Ok(null);
 }
@@ -123,4 +132,48 @@ export fn flushEncoded(path: &string): Result<null, string> {
     const file = unsafe openStage(path, false)?;
     if !unsafe closeStage(file, true) { return Err(tr("Не удалось записать ") + path); }
     return Ok(null);
+}
+
+// Render a single planar or interleaved image into a bounded scratch
+// buffer. The callback must fill exactly (end - first) * stride bytes,
+// cannot retain the pointer, and gets only a read borrow of the image.
+export unsafe fn writeRaster(path: &string, image: &Image, header: &u8[], count: int, stride: int,
+    padding: int, render: &fn(&Image, u64, int, int): void): Result<null, string> {
+    const samples = validateImage(image)?;
+    if count < 1 || count > samples || stride < 1 || stride > 6 || padding < 0 || padding >= 2880 {
+        return Err(tr("Не удалось подготовить файл"));
+    }
+    const size = header.length;
+    const prefix = bytes(header).address();
+    defer { free(fromAddress(prefix)); }
+    const block = min(count, 262144);
+    const buffer = allocateBlock(u64(max(padding, block * stride))).address();
+    if buffer == 0 { return Err(tr("Недостаточно памяти для экспорта")); }
+    defer { free(fromAddress(buffer)); }
+    return stagePixels(path, image, (frame, file) => {
+        unsafe appendPixels(file, prefix, size)?;
+        for (let start = 0; start < count; start += block) {
+            const end = min(count, start + block);
+            render(frame, buffer, start, end);
+            unsafe appendPixels(file, buffer, (end - start) * stride)?;
+        }
+        if padding > 0 {
+            for (let i = 0; i < padding; i += 1) { unsafe storeU8(unsafe fromAddress(buffer + u64(i)), u8(0)); }
+            unsafe appendPixels(file, buffer, padding)?;
+        }
+        return Ok(null);
+    });
+}
+
+// Single-frame FITS and XISF both use four bytes per sample. Close and
+// sync the stream before publication. Worker cancellation can discard
+// everything under scratch without touching the final destination.
+export unsafe fn saveFloatFile(path: &string, image: &Image, mode: AtomicWriteMode, scratch: &string,
+    header: &u8[], padding: int, render: &fn(&Image, u64, int, int): void): Result<null, string> {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-frame-", directory: scratch})?;
+    defer { reportFailure(temp.cleanup()); }
+    const file = join(canonicalize(temp.path())?, "frame")?;
+    const count = image.samples.length;
+    writeRaster(file, image, header, count, 4, padding, render)?;
+    return publishPrepared(file, path, mode, header.length + count * 4 + padding);
 }

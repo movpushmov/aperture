@@ -3,7 +3,7 @@
 // the pending snapshot for that path, including while a worker is running.
 import {FileKind, FileMetadata, canonicalize, metadata} from "std/fs";
 import {AtomicWriteMode} from "std/fs/atomic";
-import {publishPrepared} from "./export-publish";
+import {publishPrepared} from "../atomic_publish";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {clone, read, share, write} from "std/memory";
 import {join} from "std/path";

@@ -1,3 +1,6 @@
+import {fromAddress} from "std/ffi";
+import {storeU8} from "std/raw";
+import {saveFloatFile} from "./packed_file";
 import {reportFailure} from "./diagnostics";
 import {sort} from "std/collections";
 import {appendBytes, canonicalize} from "std/fs";
@@ -107,7 +110,7 @@ fn rasterBlock(image: &Image, first: int, words: int): u8[] {
     return bytes;
 }
 
-fn appendFrame(file: &string, image: &Image, name: &string, checksums: bool, space: int): Result<int, string> {
+fn checkedHeader(image: &Image, name: &string, checksums: bool, space: int): Result<u8[], string> {
     const count = validateImage(image)?;
     const size = padded(count * 4);
     if size > space - recordSize { return Err("FITS output exceeds the byte limit"); }
@@ -115,6 +118,13 @@ fn appendFrame(file: &string, image: &Image, name: &string, checksums: bool, spa
     if checksums { sum = sampleChecksum(image); }
     const header = encodeFitsHeader(frameHeader(image, name)?, sum)?;
     if header.length > space - size { return Err("FITS output exceeds the byte limit"); }
+    return Ok(header);
+}
+
+fn appendFrame(file: &string, image: &Image, name: &string, checksums: bool, space: int): Result<int, string> {
+    const header = checkedHeader(image, name, checksums, space)?;
+    const count = image.samples.length;
+    const size = padded(count * 4);
     appendBytes(file, header)?;
     let index = 0;
     while index < count {
@@ -126,14 +136,22 @@ fn appendFrame(file: &string, image: &Image, name: &string, checksums: bool, spa
     return Ok(header.length + size);
 }
 
-export fn saveFitsWithChecksums(path: &string, image: &Image, mode: AtomicWriteMode, checksums: bool): Result<null, string> {
+export fn saveFitsWithChecksums(path: &string, image: &Image, mode: AtomicWriteMode, checksums: bool,
+    scratch: string = ""): Result<null, string> {
     if !checksums { return saveFits(path, image, mode); }
-    const staging = createFile(new TempOptions {prefix: "yasip-fits-", suffix: ".part"})?;
-    defer { reportFailure(staging.cleanup()); }
-    const temporary = canonicalize(staging.path())?;
-    const size = appendFrame(temporary, image, "", true, maximumFileBytes)?;
-    copyFileAtomic(path, temporary, size, mode)?;
-    return Ok(null);
+    const header = checkedHeader(image, "", true, maximumFileBytes)?;
+    const length = image.samples.length * 4;
+    return unsafe saveFloatFile(path, image, mode, scratch, header, padded(length) - length, (frame, address, first, end) => {
+        let out = address;
+        for (let i = first; i < end; i += 1) {
+            const bits = outputWord(frame.samples[i]);
+            unsafe storeU8(unsafe fromAddress(out), u8(bits >> 24));
+            unsafe storeU8(unsafe fromAddress(out + 1), u8((bits >> 16) & u32(255)));
+            unsafe storeU8(unsafe fromAddress(out + 2), u8((bits >> 8) & u32(255)));
+            unsafe storeU8(unsafe fromAddress(out + 3), u8(bits & u32(255)));
+            out += 4;
+        }
+    });
 }
 
 export fn validateFitsNames(frames: &LiveImage[]): Result<null, string> {

@@ -18,7 +18,7 @@ import {canonicalize} from "std/fs";
 import {createDirectory, TempOptions} from "std/fs/temp";
 import {ownFuture, sleep} from "std/tasks";
 import {batchJson} from "../batch_manifest";
-import {checkExportTarget, publishExport} from "./export-publish";
+import {checkExportTarget, publishExport} from "../atomic_publish";
 import {ImageExport, stageExport} from "./export-worker";
 import {accent, blue, field, green, raised, secondary, sheet, header, ink, muted, outline, paper, surface, tint} from "./appearance";
 import {editSelection, leavePage, selectionSteps} from "./author";

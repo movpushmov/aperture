@@ -97,8 +97,9 @@ export fn AstroSource.loadFrame(self: &Self, frame: &AstroFrame): Result<Image, 
     return Ok(image);
 }
 
-export fn saveAstroImage(path: &string, image: &Image, format: AstroFormat, mode: AtomicWriteMode): Result<null, string> {
+export fn saveAstroImage(path: &string, image: &Image, format: AstroFormat, mode: AtomicWriteMode,
+    scratch: string = ""): Result<null, string> {
     const kind: ExportKind = format == AstroFormat.Xisf ? ExportKind.Xisf :
         (exportKind(path) == ExportKind.TiledFits ? ExportKind.TiledFits : ExportKind.Fits);
-    return writeExportImage(path, image, mode, new ExportSettings {kind:kind});
+    return writeExportImage(path, image, mode, new ExportSettings {kind:kind}, scratch);
 }
