@@ -1,0 +1,143 @@
+// Build as a desktop executable next to the UI library. Supply one test FITS,
+// with APERTURE_HOME set to an isolated scratch directory. No picker is opened.
+import {canonicalize, exists, metadata, readFileBounded} from "std/fs";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {eprint} from "std/io";
+import {clone} from "std/memory";
+import {join} from "std/path";
+import {args} from "std/process";
+import {createScope, scoped} from "std/reactivity";
+import {ownFuture, sleep} from "std/tasks";
+import {indexOf, toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {resetEditor} from "std/ui/forms";
+import {batchDigest, batchSubdirectory, openBatchCache, storeBatchImage} from "../src/batch_cache";
+import {Image, rowsTopDown} from "../src/image";
+import {loadFits} from "../src/fits";
+import {loadXisf} from "../src/xisf_read";
+import {GraphReport, GraphResult} from "../src/aperture/evaluate";
+import {startFile, submitFile} from "../src/aperture/files_view";
+import {imageSuffix} from "../src/aperture/image_export";
+import {GraphWorkspace, cancelTask, newGraphWorkspace, publishGraph, resetGraph, stopGraphWorkspace} from "../src/aperture/session";
+import {isGraphWorker, runGraphWorker} from "../src/aperture/worker";
+import {fieldGraph} from "./save_graph_fixture";
+
+fn same(a: &Image, b: &Image): bool {
+    if a.width != b.width || a.height != b.height || a.channels != b.channels || a.samples.length != b.samples.length {
+        return false;
+    }
+    // XISF uses a top-left origin. FITS may store the first row at the bottom.
+    const flip = rowsTopDown(a) != rowsTopDown(b);
+    for (let row = 0; row < a.height * a.channels; row += 1) {
+        const y = row % a.height;
+        const other = flip ? row + a.height - 1 - y * 2 : row;
+        for (let x = 0; x < a.width; x += 1) {
+            if a.samples[row * a.width + x] != b.samples[other * a.width + x] { return false; }
+        }
+    }
+    return true;
+}
+
+async fn finish(s: GraphWorkspace, label: string, start: u64): Result<null, string> {
+    let previous = monotonicNanos();
+    const initial = previous - start;
+    let worst = initial;
+    let ticks = 0;
+    while s.exportTask.peek() != null {
+        if previous - start > 120000000000 { return Err("Export timeout: " + s.notice.peek()); }
+        await sleep(1);
+        const now = monotonicNanos();
+        if now - previous > worst { worst = now - previous; }
+        previous = now;
+        ticks += 1;
+    }
+    eprint(label + " initialUs " + toString(initial / 1000) + " longestUs " + toString(worst / 1000) +
+        " elapsedUs " + toString((previous - start) / 1000) + " ticks " + toString(ticks));
+    if ticks == 0 { return Err("Submission did not start a background job"); }
+    return Ok(null);
+}
+
+fn open(s: &GraphWorkspace, root: &string, name: &string, format: &string) {
+    startFile(s, format == "archive" ? "export-project" : "export-image");
+    s.studio.destination.value = clone(root);
+    resetEditor(s.studio.saveName, name);
+    s.studio.exportFormat.value = clone(format);
+    s.studio.exportDepth.value = 16;
+}
+
+async fn run(path: string, size: int): Result<null, string> {
+    const scope = createScope();
+    defer { const _ = scope.dispose(); }
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-export-bench-"})?;
+    defer { const _ = temporary.cleanup(); }
+    const root = canonicalize(temporary.path())?;
+    const s = scoped<GraphWorkspace>(scope, () => newGraphWorkspace());
+    defer { stopGraphWorkspace(s); }
+    let graph = fieldGraph(size);
+    graph.nodes[0].path = canonicalize(path)?;
+    publishGraph(s, graph, true);
+    const cache = openBatchCache(batchSubdirectory(root, "cache")?)?;
+    const input = loadFits(path)?;
+    const item = storeBatchImage(cache, batchDigest("export probe")?, input)?;
+    s.report.value = new GraphReport {complete: true, total: 1, finished: 1,
+        results: [new GraphResult {id: 1, state: "ready", artifact: item}]};
+
+    open(s, root, "..\\outside", "FITS");
+    submitFile(s, "export-image", ".fits");
+    if s.exportTask.peek() != null || s.notice.peek() == "" { return Err("Accepted a path in the name field"); }
+    open(s, root, "cancel", "PNG");
+    submitFile(s, "export-image", ".png");
+    if s.exportTask.peek() == null { return Err("Nothing to cancel"); }
+    await sleep(6);
+    cancelTask(s.exportTask);
+    s.modal.value = "";
+    await sleep(12);
+    if exists(join(root, "cancel.png")?)? || s.exportTask.peek() != null { return Err("Cancellation published a file"); }
+
+    const formats = ["FITS", "XISF", "TIFF", "PNG", "JPEG", "archive"];
+    for (let i = 0; i < formats.length; i += 1) {
+        const format = formats[i];
+        const project = format == "archive";
+        const kind = project ? "export-project" : "export-image";
+        const suffix = project ? ".aproj" : imageSuffix(format);
+        const name = "М42 – кадр " + toString(i) + suffix;
+        const target = join(root, name)?;
+        open(s, root, name, format);
+        const start = monotonicNanos();
+        submitFile(s, kind, suffix);
+        submitFile(s, kind, ".duplicate");
+        (await ownFuture(finish(clone(s), format, start)))?;
+        const info = metadata(target)?;
+        if s.modal.peek() != "" || info == null || info.size <= 0 || exists(target + ".duplicate")? ||
+            indexOf(s.notice.peek(), name, 0) < 0 {
+            return Err("Missing result for " + name + ": " + s.notice.peek());
+        }
+        if format == "FITS" {
+            if !same(loadFits(target)?, input) { return Err("FITS samples changed"); }
+            open(s, root, name, format);
+            const retry = monotonicNanos();
+            submitFile(s, kind, suffix);
+            (await ownFuture(finish(clone(s), "collision", retry)))?;
+            if s.modal.peek() != kind || s.notice.peek() == "" || !same(loadFits(target)?, input) {
+                return Err("Existing file was not protected");
+            }
+        }
+        if format == "XISF" && !same(loadXisf(target)?, input) { return Err("XISF samples changed"); }
+        if project && readFileBounded(target, 256 * 1024 * 1024)?.length < 128 { return Err("Incomplete archive"); }
+    }
+    open(s, root, "discard", "archive");
+    submitFile(s, "export-project", ".aproj");
+    resetGraph(s);
+    await sleep(12);
+    if s.exportTask.peek() != null || exists(join(root, "discard.aproj")?)? { return Err("Reset left a pending export"); }
+    eprint("Float32 roundtrips, file collisions, duplicate submission, cancellation and project reset passed");
+    return Ok(null);
+}
+
+async fn main(): int {
+    const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
+    if isGraphWorker(input) { return runGraphWorker(input); }
+    if input.length != 1 && input.length != 2 { eprint("Supply a FITS file and optional --large-graph"); return 1; }
+    const nodes = input.length == 2 && input[1] == "--large-graph" ? 511 : 3;
+    return match await ownFuture(run(input[0], nodes)) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+}

@@ -358,6 +358,11 @@ fn addFilesView(messages: &mut Map<string, string>) {
     messages.set("Неизвестное действие", "Unknown action");
     messages.set("Граф добавлен в библиотеку", "Graph added to library");
     messages.set("Сохранено · ", "Saved · ");
+    messages.set("Такой файл уже есть. Выберите другое имя", "That file already exists. Choose a different name");
+    messages.set("Файл создан, но не удалось синхронизировать папку", "File created, but its folder could not be synced");
+    messages.set("Не удалось подготовить файл", "Could not prepare the file");
+    messages.set("Кодирование изображения…", "Encoding image…");
+    messages.set("Упаковка проекта…", "Packaging project…");
     messages.set("Проверьте название файла", "Check the file name");
     messages.set("Исходник", "Source");
     messages.set("Разрядность", "Bit depth");

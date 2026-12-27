@@ -201,6 +201,7 @@ export struct GraphWorkspace {
     library: Store<LibraryNode[]>;
     plugins: Store<PluginInfo[]>;
     sourceTask: Store<Future<null> | null>;
+    exportTask: Store<Future<null> | null>;
     retryFrame: Store<GraphFrameChoice | null>;
     channels: Store<SourceInput[]>;
     referenceChannel: Store<string>;
@@ -301,6 +302,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         projectName: editor(), nodeName: editor(), nodeId: editor(),
         expression: editor("$T * amount"), gitAddress: editor(),
         gitCommit: editor(), library: store<LibraryNode[]>([]), plugins: store<PluginInfo[]>([]),
+        exportTask: store<Future<null> | null>(null),
         sourceTask: store<Future<null> | null>(null), referenceChannel: store(""), channels: store<SourceInput[]>([]), retryFrame: store<GraphFrameChoice | null>(null), transferTarget: store(-1), currentCode: store(0),
         reducedMotion: clone(reducedMotion), lastSave: share(monotonicNanos()), railMotion: share(new RailMotion {}), selectionStart: share(u64(0)),
         hoveredTool: store<GraphToolHover | null>(null), toolDemos: store<ToolDemo[]>([]),
@@ -382,6 +384,7 @@ export fn stopGraphWorkspace(session: &GraphWorkspace) {
     cancelGraphRun(session);
     stopPreviewQueue(session);
     cancelTask(session.importTask);
+    cancelTask(session.exportTask);
     cancelSourceScan(session);
     hideToolHint(session);
     stopWorkers(session.workers);
@@ -446,6 +449,7 @@ fn resetGraphPresentation(session: &GraphWorkspace) {
 }
 
 export fn resetGraph(session: &GraphWorkspace) {
+    cancelTask(session.exportTask);
     cancelSourceScan(session);
     cancelGraphRun(session);
     stopPreviewQueue(session);
@@ -1993,6 +1997,7 @@ export fn cancelGitImport(session: &GraphWorkspace) {
 }
 
 export fn clearGraphCache(session: &GraphWorkspace) {
+    cancelTask(session.exportTask);
     cancelGraphRun(session);
     stopPreviewQueue(session);
     hideToolHint(session);

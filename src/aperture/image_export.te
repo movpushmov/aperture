@@ -131,7 +131,8 @@ export fn withFileSuffix(path: &string, suffix: &string): string {
     return path + suffix;
 }
 
-export fn exportFrame(path: &string, image: &Image, format: &string, depth: int, space: string = "sRGB"): Result<null, string> {
+export fn exportFrame(path: &string, image: &Image, format: &string, depth: int, space: string = "sRGB",
+    scratch: string = ""): Result<null, string> {
     if format == "FITS" || format == "XISF" {
         return saveAstroImage(path, image, format == "XISF" ? AstroFormat.Xisf : AstroFormat.Fits, AtomicWriteMode.CreateNew);
     }
@@ -143,7 +144,9 @@ export fn exportFrame(path: &string, image: &Image, format: &string, depth: int,
         writeBytesAtomic(path, data, AtomicWriteMode.CreateNew)?;
         return Ok(null);
     }
-    const tmp = createDirectory(new TempOptions {prefix: "aperture-export-"})?;
+    // Keep codec scratch data within the parent-owned job directory, so a
+    // cancelled process cannot leave intermediate TIFFs in the system temp.
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-export-", directory: scratch})?;
     defer { reportFailure(tmp.cleanup()); }
     const root = canonicalize(tmp.path())?;
     const output = join(root, "rgb" + imageSuffix(format))?;

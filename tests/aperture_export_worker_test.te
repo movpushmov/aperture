@@ -1,0 +1,82 @@
+import {canonicalize, exists, readFileBounded, writeBytes} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {join} from "std/path";
+import {clone} from "std/memory";
+import {expect} from "std/testing";
+import {fromUtf8, indexOf} from "std/text";
+import {batchDigest, batchSubdirectory, openBatchCache, storeBatchImage} from "../src/batch_cache";
+import {batchJson} from "../src/batch_manifest";
+import {Image} from "../src/image";
+import {loadFits, saveFits} from "../src/fits";
+import {publishExport} from "../src/aperture/export-publish";
+import {ImageExport, prepareExport} from "../src/aperture/export-worker";
+import {unpackFiles} from "../src/aperture/archives";
+import {GraphEdge, GraphNode, GraphProject, NodeSettings, NodeRevision,
+    ProcessingGraph, newSourceNode} from "../src/aperture/graph";
+
+fn frame(): Image => new Image {width: 3, height: 1, channels: 1, samples: [f32(-0.125), f32(0.25), f32(1.5)]};
+
+test "Export preparation stages Float32 samples without replacing any chosen file" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-prepare-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const home = canonicalize(temp.path())?;
+    const cache = openBatchCache(batchSubdirectory(home, "cache")?)?;
+    const item = storeBatchImage(cache, batchDigest("FITS for export")?, frame())?;
+    const request = batchJson(new ImageExport {item: clone(item), format: "FITS", depth: 16, space: "sRGB"})?;
+    const input = join(home, "request.json")?;
+    const file = join(home, "prepared")?;
+    const target = join(home, "Туманность.fits")?;
+    writeTextAtomic(input, request, AtomicWriteMode.CreateNew)?;
+    expect(prepareExport(home, "unknown")).toBeErr();
+    expect(exists(file)?).toBe(false);
+    prepareExport(home, "image")?;
+    expect(exists(target)?).toBe(false);
+    expect(prepareExport(home, "image")).toBeErr();
+    publishExport(file, target)?;
+    expect(loadFits(target)?.samples).toBe(frame().samples);
+    expect(publishExport(input, target)).toBeErr();
+    expect(loadFits(target)?.samples).toBe(frame().samples);
+    expect(publishExport(home, join(home,"bad")?)).toBeErr();
+    const broken = batchSubdirectory(home, "broken")?;
+    writeTextAtomic(join(broken, "request.json")?, request, AtomicWriteMode.CreateNew)?;
+    let data = readFileBounded(item.path, item.bytes)?;
+    data[2880] = data[2880] ^ u8(1);
+    writeBytes(item.path, data)?;
+    expect(prepareExport(broken, "image")).toBeErr();
+    expect(exists(join(broken, "prepared")?)?).toBe(false);
+}
+
+test "Archive preparation embeds original pixels and respects the history switch" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-package-test-"})?;
+    defer { const _ = temp.cleanup(); }
+    const home = canonicalize(temp.path())?;
+    const source = join(home, "field.fits")?;
+    saveFits(source, frame(), AtomicWriteMode.CreateNew)?;
+    const graph = new ProcessingGraph {title: "Orion", selected: 3, nodes: [
+        newSourceNode(1, source, 0)?,
+        new GraphNode {id: 2, kind: "curves", title: "Curves", settings: new NodeSettings {},
+            history: [new NodeRevision {date: "2026-12-26", description: "Earlier-curve-test", settings: new NodeSettings {}}]},
+        new GraphNode {id: 3, kind: "image", title: "Output", settings: new NodeSettings {}}],
+        edges: [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 2, to: 3}]};
+    const json = batchJson(new GraphProject {version: 2, title: "Project", graphs: [graph]})?;
+    for (let i = 0; i < 2; i += 1) {
+        const mode = i == 0 ? "archive" : "archive-history";
+        const work = batchSubdirectory(home, mode)?;
+        writeTextAtomic(join(work, "request.json")?, json, AtomicWriteMode.CreateNew)?;
+        prepareExport(work, mode)?;
+        const data = readFileBounded(join(work, "prepared")?, 65536)?;
+        const files = unpackFiles(data, 65536, 65536, 3)?;
+        expect(files.length).toBe(2);
+        for (let j = 0; j < files.length; j += 1) {
+            if files[j].name == "project.json" {
+                const text = fromUtf8(files[j].bytes)?;
+                expect(indexOf(text, home, 0)).toBe(-1);
+                expect(indexOf(text, "Earlier-curve-test", 0) >= 0).toBe(i == 1);
+            } else {
+                expect(files[j].name).toBe("frame-0.fits");
+                expect(files[j].bytes).toBe(readFileBounded(source, 65536)?);
+            }
+        }
+    }
+}

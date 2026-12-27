@@ -1,0 +1,71 @@
+// The worker closes and flushes each output in a private staging directory.
+// Publish it once, without replacing an existing file. The directory owner
+// removes the stage on return. Copy only when a volume cannot publish directly.
+import {Pointer, free, fromAddress} from "std/ffi";
+import {canonicalize, FileKind, metadata} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {tr} from "../localization";
+
+@cfg(os == "windows") {
+    import {utf16} from "std/ffi";
+    import native fn moveNew(source: Pointer, dest: Pointer, flags: u32): int from "kernel32.dll" as "MoveFileExW";
+
+    fn install(source: &string, target: &string): Result<bool, string> {
+        const a = utf16(source)?.address();
+        defer { unsafe free(unsafe fromAddress(a)); }
+        const b = utf16(target)?.address();
+        defer { unsafe free(unsafe fromAddress(b)); }
+        // MOVEFILE_WRITE_THROUGH, without REPLACE_EXISTING or COPY_ALLOWED.
+        return Ok(unsafe moveNew(unsafe fromAddress(a), unsafe fromAddress(b), u32(8)) != 0);
+    }
+} else {
+    import {utf8} from "std/ffi";
+    import {parent} from "std/path";
+    import native fn linkNew(source: Pointer, dest: Pointer): int from "c" as "link";
+    import native fn directoryFd(path: Pointer, flags: int): int from "c" as "open";
+    import native fn syncFd(fd: int): int from "c" as "fsync";
+    import native fn closeFd(fd: int): int from "c" as "close";
+
+    @cfg(os == "macos") {
+        const directoryFlags = 0x01000000 | 0x00100000;
+    } else {
+        @cfg(arch == "aarch64") { const directoryFlags = 0x00080000 | 0x00004000; }
+        else { const directoryFlags = 0x00080000 | 0x00010000; }
+    }
+
+    fn install(source: &string, target: &string): Result<bool, string> {
+        const a = utf8(source)?.address();
+        defer { unsafe free(unsafe fromAddress(a)); }
+        const b = utf8(target)?.address();
+        defer { unsafe free(unsafe fromAddress(b)); }
+        const dir = utf8(parent(target)? ?? ".")?.address();
+        defer { unsafe free(unsafe fromAddress(dir)); }
+        // Keep the parent directory open for the same durability guarantee
+        // as std/fs/atomic. link() creates a new entry or leaves it untouched.
+        const fd = unsafe directoryFd(unsafe fromAddress(dir), directoryFlags);
+        if fd < 0 { return Ok(false); }
+        defer { const _ = unsafe closeFd(fd); }
+        if unsafe linkNew(unsafe fromAddress(a), unsafe fromAddress(b)) != 0 { return Ok(false); }
+        if unsafe syncFd(fd) != 0 { return Err(tr("Файл создан, но не удалось синхронизировать папку")); }
+        return Ok(true);
+    }
+}
+
+export fn checkExportTarget(target: &string): Result<null, string> {
+    if metadata(target)? != null { return Err(tr("Такой файл уже есть. Выберите другое имя")); }
+    return Ok(null);
+}
+
+// The picker may only grant access during its synchronous callback. The
+// metadata check improves diagnostics; both publication paths enforce CreateNew.
+export fn publishExport(source: &string, target: &string): Result<null, string> {
+    const info = metadata(source)?;
+    if info == null || info.kind != FileKind.File || info.size <= 0 || canonicalize(source)? != source {
+        return Err(tr("Не удалось подготовить файл"));
+    }
+    checkExportTarget(target)?;
+    if !install(source, target)? {
+        copyFileAtomic(target, source, int(info.size), AtomicWriteMode.CreateNew)?;
+    }
+    return Ok(null);
+}

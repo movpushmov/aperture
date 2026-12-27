@@ -1,4 +1,5 @@
 import {tr} from "../localization";
+import {exportFlag, prepareExport} from "./export-worker";
 import {reportFailure} from "../diagnostics";
 import {InputActivity, inputWait, waitForInputPause} from "../interaction";
 import {canonicalize, readFileTextBounded} from "std/fs";
@@ -183,7 +184,7 @@ fn makeThumbnails(directory: &string): Result<null, string> {
 }
 
 export fn isGraphWorker(args: &string[]): bool =>
-    args.length > 0 && (args[0] == liveFlag || args[0] == workerFlag || args[0] == branchFlag || args[0] == previewFlag || args[0] == thumbnailsFlag || args[0] == scanFlag);
+    args.length > 0 && (args[0] == liveFlag || args[0] == workerFlag || args[0] == branchFlag || args[0] == previewFlag || args[0] == thumbnailsFlag || args[0] == scanFlag || args[0] == exportFlag);
 
 // Cache accounting is local to a persistent worker. New objects give an
 // upper bound until the next sweep. A periodic rescan picks up other windows.
@@ -262,6 +263,11 @@ fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> 
 }
 
 export fn runGraphWorker(args: &string[]): int {
+    if args.length == 3 && args[0] == exportFlag {
+        return match prepareExport(args[1], args[2]) {
+            Ok(_) => 0, Err(error) => { eprint(error); 1 },
+        };
+    }
     defer { finishWorker(); }
     const ledger = share(new CacheLedger {});
     if args.length == 1 && args[0] == liveFlag {

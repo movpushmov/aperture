@@ -1,0 +1,58 @@
+// Keep large FITS reads, colour conversion and archive creation out of the
+// display loop. Only the owner of the save panel knows the destination.
+import {readFileTextBounded} from "std/fs";
+import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
+import {join} from "std/path";
+import {executablePath} from "std/platform";
+import {ownFuture} from "std/tasks";
+import {trim} from "std/text";
+import {BatchArtifact, loadBatchArtifact} from "../batch_cache";
+import {parseBatchJson} from "../batch_manifest";
+import {tr} from "../localization";
+import {captureWindowWorker} from "../worker_capture";
+import {exportProject} from "./documents";
+import {GraphProject, maximumProjectBytes} from "./graph";
+import {exportFrame, imageSuffix} from "./image_export";
+
+export const exportFlag = "--aperture-prepare-export";
+
+export struct ImageExport {
+    item: BatchArtifact;
+    format: string;
+    depth: int;
+    space: string;
+}
+
+// The live project may include histories and long paths that are stripped
+// by exportProject. Its serialized output is still limited to 8 MiB.
+const maximumRequest = 8 * maximumProjectBytes;
+
+export fn prepareExport(directory: &string, mode: &string): Result<null, string> {
+    const input = join(directory, "request.json")?;
+    const output = join(directory, "prepared")?;
+    if mode == "image" {
+        const request = parseBatchJson<ImageExport>(readFileTextBounded(input, maximumProjectBytes)?)?;
+        if imageSuffix(request.format) == "" { return Err(tr("Неизвестный формат изображения")); }
+        const image = loadBatchArtifact(request.item)?;
+        return exportFrame(output, image, request.format, request.depth, request.space, directory);
+    }
+    if mode == "archive" || mode == "archive-history" {
+        const project = parseBatchJson<GraphProject>(readFileTextBounded(input, maximumRequest)?)?;
+        return exportProject(output, project, mode == "archive-history");
+    }
+    return Err(tr("Неизвестное действие"));
+}
+
+// A fresh process for each export releases large temporary buffers on both
+// success and cancellation. Never replay a failed or interrupted export.
+export async fn stageExport(directory: string, mode: string, payload: string): Result<string, string> {
+    if payload.length > maximumRequest { return Err(tr("Проект превышает допустимый размер")); }
+    writeTextAtomic(join(directory, "request.json")?, payload, AtomicWriteMode.CreateNew)?;
+    const result = (await ownFuture(captureWindowWorker(executablePath()?,
+        [exportFlag, directory, mode], directory, 1800000, 65536)))?;
+    if result.status != 0 || result.timedOut {
+        const error = trim(result.stderr);
+        return Err(error == "" ? tr("Не удалось подготовить файл") : error);
+    }
+    return join(directory, "prepared");
+}

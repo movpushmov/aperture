@@ -14,17 +14,22 @@ import {documentDialogs} from "../file_panels";
 import {indexOf, toString, trim} from "std/text";
 import {jsxNode, Align, Canvas, Button, Column, Node, Popup, Row, Scroll, ScrollAxis, Text, TextInput, UiPoint, path, rect, strokeRect, styledText, withClip} from "std/ui";
 import {TextEditor} from "std/ui/input";
-import {loadBatchArtifact} from "../batch_cache";
+import {canonicalize} from "std/fs";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {ownFuture, sleep} from "std/tasks";
+import {batchJson} from "../batch_manifest";
+import {checkExportTarget, publishExport} from "./export-publish";
+import {ImageExport, stageExport} from "./export-worker";
 import {accent, blue, field, green, raised, secondary, sheet, header, ink, muted, outline, paper, surface, tint} from "./appearance";
 import {editSelection, leavePage, selectionSteps} from "./author";
 import {diagramSheet, SheetLayer} from "./sheet-backdrop";
 import {Diagram} from "./canvas-index";
 import {grid, shelfCanvas, templateCanvas, prepareDiagram, drawGraphStamp} from "./canvas";
-import {addTemplate, exportProject, readShelf, readTemplate, saveTemplate, templateGraph} from "./documents";
-import {fromBook, fromGraph, firstProjectSource, projectLabels, shownResult} from "./session";
+import {addTemplate, readShelf, readTemplate, saveTemplate, templateGraph} from "./documents";
+import {cancelTask, fromBook, fromGraph, firstProjectSource, projectLabels, shownResult} from "./session";
 import {nodeBytes} from "./packages";
 import {isImage, appendOperation, GraphStep, maskResult, stepLabel, NodeSettings, GraphNode, GraphEdge, blankGraph, NodeDefinition, toolName, ProcessingGraph, nodeIndex, projectExtension, saveGraphProject, validNodeTitle} from "./graph";
-import {exportFrame, imageSuffix, withFileSuffix} from "./image_export";
+import {imageSuffix, withFileSuffix} from "./image_export";
 import {framePreview} from "./inspector";
 import {panelMotion} from "./motion";
 import {GraphThumbnail, GraphWorkspace, activeGraph, activeGraphTab, markProjectSaved, assignCompare, chooseGraphSource, dialogStatus,
@@ -168,27 +173,75 @@ fn finishFile(s: &GraphWorkspace, kind: &string, path: &string): Result<null, st
         tab.project.title = name;
         saveGraphProject(path, tab.project, AtomicWriteMode.CreateNew)?;
         markProjectSaved(s, path, name);
-    } else if kind == "export-project" {
-        fromBook<Result<null, string>>(s, book => exportProject(path, book.projects[book.active].project, keep))?;
     } else if kind == "export-graph" || kind == "save-template" {
         let graph = activeGraph(s);
         graph.title = name;
         if kind == "save-template" { addTemplate(graph)?; }
         else { saveTemplate(path, graph, keep)?; }
-    } else if kind == "export-image" {
-        const result = shownResult(s, fromGraph<int>(s, graph => graph.selected));
-        const item = result?.artifact;
-        if item == null { return Err(tr("Сначала пересчитайте результат")); }
-        exportFrame(path, loadBatchArtifact(item)?, s.studio.exportFormat.value, s.studio.exportDepth.value, s.studio.exportProfile.value)?;
     } else { return Err(tr("Неизвестное действие")); }
     s.modal.value = "";
     s.notice.value = kind == "save-template" ? tr("Граф добавлен в библиотеку") : tr("Сохранено · ") + (fileName(path)? ?? "");
     return Ok(null);
 }
 
-fn writeFile(s: &GraphWorkspace, kind: &string, extension: &string) {
+fn exportPayload(s: &GraphWorkspace, kind: &string): Result<string, string> {
+    if kind == "export-project" {
+        return fromBook<Result<string, string>>(s, book => batchJson(book.projects[book.active].project));
+    }
+    const result = shownResult(s, fromGraph<int>(s, graph => graph.selected));
+    const item = result?.artifact;
+    if item == null { return Err(tr("Сначала пересчитайте результат")); }
+    return batchJson(new ImageExport {item: item, format: s.studio.exportFormat.peek(),
+        depth: s.studio.exportDepth.peek(), space: s.studio.exportProfile.peek()});
+}
+
+fn completeExport(s: &GraphWorkspace, file: &string, path: &string): Result<null, string> {
+    const label = fileName(path)? ?? "";
+    publishExport(file, path)?;
+    s.modal.value = "";
+    s.notice.value = tr("Сохранено · ") + label;
+    return Ok(null);
+}
+
+async fn exportSelection(s: GraphWorkspace, kind: string, title: string, suffix: string,
+    destination: string): Result<null, string> {
+    const local = destination == "" ? "" : join(destination, withFileSuffix(title, suffix))?;
+    if local != "" { checkExportTarget(local)?; }
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-output-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const directory = canonicalize(temporary.path())?;
+    const mode = kind == "export-image" ? "image" : s.studio.savePreview.peek() ? "archive-history" : "archive";
+    const file = (await ownFuture(stageExport(directory, mode, exportPayload(s, kind)?)))?;
+    if s.modal.peek() != kind { return Ok(null); }
+    if local != "" { return completeExport(s, file, local); }
+    dialogStatus(s, documentDialogs().withSaveFile(withFileSuffix(title, suffix), path =>
+        completeExport(s, file, withFileSuffix(path, suffix))));
+    return Ok(null);
+}
+
+async fn exportInBackground(s: GraphWorkspace, kind: string, title: string, suffix: string, destination: string): null {
+    // Let the modal commit its busy state before collecting the request.
+    await sleep(1);
+    if s.modal.peek() == kind {
+        const outcome = await ownFuture(exportSelection(clone(s), kind, title, suffix, destination));
+        status(s, outcome);
+    }
+    reportFailure(s.exportTask.set(null));
+    return null;
+}
+
+export fn submitFile(s: &GraphWorkspace, kind: &string, extension: &string) {
+    if s.exportTask.peek() != null || s.modal.peek() != kind { return; }
     const title = trim(s.studio.saveName.value.text());
-    if !validNodeTitle(title) || indexOf(title, "/", 0) >= 0 || indexOf(title, ":", 0) >= 0 { s.notice.value = tr("Проверьте название файла"); return; }
+    if !validNodeTitle(title) || indexOf(title, "/", 0) >= 0 || indexOf(title, "\\", 0) >= 0 || indexOf(title, ":", 0) >= 0 {
+        s.notice.value = tr("Проверьте название файла");
+        return;
+    }
+    if kind == "export-project" || kind == "export-image" {
+        s.notice.value = "";
+        s.exportTask.value = exportInBackground(clone(s), clone(kind), title, clone(extension), s.studio.destination.peek());
+        return;
+    }
     if kind == "save-template" { status(s, finishFile(s, kind, "")); return; }
     const target = clone(s);
     const dest = s.studio.destination.value;
@@ -527,6 +580,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     if kind == "selection" || kind == "result" { return graphSelectionMenu(s, kind, available); }
     const target = clone(s);
     const dismiss = () => {
+        cancelTask(target.exportTask);
         if target.studio.page.value == "import" { target.studio.page.value = ""; target.studio.graph.value = null; }
         target.modal.value = ""; target.notice.value = "";
     };
@@ -534,6 +588,10 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
         radius: 10.0, padding: 6.0, color: secondary, background: u32(0), align: Align.Center, onClick: clone(dismiss)}).render();
     if kind == "import-graph" || kind == "apply-graph" {
         return graphImportDialog(s, kind, available, cancel, dismiss);
+    }
+    if s.exportTask.value != null && (kind == "export-image" || kind == "export-project") {
+        return [caption(kind == "export-image" ? tr("Кодирование изображения…") : tr("Упаковка проекта…"), 16.0, ink),
+            caption(trim(s.studio.saveName.peek().text()), 14.0, muted, false, 2), bar([spacer(), cancel], 8.0)];
     }
     const wide = kind == "export-image" && available > 680.0;
     const previewWidth = wide ? (available - 28.0) / 2.12 : 0.0;
@@ -630,7 +688,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     }
     footer.pushMove(spacer());
     footer.pushMove(cancel);
-    footer.pushMove(action(660019, saving ? tr("Сохранить") : tr("Экспортировать"), saving ? 114.0 : 136.0, () => writeFile(target, operation, ext), true));
+    footer.pushMove(action(660019, saving ? tr("Сохранить") : tr("Экспортировать"), saving ? 114.0 : 136.0, () => submitFile(target, operation, ext), true));
     rows.pushMove((new Column {gap: 4.0, width: available, children: [gap(0.0), bar(footer, 8.0)]}).render());
     return rows;
 }

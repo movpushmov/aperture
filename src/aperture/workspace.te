@@ -31,7 +31,7 @@ import {inspectorPane} from "./inspector";
 import {panelMotion} from "./motion";
 import {fromBook, firstProjectSource, projectLabels, fromGraph, rewireGraph, GraphMenu, GraphNavigation, GraphToolHover, GraphWorkspace, acceptFrames, installSources, addBuiltin,
     addLibraryNode, addTool, addWasmNode, autoArrange, cancelSourceScan, cancelGitImport, cancelGraphRun, chooseGraphProject, chooseGraphSource, chooseLocalNode,
-    status, dialogStatus, openGraphSource, chooseSaveGraph, hideToolHint, commitCodeNode, commitGroupNode, createGraphProject, createTransferTarget, importFromGit, nodePreview, runGraph, selectGraphNode,
+    cancelTask, status, dialogStatus, openGraphSource, chooseSaveGraph, hideToolHint, commitCodeNode, commitGroupNode, createGraphProject, createTransferTarget, importFromGit, nodePreview, runGraph, selectGraphNode,
     savePreferences, showCodeEditor, showToolHint, showLibrary, switchGraph, switchProject, toggleGraphMenu, toolDemoFor} from "./session";
 import {windowedRows, panelShadow, iconButton, rule, action, bar, caption, fieldEditor, gap, glyph, iconAction, iconPath, menuItem, spacer} from "./widgets";
 
@@ -48,6 +48,7 @@ export struct GraphHost {
 }
 
 fn close(session: &GraphWorkspace) {
+    cancelTask(session.exportTask);
     hideToolHint(session);
     if session.modal.value == "git" { cancelGitImport(session); }
     if session.modal.value == "scan-sources" { cancelSourceScan(session); }
