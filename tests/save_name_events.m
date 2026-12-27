@@ -9,6 +9,9 @@ static uint64_t start;
 static int base;
 static BOOL sending;
 static BOOL viewer;
+static BOOL profile;
+static uint64_t cpuStart;
+static uint64_t interval = 4;
 
 // The probe's NSWindow can receive unrelated events while it is visible.
 // Tag synchronous deliveries from this fixture, never global keyboard input.
@@ -46,16 +49,24 @@ int ap_save_name_frame(int length) {
         fprintf(stderr, "Unexpected name length %d after key %lu\n", length, (unsigned long)step);
         return -1;
     }
+    if (profile && step) {
+        NSWindow *view = probeWindow();
+        fprintf(stderr, "KEYPROFILE %lu %d %d %d %d %llu\n", (unsigned long)step,
+            (int)NSApp.active, (int)view.isKeyWindow, (int)view.isVisible,
+            !!(view.occlusionState & NSWindowOcclusionStateVisible),
+            (unsigned long long)((clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStart) / 1000));
+    }
     if (step == 43) return 1;
     NSWindow *window = probeWindow();
     if (!window) return -1;
     pending = YES;
-    const uint64_t delay = (step ? 4 : (viewer ? 40 : 350)) * NSEC_PER_MSEC;
+    const uint64_t delay = (step ? interval : (viewer ? 40 : 350)) * NSEC_PER_MSEC;
     const uint64_t due = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + delay;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
         step++;
         sending = YES;
         start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (profile) cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         if (step <= 24) key(window, @"x", 7, 0);
         else if (step <= 40) key(window, @"\x7f", 51, 0);
         else if (step == 41) key(window, @"a", 0, NSEventModifierFlagCommand);
@@ -92,6 +103,17 @@ static id control(id object, NSString *role, NSString *label, int depth) {
 int ap_viewer_save_begin(const char *directory) {
     if (!directory || setenv("APERTURE_HOME", directory, 1) != 0) return 0;
     viewer = YES;
+    // A slow accessibility poll can reflect window occlusion or host scheduling.
+    // Include both the AppKit state and CPU time on the event thread if requested.
+    profile = getenv("APERTURE_BENCH_PROFILE") != NULL;
+    // Default to a stress test. Set 33 for key repeat or 100 for ordinary typing.
+    const char *pace = getenv("APERTURE_BENCH_INTERVAL_MS");
+    if (pace) {
+        char *end = NULL;
+        unsigned long value = strtoul(pace, &end, 10);
+        if (end == pace || *end || value > 250) return 0;
+        interval = value;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         __block int stage = 0;
         const double deadline = NSProcessInfo.processInfo.systemUptime + 20;
