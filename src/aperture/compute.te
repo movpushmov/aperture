@@ -137,12 +137,14 @@ export fn filterRecipe(mode: int, kind: &string, masked: bool = false): int {
     const cpu = mode == 2 ? 1 : 0;
     if !masked && kind != "stretch" && kind != "curves" && kind != "ghs" && kind != "background" &&
         kind != "mix" && kind != "lrgb-combine" && kind != "custom" && kind != "builtin" &&
-        kind != "range-mask" && kind != "remove-stars" && kind != "denoise" && kind != "detail" && kind != "deconvolution" && kind != "soften-mask" &&
+        kind != "range-mask" && kind != "star-mask" && kind != "remove-stars" && kind != "denoise" && kind != "detail" && kind != "deconvolution" && kind != "soften-mask" &&
         signalIndex(kind) < 0 { return cpu; }
     if pointRecipe() != 4 { return cpu; }
-    // Polynomial rasterization now runs on device, including in grouped nodes.
-    const surface = kind == "background" || kind == "custom" || kind == "builtin";
-    return deviceRecipe() + (surface ? 10 : 0);
+    // Separate the device-rendered backgrounds and stellar masks from old
+    // outputs, including groups where either operation may appear.
+    const revised = kind == "background" || kind == "star-mask" || kind == "remove-stars" ||
+        kind == "custom" || kind == "builtin";
+    return deviceRecipe() + (revised ? 10 : 0);
 }
 
 export fn checkForUpdates(): Result<null, string> {

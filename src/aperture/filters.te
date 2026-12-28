@@ -1,8 +1,8 @@
 import {tr} from "../localization";
 import {FLOAT32_MAX, ceil, floor, isFinite, max, min} from "std/math";
-import {clone} from "std/memory";
+import {clone, readWith, share, writeWith} from "std/memory";
 import {cardKey} from "../fits";
-import {FrameAnalysisOptions, analyzeFrame} from "../frame_analysis";
+import {FrameAnalysis, FrameAnalysisOptions, analyzeFrame} from "../frame_analysis";
 import {Image, rowsTopDown, validateImage} from "../image";
 import {PixelPass, pixelPass, pixelPair, pointRecipe} from "./pixels";
 import {NodeSettings} from "./graph";
@@ -98,33 +98,76 @@ export fn smoothImage(image: &Image, sigma: float): Result<Image, string> {
     return Ok(output);
 }
 
-export fn starMaskImage(image: &Image, settings: &NodeSettings): Result<Image, string> {
-    const analysis = analyzeFrame(image, new FrameAnalysisOptions {maxStars: 1024})?;
+// One bounded set of centroids per worker, never the source pixels. Only
+// callers that have just verified a FITS artifact can supply a key. Radius,
+// threshold and output choice do not affect the PSF measurements.
+struct MeasuredStars {key: string; result: FrameAnalysis | null = null;}
+const previousStars = share(new MeasuredStars {key: ""});
+
+fn lookupStars(data: &MeasuredStars, key: &string): FrameAnalysis | null =>
+    data.key == key ? clone(data.result) : null;
+
+fn measureFrame(image: &Image, verified: &string, limit: int): Result<FrameAnalysis, string> {
+    // Deconvolution uses 64 measurements, whereas mask generation uses
+    // 1024. Peak selection and median FWHM can differ between those sets.
+    if verified == "" || verified.length > 128 {
+        return analyzeFrame(image, new FrameAnalysisOptions {maxStars: limit});
+    }
+    const key = (limit == 64 ? "psf/" : "mask/") + verified;
+    const cached = readWith(previousStars, key, lookupStars);
+    if cached != null { return Ok(cached); }
+    const analysis = analyzeFrame(image, new FrameAnalysisOptions {maxStars: limit})?;
+    writeWith(previousStars, analysis, (old, measured) => {
+        old.key = key;
+        old.result = clone(measured);
+    });
+    return Ok(analysis);
+}
+
+fn drawFootprints(image: &Image, top: bool, spots: &float[], values: &mut f32[]) {
+    for (let i = 3; i < spots.length; i += 3) {
+        const cx = spots[i];
+        const cy = spots[i+1];
+        const sigma = spots[i+2];
+        const radius = int(ceil(3.0 * sigma));
+        const boxX = int(floor(cx));
+        const boxY = int(floor(cy));
+        for (let y = max(0, boxY - radius); y <= min(image.height - 1, boxY + radius); y += 1) {
+            const row = top ? y : image.height - 1 - y;
+            const dy = float(y) - cy;
+            for (let x = max(0, boxX - radius); x <= min(image.width - 1, boxX + radius); x += 1) {
+                const dx = float(x) - cx;
+                const weight = exp(-0.5 * (dx*dx + dy*dy) / (sigma*sigma));
+                const at = row * image.width + x;
+                if weight > float(values[at]) { values[at] = f32(weight); }
+            }
+        }
+    }
+}
+
+export fn starMaskImage(image: &Image, settings: &NodeSettings, verifiedFrame: string = ""): Result<Image, string> {
+    const analysis = measureFrame(image, verifiedFrame, 1024)?;
+    const objects = &analysis.objects;
     const top = rowsTopDown(image);
     let values: f32[] = [];
     const area = image.width * image.height;
     values.reserve(area);
     for (let i = 0; i < area; i += 1) { values.push(f32(0.0)); }
     let strongest = 0.0;
-    for (let i = 0; i < analysis.objects.length; i += 1) { strongest = max(strongest, analysis.objects[i].flux); }
+    for (let i = 0; i < objects.length; i += 1) { strongest = max(strongest, objects[i].flux); }
     const threshold = strongest * settings.value * settings.value * 0.15;
-    for (let i = 0; i < analysis.objects.length; i += 1) {
-        const star = &analysis.objects[i];
+    let spots = [float(image.width), float(image.height), top ? 1.0 : 0.0];
+    spots.reserve(3+3*objects.length);
+    for (let i = 0; i < objects.length; i += 1) {
+        const star = &objects[i];
         if star.flux < threshold { continue; }
-        const sigma = max(0.65, min(20.0, star.fwhm / 2.35482 + settings.radius));
-        const radius = int(ceil(3.0 * sigma));
-        const boxX = int(floor(star.x));
-        const boxY = int(floor(star.y));
-        for (let y = max(0, boxY - radius); y <= min(image.height - 1, boxY + radius); y += 1) {
-            const row = top ? y : image.height - 1 - y;
-            const dy = float(y) - star.y;
-            for (let x = max(0, boxX - radius); x <= min(image.width - 1, boxX + radius); x += 1) {
-                const dx = float(x) - star.x;
-                const weight = exp(-0.5 * (dx * dx + dy * dy) / (sigma * sigma));
-                const at = row * image.width + x;
-                if weight > float(values[at]) { values[at] = f32(weight); }
-            }
-        }
+        spots.push(star.x);
+        spots.push(star.y);
+        spots.push(max(0.65, min(20.0, star.fwhm / 2.35482 + settings.radius)));
+    }
+    if spots.length > 3 && (image.width > 65535*16 || image.height > 65535*8 || pointRecipe() != 4 ||
+        !pixelPass(PixelPass.StarMask, values, clone(spots))) {
+        drawFootprints(image, top, spots, values);
     }
     let cards: string[] = [];
     for (let i = 0; i < image.cards.length; i += 1) {
@@ -239,11 +282,11 @@ fn restoredPlane(image: &Image, c: int, weights: &float[], settings: &NodeSettin
     return Ok(estimate);
 }
 
-export fn deconvolveImage(image: &Image, settings: &NodeSettings): Result<Image, string> {
+export fn deconvolveImage(image: &Image, settings: &NodeSettings, verifiedFrame: string = ""): Result<Image, string> {
     validateImage(image)?;
     let sigma = settings.radius;
     if settings.mode == "stars" {
-        const analysis = analyzeFrame(image, new FrameAnalysisOptions {maxStars: 64})?;
+        const analysis = measureFrame(image, verifiedFrame, 64)?;
         const fwhm = analysis.metrics.fwhm;
         if fwhm == null { return Err(tr("Не удалось измерить PSF. Выберите ручной радиус")); }
         sigma = min(12.0, max(0.35, fwhm / 2.35482));

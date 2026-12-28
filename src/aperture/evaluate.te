@@ -218,9 +218,9 @@ fn pluginOutput(node: &GraphNode, input: &BatchArtifact, parameter: float | null
     return loadFits(file);
 }
 
-export fn previewOperation(node: &GraphNode, source: &Image, views: &NamedImage[]): Result<Image, string> {
+export fn previewOperation(node: &GraphNode, source: &Image, views: &NamedImage[], verifiedFrame: string = ""): Result<Image, string> {
     if node.kind == "custom" { checkGroupPlugins(node)?; }
-    if node.kind != "plugin" { return runOperation(node, source, views); }
+    if node.kind != "plugin" { return runOperation(node, source, views, verifiedFrame); }
     const def = clone(node.definition);
     const extra: float[] = def == null ? [] : parameterValues(def, node.settings);
     return runGroupPlugin(node.command, source, pluginValue(node)?, node.pluginDigest, extra);
@@ -234,7 +234,7 @@ fn operationKey(recipe: int, node: &GraphNode, input: &BatchArtifact, mask: &Bat
 }
 
 fn renderArtifact(node: &GraphNode, input: &BatchArtifact, mask: &BatchArtifact | null,
-    parameter: float | null): Result<Image, string> {
+    parameter: float | null, remember: bool): Result<Image, string> {
     let image = loadBatchArtifact(input)?;
     if mask == null && editToneFrame(image, node)? { return Ok(image); }
     let views: NamedImage[] = [];
@@ -242,7 +242,8 @@ fn renderArtifact(node: &GraphNode, input: &BatchArtifact, mask: &BatchArtifact 
         value: BatchArtifact => { views.pushMove(new NamedImage {id: "Mask", image: loadBatchArtifact(value)?}); },
         null => {},
     };
-    let output = node.kind == "plugin" ? pluginOutput(node, input, parameter)? : runOperation(node, image, views)?;
+    let output = node.kind == "plugin" ? pluginOutput(node, input, parameter)? :
+        runOperation(node, image, views, remember ? input.sha256 : "")?;
     if views.length > 0 { blendWorkingMask(image, output, views[0].image, false)?; }
     return Ok(output);
 }
@@ -255,7 +256,7 @@ fn processArtifact(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtif
     const key = operationKey(recipe, node, input, mask)?;
     const hit = reuse(cache, key, producesMask(node));
     if hit != null { return Ok(hit); }
-    let output = renderArtifact(node, input, mask, parameter)?;
+    let output = renderArtifact(node, input, mask, parameter, cache.reuse)?;
     const actual = filterRecipe(cache.backend, node.kind, mask != null);
     // If a device failed between channels, the result may contain both
     // arithmetic paths. A negative ID is never considered by the planner.
@@ -309,28 +310,30 @@ struct StarKeys {mask: string; sky: string;}
 
 fn starKeys(node: &GraphNode, input: &BatchArtifact, recipe: int): Result<StarKeys, string> {
     const parts = [input.sha256, batchJson(node.settings)?];
-    // PSF detection is shared. Only interpolation varies with the device.
-    const sky = "aperture-remove-stars-background-v1" + (recipe >= 100 ? "-" + toString(recipe) : "");
-    return Ok(new StarKeys {mask: batchRecipeKey("aperture-remove-stars-mask-v1", parts)?,
-        sky: batchRecipeKey(sky, parts)?});
+    // PSF measurements are shared. Device arithmetic affects both outputs.
+    const suffix = recipe >= 100 || recipe < 0 ? "-" + toString(recipe) : "";
+    return Ok(new StarKeys {mask: batchRecipeKey("aperture-remove-stars-mask-v1" + suffix, parts)?,
+        sky: batchRecipeKey("aperture-remove-stars-background-v1" + suffix, parts)?});
 }
 
 // One PSF analysis supplies both named outputs. A result image only aliases
 // the artifact, so fan-out never copies a FITS file or mutates its samples.
 fn starPair(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtifact): Result<BatchArtifact[], string> {
-    const keys = starKeys(node, input, filterRecipe(cache.backend, node.kind))?;
-    const maskKey = keys.mask;
-    const skyKey = keys.sky;
-    const maskHit = reuse(cache, maskKey, true);
-    const skyHit = reuse(cache, skyKey, false);
+    const recipe = filterRecipe(cache.backend, node.kind);
+    const keys = starKeys(node, input, recipe)?;
+    const maskHit = reuse(cache, keys.mask, true);
+    const skyHit = reuse(cache, keys.sky, false);
     if maskHit != null && skyHit != null { return Ok([maskHit, skyHit]); }
     const image = loadBatchArtifact(input)?;
-    let mask = maskHit != null ? loadBatchArtifact(maskHit)? : starMaskImage(image, node.settings)?;
+    let mask = maskHit != null ? loadBatchArtifact(maskHit)? :
+        starMaskImage(image, node.settings, cache.reuse ? input.sha256 : "")?;
+    const matching = recipe == filterRecipe(cache.backend, node.kind);
+    const maskKey = matching ? keys.mask : (starKeys(node, input, -recipe)?).mask;
     const first = maskHit != null ? maskHit : storeResult(cache, maskKey, mask, true)?;
-    if skyHit != null { return Ok([first, skyHit]); }
+    if matching && skyHit != null { return Ok([first, skyHit]); }
     let sky = starBackground(image, mask);
-    const actual = starKeys(node, input, filterRecipe(cache.backend, node.kind))?;
-    const second = storeResult(cache, actual.sky, sky, false)?;
+    const skyKey = recipe == filterRecipe(cache.backend, node.kind) ? keys.sky : (starKeys(node, input, -recipe)?).sky;
+    const second = storeResult(cache, skyKey, sky, false)?;
     return Ok([first, second]);
 }
 

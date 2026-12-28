@@ -352,6 +352,24 @@ void main(uint3 pos : SV_DispatchThreadID) {
     int x = int(pos.x), y = int(pos.y);
     if (x >= width || y >= height) return;
     int at = y * width + x;
+    if (radius == -34) {
+        if (at >= int(weights[193].w)) return;
+        int w = int(weights[0].x), h = int(weights[0].y);
+        int px = at%w, py = at/w + int(weights[0].w);
+        if (weights[0].z == 0.0f) py = h-1-py;
+        int bin = (py/32)*((w+31)/32)+px/32;
+        int end = int(samples[bin+1]);
+        float best = -1000.0f;
+        for (int k = int(samples[bin]); k < end; ++k) {
+            int star = int(samples[k]);
+            int dx = px-int(samples[star]), dy = py-int(samples[star+1]);
+            if (max(abs(dx), abs(dy)) > int(samples[star+5])) continue;
+            float u = float(dx)-samples[star+2], v = float(dy)-samples[star+3];
+            best = max(best, (u*u+v*v)*samples[star+4]);
+        }
+        result[at] = best < -100.0f ? 0.0f : exp(best);
+        return;
+    }
     if (radius == -33) {
         int n = int(weights[193].w);
         if (at >= n) return;

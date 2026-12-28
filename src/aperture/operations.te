@@ -76,7 +76,7 @@ export fn editToneFrame(frame: &mut Image, node: &GraphNode): Result<bool, strin
 }
 
 fn applyOperation(kind: &string, command: &string, arguments: &string[], settings: &NodeSettings,
-    source: &Image, views: &NamedImage[]): Result<Image, string> {
+    source: &Image, views: &NamedImage[], verifiedFrame: string = ""): Result<Image, string> {
     if hasTonePass(kind, settings) {
         let output = clone(source);
         adjustTone(output, kind, settings)?;
@@ -89,12 +89,12 @@ fn applyOperation(kind: &string, command: &string, arguments: &string[], setting
             const model = applyBackground(source, parseBackground(["subtract", surface], 0)?)?;
             apertureMix(source, model, strength)
         },
-        "star-mask" => starMaskImage(source, settings),
+        "star-mask" => starMaskImage(source, settings, verifiedFrame),
         "range-mask" => applyRangeMask(source, parseRangeMask([toString(strength), "1", "0.05", toString(settings.radius)], 0)?),
         "soften-mask" => smoothImage(source, settings.radius),
         "denoise" => apertureMix(source, smoothImage(source, settings.radius)?, strength),
         "detail" => apertureMix(source, smoothImage(source, settings.radius)?, -2.0 * strength),
-        "deconvolution" => deconvolveImage(source, settings),
+        "deconvolution" => deconvolveImage(source, settings, verifiedFrame),
         "builtin" => builtIn(source, command, arguments, views),
         _ => applySignalTool(source, kind, settings),
     };
@@ -124,13 +124,13 @@ export fn checkGroupPlugins(node: &GraphNode): Result<null, string> {
     return Ok(null);
 }
 
-export fn runOperation(node: &GraphNode, source: &Image, views: &NamedImage[]): Result<Image, string> {
+export fn runOperation(node: &GraphNode, source: &Image, views: &NamedImage[], verifiedFrame: string = ""): Result<Image, string> {
     if node.kind == "remove-stars" {
-        const mask = starMaskImage(source, node.settings)?;
+        const mask = starMaskImage(source, node.settings, verifiedFrame)?;
         if (node.view ?? 0) == 1 { return Ok(starBackground(source, mask)); }
         return Ok(mask);
     }
-    if node.kind != "custom" { return applyOperation(node.kind, node.command, node.arguments ?? [], node.settings, source, views); }
+    if node.kind != "custom" { return applyOperation(node.kind, node.command, node.arguments ?? [], node.settings, source, views, verifiedFrame); }
     const definition = clone(node.definition);
     if definition == null { return Err(tr("Исходный код ноды недоступен")); }
     if definition.kind == "expression" {

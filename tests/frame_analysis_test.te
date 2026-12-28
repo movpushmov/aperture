@@ -5,28 +5,7 @@ import {expect} from "std/testing";
 import {FrameAnalysis, FrameAnalysisOptions, FrameMetrics, analyzeFrame} from "../src/frame_analysis";
 import {Image, float32Bits, float32FromBits, missingSample} from "../src/image";
 
-@cfg(os == "windows") {
-    import native fn testGauss(x:float):float from "ucrtbase" as "exp";
-} else {
-    import native fn testGauss(x:float):float from "m" as "exp";
-}
-
-fn single(bottom: bool): Image {
-    let samples: f32[] = [];
-    for (let row=0; row<61; row+=1) {
-        const y = bottom ? 60-row : row;
-        for (let x=0; x<81; x+=1) {
-            const dx = float(x)-41.3;
-            const dy = float(y)-25.7;
-            const u = 0.8*dx+0.6*dy;
-            const v = -0.6*dx+0.8*dy;
-            const signal = 73.0*(unsafe testGauss(-0.5*(u*u/4.84+v*v/1.44)));
-            samples.push(f32(-24.0+0.1*float(x)-0.05*float(y)+signal));
-        }
-    }
-    return new Image {width:81,height:61,channels:1,samples:samples,
-        cards:[bottom ? "ROWORDER= 'BOTTOM-UP'" : "ROWORDER= 'TOP-DOWN'"]};
-}
+import {gaussianValue, starField} from "./psf_field";
 
 fn analyzed(image: &Image, options: &FrameAnalysisOptions): FrameAnalysis {
     return match analyzeFrame(image,options) { Ok(a) => a, Err(e) => { expect(e).toBe(""); return new FrameAnalysis {metrics:new FrameMetrics {},objects:[]}; }, };
@@ -34,7 +13,7 @@ fn analyzed(image: &Image, options: &FrameAnalysisOptions): FrameAnalysis {
 
 test "Subpixel rotated Gaussian gives physical FWHM, eccentricity, angle and flux in both FITS row orders" {
     for (let i=0; i<2; i+=1) {
-        const result = analyzed(single(i==1),new FrameAnalysisOptions {});
+        const result = analyzed(starField(i==1),new FrameAnalysisOptions {});
         expect(result.metrics.stars).toBe(1);
         const s = &result.objects[0];
         expect(absFloat(s.x-41.3)<0.003 && absFloat(s.y-25.7)<0.003).toBe(true);
@@ -49,7 +28,7 @@ test "Subpixel rotated Gaussian gives physical FWHM, eccentricity, angle and flu
 fn bump(x:int, y:int, cx:float, cy:float, sx:float, sy:float, amplitude:float):float {
     const dx=(float(x)-cx)/sx;
     const dy=(float(y)-cy)/sy;
-    return amplitude * (unsafe testGauss(-0.5*(dx*dx+dy*dy)));
+    return amplitude * gaussianValue(-0.5*(dx*dx+dy*dy));
 }
 
 fn mixedField(): Image {
@@ -116,7 +95,7 @@ test "CFA guide estimates the original green PSF and signed sky with Bayer offse
 }
 
 test "RGB uses linear Rec.709 luminance without clamping negative background or HDR flux" {
-    const mono=single(false);
+    const mono=starField(false);
     let samples:f32[]=[];
     for(let c=0;c<3;c+=1) {
         const scale=c==0 ? 5.0 : c==1 ? 2.0 : 0.5;
@@ -149,7 +128,7 @@ test "Four equally bright real green sites around a centered round star are a va
 }
 
 test "Saturation metadata, insufficient sky and invalid options give explicit missing results or validation errors" {
-    let frame=single(false);
+    let frame=starField(false);
     frame.cards.push("SATURATE=                 15.0");
     const clipped=analyzed(frame,new FrameAnalysisOptions {});
     expect(clipped.metrics.stars).toBe(0);
@@ -182,9 +161,31 @@ test "Second differences recover sky noise in native signal units on a negative 
     expect(absFloat((noise.metrics.background ?? 0.0)-(-1400.0+0.14*63.0-0.23*54.0))<0.6).toBe(true);
 }
 
+test "Retuning the same PSF field redraws the mask and another verified frame invalidates its centres" {
+    const original = starField(false);
+    let node = new GraphNode {id: 5, kind: "star-mask", title: "Stars", settings: toolDefaults("star-mask")};
+    node.settings.radius = 0.0;
+    const narrow = runOperation(node, original, [], "a/720/0")?;
+    node.settings.radius = 3.0;
+    const wide = runOperation(node, original, [], "a/720/0")?;
+    const fresh = runOperation(node, original, [])?;
+    expect(wide.samples).toBe(fresh.samples);
+    expect(float(wide.samples[26*81+45]) > float(narrow.samples[26*81+45])).toBe(true);
+    const deconvolution = new GraphNode {id: 6, kind: "deconvolution", title: "Deconvolution",
+        settings: toolDefaults("deconvolution")};
+    const measured = runOperation(deconvolution, original, [], "a/720/0")?;
+    const repeated = runOperation(deconvolution, original, [], "a/720/0")?;
+    const independent = runOperation(deconvolution, original, [])?;
+    expect(repeated.samples).toBe(measured.samples);
+    expect(repeated.samples).toBe(independent.samples);
+    const flipped = runOperation(node, starField(true), [], "b/720/0")?;
+    expect(flipped.samples[34*81+41]).toBe(wide.samples[26*81+41]);
+    expect(flipped.samples[26*81+41] != wide.samples[26*81+41]).toBe(true);
+}
+
 test "RemoveStars produces a PSF mask and restores signed sky in both FITS row orders" {
     for (let order = 0; order < 2; order += 1) {
-        const original = single(order == 1);
+        const original = starField(order == 1);
         let node = new GraphNode {id: 1, kind: "remove-stars", title: "RemoveStars", settings: toolDefaults("remove-stars")};
         const mask = runOperation(node, original, [])?;
         node.view = 1;

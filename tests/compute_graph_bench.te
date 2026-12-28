@@ -19,6 +19,8 @@ import {combineImages} from "../src/aperture/composite";
 import {starBackground} from "../src/aperture/filters";
 import {editToneFrame, runOperation} from "../src/aperture/operations";
 
+import {starField} from "./psf_field";
+
 fn field(width: int, height: int, channels: int): Image {
     let frame = new Image {width: width, height: height, channels: channels, samples: [], cards: []};
     const count = width*height*channels;
@@ -172,6 +174,22 @@ fn check(): Result<null, string> {
     peak = max(peak, composite("lrgb-combine", 1049, 1013, 15)?);
     peak = max(peak, composite("lrgb-combine", 155, 79, 9)?);
     let passes = 3;
+    for (let order = 0; order < 2; order += 1) {
+        const stellar = starField(order == 1);
+        const settings = new NodeSettings {radius: 2.0, value: 0.4};
+        peak = max(peak, compare(stellar, "star-mask", clone(settings))?);
+        const item = new GraphNode {id: 2, kind: "remove-stars", title: "RemoveStars", settings: settings};
+        const mask = runOperation(item, stellar, [])?;
+        if float(mask.samples[(order == 1 ? 34 : 26)*81+41]) < 0.95 { return Err("Missing stellar core"); }
+        let sky = clone(item);
+        sky.view = 1;
+        configureWorker(1, 2, 0)?;
+        const reference = runOperation(sky, stellar, [])?;
+        configureWorker(0, 2, 0)?;
+        peak = max(peak, comparePixels("remove-stars", reference, runOperation(sky, stellar, [])?)?);
+        if pointRecipe() != 4 { return Err("RemoveStars device failure"); }
+        passes += 2;
+    }
     const backgrounds = ["constant", "plane", "quadratic", "cubic"];
     for (let i = 0; i < backgrounds.length; i += 1) {
         peak = max(peak, compare(source, "background", new NodeSettings {mode: backgrounds[i], value: 0.7})?);

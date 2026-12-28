@@ -210,7 +210,13 @@ fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Resu
             views.pushMove(new NamedImage {id: "Mask", image: view});
         }
         if views.length > 0 || !editToneFrame(small, draft)? {
-            let modified = previewOperation(draft, small, views)?;
+            // Only reuse star positions after draftFrame has verified the artifact.
+            // The same FITS digest can have several distinct reductions.
+            const stellar = draft.kind == "star-mask" || draft.kind == "remove-stars" ||
+                (draft.kind == "deconvolution" && draft.settings.mode == "stars");
+            const key = stellar && (prefs?.reuse ?? false) ?
+                request.item.sha256 + "/" + toString(frame.edge) + "/" + toString(frame.scale) : "";
+            let modified = previewOperation(draft, small, views, key)?;
             if views.length > 0 { blendWorkingMask(small, modified, views[0].image, false)?; }
             small = modified;
         }

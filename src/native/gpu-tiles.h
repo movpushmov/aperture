@@ -356,6 +356,102 @@ static int background_tiles(void *ctx, Submit submit, uint64_t *cells, int count
     return ok;
 }
 
+// Fit centroids on the CPU. Each work item sees only the stars whose
+// three-sigma boxes intersect a 32x32 cell, even in a very large field.
+// Stage positions as integer centres plus fractional offsets: a single
+// Float32 coordinate would lose the subpixel part far from the origin.
+static int footprint_tiles(void *ctx, Submit submit, uint64_t *cells, int count, const double *p, int length) {
+    if (!p || length < 6 || length > 3+1024*3 || length%3 ||
+        !(p[0] >= 1 && p[0] <= 65535*16) || !(p[1] >= 1 && p[1] <= 65535*8) ||
+        (p[2] != 0 && p[2] != 1)) return 0;
+    int w = (int)p[0], h = (int)p[1], stars = length/3 - 1;
+    if (w != p[0] || h != p[1] || (int64_t)w*h != count) return 0;
+    int columns = (w+31)/32, bins = columns*((h+31)/32);
+    int rows = TILE_PIXELS/w;
+    if (rows > h) rows = h;
+    // Each box covers at most five cells on each axis. Integers in the
+    // compact index are exactly representable in the Float32 input buffer.
+    int metadata = bins+1+stars*(6+25);
+    int capacity = (metadata > rows*w ? metadata : rows*w);
+    if (capacity > TILE_PIXELS) return 0;
+    capacity = (capacity+1023)/1024*1024;
+    int *cursor = calloc((size_t)bins, sizeof(int));
+    float *stage = calloc((size_t)capacity, sizeof(float));
+    float *out = malloc((size_t)(count+1023)*sizeof(float));
+    int ok = cursor && stage && out;
+    for (int pass = 0; ok && pass < 2; ++pass) {
+        if (pass) {
+            int offset = bins+1+6*stars;
+            for (int b = 0; b < bins; ++b) {
+                int size = cursor[b];
+                stage[b] = (float)offset;
+                cursor[b] = offset;
+                offset += size;
+            }
+            if (offset > metadata) { ok = 0; break; }
+            stage[bins] = (float)offset;
+        }
+        for (int s = 0; s < stars; ++s) {
+            const double *v = p+3+3*s;
+            if (!(v[0] >= 0 && v[0] < w && v[1] >= 0 && v[1] < h && v[2] >= .65 && v[2] <= 20)) {
+                ok = 0; break;
+            }
+            int x = (int)v[0], y = (int)v[1], radius = (int)ceil(3*v[2]);
+            int record = bins+1+6*s;
+            if (pass) {
+                stage[record] = (float)x;
+                stage[record+1] = (float)y;
+                stage[record+2] = (float)(v[0]-x);
+                stage[record+3] = (float)(v[1]-y);
+                stage[record+4] = (float)(-.5/(v[2]*v[2]));
+                stage[record+5] = (float)radius;
+            }
+            int left = (x > radius ? x-radius : 0)/32;
+            int top = (y > radius ? y-radius : 0)/32;
+            for (int j = top; j <= (y+radius)/32 && j < (h+31)/32; ++j) {
+                for (int i = left; i <= (x+radius)/32 && i < columns; ++i) {
+                    int b = j*columns+i;
+                    if (!pass) ++cursor[b];
+                    else stage[cursor[b]++] = (float)record;
+                }
+            }
+        }
+    }
+    free(cursor);
+    Filter f = {.radius=-34, .width=1024, .weights={(float)w, (float)h, (float)p[2]}};
+    for (int y = 0; ok && y < h; y += rows) {
+        int n = (h-y < rows ? h-y : rows)*w;
+        f.height = ((n > metadata ? n : metadata)+1023)/1024;
+        f.weights[3] = (float)y;
+        f.weights[775] = (float)n;
+        float *tile = out+y*w;
+        ok = submit(ctx, f, stage, tile, 0, (n+1023)/1024);
+        for (int i = 0; ok && i < n; ++i) {
+            if (!(tile[i] >= 0 && tile[i] <= 1)) { ok = 0; break; }
+            // RemoveStars makes a discrete decision at 0.025. Re-evaluate
+            // boundary samples in double so rounding cannot change that set.
+            if (fabsf(tile[i]-.025f) > 2e-6f) continue;
+            int px = i%w, py = y+i/w;
+            if (!p[2]) py = h-1-py;
+            int bin = py/32*columns+px/32;
+            double peak = 0;
+            for (int k = (int)stage[bin]; k < (int)stage[bin+1]; ++k) {
+                int record = (int)stage[k];
+                if (abs(px-(int)stage[record]) > (int)stage[record+5] ||
+                    abs(py-(int)stage[record+1]) > (int)stage[record+5]) continue;
+                const double *v = p+3+3*((record-bins-1)/6);
+                double dx = px-v[0], dy = py-v[1];
+                peak = fmax(peak, exp(-.5*(dx*dx+dy*dy)/(v[2]*v[2])));
+            }
+            tile[i] = (float)peak;
+        }
+    }
+    if (ok) commit_cells(cells, out, count);
+    free(out);
+    free(stage);
+    return ok;
+}
+
 static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int capacity,
                        const uint64_t *source, int count, const double *p, int length) {
     //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
@@ -370,6 +466,7 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
         if (!source) return 0;
         op = op == 31 ? 8 : 9;
     }
+    if (op == 34) return !source && capacity >= count && footprint_tiles(ctx, submit, dest, count, p, length);
     if (op == 33) return !source && capacity >= count && background_tiles(ctx, submit, dest, count, p, length);
     if (op == 29) return star_tiles(ctx, submit, dest, capacity, source, count, p, length);
     if (op == 28) return !source && capacity >= count && mirror_tiles(ctx, submit, dest, count, p, length);

@@ -303,6 +303,39 @@ static int check_background(int gpu) {
     return 0;
 }
 
+static int check_footprints(int gpu) {
+    enum { w = 157, h = 123, n = w*h };
+    // Overlap, clipped borders, a cell boundary and the RemoveStars cutoff.
+    double p[] = {w,h,0, .125,.875,.65, 31.99,32.1,4, 34.5,33.125,2, 156,122,20,
+                  92,12,3/sqrt(-2*log(.025))};
+    uint64_t *pixels = calloc(n+2, sizeof(uint64_t));
+    if (!pixels) return 55;
+    int ok = 1;
+    for (int top = 0; top < 2; ++top) {
+        pixels[0] = pixels[n+1] = cell(-3);
+        p[2] = top;
+        ap_configure(0, 2);
+        int status = ap_apply(34, pixels+1, n, NULL, n, p, sizeof(p)/sizeof(*p));
+        if (status != (gpu ? 2 : 0) || pixels[0] != cell(-3) || pixels[n+1] != cell(-3)) ok = 0;
+        for (int i = 0; ok && i < n; ++i) {
+            int x = i%w, y = top ? i/w : h-1-i/w;
+            double peak = 0;
+            for (int j = 3; gpu && j < (int)(sizeof(p)/sizeof(*p)); j += 3) {
+                int r = (int)ceil(3*p[j+2]);
+                if (abs(x-(int)p[j]) > r || abs(y-(int)p[j+1]) > r) continue;
+                double dx = x-p[j], dy = y-p[j+1];
+                peak = fmax(peak, exp(-.5*(dx*dx+dy*dy)/(p[j+2]*p[j+2])));
+            }
+            float v = value(pixels[i+1]);
+            if (!isfinite(v) || fabs(v-peak) > 2e-6 || (v >= .025f) != ((float)peak >= .025f)) ok = 0;
+        }
+    }
+    free(pixels);
+    if (!ok) return 56;
+    printf("Star masks, subpixel centres, overlaps, orientation and removal cutoff passed\n");
+    return 0;
+}
+
 static int check_masks(int gpu) {
     uint64_t original[12], dest[12], saved[12];
     uint64_t mono[] = {cell(1),cell(.25f),cell(NAN),cell(0)};
@@ -349,6 +382,7 @@ int main(int argc, char **argv) {
     if (!err) err = check_color_curves(gpu);
     if (!err) err = check_masks(gpu);
     if (!err) err = check_background(gpu);
+    if (!err) err = check_footprints(gpu);
     ap_finish();
     if (!err && ap_compute_mode() != 0) return 13;
     return err;
