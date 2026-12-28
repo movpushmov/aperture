@@ -317,7 +317,7 @@ fn histogram(preview: &GraphThumbnail | null, channel: &string): int[] {
 import {snrPanel, stackReport} from "./snr-panel";
 import {ghsPanel} from "./ghs-panel";
 import {currentGhs} from "./tone-state";
-fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float, compact: bool): Node[] {
     const target = clone(session);
     const parameters = clone(session.parameters);
     const draft = parameters.value;
@@ -339,7 +339,7 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float)
         const channel = editor.channel.value;
         const draftImage = session.draftImage.value;
         const output = draftImage == null ? nodePreview(session, node.id) : draftImage;
-        rows = tonePanel(editor, width, histogram(nodePreview(session, id), channel), histogram(output, channel));
+        rows = tonePanel(editor, width, histogram(nodePreview(session, id), channel), histogram(output, channel), compact);
         return rows;
     }
     if node.kind == "align" {
@@ -505,11 +505,13 @@ fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
     });
 }
 
-fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float, compact: bool): Node[] {
     const target = clone(session);
     const id = node.id;
     let rows: Node[] = [];
-    if !isImage(node) { rows.pushAll(inputRows(session, node, width)); }
+    // On short displays keep the active curve and its handles above the fold.
+    const controlsFirst = compact && (toneTool(node.kind) || node.kind == "ghs");
+    if !isImage(node) && !controlsFirst { rows.pushAll(inputRows(session, node, width)); }
     if node.kind == "source" {
         rows.pushMove(caption(node.path, 12.0, muted, false, 3));
         rows.pushMove(action(618223, tr("Добавить исходники…"), width, () => chooseGraphSource(target, false, 0)));
@@ -523,7 +525,8 @@ fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float): Node
         rows.pushMove(caption(tr("Тяните связь от выхода изображения к каждой нужной операции."), 13.0, muted, false, 3));
         rows.pushMove(action(610245, tr("Экспорт результата…"), width, () => startImageExport(target), true));
     } else {
-        rows.pushAll(operationParameters(session, node, width));
+        rows.pushAll(operationParameters(session, node, width, compact));
+        if controlsFirst { rows.pushAll(inputRows(session, node, width)); }
         const error = session.draftError.value;
         if error != "" { rows.pushMove(caption(error, 12.0, fault, false, 3)); }
     }
@@ -607,7 +610,7 @@ export fn parameterWindow(session: &GraphWorkspace, width: float, height: float,
     const bodyHeight = box.height - 136.0;
     const formWidth = max(280.0, content);
     const form = (new Scroll {key: u64(770000000) + u64(node.id), width: formWidth, height: bodyHeight,
-        gap: 11.0, padding: 0.0, children: parameterPane(session, node, formWidth - 6.0)}).render();
+        gap: 11.0, padding: 0.0, children: parameterPane(session, node, formWidth - 6.0, bodyHeight < 515.0)}).render();
     const body = content < formWidth ?
         (new Scroll {key: 619025, axis: ScrollAxis.Horizontal, width: content, height: bodyHeight, padding: 0.0,
             children: [form]}).render() : form;

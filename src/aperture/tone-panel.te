@@ -211,7 +211,7 @@ fn curveControls(editor: &ToneEditor, width: float): Node[] {
     return [bar(points), numbers(editor, width, [tr("Вход X"), tr("Выход Y")], 0), bar(buttons)];
 }
 
-export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], output: int[]): Node[] {
+export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], output: int[], compact: bool = false): Node[] {
     const target = clone(editor);
     const layer = currentLayer(editor);
     const stretch = editor.kind.value == "stretch";
@@ -235,23 +235,26 @@ export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], output: int[
         rows.pushMove(bar(list));
         first += count;
     }
+    let distributionRows: Node[] = [];
     if stretch {
         if output.length > 0 {
-            rows.pushMove(caption(tr("Выход · гистограмма превью"), 12.0));
-            rows.pushMove(Node.Custom(new Custom {key: 685031, width: width, height: 48.0, flex: 0.0, label: tr("Выход"),
+            distributionRows.pushMove(caption(tr("Выход · гистограмма превью"), 12.0));
+            distributionRows.pushMove(Node.Custom(new Custom {key: 685031, width: width, height: 48.0, flex: 0.0, label: tr("Выход"),
                 draw: c => {
                     rect(c.x, c.y, c.width, c.height, 6.0, paper);
                     distribution(new UiRect {x: c.x, y: c.y, width: c.width, height: c.height}, output, 0xff5077a0);
                 }}));
         }
+        if !compact { rows.pushAll(distributionRows); }
         rows.pushMove(caption(tr("Вход · тени, полутона и света"), 12.0));
     } else { rows.pushMove(caption(description(layer.channel), 12.0, muted, false, 2)); }
     const samples = layerSamples(layer, width);
-    rows.pushMove(Node.Custom(new Custom {key: 685030, width: width, height: min(224.0, width * 0.77),
+    rows.pushMove(Node.Custom(new Custom {key: 685030, width: width, height: compact ? 148.0 : min(224.0, width * 0.77),
         flex: 0.0, capturePointer: true, label: tr("Тоновая кривая"),
         draw: c => plot(c, layer, point, bins, samples), handle: (event, canvas) => handleTone(target, event, canvas)}));
     if stretch { rows.pushAll(levelControls(editor, width, bins)); }
     else { rows.pushAll(curveControls(editor, width)); }
+    if compact { rows.pushAll(distributionRows); }
     if editor.issue.value != "" { rows.pushMove(caption(editor.issue.value, 12.0, fault, false, 2)); }
     const half = (width - 6.0) * 0.5;
     rows.pushMove(bar([action(685140, tr("Сброс канала"), half, () => resetLayers(target, false)),
