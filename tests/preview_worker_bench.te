@@ -146,6 +146,8 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     selectGraphNode(s, 2);
     openGraphParameters(s, 2);
     const baseline = s.draftKey.peek();
+    const parked = read(s.workers.graph.idle, child => child != null);
+    if mode == "1" && !parked { return Err("Graph worker was discarded before editing"); }
     let last = monotonicNanos();
     for (let i = 0; i < 50; i += 1) {
         last = monotonicNanos();

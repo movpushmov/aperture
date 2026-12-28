@@ -79,12 +79,13 @@ export fn stopWorkers(pool: &WorkerPool) {
     export struct WorkerLane {idle: Shared<Child | null>;}
     fn newLane(): WorkerLane => new WorkerLane {idle: share<Child | null>(null)};
 
-    // A slider's first preview can borrow a parked thumbnail process.
-    // Never wait for a busy one; active requests own their child exclusively.
-    export fn draftLane(pool: &WorkerPool): WorkerLane {
-        if !read(pool.draft.idle, child => child != null) && read(pool.preview.idle, child => child != null) {
-            return clone(pool.preview);
-        }
+    // The idle graph process already owns the compiled kernels and verified
+    // inputs. Reuse them for a GPU draft. A busy lane cannot be checked out
+    // twice, so it never blocks a later graph request or queues drag events.
+    export fn draftLane(pool: &WorkerPool, accelerated: bool): WorkerLane {
+        if accelerated && read(pool.graph.idle, child => child != null) { return clone(pool.graph); }
+        if read(pool.draft.idle, child => child != null) { return clone(pool.draft); }
+        if read(pool.preview.idle, child => child != null) { return clone(pool.preview); }
         return clone(pool.draft);
     }
 
@@ -204,7 +205,7 @@ export fn stopWorkers(pool: &WorkerPool) {
 } else {
     export struct WorkerLane {enabled: bool = false;}
     fn newLane(): WorkerLane => new WorkerLane {};
-    export fn draftLane(pool: &WorkerPool): WorkerLane => pool.draft;
+    export fn draftLane(pool: &WorkerPool, accelerated: bool): WorkerLane => pool.draft;
     fn closeLane(lane: &WorkerLane) {}
     export fn serve(perform: fn(&string[]): Result<null, string>, afterReply: fn(): void): int => 1;
     export async fn dispatchJob(lane: WorkerLane | null, args: string[], directory: string, watch: Shared<JobWatch> | null = null,

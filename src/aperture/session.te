@@ -1232,8 +1232,10 @@ async fn renderDraft(session: GraphWorkspace): null {
         },
     };
     defer { reportFailure(temporary.cleanup()); }
-    const value = await ownFuture(draftInWorker(draftLane(session.workers), clone(temporary), replace(draft.inputs, []),
-        clone(draft.mask), clone(draft.node), isMask, session.studio.prefs.value, draft.connected, session.stf.value));
+    const prefs = session.studio.prefs.value;
+    const lane = draftLane(session.workers, prefs.backend != 1 && prefs.reuse);
+    const value = await ownFuture(draftInWorker(lane, clone(temporary), replace(draft.inputs, []),
+        clone(draft.mask), clone(draft.node), isMask, prefs, draft.connected, session.stf.value));
     // Finish the in-flight command without killing a warm worker on every
     // pointer change. Discard superseded output before importing its raster.
     if inputWait(session.inputActivity, monotonicNanos()) > 0 {
