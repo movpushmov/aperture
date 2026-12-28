@@ -252,6 +252,83 @@ fn prepareSave(s: &GraphWorkspace, group: int, image: &PreviewRaster) {
         Err("AppKit is unavailable");
 }
 
+import {openGraphParameters, dismissGraphParameters, toneControls} from "../src/aperture/session";
+import {startCurveDrag, queueToneDrag, flushToneDrag, endToneDrag} from "../src/aperture/tone-state";
+import {environment as benchEnvironment} from "std/platform";
+
+// Mirrors a 33-node document while editing the midtones of the last stretch.
+// Drive the real native renderer. A mock drawing backend cannot exercise icons,
+// input focus, scroll clipping or controls inside a non-modal dialog.
+fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compact: bool): Result<null, string> {
+    let graph = fieldGraph(33);
+    graph.selected = 32;
+    let report = new GraphReport {results: [], complete: true, total: 33, finished: 33, reused: 33};
+    for (let i = 0; i < 33; i += 1) {
+        graph.nodes[i].x = float(i % 6) * 215.0;
+        graph.nodes[i].y = float(i / 6) * 190.0;
+        report.results.pushMove(new GraphResult {id: i + 1, state: "cached",
+            artifact: new BatchArtifact {sha256: "field", path: "field.fit", bytes: 1024}});
+    }
+    graph.nodes[31].title = "Stretch";
+    publishGraph(s, graph, false, true);
+    syncParameters(s);
+    let bins: int[] = [];
+    for (let i = 0; i < 1280; i += 1) { bins.push((i % 70 + 1) * (i % 256)); }
+    s.report.value = report;
+    s.previews.value = [new PreviewSlot {digest: "field", mask: false, anchor: "", image: new GraphThumbnail {
+        info: new PreviewInfo {width: 240, height: 240, sourceWidth: 4096, sourceHeight: 4096, channels: 3,
+            scale: new PreviewScale {}}, histogram: share(bins), raster: clone(image)}}];
+    s.studio.prefs.value.width = compact ? 300.0 : 480.0;
+    openGraphParameters(s, 32);
+    const editor = toneControls(s);
+    const width = compact ? 680 : 1440;
+    const height = compact ? 480 : 900;
+    const counter = share(0);
+    const renderer = prepareUiRenderer(new WindowSize {width: float(width), height: float(height)},
+        size => graphWorkspaceView(s, host, size, true), () => requestRedraw())?;
+    defer { const _ = renderer.close(); }
+    const revision = s.revision.peek();
+    return window("Aperture · tone test", width, height, e => {
+        if e.kind == EventKind.Frame { return WindowControl.Redraw; }
+        if e.kind != EventKind.Draw { return WindowControl.None; }
+        const frame = write(counter, n => { n += 1; return n; });
+        const start = monotonicNanos();
+        if frame == 10 { startCurveDrag(editor, 0.5, 0.5, 1); }
+        if frame >= 10 && frame < 130 {
+            for (let i = 0; i < 20; i += 1) {
+                queueToneDrag(editor, 0.2 + float(((frame - 10) * 20 + i) % 1200) / 2000.0, 0.5);
+            }
+            flushToneDrag(editor);
+        }
+        if frame == 130 { endToneDrag(editor, false); }
+        if frame == 136 { dismissGraphParameters(s); }
+        match renderer.dispatch(e) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; } }
+        const elapsed = int((monotonicNanos() - start) / 1000);
+        if frame >= 10 && frame < 130 { print("TONE " + toString(elapsed)); }
+        if frame == 4 || frame == 135 {
+            const close = renderer.visibleButtonBounds(619022);
+            const apply = renderer.visibleButtonBounds(610243);
+            const preview = renderer.visibleButtonBounds(610201);
+            if close == null || apply == null || preview == null {
+                eprint("Missing simultaneous preview or settings"); return -1;
+            }
+            if close.x + close.width >= preview.x || close.y < 60.0 ||
+                apply.x + apply.width >= preview.x || apply.y + apply.height > e.height {
+                eprint("Settings overlap the preview or leave the viewport"); return -1;
+            }
+        }
+        if frame >= 139 {
+            if renderer.visibleButtonBounds(610243) != null || renderer.visibleButtonBounds(610202) == null ||
+                renderer.visibleButtonBounds(610203) == null || s.revision.peek() != revision {
+                eprint("Closing settings damaged the workspace"); return -1;
+            }
+            print("DONE tone");
+            return WindowControl.Close;
+        }
+        return WindowControl.RequestFrame;
+    });
+}
+
 fn run(): Result<null, string> {
     const image = makeRaster()?;
     defer {const _ = image.close();}
@@ -263,6 +340,8 @@ fn run(): Result<null, string> {
     populate(s,31);
     const pointer=newViewportPointer();
     const host=new GraphHost {pointer:clone(pointer),plugins:()=>{},editor:_=>{},batch:()=>{}};
+    const tone = benchEnvironment("APERTURE_BENCH_TONE")? ?? "";
+    if tone != "" { return toneProbe(s, host, image, tone == "compact"); }
     const mode = keyMode()?;
     if mode != "" { return keyProbe(s, host, image, mode); }
     const step=share(0);
@@ -294,8 +373,8 @@ fn run(): Result<null, string> {
             if group==8 {s.modal.value="";}
             if group==9 {s.report.value=null;}
             if group==10 {populateStack(s);}
-            if group==11 {s.tab.value=1;}
-            if group==12 {populate(s,511);s.tab.value=0;s.listOffset.value=0.0;s.modal.value="nodes";}
+            if group==11 {s.panel.node.value=511;}
+            if group==12 {populate(s,511);s.panel.node.value=0;s.listOffset.value=0.0;s.modal.value="nodes";}
             if group==13 {s.picker.value=new Socket {id:510, port:"image"};s.listOffset.value=0.0;s.modal.value="pick-output";}
             if group==14 || group==15 {sourceList(s, group==15);}
             if group==16 {populateShelf(s);}
@@ -320,7 +399,7 @@ fn run(): Result<null, string> {
             s.modal.value=frame%2==0 ? (group==6 ? "pick-output" : "nodes") : "";
         }
         if group==8 {s.report.value=progress(frame*20+1);}
-        if group==10 {s.tab.value=frame%2==0 ? 1 : 0;}
+        if group==10 {s.panel.node.value=frame%2==0 ? 511 : 0;}
         const startKey = group==11 ? u64(693000) : group==12 ? u64(610800) : u64(675000);
         const endKey = startKey + (group==11 ? u64(509) : group==12 ? u64(510) : u64(254));
         if group==17 {

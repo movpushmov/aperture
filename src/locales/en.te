@@ -653,6 +653,9 @@ fn addInspector2(messages: &mut Map<string, string>) {
     messages.set("Тяните связь от выхода изображения к каждой нужной операции.", "Drag from the image output to each operation you need.");
     messages.set("Экспорт результата…", "Export result…");
     messages.set("Быстрое превью", "Quick preview");
+    messages.set("Сначала примените параметры или закройте окно", "Apply the changes or close the panel first");
+    messages.set("Переместить окно", "Move panel");
+    messages.set("Примените изменения для экспорта", "Apply changes to export");
     messages.set("Обновление…", "Updating…");
     messages.set("Удалить исходник", "Remove source");
     messages.set("Удалить операцию и результаты", "Remove operation and results");

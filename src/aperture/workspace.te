@@ -27,7 +27,7 @@ import {openNameSheet, shownResult} from "./session";
 import {inputChoices, socketName} from "./wiring";
 import {graphInput, GraphNode, apertureName, imagePorts, portLabel, nodeIndex, toolName} from "./graph";
 import {suggestedComposition, sourceLabelText, sourceName, sourceDisplay} from "./sources";
-import {inspectorPane} from "./inspector";
+import {inspectorPane, parameterWindow} from "./inspector";
 import {panelMotion} from "./motion";
 import {fromBook, firstProjectSource, projectLabels, fromGraph, rewireGraph, GraphMenu, GraphNavigation, GraphToolHover, GraphWorkspace, acceptFrames, installSources, addBuiltin,
     addLibraryNode, addTool, addWasmNode, autoArrange, cancelSourceScan, cancelGitImport, cancelGraphRun, chooseGraphProject, chooseGraphSource, chooseLocalNode,
@@ -445,6 +445,7 @@ fn graphBody(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeadin
     if status.length > 0 { rows.pushMove((new Row {width: width, height: 44.0, background: header, children: status}).render()); }
     rows.pushMove(rail(session, h, graph.kind));
     rows.pushMove(empty ? sourceButton(session, width, h) : navigation(session, width, h));
+    if !empty && session.panel.node.value != 0 { rows.pushMove(parameterWindow(session, width, h, toolbarHeight)); }
     return (new Column {width: width, height: height, gap: 0.0, background: paper, children: rows}).render();
 }
 
@@ -906,7 +907,7 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
     const width = max(400.0, size.width);
     const height = max(310.0, size.height);
     const prefs = session.studio.prefs.value;
-    const compare = session.compare.value.mode != "off" && session.tab.value == 0;
+    const compare = session.compare.value.mode != "off" && !session.historyVisible.value;
     const standard = compare ? max(400.0, min(680.0, width * 0.4)) : max(320.0, min(520.0, width * 0.294));
     const panel = session.studio.liveWidth.value ?? prefs.width;
     const right = max(232.0, min(width - 352.0, panel > 0.0 ? panel : standard));

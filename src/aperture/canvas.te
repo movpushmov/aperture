@@ -21,7 +21,7 @@ import {expandedCard, inputPorts, stackRows, outputCount, isImage, maskAt, outpu
 import {cameraMoving, CameraPose, FoldOffset, focusLayout, focusMember, projectFocus, projectRows, advanceCamera, edgeAppearance, nodeAppearance, updateGraphAppearance} from "./graph_motion";
 import {elapsedMillis, nodeSelectMillis, processingWave, smoothStep, translucent} from "./motion";
 import {ImageView} from "std/ui/image";
-import {GridDots, CanvasScene, SceneCard, SceneWire, selectLane, cutGraphInput, GraphCompare, GraphDrag, GraphNavigation, GraphWorkspace, activeGraph, fromGraph, cachedThumbnail, previewAnchor, assignCompare, moveGraphNode, rewireGraph, selectGraphNode} from "./session";
+import {GridDots, CanvasScene, SceneCard, SceneWire, selectLane, cutGraphInput, GraphCompare, GraphDrag, GraphNavigation, GraphWorkspace, activeGraph, fromGraph, cachedThumbnail, previewAnchor, assignCompare, moveGraphNode, rewireGraph, selectGraphNode, openGraphParameters, dismissGraphParameters} from "./session";
 
 const cardWidth = 174.0;
 const cardHeight = 108.0;
@@ -1362,7 +1362,16 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
             navigateGraph(session, nav);
         }
     }
-    if event.kind == EventKind.PointerUp { write(session.drag, drag => { drag = new GraphDrag {}; }); }
+    if event.kind == EventKind.PointerUp {
+        write(session.drag, drag => { drag = new GraphDrag {}; });
+        if !movement.active && event.code == 0 {
+            if movement.mode == "pan" { dismissGraphParameters(session); }
+            if movement.mode == "node" && fromGraph<bool>(session, graph => {
+                const at = nodeIndex(graph, movement.id);
+                return at >= 0 && !isImage(graph.nodes[at]);
+            }) { openGraphParameters(session, movement.id); }
+        }
+    }
     return true;
 }
 

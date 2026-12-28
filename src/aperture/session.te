@@ -8,7 +8,7 @@ import {resetEditor, editor} from "std/ui/forms";
 import {Field, field} from "std/forms";
 import {ProcessField, processParameter} from "../process_field";
 import {reportFailure} from "../diagnostics";
-import {signalIndex} from "./signal_tools";
+import {ParameterWindow, hideParameters} from "./parameter-window";
 import {ToneEditor, toneEditor, resetToneEditor, readToneNumbers} from "./tone-state";
 import {toneTool} from "./tone-map";
 import {numberText} from "./values";
@@ -156,7 +156,8 @@ export struct GraphWorkspace {
     book: ProjectBook;
     modal: Store<string>;
     menu: Store<GraphMenu>;
-    tab: Store<int>;
+    historyVisible: Store<bool> = store(false);
+    panel: ParameterWindow = new ParameterWindow {};
     compare: Store<GraphCompare>;
     compareDrag: Store<bool>;
     compareSplit: Store<float>;
@@ -292,7 +293,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         return write(canvasSequence, sequence => { sequence += 1; return sequence; });
     });
     return new GraphWorkspace {backdropRevision: backdropRevision, workers: newWorkerPool(), studio: studio, book: clone(book),
-        modal: store(""), menu: store(GraphMenu.Closed), tab: store(0), compare: clone(compare),
+        modal: store(""), menu: store(GraphMenu.Closed), compare: clone(compare),
         compareDrag: store(false), compareSplit: store(0.52),
         zoomDelay: share(new InteractionDelay {}), zoomTask: store<Future<null> | null>(null), nav: clone(nav), focused: computed(() => nav.value.focus),
         camera: share(new CameraMotion {}), foldOffsets: offsets, layoutRevision: layoutRevision,
@@ -464,6 +465,8 @@ export fn dialogStatus(session: &GraphWorkspace, result: Result<null, DocumentDi
 }
 
 fn resetGraphPresentation(session: &GraphWorkspace) {
+    hideParameters(session.panel);
+    session.historyVisible.value = false;
     session.listOffset.value = 0.0;
     session.stackOffset.value = 0.0;
     session.foldOffsets.value = [];
@@ -493,11 +496,11 @@ export fn resetGraph(session: &GraphWorkspace) {
     session.link.value = new Link {};
     session.notice.value = "";
     session.menu.value = GraphMenu.Closed;
-    session.tab.value = 0;
     syncParameters(session);
 }
 
 fn selectionChanged(session: &GraphWorkspace) {
+    hideParameters(session.panel);
     session.stackOffset.value = 0.0;
     session.studio.rangeStart.value = 0;
     const now = monotonicNanos();
@@ -696,7 +699,11 @@ export fn selectLane(session: &GraphWorkspace, id: int, lane: int) {
         tab.project.graphs[index].nodes[at].view = lane;
         tab.dirty = true;
     });
-    syncParameters(session);
+    if session.panel.node.peek() == id {
+        const dirty = pendingParameters(session);
+        clearDraft(session);
+        session.draftKey.value = dirty ? "lane-changed" : session.panel.baseline.peek();
+    } else { syncParameters(session); }
     refreshGraphPreview(session);
 }
 
@@ -1091,7 +1098,7 @@ fn draftSignature(settingsStore: &Store<NodeSettings>, number: &Field<string>, c
 }
 
 fn draftEnabled(session: &GraphWorkspace): bool =>
-    session.tab.peek() == 1 && session.studio.page.peek() == "" && session.studio.prefs.peek().livePreview;
+    session.panel.node.peek() > 0 && session.studio.page.peek() == "" && session.studio.prefs.peek().livePreview;
 
 export struct DraftSources {
     node: GraphNode;
@@ -1267,6 +1274,7 @@ export fn syncParameters(session: &GraphWorkspace) {
         fromGraph<int>(session, graph => graphInput(graph, graph.selected, "image")) : 0;
     session.fields.value = parameterFields(owner, source == 0 ? null : nodePreview(session, source));
     session.draftKey.value = session.draftSignature.peek();
+    session.panel.baseline.value = session.draftKey.peek();
     const version = session.draftInputs.peek();
     write(session.draftActivity, state => { state.seen = version; });
 }
@@ -1282,6 +1290,28 @@ export fn selectGraphNode(session: &GraphWorkspace, id: int) {
     });
     syncParameters(session);
     refreshGraphPreview(session);
+}
+
+export fn openGraphParameters(session: &GraphWorkspace, id: int) {
+    if id <= 0 { return; }
+    selectGraphNode(session, id);
+    if !fromGraph<bool>(session, graph => graph.selected == id && nodeIndex(graph, id) >= 0) { return; }
+    session.menu.value = GraphMenu.Closed;
+    session.historyVisible.value = false;
+    if session.compare.peek().mode != "off" { setCompareMode(session, "off"); }
+    if session.panel.node.peek() != id {
+        session.panel.baseline.value = session.draftSignature.peek();
+        session.panel.node.value = id;
+    }
+}
+
+export fn pendingParameters(session: &GraphWorkspace): bool =>
+    session.panel.node.peek() != 0 && session.panel.baseline.peek() != session.draftSignature.peek();
+
+export fn dismissGraphParameters(session: &GraphWorkspace) {
+    if session.panel.node.peek() == 0 { return; }
+    hideParameters(session.panel);
+    syncParameters(session);
 }
 
 export fn moveGraphNode(session: &GraphWorkspace, id: int, x: float, y: float) {
@@ -1406,8 +1436,6 @@ fn insertGraphNode(session: &GraphWorkspace, node: GraphNode): Result<null, stri
     }
     const ports = imagePorts(addition.kind, addition.slots);
     const composite = multiInput(addition.kind);
-    const controls = composite || addition.kind == "ghs" || addition.definition != null || addition.kind == "plugin" ||
-        addition.kind == "remove-stars" || signalIndex(addition.kind) >= 0;
     const kind = addition.kind;
     appendOperation(graph, addition);
     if parent != 0 && (!composite || kind == "align" || kind == "snr") { connectGraph(graph, parent, id, ports[0])?; }
@@ -1420,7 +1448,7 @@ fn insertGraphNode(session: &GraphWorkspace, node: GraphNode): Result<null, stri
     session.modal.value = "";
     session.nav.value = new GraphNavigation {};
     syncParameters(session);
-    if controls || parent == 0 || kind == "stretch" || kind == "curves" { session.tab.value = 1; }
+    openGraphParameters(session, id);
     if parent != 0 && !composite { runGraph(session); }
     else { session.notice.value = tr("Перетащите связь от изображения ко входу операции"); }
     return Ok(null);
@@ -1539,7 +1567,14 @@ fn updateParameters(session: &GraphWorkspace): Result<null, string> {
     return applyParameters(session, readParameters(session)?, args, tr("Изменены параметры"));
 }
 
-export fn commitGraphParameters(session: &GraphWorkspace) => status(session, updateParameters(session));
+export fn commitGraphParameters(session: &GraphWorkspace) {
+    const owner = session.panel.node.peek();
+    if owner == 0 || fromGraph<int>(session, graph => graph.selected) != owner { return; }
+    match updateParameters(session) {
+        Ok(_) => hideParameters(session.panel),
+        Err(error) => { session.draftError.value = error; session.notice.value = error; },
+    };
+}
 
 export fn restoreGraphParameters(session: &GraphWorkspace, revision: &NodeRevision) =>
     status(session, applyParameters(session, revision.settings, revision.arguments, tr("Восстановлены параметры")));
@@ -1556,6 +1591,12 @@ export fn openNameSheet(session: &GraphWorkspace, kind: &string) {
 }
 
 export fn startImageExport(session: &GraphWorkspace) {
+    if pendingParameters(session) {
+        session.menu.value = GraphMenu.Closed;
+        session.modal.value = "";
+        session.notice.value = tr("Сначала примените параметры или закройте окно");
+        return;
+    }
     const source = fromGraph<string>(session, graph => {
         const row = sourceRow(graph, graph.selected, false);
         return row < 0 ? "" : graph.nodes[row].path;
@@ -1582,7 +1623,7 @@ export fn assignCompare(session: &GraphWorkspace, id: int, first: bool) {
         if compare.a == 0 || compare.b == 0 { compare.mode = "off"; }
         else if compare.mode == "off" { compare.mode = "pair"; }
     }));
-    session.tab.value = 0;
+    session.historyVisible.value = false;
     refreshGraphPreview(session);
 }
 
@@ -1800,10 +1841,12 @@ export fn installSources(session: &GraphWorkspace, inputs: &SourceInput[], compo
     session.channels.value = [];
     session.retryFrame.value = null;
     session.modal.value = "";
-    session.tab.value = stack ? 1 : 0;
+    session.historyVisible.value = false;
+    hideParameters(session.panel);
     session.compare.value = new GraphCompare {};
     session.compareSplit.value = 0.52;
     syncParameters(session);
+    if stack { openGraphParameters(session, fromGraph<int>(session, graph => graph.selected)); }
     runGraph(session);
     return Ok(null);
 }

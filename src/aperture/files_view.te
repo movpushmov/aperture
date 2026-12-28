@@ -33,7 +33,7 @@ import {exportBits, imageSuffix, withFileSuffix} from "./image_export";
 import {framePreview} from "./inspector";
 import {panelMotion} from "./motion";
 import {GraphThumbnail, GraphWorkspace, activeGraph, markProjectSaved, assignCompare, chooseGraphSource, dialogStatus,
-    nodePreview, openGraphSource, openNameSheet, startImageExport, status} from "./session";
+    nodePreview, openGraphSource, openNameSheet, openGraphParameters, startImageExport, status} from "./session";
 import {windowedRows, action, bar, caption, checkOption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, roundPhoto, rule, spacer} from "./widgets";
 
 fn countOperations(graph: &ProcessingGraph): string {
@@ -396,7 +396,8 @@ fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
     const id = selected.id;
     const count = kind == "selection" ? match selectionSteps(s) { Ok(steps) => steps.length, Err(_) => 0 } : 0;
     let rows = [
-        menuItem(660001, tr("Показать превью"), w, () => { target.modal.value = ""; target.tab.value = 0; }),
+        menuItem(660001, tr("Показать превью"), w, () => { target.modal.value = ""; target.historyVisible.value = false; }),
+        menuItem(619030, tr("Параметры"), w, () => { target.modal.value = ""; openGraphParameters(target, id); }),
         menuItem(660002, tr("Экспорт изображения…"), w, () => startFile(target, "export-image"))];
     if kind == "selection" {
         if count > 0 {

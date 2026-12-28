@@ -282,11 +282,11 @@ test "Zoom and A/B split gestures do not change the canvas or schedule a graph r
     expect(session.currentTask.peek() == null && session.previewTask.peek() == null).toBe(true);
 }
 
-test "Draft tracking ignores unrelated draws and cancels pending work on leaving the inspector" {
+test "Draft tracking ignores unrelated draws and cancels pending work on closing the settings window" {
     const session = newGraphWorkspace();
     defer { stopGraphWorkspace(session); }
     session.studio.prefs.value.livePreview = true;
-    session.tab.value = 1;
+    session.panel.node.value = 1;
     const control = processParameter("Threshold", "0.1");
     const field = clone(control.input);
     session.fields.value = [control];
@@ -309,7 +309,7 @@ test "Draft tracking ignores unrelated draws and cancels pending work on leaving
     }
     expect(session.draftKey.peek()).toBe(baseline);
     expect(session.parameters.peek().radius).toBe(99.0);
-    session.tab.value = 0;
+    session.panel.node.value = 0;
     checkDraft(session);
     expect(session.draftTask.peek() == null).toBe(true);
 }
@@ -653,4 +653,71 @@ test "Click-to-connect, right-click disconnect and two-output previews release t
     expect(selected.selected).toBe(4);
     expect(shownLane(selected.nodes[3])).toBe(1);
     expect(session.currentTask.peek() == null).toBe(true);
+}
+
+import {openGraphParameters, pendingParameters, startImageExport,
+    syncParameters, selectGraphNode} from "../src/aperture/session";
+import {parameterFrame, moveParameterWindow, flushWindowDrag} from "../src/aperture/parameter-window";
+
+test "Only a click on an operation opens settings and cancel restores the committed controls" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const pointer = newViewportPointer();
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: true};
+    session.reducedMotion.value = true;
+    let graph = activeGraph(session);
+    const image = appendOperation(graph, new GraphNode {id: 7, kind: "denoise", title: "Denoise",
+        settings: new NodeSettings {value: 0.3}});
+    graph.selected = 7;
+    publishGraph(session, graph, false, true);
+    syncParameters(session);
+    session.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+    handleGraph(session, pointer, input(EventKind.PointerDown, 569.0, 396.0), canvas);
+    expect(session.panel.node.peek()).toBe(0);
+    handleGraph(session, pointer, input(EventKind.PointerUp, 581.0, 396.0), canvas);
+    expect(session.panel.node.peek()).toBe(0);
+    handleGraph(session, pointer, input(EventKind.PointerDown, 581.0, 396.0), canvas);
+    handleGraph(session, pointer, input(EventKind.PointerUp, 581.0, 396.0), canvas);
+    expect(session.panel.node.peek()).toBe(7);
+    expect(session.historyVisible.peek()).toBe(false);
+    expect(pendingParameters(session)).toBe(false);
+    session.parameters.value.value = 0.9;
+    expect(pendingParameters(session)).toBe(true);
+    startImageExport(session);
+    expect(session.modal.peek()).toBe("");
+    handleGraph(session, pointer, input(EventKind.PointerDown, 120.0, 90.0), canvas);
+    handleGraph(session, pointer, input(EventKind.PointerUp, 120.0, 90.0), canvas);
+    expect(session.panel.node.peek()).toBe(0);
+    expect(session.parameters.peek().value).toBe(0.3);
+    openGraphParameters(session, 7);
+    session.parameters.value.value = 0.8;
+    selectGraphNode(session, image);
+    expect(session.panel.node.peek()).toBe(0);
+    expect(activeGraph(session).nodes[0].settings.value).toBe(0.3);
+}
+
+test "Settings window movement is frame-bounded, stays on the canvas and never schedules an evaluation" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const panel = clone(session.panel);
+    panel.node.value = 7;
+    const revision = session.revision.peek();
+    const scene = session.sceneRevision.peek();
+    const start = parameterFrame(panel, 810.0, 640.0, 60.0, 390.0);
+    moveParameterWindow(panel, start, input(EventKind.PointerDown, start.x + 24.0, start.y + 10.0));
+    for (let i = 0; i < 250; i += 1) {
+        moveParameterWindow(panel, start, input(EventKind.PointerMove, start.x - float(i), 212.0));
+    }
+    expect(panel.position.peek() == null).toBe(true);
+    flushWindowDrag(panel);
+    const moved = parameterFrame(panel, 810.0, 640.0, 60.0, 390.0);
+    expect(moved.x).toBe(start.x - 273.0);
+    expect(moved.y).toBe(202.0);
+    moveParameterWindow(panel, moved, input(EventKind.PointerUp, 3000.0, 1500.0));
+    const narrow = parameterFrame(panel, 340.0, 350.0, 60.0, 725.0);
+    expect(narrow.x + narrow.width <= 340.0 && narrow.y + narrow.height <= 410.0).toBe(true);
+    expect(narrow.x >= 0.0 && narrow.y >= 60.0).toBe(true);
+    expect(session.revision.peek()).toBe(revision);
+    expect(session.sceneRevision.peek()).toBe(scene);
+    expect(session.currentTask.peek() == null && session.draftTask.peek() == null).toBe(true);
 }

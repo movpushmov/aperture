@@ -1,0 +1,70 @@
+import {max, min} from "std/math";
+import {clone, read, replace, share, write} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {Event, EventKind, UiPoint, UiRect, requestRedraw} from "std/ui";
+
+struct WindowDrag {
+    offset: UiPoint | null = null;
+    pending: UiPoint | null = null;
+}
+
+// Window state stays outside the graph and its render and draft dependencies.
+export struct ParameterWindow {
+    node: Store<int> = store(0);
+    baseline: Store<string> = store("");
+    position: Store<UiPoint | null> = store<UiPoint | null>(null);
+    private drag: Shared<WindowDrag> = share(new WindowDrag {});
+}
+
+export fn stopWindowDrag(panel: &ParameterWindow) {
+    write(panel.drag, drag => { drag = new WindowDrag {}; });
+}
+
+export fn hideParameters(panel: &ParameterWindow) {
+    stopWindowDrag(panel);
+    if panel.node.peek() != 0 { panel.node.value = 0; }
+}
+
+export fn parameterFrame(panel: &ParameterWindow, width: float, height: float, top: float, preferred: float): UiRect {
+    const inset = width < 380.0 ? 8.0 : 16.0;
+    const w = min(410.0, width - 2.0 * inset);
+    const h = min(preferred, height - 2.0 * inset);
+    const right = width - w - inset;
+    const point = panel.position.value ?? new UiPoint {x: right, y: top + inset};
+    return new UiRect {width: w, height: h, x: max(inset, min(point.x, right)),
+        y: max(top + inset, min(point.y, top + height - h - inset))};
+}
+
+export fn flushWindowDrag(panel: &ParameterWindow) {
+    if panel.node.peek() == 0 { return; }
+    const sample = write(panel.drag, drag => replace(drag.pending, null));
+    if sample != null { panel.position.value = sample; }
+}
+
+export fn moveParameterWindow(panel: &ParameterWindow, frame: &UiRect, event: &Event): bool {
+    if event.kind == EventKind.PointerDown && event.code == 0 {
+        write(panel.drag, drag => {
+            drag = new WindowDrag {offset: new UiPoint {x: event.x - frame.x, y: event.y - frame.y}};
+        });
+        return true;
+    }
+    if event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp && event.kind != EventKind.PointerCancel {
+        return false;
+    }
+    const offset = read(panel.drag, drag => clone(drag.offset));
+    if offset == null { return false; }
+    if event.kind == EventKind.PointerCancel { stopWindowDrag(panel); return true; }
+    const next = new UiPoint {x: event.x - offset.x, y: event.y - offset.y};
+    if event.kind == EventKind.PointerUp {
+        stopWindowDrag(panel);
+        panel.position.value = next;
+    } else {
+        const first = write(panel.drag, drag => {
+            const request = drag.pending == null;
+            drag.pending = clone(next);
+            return request;
+        });
+        if first { requestRedraw(); }
+    }
+    return true;
+}

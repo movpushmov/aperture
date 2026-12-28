@@ -18,7 +18,7 @@ import {isGraphWorker, runGraphWorker} from "../src/aperture/worker";
 import {GraphNode, GraphEdge, NodeSettings} from "../src/aperture/graph";
 import {PreviewNav} from "../src/aperture/preview-nav";
 import {GraphToolHover, GraphWorkspace, activeGraph, assignCompare, setCompareMode, checkDraft, hideToolHint, newGraphWorkspace, nodePreview,
-    acceptFrames, cancelSourceScan, openGraphSources, publishGraph, resetGraph, refreshGraphPreview, runGraph, selectGraphNode, setPreviewNavigation, showToolHint, stopGraphWorkspace,
+    acceptFrames, cancelSourceScan, openGraphSources, publishGraph, resetGraph, refreshGraphPreview, runGraph, selectGraphNode, openGraphParameters, setPreviewNavigation, showToolHint, stopGraphWorkspace,
     syncParameters, toggleStf} from "../src/aperture/session";
 
 async fn settled(s: GraphWorkspace): Result<null, string> {
@@ -143,7 +143,7 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     if s.toolPreview.peek() == null { return Err("Missing hover preview"); }
     hideToolHint(s);
     selectGraphNode(s, 2);
-    s.tab.value = 1;
+    openGraphParameters(s, 2);
     for (let i = 0; i < 50; i += 1) {
         s.parameters.value.value = 0.25 + 0.01 * float(i);
         checkDraft(s);

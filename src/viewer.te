@@ -29,7 +29,8 @@ import {Align, Button, Column, Dialog, EventKind, Justify, Modifier, Node, Overf
 import {WindowRestore, applyWindowPatch, reducedWindowMotion, restoreWindow} from "./desktop_window";
 import {apertureName, projectExtension} from "./aperture/graph";
 import {cancelLink} from "./aperture/canvas";
-import {GraphMenu, GraphWorkspace, autosave, chooseSaveGraph, graphFrameInterval, newGraphWorkspace, openGraphProject, openGraphSource,
+import {flushWindowDrag, stopWindowDrag} from "./aperture/parameter-window";
+import {GraphMenu, GraphWorkspace, dismissGraphParameters, autosave, chooseSaveGraph, graphFrameInterval, newGraphWorkspace, openGraphProject, openGraphSource,
     stopGraphWorkspace} from "./aperture/session";
 import {GraphHost, graphWorkspaceView, trackGraphToolHover} from "./aperture/workspace";
 import {activeGraph, fromBook, reviewDelivery, shownResult} from "./aperture/session";
@@ -2859,6 +2860,7 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
         if viewer.graphVisible.value { trackGraphToolHover(viewer.graph, renderer, event); }
         if event.kind == EventKind.Focus && event.key == 0 && event.code == 0 {
             finishPanelResize(viewer.graph.studio, 0.0, 0.0, true);
+            stopWindowDrag(viewer.graph.panel);
         }
         if event.kind == EventKind.Started || (event.kind == EventKind.Focus && event.key == 0 && event.code != 0) {
             match reducedWindowMotion() {
@@ -2873,6 +2875,7 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
         if event.kind == EventKind.Draw {
             if viewer.graphVisible.peek() {
                 flushPanelResize(viewer.graph.studio);
+                flushWindowDrag(viewer.graph.panel);
                 read(viewer.graph.tone, editor => { flushToneDrag(editor); });
             }
             observeWindowSize(viewer, event.width, event.height, event.scale);
@@ -2891,6 +2894,11 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
             if graphKeys && shortcut == ViewerShortcut.Escape && viewer.graph.link.value.start.id != 0 {
                 cancelLink(viewer.graph);
                 return 1;
+            }
+            if graphKeys && shortcut == ViewerShortcut.Escape && viewer.graph.menu.value == GraphMenu.Closed &&
+                viewer.graph.panel.node.peek() != 0 && viewer.graph.studio.dropdown.peek() == 0 {
+                dismissGraphParameters(viewer.graph);
+                return WindowControl.Redraw;
             }
             if graphKeys && shortcut == ViewerShortcut.Stretch {
                 // Let focused fields consume Select All before using the global shortcut.
