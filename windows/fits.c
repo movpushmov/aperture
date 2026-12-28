@@ -90,6 +90,41 @@ API int ap_fits_publish(const wchar_t *path, const unsigned char *data, int leng
     return publish_pixels(path, data, length, 0);
 }
 
+// The native packer supplied both data and hash. Only retain a read
+// lease after comparing all bytes, including FITS padding. Deletion and
+// replacement remain possible, and a different file ID invalidates the hit.
+API int ap_fits_publish_watched(const wchar_t *path, const unsigned char *data, int length,
+                                const unsigned char *hash) {
+    if (!ap_fits_publish(path, data, length)) return 0;
+    if (!ap_live || !hash) return 1;
+    const wchar_t *name = wcsrchr(path, L'\\');
+    if (!name) name = wcsrchr(path, L'/');
+    if (!name || wcslen(++name) != 69 || wcscmp(name+64, L".fits")) return 1;
+    const wchar_t *hex = L"0123456789abcdef";
+    for (int i = 0; i < 32; ++i) {
+        if (name[2*i] != hex[hash[i] >> 4] || name[2*i+1] != hex[hash[i] & 15]) return 1;
+    }
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 1;
+    LARGE_INTEGER size;
+    BY_HANDLE_FILE_INFORMATION info;
+    int ok = GetFileType(f) == FILE_TYPE_DISK && GetFileInformationByHandle(f, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        GetFileSizeEx(f, &size) && size.QuadPart == length;
+    const int cap = length < 262144 ? length : 262144;
+    unsigned char *part = malloc((size_t)cap);
+    for (int at = 0; part && ok && at < length;) {
+        DWORD got = 0, n = (DWORD)(length - at < cap ? length - at : cap);
+        ok = ReadFile(f, part, n, &got, NULL) && got == n && !memcmp(data+at, part, n);
+        at += (int)n;
+    }
+    if (ok && part) ap_keep(f, path, length, hash, NULL);
+    free(part);
+    CloseHandle(f);
+    return 1;
+}
+
 API int ap_preview_publish(const wchar_t *path, const unsigned char *data, int length) {
     if (length <= 0 || length > 4096 * 4096 * 4 || length % 4) return 0;
     return publish_pixels(path, data, length, 1);

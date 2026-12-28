@@ -144,21 +144,18 @@ fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRe
         import {Pointer, utf16 as nativePath} from "std/ffi";
         import native fn packFits(out: Pointer, size: int, samples: Pointer, count: int, offset: int, hash: Pointer): int
             from "aperture_compute.dll" as "ap_fits_pack";
-        import native fn writePacked(name: Pointer, data: Pointer, length: int): int
-            from "aperture_compute.dll" as "ap_fits_publish";
+        import native fn writePacked(name: Pointer, data: Pointer, length: int, hash: Pointer): int
+            from "aperture_compute.dll" as "ap_fits_publish_watched";
         fn packedReady(): bool => true;
     } else {
         import {utf8 as nativePath} from "std/ffi";
         import {packedReady, packFits, writePacked} from "./posix_fits";
     }
 
-    fn encodePacked(image: &mut Image, header: &u8[], data: u64, size: int): Result<string, string> {
+    fn encodePacked(image: &mut Image, header: &u8[], data: u64, size: int, hash: u64): Result<string, string> {
         const prefix = packedBytes(header).address();
         defer { unsafe free(unsafe fromAddress(prefix)); }
         unsafe copy(unsafe fromAddress(data), unsafe fromAddress(prefix), u64(header.length));
-        const hash = (unsafe allocate(32)).address();
-        if hash == 0 { return Err("Cannot allocate FITS digest"); }
-        defer { unsafe free(unsafe fromAddress(hash)); }
         // The graph owns this frame. Borrow its cells only for the duration
         // of the synchronous pack. The native encoder never mutates them.
         const count = image.samples.length;
@@ -169,10 +166,10 @@ fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRe
         return Ok(encodeHex(unsafe readBytes(unsafe fromAddress(hash), 32)?));
     }
 
-    fn publishPacked(path: &string, data: u64, size: int): Result<bool, string> {
+    fn publishPacked(path: &string, data: u64, size: int, hash: u64): Result<bool, string> {
         const name = nativePath(path)?.address();
         defer { unsafe free(unsafe fromAddress(name)); }
-        if unsafe writePacked(unsafe fromAddress(name), unsafe fromAddress(data), size) != 1 {
+        if unsafe writePacked(unsafe fromAddress(name), unsafe fromAddress(data), size, unsafe fromAddress(hash)) <= 0 {
             return Err("Cannot publish cached FITS: " + path);
         }
         return Ok(true);
@@ -187,8 +184,13 @@ fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRe
         const data = (unsafe allocate(u64(size))).address();
         if data == 0 { return Err("Cannot allocate cached FITS"); }
         defer { unsafe free(unsafe fromAddress(data)); }
-        const record = new RecipeRecord {key: key, sha256: encodePacked(image, header, data, size)?, bytes: size, mask: mask};
-        return publishPair(cache, mirror, record, path => publishPacked(path, data, size));
+        const hash = (unsafe allocate(32)).address();
+        if hash == 0 { return Err("Cannot allocate FITS digest"); }
+        defer { unsafe free(unsafe fromAddress(hash)); }
+        // The publisher receives the digest from this exact immutable encoding,
+        // never a digest copied from a recipe or inferred from a filename.
+        const record = new RecipeRecord {key: key, sha256: encodePacked(image, header, data, size, hash)?, bytes: size, mask: mask};
+        return publishPair(cache, mirror, record, path => publishPacked(path, data, size, hash));
     }
 } else {
     fn canPack(): bool => false;

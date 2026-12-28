@@ -183,6 +183,45 @@ API int ap_fits_publish(const char *path, const unsigned char *data, int length)
     return publish_pixels(path, data, length, 0);
 }
 
+// For the producer only, the digest and bytes are the two immutable outputs
+// of a single ap_fits_pack call. The first lookup must still be able to find
+// a replacement or a concurrent edit. Compare every byte under a fresh watch
+// while those bytes are resident, avoiding another SHA pass on the next job.
+// Return 1 for ordinary publication, 2 for publication with a validated watch.
+API int ap_fits_publish_watched(const char *path, const unsigned char *data, int length, const unsigned char *hash) {
+    if (!ap_fits_publish(path, data, length)) return 0;
+    if (events < 0 || local_objects < 0 || !hash) return 1;
+    const char *name = strrchr(path, '/');
+    if (!name || strlen(++name) != 69 || strcmp(name+64, ".fits") || !matches_key(name, hash)) return 1;
+    struct stat st, actual;
+    // A shared mirror must not displace the local object's watch.
+    if (fstatat(local_objects, name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
+        st.st_size != length || !AP_CHANGED(st).tv_nsec || lstat(path, &actual) || !same_stamp(&st, &actual)) return 1;
+    int fd = openat(local_objects, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 1;
+    int hit = 0, admitted = 0;
+    FrameWatch *entry = NULL;
+    if (!fstat(fd, &actual) && same_stamp(&st, &actual)) entry = watch_file(fd, &actual, &hit);
+    if (entry && !hit) {
+        const int cap = length < 262144 ? length : 262144;
+        unsigned char *part = malloc((size_t)cap);
+        int ok = part != NULL;
+        for (int at = 0; ok && at < length;) {
+            int n = length - at < cap ? length - at : cap;
+            ok = read_all(fd, part, n, at) && !memcmp(data+at, part, (size_t)n);
+            at += n;
+        }
+        free(part);
+        drain_changes();
+        if (ok && entry->age && !fstat(fd, &actual) && same_stamp(&st, &actual)) {
+            memcpy(entry->hash, hash, 32);
+            admitted = 1;
+        } else retire_watch(entry);
+    }
+    close(fd);
+    return 1 + admitted;
+}
+
 API int ap_preview_publish(const char *path, const unsigned char *data, int length) {
     if (length <= 0 || length > 4096 * 4096 * 4 || length % 4) return 0;
     return publish_pixels(path, data, length, 1);

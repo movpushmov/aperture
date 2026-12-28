@@ -17,6 +17,9 @@ def exercise(library):
     record, known = dll.ap_cache_record, dll.ap_cache_known
     record.argtypes = [c.c_char_p, c.c_void_p, c.c_int]
     known.argtypes = [c.c_char_p, c.c_int]
+    pack, publish = dll.ap_fits_pack, dll.ap_fits_publish_watched
+    pack.argtypes = [c.c_void_p, c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_void_p]
+    publish.argtypes = [c.c_char_p, c.c_void_p, c.c_int, c.c_void_p]
     key = b"5" * 64
     out = c.create_string_buffer(4096)
     payload = b"test frame" * 8192
@@ -41,7 +44,38 @@ def exercise(library):
         assert not begin(bytes(recipes), bytes(objects))
         watch(1)
         try:
+            # A producer may only seed the live object table with bytes from
+            # its own pack, after checking the entire newly published file.
             start()
+            length = 2880 * 101
+            count = (length - 2880) // 4
+            pixels = (c.c_uint64 * count)()
+            pixels[count - 1] = 0x3f800000
+            packed = c.create_string_buffer(length)
+            result = c.create_string_buffer(32)
+            assert pack(packed, length, pixels, count, 2880, result)
+            assert hashlib.sha256(packed.raw).digest() == result.raw
+            name = result.raw.hex().encode()
+            created = objects / (name.decode() + ".fits")
+            mirror = Path(root) / created.name
+            admission = publish(bytes(created), packed, length, result)
+            assert admission == 2 or (admission == 1 and not created.stat().st_ctime_ns % 10**9)
+            assert known(name, length) and created.read_bytes() == packed.raw
+            assert publish(bytes(mirror), packed, length, result) == 1
+            end()
+            stamp = created.stat()
+            with created.open("r+b") as f:
+                f.seek(-3, os.SEEK_END)
+                f.write(b"!")
+            os.utime(created, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            start()
+            assert not known(name, length)
+            assert publish(bytes(created), packed, length, result) in (1, 2)
+            assert known(name, length)
+            end()
+            created.unlink()
+            start()
+            assert not known(name, length)
             assert not record(b"../oops", out, 4096)
             assert not known(key, len(payload))
             assert not known(digest, len(payload) + 1)

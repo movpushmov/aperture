@@ -24,6 +24,7 @@ struct FitsLibrary {
     unpack: u64 = 0;
     pack: u64 = 0;
     publish: u64 = 0;
+    watched: u64 = 0;
     rgba: u64 = 0;
     preview: u64 = 0;
 }
@@ -41,6 +42,7 @@ fn functions(handle: u64): Result<FitsLibrary, string> {
         unpack: resolve(handle, "ap_fits_unpack")?,
         pack: resolve(handle, "ap_fits_pack")?,
         publish: resolve(handle, "ap_fits_publish")?,
+        watched: match resolve(handle, "ap_fits_publish_watched") { Ok(value) => value, Err(_) => u64(0) },
         rgba: match resolve(handle, "ap_preview_rgba") { Ok(value) => value, Err(_) => u64(0) },
         preview: match resolve(handle, "ap_preview_publish") { Ok(value) => value, Err(_) => u64(0) },
     });
@@ -107,8 +109,11 @@ export unsafe fn packFits(out: Pointer, size: int, samples: Pointer, count: int,
     if address == 0 { return 0; }
     return encode(fromAddress(address), out, size, samples, count, offset, hash);
 }
-export unsafe fn writePacked(name: Pointer, data: Pointer, length: int): int {
-    const address = api().publish;
+import native fn publishWatched(fnAddress: Pointer, name: Pointer, data: Pointer, length: int, hash: Pointer): int from "pointer";
+export unsafe fn writePacked(name: Pointer, data: Pointer, length: int, hash: Pointer): int {
+    const functions = api();
+    if functions.watched != 0 { return publishWatched(fromAddress(functions.watched), name, data, length, hash); }
+    const address = functions.publish;
     if address == 0 { return 0; }
     return publishFile(fromAddress(address), name, data, length);
 }
