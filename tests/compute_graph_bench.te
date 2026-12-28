@@ -41,7 +41,7 @@ fn compare(source: &Image, kind: &string, settings: NodeSettings): Result<float,
     const actual = runOperation(node, source, [])?;
     if pointRecipe() != 4 { return Err("Device fallback in " + kind); }
     const baseline = comparePixels(kind, expected, actual)?;
-    if kind == "stretch" || kind == "curves" || node.settings.tones != null {
+    if kind == "stretch" || kind == "curves" || kind == "ghs" || node.settings.tones != null {
         let owned = clone(source);
         if !editToneFrame(owned, node)? || pointRecipe() != 4 ||
             comparePixels(kind, actual, owned)? != 0.0 { return Err("In-place tone pass differs in " + kind); }

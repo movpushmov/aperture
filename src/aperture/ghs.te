@@ -125,22 +125,29 @@ fn accelerate(map: &GhsMap, s: &GhsSettings, values: &mut f32[], first: int, end
 }
 
 export fn applyGhs(image: &Image, settings: &GhsSettings): Result<Image,string> {
-    validateImage(image)?;
+    let result = clone(image);
+    ghsInPlace(result, settings)?;
+    return Ok(result);
+}
+
+// Each output depends only on one sample or a single RGB triplet. Capture
+// the complete triplet before writing so the worker can reuse its buffer.
+export fn ghsInPlace(output: &mut Image, settings: &GhsSettings): Result<null,string> {
+    validateImage(output)?;
     const map = ghsMap(settings)?;
-    const n = image.width * image.height;
+    const n = output.width * output.height;
     const channel = &settings.channel;
-    if image.channels == 1 && channel != "rgb" && channel != "lum" { return Err(tr("Для выбора канала нужен кадр RGB")); }
-    let output = clone(image);
-    if settings.strength == 0.0 { return Ok(output); }
-    const lum = channel == "lum" && image.channels == 3;
+    if output.channels == 1 && channel != "rgb" && channel != "lum" { return Err(tr("Для выбора канала нужен кадр RGB")); }
+    if settings.strength == 0.0 { return Ok(null); }
+    const lum = channel == "lum" && output.channels == 3;
     const start = channel == "g" ? n : channel == "b" ? n * 2 : 0;
-    const end = channel == "rgb" || lum ? image.samples.length : start + n;
+    const end = channel == "rgb" || lum ? output.samples.length : start + n;
     const applied = accelerate(map, settings, output.samples, start, end, lum);
     if !applied && lum {
         for (let i = 0; i < n; i += 1) {
-            const r = float(image.samples[i]);
-            const g = float(image.samples[n + i]);
-            const b = float(image.samples[2 * n + i]);
+            const r = float(output.samples[i]);
+            const g = float(output.samples[n + i]);
+            const b = float(output.samples[2 * n + i]);
             const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
             if !isFinite(y) || y <= 0.0 { continue; }
             const gain = ghsValue(map, y) / y;
@@ -151,12 +158,12 @@ export fn applyGhs(image: &Image, settings: &GhsSettings): Result<Image,string> 
         }
     } else if !applied {
         for (let i = start; i < end; i += 1) {
-            output.samples[i] = f32(ghsValue(map, float(image.samples[i])));
+            output.samples[i] = f32(ghsValue(map, float(output.samples[i])));
         }
     }
     output.cards.push("HISTORY Aperture GHS " + channel + (settings.inverse ? " inverse" : " forward"));
     output.cards.push("HISTORY ln(D+1)=" + toString(settings.strength) + " b=" + toString(settings.intensity));
     output.cards.push("HISTORY LP=" + toString(settings.low) + " SP=" + toString(settings.symmetry));
     output.cards.push("HISTORY HP=" + toString(settings.high));
-    return Ok(output);
+    return Ok(null);
 }

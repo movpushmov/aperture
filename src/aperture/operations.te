@@ -1,5 +1,5 @@
 import {tr} from "../localization";
-import {applyGhs, GhsSettings} from "./ghs";
+import {ghsInPlace, GhsSettings} from "./ghs";
 import {ToneLayer} from "./tone-map";
 import {toneInPlace} from "./tone-process";
 import {applySignalTool} from "./signal";
@@ -45,9 +45,11 @@ fn builtIn(source: &Image, command: &string, arguments: &string[], views: &Named
 }
 
 fn hasTonePass(kind: &string, settings: &NodeSettings): bool =>
-    kind == "stretch" || kind == "curves" || ((kind == "red-blue" || kind == "saturation") && settings.tones != null);
+    kind == "stretch" || kind == "curves" || kind == "ghs" ||
+    ((kind == "red-blue" || kind == "saturation") && settings.tones != null);
 
 fn adjustTone(frame: &mut Image, kind: &string, settings: &NodeSettings): Result<null, string> {
+    if kind == "ghs" { return ghsInPlace(frame, clone(settings.ghs) ?? new GhsSettings {}); }
     match &settings.tones {
         layers: ToneLayer[] => { return toneInPlace(frame, kind, layers); },
         null => {},
@@ -75,7 +77,6 @@ export fn editToneFrame(frame: &mut Image, node: &GraphNode): Result<bool, strin
 
 fn applyOperation(kind: &string, command: &string, arguments: &string[], settings: &NodeSettings,
     source: &Image, views: &NamedImage[]): Result<Image, string> {
-    if kind == "ghs" { return applyGhs(source, clone(settings.ghs) ?? new GhsSettings {}); }
     if hasTonePass(kind, settings) {
         let output = clone(source);
         adjustTone(output, kind, settings)?;
