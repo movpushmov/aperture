@@ -42,6 +42,9 @@ scripts/cfitsio.sh "$work/cfitsio" \
 cp -L "$work/cfitsio/lib/libcfitsio.so.10" "$runtime/"
 cp "$work/cfitsio/License.txt" "$out/Resources/Licenses/CFITSIO.txt"
 
+glslangValidator -D -V -S comp -e main --vn blur_spirv -o "$work/blur-spirv.h" src/native/pixels.hlsl
+"$cc" -O3 -shared -fPIC -ffp-contract=off -I"$work" linux/compute.c src/native/gpu-sdl.c \
+    -o "$runtime/libaperture_compute.so" -lSDL3 -lm -pthread
 "$cc" -O2 -shared -fPIC linux/desktop.c -o "$runtime/libaperture_desktop.so" -lSDL3
 "$cc" -O3 -shared -fPIC -ffp-contract=off src/native/posix-fits.c -o "$runtime/libaperture_fits.so" \
     -Wl,-rpath,'$ORIGIN/../NodeSDK/lib' -l:libmbedcrypto.so.16

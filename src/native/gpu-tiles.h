@@ -1,0 +1,208 @@
+#pragma once
+#include "gpu-filter.h"
+#include <float.h>
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+// The caller keeps the device alive and serializes access to its buffers.
+typedef int (*Submit)(void *, Filter, const float *, float *, int, int);
+enum { TILE_PIXELS = 4 * 1024 * 1024 };
+
+static int probe_filter(void *ctx, Submit submit) {
+    Filter f = {.width = 3, .height = 2, .radius = 1, .weights = {1, 2, 1}};
+    const float pixels[] = {0, 4, 0, NAN, 0, 0};
+    const float expected[] = {0.75f, 1.5f, 0.75f, 0.25f, 0.5f, 0.25f};
+    float result[6];
+    if (!submit(ctx, f, pixels, result, 0, 2)) return 0;
+    for (int i = 0; i < 6; ++i)
+        if (!isfinite(result[i]) || fabsf(result[i] - expected[i]) > 1e-5f) return 0;
+    f = (Filter){.width = 3, .height = 2, .radius = -10,
+                 .weights = {0, 0, 4, .25f, 0, 1, 1, .75f, [327] = 6}};
+    const float levels[] = {-1, 2, 1, NAN, 4, 5};
+    if (!submit(ctx, f, levels, result, 0, 2)) return 0;
+    return result[0] == 0 && fabsf(result[1]-.75f) < 1e-5f && fabsf(result[2]-.5f) < 1e-5f &&
+           isnan(result[3]) && result[4] == 1 && result[5] == 1;
+}
+
+static int blur_tiles(void *ctx, Submit submit, float *data, int w, int h, const double *weights, int length) {
+    if (!data || !weights || w < 1 || h < 1 || w > 65535*16 || (int64_t)w*h > INT_MAX ||
+        length < 1 || length > 327 || !(length & 1)) return 0;
+    Filter f = {.width = w, .radius = length / 2};
+    int rows = TILE_PIXELS / w;
+    if (rows > 65535 * 8) rows = 65535 * 8;
+    rows -= 2 * f.radius;
+    if (rows <= 0) return 0;
+    for (int i = 0; i < length; ++i) f.weights[i] = (float)weights[i];
+    // Reject rare extremes before a Float32 accumulator can overflow.
+    for (size_t i = 0; i < (size_t)w*h; ++i)
+        if (isfinite(data[i]) && fabsf(data[i]) > FLT_MAX/(length+1)) return 0;
+    size_t bytes = (size_t)w * h * sizeof(float);
+    float *output = h > rows ? malloc(bytes) : data;
+    if (!output) return 0;
+    int ok = 1;
+    for (int y = 0; ok && y < h; ) {
+        int count = h - y < rows ? h - y : rows;
+        int top = y > f.radius ? y - f.radius : 0;
+        int end = y + count;
+        f.height = (h - end > f.radius ? end + f.radius : h) - top;
+        ok = submit(ctx, f, data + (size_t)top * w, output + (size_t)y * w, y - top, count);
+        y = end;
+    }
+    if (output != data) {
+        if (ok) memcpy(data, output, bytes);
+        free(output);
+    }
+    return ok;
+}
+
+static int build_params(Filter *f, int op, const double *a, int size) {
+    if (!a || size < 1 || size > 326) return 0;
+    for (int i = 0; i < size; ++i) if (!isfinite(a[i]) || fabs(a[i]) > FLT_MAX) return 0;
+    float *w = f->weights;
+    if (op == 11) {
+        // Each segment supplies x, y, linear, quadratic, cubic, then the last x,y.
+        int segments = (size-2)/5;
+        if (segments < 1 || segments > 64 || size != 5*segments+2 ||
+            a[0] != 0 || a[5*segments] != 1) return 0;
+        for (int i = 0; i <= segments; ++i) {
+            w[256+i] = (float)a[5*i];
+            if (i > 0 && w[256+i]-w[255+i] < 1e-5f) return 0;
+            if (i < segments) for (int j = 0; j < 4; ++j) w[4*i+j] = (float)a[5*i+1+j];
+        }
+        w[324] = (float)segments;
+        w[325] = (float)a[5*segments+1];
+        return 1;
+    }
+    for (int i = 0; i < size; ++i) w[i] = (float)a[i];
+    if (op == 1 || op == 10) {
+        if (a[0] > a[1] || a[2] < 0 || a[2] > 1) return 0;
+        double width = a[1]-a[0];
+        if (width > FLT_MAX || (a[2] > 0 && a[2] < FLT_MIN) ||
+            (a[2] < 1 && 1-a[2] < FLT_MIN)) return 0;
+        float residual = (float)(a[0] - w[0]);
+        if (op == 1) {
+            if (width < FLT_MIN || a[2] == 0 || a[2] == 1) return 0;
+            w[1] = (float)width;
+            w[3] = residual;
+            w[4] = (float)(1-a[2]);
+        } else {
+            if (a[3] > 0 || a[4] < 1 || a[4]-a[3] > FLT_MAX) return 0;
+            w[1] = residual;
+            w[2] = a[0] == 0 && a[1] == 1 ? -1 : 1+width == 1 ? 0 : (float)width;
+            w[3] = (float)a[2];
+            w[4] = (float)a[3];
+            w[5] = (float)(a[4]-a[3]);
+            w[6] = a[2] != .5;
+            w[7] = (float)(1-a[2]);
+        }
+    }
+    if (op == 5 && w[0] <= 0) return 0;
+    if (op == 15) {
+        if (w[0] <= 0 || w[1] <= 0) return 0;
+        w[2] = (float)log(2*a[0]);
+    }
+    if (op == 20) w[2] = 1;
+    return 1;
+}
+
+// Teyra's f32 arrays store the low 32 bits of each eight-byte scalar.
+// No pointer to a Teyra value is retained after submit returns.
+static void pack_cells(float *dest, const uint64_t *cells, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t bits = (uint32_t)cells[i];
+        memcpy(dest+i, &bits, sizeof bits);
+    }
+}
+static void commit_cells(uint64_t *cells, const float *src, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t bits;
+        memcpy(&bits, src+i, sizeof bits);
+        cells[i] = bits;
+    }
+}
+
+// Centre-preserving 3x3 filters need a one-row halo on both sides.
+static int neighbour_tiles(void *ctx, Submit submit, uint64_t *cells, int count, const double *p) {
+    if (p[0] < 1 || p[0] > 65535*16 || p[1] < 1 || p[1] > count || p[2] < 0 || p[2] > 3 ||
+        p[3] < 0 || p[3] > 1) return 0;
+    int w = (int)p[0], h = (int)p[1];
+    if ((int64_t)w*h > count || count % (w*h)) return 0;
+    Filter f = {.width=w, .radius=-22, .weights={(float)p[2], (float)p[3]}};
+    int rows = TILE_PIXELS / w;
+    if (rows > 65535 * 8) rows = 65535 * 8;
+    if (rows > h) rows = h;
+    float *stage = malloc((size_t)rows*w*sizeof(float)), *out = malloc((size_t)count*sizeof(float));
+    int ok = stage && out;
+    for (int plane = 0; ok && plane < count; plane += w*h) {
+        for (int y = 0; ok && y < h; ) {
+            int top = y ? y-1 : 0;
+            f.height = h-top < rows ? h-top : rows;
+            int end = top + f.height;
+            if (end < h) --end;
+            pack_cells(stage, cells+plane+top*w, f.height*w);
+            ok = submit(ctx, f, stage, out+plane+y*w, y-top, end-y);
+            y = end;
+        }
+    }
+    if (ok) commit_cells(cells, out, count);
+    free(stage);
+    free(out);
+    return ok;
+}
+
+// Cases with a second input read the destination (e.g. a smoothed plane)
+// and an immutable reference. Reduction passes can write a single plane.
+static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int capacity,
+                       const uint64_t *source, int count, const double *p, int length) {
+    //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
+    static const int in[]  = {0,1,1,1,3,3,3,3,4,2, 1, 1, 2, 2, 6, 1, 1, 2, 2, 1, 3, 3, 1};
+    static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1};
+    static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4};
+    if (!dest || count <= 0 || count > 100000000 || op < 1 || op > 22 ||
+        (length != arg[op] && op != 11)) return 0;
+    Filter f = {.radius = -op, .width = 1024};
+    if (!build_params(&f, op, p, length)) return 0;
+    int pair = (op >= 12 && op <= 14) || op == 17 || op == 18;
+    int planes = pair ? in[op]/2 : in[op], channels = out[op];
+    if (count % planes || (pair && !source)) return 0;
+    int n = count / planes;
+    if (capacity < n*channels) return 0;
+    if (op == 22) return source ? 0 : neighbour_tiles(ctx, submit, dest, count, p);
+    if (!source && capacity < count) return 0;
+    int tile = TILE_PIXELS / in[op];
+    if (tile > n) tile = n;
+    size_t size = ((size_t)tile*in[op] + 1023)/1024 * 1024;
+    float *stage = calloc(size, sizeof(float));
+    // Do not publish a partial GPU result. When a later readback fails,
+    // fallback must still see the entire unmodified input.
+    float *save = n > tile ? malloc((size_t)n*channels*sizeof(float)) : stage;
+    int ok = stage && save;
+    for (int at = 0; ok && at < n; at += tile) {
+        int length = n-at < tile ? n-at : tile;
+        f.height = (length*in[op] + f.width-1) / f.width;
+        f.weights[327] = (float)length;
+        for (int c = 0; c < in[op]; ++c) {
+            const uint64_t *base = pair ? (c < planes ? dest : source) : source ? source : dest;
+            pack_cells(stage+c*length, base+(c%planes)*n+at, length);
+        }
+        int rows = (length*channels + f.width-1) / f.width;
+        if (!submit(ctx, f, stage, stage, 0, rows)) { ok = 0; break; }
+        for (int c = 0; c < channels; ++c) {
+            const float *src = stage+c*length;
+            for (int i = 0; i < length; ++i) {
+                // Float32 overflow and invalid intermediates must use the
+                // reference path, which checks the scientific range.
+                if (isinf(src[i]) || (isnan(src[i]) && op != 1 && op != 7 && op != 8 &&
+                    op != 9 && op != 21 && ((uint32_t)(source ? source : dest)[c*n+at+i]
+                    & 0x7f800000u) != 0x7f800000u)) { ok = 0; break; }
+            }
+            if (save != stage) memcpy(save+c*n+at, src, (size_t)length*sizeof(float));
+        }
+    }
+    if (ok) commit_cells(dest, save, n*channels);
+    if (save != stage) free(save);
+    free(stage);
+    return ok;
+}

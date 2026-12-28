@@ -6,7 +6,6 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include "gpu.h"
 #include "frame-cache.h"
 
 #define API __declspec(dllexport)
@@ -112,95 +111,15 @@ static void run_pass(Stripe job, int count) {
     }
 }
 
-enum { GPU_RECIPE = 3, NO_DEVICE = -2, DEVICE_FAILED = -1 };
-static LONG thread_limit, mode;
+#include "../src/native/gpu-worker.h"
 
-// Preferences are Auto=0, CPU=1, GPU=2. Recipe IDs remain independent:
-// 0 is the existing Windows CPU recipe, 3 is Windows GPU. Do not start
-// SDL in a preview or branch worker that never uses a spatial filter.
-static LONG points;
-API int ap_configure(int backend, int threads) {
-    InterlockedExchange(&points, backend == 2);
-    InterlockedExchange(&thread_limit, threads > 0 ? threads : 0);
-    int recipe = backend == 0 || backend == 2 ? GPU_RECIPE : 0;
-    InterlockedExchange(&mode, recipe);
-    return recipe;
-}
-
-// Resolve only for spatial nodes. On a machine without compute support the
-// first lookup can reuse the CPU cache. A mid-operation failure is distinct.
-static int resolve_mode(void) {
-    int requested = (int)InterlockedCompareExchange(&mode, 0, 0);
-    if (requested == GPU_RECIPE && !gpu_prepare()) {
-        InterlockedCompareExchange(&mode, NO_DEVICE, GPU_RECIPE);
-        return NO_DEVICE;
-    }
-    return requested;
-}
-
-API int ap_compute_mode(void) {
-    int active = resolve_mode();
-    return active == NO_DEVICE ? 0 : active;
-}
-
-// Keep automatic CPU point recipes bit-identical. Explicit GPU operations
-// use a distinct cache identity because device arithmetic is Float32.
-API int ap_point_mode(void) {
-    int requested = (int)InterlockedCompareExchange(&points, 0, 0);
-    if (requested < 0) return 5;
-    return requested && resolve_mode() == GPU_RECIPE ? 4 : 0;
-}
-
-API int ap_points(int op, uint64_t *cells, int count, const double *params, int length) {
-    if (!cells || !params || count <= 0 || count > 100000000 || op < 1 || op > 9) return 0;
-    if (ap_point_mode() == 4) {
-        if (gpu_points(op, cells, count, params, length)) return 2;
-        InterlockedExchange(&points, -1);
-    }
-    // No format conversion or allocation on the CPU midtone path. Preserve
-    // the same Double intermediates, order and missing value as tone.te.
-    if (op != 1 || length != 3) return 0;
-    double black = params[0], white = params[1], mid = params[2];
-    if (!(black < white && mid > 0 && mid < 1)) return 0;
-    for (int i = 0; i < count; ++i) {
-        uint32_t bits = (uint32_t)cells[i];
-        float v;
-        memcpy(&v, &bits, sizeof(v));
-        if (!isfinite(v)) { cells[i] = 0x7fc00000u; continue; }
-        double x = v <= black ? 0 : v >= white ? 1 : ((double)v - black) / (white - black);
-        if (x > 0 && x < 1 && mid != 0.5) {
-            double bright = x * (1.0 - mid);
-            x = bright / (bright + (1.0 - x) * mid);
-        }
-        v = (float)x;
-        memcpy(&bits, &v, sizeof(bits));
-        cells[i] = bits;
-    }
-    return 1;
-}
-
-API void ap_finish(void) {
-    InterlockedExchange(&points, 0);
-    InterlockedExchange(&mode, 0);
-    gpu_shutdown();
-}
-
-API int ap_blur(float *data, int w, int h, const double *kernel, int length) {
-    if (!data || !kernel || w < 1 || h < 1 || w > INT_MAX - 256 || h > INT_MAX - 256 ||
-        (int64_t)w * h > INT_MAX || length < 1 || length > 73 || !(length & 1)) return 0;
-    int requested = resolve_mode();
-    if (requested == GPU_RECIPE) {
-        if (gpu_blur(data, w, h, kernel, length)) return 2;
-        // Stop retrying for each channel and iteration of this worker.
-        InterlockedExchange(&mode, DEVICE_FAILED);
-    }
+static int cpu_blur(float *data, int w, int h, const double *kernel, int length, int limit) {
     size_t pixels = (size_t)w * h;
     float *temp = malloc(pixels * sizeof(float));
     if (!temp) return 0;
     SYSTEM_INFO info;
     GetSystemInfo(&info);
     int threads = (int)info.dwNumberOfProcessors;
-    int limit = (int)InterlockedCompareExchange(&thread_limit, 0, 0);
     if (limit > 0 && threads > limit) threads = limit;
     if (threads > MAX_WORKERS) threads = MAX_WORKERS;
     if (threads > h) threads = h;
@@ -210,5 +129,5 @@ API int ap_blur(float *data, int w, int h, const double *kernel, int length) {
     run_pass((Stripe){data, temp, kernel, w, h, length/2, 0, 0, 0}, threads);
     run_pass((Stripe){temp, data, kernel, w, h, length/2, 0, 0, 1}, threads);
     free(temp);
-    return requested == 0 ? 1 : 3;
+    return 1;
 }

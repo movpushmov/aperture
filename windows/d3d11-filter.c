@@ -134,7 +134,7 @@ int dx11_dispatch(D3DFilter *g, Filter f, const float *input, float *output, int
         ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)g->params, 0, NULL, &f, 0, 0);
         ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 1, &g->read[i]);
         ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &g->write[1-i], NULL);
-        ID3D11DeviceContext_Dispatch(ctx, (f.width + 15) / 16, (f.height + 7) / 8, 1);
+        ID3D11DeviceContext_Dispatch(ctx, (f.width + 15) / 16, (dispatch_rows(&f) + 7) / 8, 1);
         ID3D11ShaderResourceView *no_read = NULL;
         ID3D11UnorderedAccessView *no_write = NULL;
         ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &no_write, NULL);

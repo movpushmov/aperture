@@ -1,26 +1,32 @@
 // Compute is independent of the window's SDL renderer. No swapchain, window
 // or per-frame work is required. Each worker owns at most one device.
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
 #include <d3dcompiler.h>
+#include "../../windows/d3d11-filter.h"
+#include "blur-source.h"
+#define API __declspec(dllexport)
+#else
+#include <pthread.h>
+#include <unistd.h>
+#define API __attribute__((visibility("default")))
+#endif
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include "gpu.h"
+#include "gpu-tiles.h"
 #include "blur-spirv.h"
-#include "blur-source.h"
 
-#define API __declspec(dllexport)
-#define TILE_PIXELS (4 * 1024 * 1024)
 enum { NO_VIDEO = -1, NO_PIPELINE = -2, TEST_FAILED = -3, VULKAN = 1, D3D12 = 2, D3D11 = 3 };
 
-#include "d3d11-filter.h"
-
 typedef struct {
+#ifdef _WIN32
     D3DFilter *dx11;
+#endif
     SDL_GPUDevice *device;
     SDL_GPUComputePipeline *pipeline;
     SDL_GPUBuffer *a, *b;
@@ -67,9 +73,12 @@ static int reserve(Context *c, Uint32 bytes) {
     return 1;
 }
 
-static int dispatch(Context *c, Filter f, const float *input, float *output, int skip, int rows) {
+static int submit(void *ctx, Filter f, const float *input, float *output, int skip, int rows) {
+    Context *c = ctx;
     Uint32 bytes = (Uint32)f.width * f.height * sizeof(float);
+#ifdef _WIN32
     if (c->dx11) return dx11_dispatch(c->dx11, f, input, output, skip, rows);
+#endif
     if (!reserve(c, bytes)) return 0;
     void *mapped = SDL_MapGPUTransferBuffer(c->device, c->upload, false);
     if (!mapped) return 0;
@@ -93,7 +102,7 @@ static int dispatch(Context *c, Filter f, const float *input, float *output, int
         if (!pass) goto cancel;
         SDL_BindGPUComputePipeline(pass, c->pipeline);
         SDL_BindGPUComputeStorageBuffers(pass, 0, &src, 1);
-        SDL_DispatchGPUCompute(pass, (f.width + 15) / 16, (f.height + 7) / 8, 1);
+        SDL_DispatchGPUCompute(pass, (f.width + 15) / 16, (dispatch_rows(&f) + 7) / 8, 1);
         SDL_EndGPUComputePass(pass);
     }
 
@@ -118,22 +127,23 @@ cancel:
     return 0;
 }
 
-static SDL_GPUComputePipeline *create_pipeline(SDL_GPUDevice *device, ID3DBlob *bytecode) {
+static SDL_GPUComputePipeline *create_pipeline(SDL_GPUDevice *device, const void *code, size_t bytes) {
     SDL_GPUComputePipelineCreateInfo info = {
         .code = (const Uint8 *)blur_spirv, .code_size = sizeof(blur_spirv),
         .entrypoint = "main", .format = SDL_GPU_SHADERFORMAT_SPIRV,
         .num_readonly_storage_buffers = 1, .num_readwrite_storage_buffers = 1,
         .num_uniform_buffers = 1, .threadcount_x = 16, .threadcount_y = 8, .threadcount_z = 1
     };
-    if (bytecode) {
+    if (code) {
         info.format = SDL_GPU_SHADERFORMAT_DXBC;
-        info.code = ID3D10Blob_GetBufferPointer(bytecode);
-        info.code_size = ID3D10Blob_GetBufferSize(bytecode);
+        info.code = code;
+        info.code_size = bytes;
     }
     return SDL_CreateGPUComputePipeline(device, &info);
 }
 
 
+#ifdef _WIN32
 static int create_direct3d(Context *c, int api) {
     // Missing OS components must not prevent CPU-only startup.
     HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -141,12 +151,13 @@ static int create_direct3d(Context *c, int api) {
     pD3DCompile compile = (pD3DCompile)(void *)GetProcAddress(dll, "D3DCompile");
     ID3DBlob *bytecode = NULL;
     D3D_SHADER_MACRO macros[] = {{"AP_D3D11", "1"}, {NULL, NULL}};
-    if (compile && SUCCEEDED(compile(blur_hlsl, blur_hlsl_len, "blur.hlsl", api == D3D11 ? macros : NULL, NULL,
+    if (compile && SUCCEEDED(compile(blur_hlsl, blur_hlsl_len, "pixels.hlsl", api == D3D11 ? macros : NULL, NULL,
             "main", api == D3D11 ? "cs_5_0" : "cs_5_1", D3DCOMPILE_IEEE_STRICTNESS, 0, &bytecode, NULL))) {
         if (api == D3D11) {
             c->dx11 = dx11_open(ID3D10Blob_GetBufferPointer(bytecode), ID3D10Blob_GetBufferSize(bytecode));
         } else {
-            c->pipeline = create_pipeline(c->device, bytecode);
+            c->pipeline = create_pipeline(c->device, ID3D10Blob_GetBufferPointer(bytecode),
+                                          ID3D10Blob_GetBufferSize(bytecode));
         }
     }
     if (bytecode) ID3D10Blob_Release(bytecode);
@@ -154,27 +165,20 @@ static int create_direct3d(Context *c, int api) {
     return c->dx11 || c->pipeline;
 }
 
-// A device name alone does not prove compute support. Exercise both passes,
-// edge replication, non-finite samples, dispatch bounds and readback.
-static int self_test(Context *c) {
-    Filter f = {.width = 3, .height = 2, .radius = 1, .weights = {1, 2, 1}};
-    const float pixels[] = {0, 4, 0, NAN, 0, 0};
-    const float expected[] = {0.75f, 1.5f, 0.75f, 0.25f, 0.5f, 0.25f};
-    float result[6];
-    if (!dispatch(c, f, pixels, result, 0, 2)) return 0;
-    for (int i = 0; i < 6; ++i)
-        if (!isfinite(result[i]) || fabsf(result[i] - expected[i]) > 1e-5f) return 0;
-    return 1;
-}
+#endif
 
 static int open_sdl(Context *c, int forced) {
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return NO_VIDEO;
     int status = 0;
     for (int api = VULKAN; api <= D3D12; ++api) {
+#ifndef _WIN32
+        if (api != VULKAN) break;
+#endif
         if (forced && forced != api) continue;
         SDL_PropertiesID p = SDL_CreateProperties();
         if (!p) break;
         SDL_SetStringProperty(p, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, api == VULKAN ? "vulkan" : "direct3d12");
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN
         // Filter kernels need no graphics pipeline features. Requiring them can
         // exclude older hardware that still has all the needed compute support.
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN, false);
@@ -185,14 +189,17 @@ static int open_sdl(Context *c, int forced) {
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, false);
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_REQUIRE_HARDWARE_ACCELERATION_BOOLEAN, true);
+#endif
         SDL_SetBooleanProperty(p, api == VULKAN ? SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN :
             SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN, true);
         c->device = SDL_CreateGPUDeviceWithProperties(p);
         SDL_DestroyProperties(p);
         if (!c->device) continue;
-        if (api == VULKAN) c->pipeline = create_pipeline(c->device, NULL);
+        if (api == VULKAN) c->pipeline = create_pipeline(c->device, NULL, 0);
+#ifdef _WIN32
         else create_direct3d(c, api);
-        if (c->pipeline && self_test(c)) return api;
+#endif
+        if (c->pipeline && probe_filter(c, submit)) return api;
         if (c->pipeline) status = TEST_FAILED;
         else if (!status) status = NO_PIPELINE;
         destroy(c);
@@ -202,10 +209,13 @@ static int open_sdl(Context *c, int forced) {
 }
 
 static void close_gpu(Context *c) {
+#ifdef _WIN32
     if (c->dx11) {
         dx11_close(c->dx11);
         c->dx11 = NULL;
-    } else if (c->device) {
+    } else
+#endif
+    if (c->device) {
         destroy(c);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
     }
@@ -214,6 +224,7 @@ static void close_gpu(Context *c) {
 static int open_gpu(Context *c) {
     // Explicit selection is useful for driver diagnostics. It never overrides CPU.
     const char *requested = getenv("APERTURE_GPU_API");
+#ifdef _WIN32
     int forced = 0;
     if (requested && !strcmp(requested, "direct3d11")) forced = D3D11;
     if (requested && !strcmp(requested, "direct3d12")) forced = D3D12;
@@ -221,30 +232,68 @@ static int open_gpu(Context *c) {
     int result = forced == D3D11 ? 0 : open_sdl(c, forced);
     if (result > 0 || (forced && forced != D3D11)) return result;
     if (create_direct3d(c, D3D11)) {
-        if (self_test(c)) return D3D11;
+        if (probe_filter(c, submit)) return D3D11;
         close_gpu(c);
         return TEST_FAILED;
     }
     return result;
+#else
+    // SDL 3.2 can silently use software Vulkan. Avoid competing for CPU
+    // cores on machines without render nodes. An explicit diagnostic run
+    // can exercise the pipeline with a software ICD, including headless CI.
+    int forced = requested && !strcmp(requested, "vulkan");
+    if (!forced && access("/dev/nvidiactl", R_OK|W_OK)) {
+        int found = 0;
+        for (int i = 128; i < 192 && !found; ++i) {
+            char path[64];
+            SDL_snprintf(path, sizeof path, "/dev/dri/renderD%d", i);
+            found = !access(path, R_OK|W_OK);
+        }
+        if (!found) return 0;
+    }
+    return open_sdl(c, VULKAN);
+#endif
 }
 
-static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+static Context worker;
 static char name[512];
 static int status;
-static BOOL CALLBACK probe(PINIT_ONCE init, void *param, void **context) {
-    (void)init; (void)param; (void)context;
-    Context c = {0};
-    status = open_gpu(&c);
-    if (status > 0) {
-        SDL_utf8strlcpy(name, c.dx11 ? dx11_adapter(c.dx11) : SDL_GetStringProperty(SDL_GetGPUDeviceProperties(c.device),
-            SDL_PROP_GPU_DEVICE_NAME_STRING, "GPU"), sizeof(name));
-        close_gpu(&c);
-    }
-    return TRUE;
+#ifdef _WIN32
+static SRWLOCK guard = SRWLOCK_INIT;
+static void lock_gpu(void) { AcquireSRWLockExclusive(&guard); }
+static void unlock_gpu(void) { ReleaseSRWLockExclusive(&guard); }
+#else
+static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+static void lock_gpu(void) { pthread_mutex_lock(&guard); }
+static void unlock_gpu(void) { pthread_mutex_unlock(&guard); }
+#endif
+
+static int active(void) {
+#ifdef _WIN32
+    if (worker.dx11) return 1;
+#endif
+    return worker.device != NULL;
 }
 
 API int ap_gpu_status(void) {
-    InitOnceExecuteOnce(&once, probe, NULL, NULL);
+    static int checked;
+    lock_gpu();
+    if (!checked) {
+        Context c = {0};
+        status = open_gpu(&c);
+        if (status > 0) {
+#ifdef _WIN32
+            const char *adapter = c.dx11 ? dx11_adapter(c.dx11) :
+                SDL_GetStringProperty(SDL_GetGPUDeviceProperties(c.device), SDL_PROP_GPU_DEVICE_NAME_STRING, "GPU");
+#else
+            const char *adapter = SDL_GetGPUDeviceDriver(c.device);
+#endif
+            SDL_utf8strlcpy(name, adapter ? adapter : "GPU", sizeof(name));
+            close_gpu(&c);
+        }
+        checked = 1;
+    }
+    unlock_gpu();
     return status;
 }
 
@@ -253,104 +302,30 @@ API const char *ap_gpu_name(void) {
     return name;
 }
 
-static Context worker;
-static SRWLOCK lock = SRWLOCK_INIT;
-
 int gpu_prepare(void) {
-    AcquireSRWLockExclusive(&lock);
-    int ready = worker.device != NULL || worker.dx11 != NULL || open_gpu(&worker) > 0;
-    ReleaseSRWLockExclusive(&lock);
+    lock_gpu();
+    int ready = active() || open_gpu(&worker) > 0;
+    unlock_gpu();
     return ready;
 }
 
 void gpu_shutdown(void) {
-    AcquireSRWLockExclusive(&lock);
+    lock_gpu();
     close_gpu(&worker);
-    ReleaseSRWLockExclusive(&lock);
+    unlock_gpu();
 }
 
 int gpu_blur(float *data, int w, int h, const double *weights, int length) {
-    Filter f = {.width = w, .radius = length / 2};
-    // The halo around each tile gives identical neighbours at tile boundaries.
-    int rows = TILE_PIXELS / w;
-    if (rows > 65535 * 8) rows = 65535 * 8;
-    if (w > 65535 * 16 || rows <= 2 * f.radius) return 0;
-    rows -= 2 * f.radius;
-    for (int i = 0; i < length; ++i) f.weights[i] = (float)weights[i];
-
-    // Never publish a partial GPU result. A failed tile can be retried on the
-    // CPU with the untouched original, including failures on the final tile.
-    size_t bytes = (size_t)w * h * sizeof(float);
-    float *output = h > rows ? malloc(bytes) : data;
-    if (!output) return 0;
-    AcquireSRWLockExclusive(&lock);
-    int ok = worker.device != NULL || worker.dx11 != NULL;
-    for (int y = 0; ok && y < h; ) {
-        int count = h - y < rows ? h - y : rows;
-        int top = y > f.radius ? y - f.radius : 0;
-        int end = y + count;
-        f.height = (h - end > f.radius ? end + f.radius : h) - top;
-        ok = dispatch(&worker, f, data + (size_t)top * w, output + (size_t)y * w, y - top, count);
-        y = end;
-    }
-    ReleaseSRWLockExclusive(&lock);
-    if (output != data) {
-        if (ok) memcpy(data, output, bytes);
-        free(output);
-    }
+    lock_gpu();
+    int ok = active() && blur_tiles(&worker, submit, data, w, h, weights, length);
+    unlock_gpu();
     return ok;
 }
 
-// A Teyra Float32 sample occupies the low half of an eight-byte scalar.
-// Stage into plane-major tiles, commit only after every readback succeeds.
-int gpu_points(int op, uint64_t *cells, int count, const double *params, int length) {
-    static const int inputs[]  = {0,1,1,1,3,3,3,3,4,2};
-    static const int outputs[] = {0,1,1,1,3,3,3,1,3,1};
-    static const int args[]    = {0,3,16,2,1,1,1,1,1,1};
-    if (op < 1 || op > 9 || length != args[op] || count % inputs[op]) return 0;
-    const int n = count / inputs[op], channels = outputs[op];
-    const int tile = min(n, TILE_PIXELS / inputs[op]);
-    Filter f = {.radius = -op, .width=1024};
-    for (int i = 0; i < length; ++i) {
-        f.weights[i] = (float)params[i];
-        if (!isfinite(f.weights[i])) return 0;
-    }
-    if (op == 1 && (!(f.weights[0] < f.weights[1]) || !isfinite(f.weights[1]-f.weights[0]) ||
-                    !(f.weights[2] > 0 && f.weights[2] < 1))) return 0;
-    if (op == 5 && f.weights[0] <= 0) return 0;
-    size_t capacity = ((size_t)tile * inputs[op] + 1023) / 1024 * 1024;
-    float *stage = calloc(capacity, sizeof(*stage));
-    float *out = malloc((size_t)n * channels * sizeof(*out));
-    if (!stage || !out) { free(stage); free(out); return 0; }
-    AcquireSRWLockExclusive(&lock);
-    int ok = worker.device != NULL || worker.dx11 != NULL;
-    for (int at = 0; ok && at < n; at += tile) {
-        int size = min(n-at, tile);
-        f.height = (size * inputs[op] + f.width - 1) / f.width;
-        f.weights[75] = (float)size;
-        for (int c = 0; c < inputs[op]; ++c) {
-            for (int i = 0; i < size; ++i) {
-                uint32_t bits = (uint32_t)cells[c*n+at+i];
-                memcpy(&stage[c*size+i], &bits, sizeof(bits));
-            }
-        }
-        if (!dispatch(&worker, f, stage, stage, 0, f.height)) { ok = 0; break; }
-        for (int c = 0; c < channels; ++c) {
-            for (int i = 0; i < size; ++i) {
-                float value = stage[c*size+i];
-                if (isinf(value) || (isnan(value) && (op == 3 || op == 5) &&
-                    ((uint32_t)cells[c*n+at+i] & 0x7f800000u) != 0x7f800000u)) ok = 0;
-                out[c*n+at+i] = value;
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&lock);
-    if (ok) for (int i = 0; i < n*channels; ++i) {
-        uint32_t bits;
-        memcpy(&bits, &out[i], sizeof(bits));
-        cells[i] = bits;
-    }
-    free(stage);
-    free(out);
+int gpu_apply(int op, uint64_t *dest, int capacity, const uint64_t *source, int count,
+              const double *params, int length) {
+    lock_gpu();
+    int ok = active() && pixel_tiles(&worker, submit, op, dest, capacity, source, count, params, length);
+    unlock_gpu();
     return ok;
 }

@@ -20,7 +20,7 @@ case "$target" in
         if [[ "$target" = Windows-x64 ]]; then
             deps+=(gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 libcairo2-dev glslang-tools xxd zstd)
         else
-            deps+=(cmake libarchive-tools dpkg-dev desktop-file-utils)
+            deps+=(cmake libarchive-tools dpkg-dev desktop-file-utils glslang-tools)
         fi
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends "${deps[@]}"

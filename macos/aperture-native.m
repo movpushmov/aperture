@@ -1,4 +1,4 @@
-// Narrow native bridge for AppKit layout and the separable floating-point filter.
+// Narrow native bridge for AppKit layout and the Float32 compute worker.
 // State belongs to one graph worker. The window process never processes pixels.
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
@@ -7,29 +7,59 @@
 #import <unistd.h>
 #import <stdatomic.h>
 
-static int backend = 1, threads;
+#define API __attribute__((visibility("default")))
+#include "../src/native/gpu-worker.h"
+#include "../src/native/gpu-tiles.h"
+#include "../src/native/posix-blur.h"
+#include "aperture-shader.h"
+
 static _Atomic BOOL englishUI;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> kernel;
+static id<MTLBuffer> planeA, planeB;
 
-static BOOL prepareMetal(void) {
+static int metalSubmit(void *ctx, Filter f, const float *src, float *out, int skip, int rows) {
+    (void)ctx;
+    @autoreleasepool {
+        size_t bytes = (size_t)f.width*f.height*sizeof(float);
+        if (bytes > device.maxBufferLength) return 0;
+        if (planeA.length < bytes || planeB.length < bytes) {
+            planeA = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            planeB = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if (!planeA || !planeB) return 0;
+        }
+        memcpy(planeA.contents, src, bytes);
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        if (!cmd) return 0;
+        int groups = (dispatch_rows(&f) + 7) / 8;
+        for (f.vertical = 0; f.vertical < (f.radius < 0 ? 1 : 2); ++f.vertical) {
+            id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoder];
+            if (!encoder) return 0;
+            [encoder setComputePipelineState:kernel];
+            [encoder setBuffer:f.vertical ? planeB : planeA offset:0 atIndex:0];
+            [encoder setBuffer:f.vertical ? planeA : planeB offset:0 atIndex:1];
+            [encoder setBytes:&f length:sizeof f atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake((f.width+15)/16,groups,1)
+                    threadsPerThreadgroup:MTLSizeMake(16,8,1)];
+            [encoder endEncoding];
+        }
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
+        const float *result = f.radius < 0 ? planeB.contents : planeA.contents;
+        memcpy(out, result + (size_t)skip*f.width, (size_t)rows*f.width*sizeof(float));
+        return 1;
+    }
+}
+
+int gpu_prepare(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         device = MTLCreateSystemDefaultDevice();
         if (!device) return;
-        NSString *source =
-            @"#include <metal_stdlib>\nusing namespace metal;\n"
-             "kernel void blur(device const float *a [[buffer(0)]], device float *b [[buffer(1)]],"
-             " constant float *weights [[buffer(2)]], constant int4 &shape [[buffer(3)]],"
-             " uint2 xy [[thread_position_in_grid]]) {"
-             " int2 pos=int2(xy); int r=shape.z; if(any(pos>=shape.xy)) return;"
-             " int i = pos.y*shape.x+pos.x; float total=0.f, support=0.f;"
-             " for(int k=-r;k<=r;k++){"
-             " int2 p=clamp(pos+(shape.w==0?int2(k,0):int2(0,k)),int2(0),shape.xy-1);"
-             " float v=a[p.y*shape.x+p.x]; if(!isfinite(v)) continue;"
-             " float w=weights[k+r]; total+=v*w; support+=w;"
-             " } b[i]=support>0.f?total/support:a[i]; }";
+        NSString *source = [@"#define AP_METAL 1\n" stringByAppendingString:
+            [[NSString alloc] initWithBytes:aperture_shader length:aperture_shader_len encoding:NSUTF8StringEncoding]];
         MTLCompileOptions *options = [MTLCompileOptions new];
         if (@available(macOS 15.0,*)) options.mathMode = MTLMathModeSafe;
 #pragma clang diagnostic push
@@ -38,12 +68,28 @@ static BOOL prepareMetal(void) {
 #pragma clang diagnostic pop
         NSError *error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
-        if (!library) return;
-        kernel = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"blur"] error:&error];
-        queue = [device newCommandQueue];
+        id<MTLFunction> function = [library newFunctionWithName:@"aperture"];
+        if (function) kernel = [device newComputePipelineStateWithFunction:function error:&error];
+        if (kernel) queue = [device newCommandQueue];
+        if (!queue || !probe_filter(NULL, metalSubmit)) {
+            if (getenv("APERTURE_GPU_DIAGNOSTICS")) NSLog(@"Aperture Metal probe failed: %@", error);
+            queue = nil;
+            kernel = nil;
+        }
     });
     return kernel && queue;
 }
+
+void gpu_shutdown(void) { planeA = nil; planeB = nil; }
+int gpu_blur(float *data, int w, int h, const double *weights, int length) {
+    return blur_tiles(NULL, metalSubmit, data, w, h, weights, length);
+}
+int gpu_apply(int op, uint64_t *dest, int capacity, const uint64_t *source, int count,
+              const double *params, int length) {
+    return pixel_tiles(NULL, metalSubmit, op, dest, capacity, source, count, params, length);
+}
+int ap_gpu_status(void) { return gpu_prepare() ? 4 : 0; }
+const char *ap_gpu_name(void) { return device.name.UTF8String ?: ""; }
 
 static void watchMemory(uint64_t limit) {
     static dispatch_source_t timer;
@@ -97,10 +143,9 @@ int aperture_control(int command, int value, int workers, int memory) {
         }
         case 0: return MTLCreateSystemDefaultDevice() != nil;
         case 1:
-            threads = MAX(0, MIN(64, workers));
-            backend = (value == 1 || !prepareMetal()) ? 1 : 2;
+            ap_configure(value, workers);
             if (memory > 0 && memory <= 256) watchMemory((uint64_t)memory << 30);
-            return backend;
+            return ap_compute_mode() == GPU_RECIPE ? 2 : 1;
         case 2: {
             if (![NSThread isMainThread] || value < 75 || value > 175) return 0;
             NSWindow *window = NSApp.mainWindow ?: NSApp.keyWindow;
@@ -131,70 +176,10 @@ int aperture_control(int command, int value, int workers, int memory) {
     }
 }
 
-static BOOL gpuBlur(float *data, int w, int h, const double *weights, int count) {
-    const size_t length = (size_t)w*h*sizeof(float);
-    if (length > device.maxBufferLength || count > 1023) return NO;
-    // Rare extremes can overflow a float accumulator. Preserve CPU semantics.
-    for (size_t i=0; i<(size_t)w*h; ++i)
-        if (isfinite(data[i]) && fabsf(data[i]) > FLT_MAX/(count+1)) return NO;
-    float coefficients[1023];
-    for (int i=0; i<count; ++i) coefficients[i]=(float)weights[i];
-    id<MTLBuffer> a=[device newBufferWithBytes:data length:length options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b=[device newBufferWithLength:length options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> cmd=[queue commandBuffer];
-    if (!a || !b || !cmd) return NO;
-    for (int pass=0; pass<2; ++pass) {
-        int spec[]={w,h,count/2,pass};
-        id<MTLComputeCommandEncoder> encoder=[cmd computeCommandEncoder];
-        if (!encoder) return NO;
-        [encoder setComputePipelineState:kernel];
-        [encoder setBuffer:pass?b:a offset:0 atIndex:0];
-        [encoder setBuffer:pass?a:b offset:0 atIndex:1];
-        [encoder setBytes:coefficients length:count*sizeof(float) atIndex:2];
-        [encoder setBytes:spec length:sizeof spec atIndex:3];
-        [encoder dispatchThreadgroups:MTLSizeMake((w+15)/16,(h+15)/16,1)
-                threadsPerThreadgroup:MTLSizeMake(16,16,1)];
-        [encoder endEncoding];
-    }
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    if (cmd.status != MTLCommandBufferStatusCompleted) return NO;
-    memcpy(data,a.contents,length);
-    return YES;
-}
-
 int aperture_blur(float *data, int w, int h, const double *weights, int count) {
-    if (!data || !weights || w<1 || h<1 || (int64_t)w*h>INT_MAX || count<1 || !(count&1) || count>8191) return 0;
-    @autoreleasepool {
-        if (backend==2 && gpuBlur(data,w,h,weights,count)) return 2;
-        float *tmp=malloc((size_t)w*h*sizeof *tmp);
-        if (!tmp) return 0;
-        const int n=MIN(h,threads?threads:(int)NSProcessInfo.processInfo.activeProcessorCount);
-        for (int pass=0; pass<2; ++pass) {
-            const float *a=pass?tmp:data;
-            float *b=pass?data:tmp;
-            dispatch_apply(n,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t slot){
-                const int end=(int)((slot+1)*h/n), r=count/2;
-                for (int y=(int)(slot*h/n);y<end;++y) for (int x=0;x<w;++x) {
-                    double total=0, support=0;
-                    for (int k=-r;k<=r;++k) {
-                        const int xx=pass?x:MAX(0,MIN(w-1,x+k));
-                        const int yy=pass?MAX(0,MIN(h-1,y+k)):y;
-                        float v=a[yy*w+xx];
-                        if (!isfinite(v)) continue;
-                        total+=v*weights[k+r]; support+=weights[k+r];
-                    }
-                    b[y*w+x]=support>0?(float)(total/support):a[y*w+x];
-                }
-            });
-        }
-        free(tmp);
-        return 1;
-    }
+    return ap_blur(data, w, h, weights, count);
 }
 
-// A user-selected directory is returned as an owned UTF-8 string. Cancellation
-// leaves the previous destination intact.
 char *aperture_folder(const char *current) {
     @autoreleasepool {
         if (![NSThread isMainThread]) return NULL;

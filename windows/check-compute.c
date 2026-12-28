@@ -1,6 +1,5 @@
-// Link against the same aperture_compute.dll that ships with the editor.
+// Link this check with the actual desktop compute module for each platform.
 // check-compute.exe [gpu|cpu] makes a missing or unexpected device fail CI.
-#include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,10 +114,126 @@ static int check_points(int gpu) {
     return 0;
 }
 
+int ap_apply(int, uint64_t *, int, const uint64_t *, int, const double *, int);
+
+static double clip01(double x) { return fmax(0, fmin(1, x)); }
+static int check_levels(int gpu) {
+    const double levels[][5] = {
+        {0,1,.31,0,1}, {.06251,.3125,.125,-.1,1.1}, {0,1,.5,-1,2},
+        {.0625,.0625,.5,0,1}, {0,1,0,0,1}, {0,1,1,0,1}, {.49999,.50001,.3,0,1}
+    };
+    const float x[] = {-2, -.1f, 0, .01f, .127f, .5f, .500001f, .78f, 1, 1.5f, NAN};
+    enum { N = sizeof x/sizeof x[0] };
+    uint64_t row[N+2];
+    ap_configure(0, 1);
+    if (ap_point_mode() != (gpu ? 4 : 0)) return 30;
+    double peak = 0;
+    for (size_t k = 0; k < sizeof levels/sizeof levels[0]; ++k) {
+        const double *p = levels[k];
+        row[0] = row[N+1] = cell(10);
+        for (int i = 0; i < N; ++i) row[i+1] = cell(x[i]);
+        if (ap_points(10, row+1, N, p, 5) != (gpu ? 2 : 0)) return 31;
+        if (row[0] != cell(10) || row[N+1] != cell(10)) return 32;
+        for (int i = 0; i < N; ++i) {
+            double y = x[i], actual = value(row[i+1]);
+            if (isnan(y) && isnan(actual)) continue;
+            if (gpu) {
+                if (p[0] || p[1] != 1) y = p[0] == p[1] ? p[0] : clip01((y-p[0])/(p[1]-p[0]));
+                if (p[2] != .5) {
+                    double v = y*(1-p[2]);
+                    y = y <= 0 ? 0 : y >= 1 ? 1 : v/(v + (1-y)*p[2]);
+                }
+                y = (y-p[3])/(p[4]-p[3]);
+            }
+            if (!isfinite(actual) || fabs(actual-y) > 1e-5) {
+                fprintf(stderr,"Levels %d sample %d got %.9g expected %.9g\n",(int)k,i,actual,y);
+                return 33;
+            }
+            peak = fmax(peak, fabs(actual-y));
+        }
+    }
+    printf("Histogram transfer: %s, max error %.8g\n", gpu ? "Auto GPU" : "CPU fallback", peak);
+    return 0;
+}
+
+static int check_extended(int gpu) {
+    uint64_t image[] = {cell(0),cell(4),cell(0),cell(1),cell(1),cell(1)};
+    const double kernel[] = {3,1,1,2,1};
+    if (ap_points(23,image,6,kernel,5) != (gpu ? 2 : 3) || value(image[0]) != 1 ||
+        value(image[1]) != 2 || value(image[2]) != 1 || value(image[3]) != 1) return 39;
+    if (!gpu) return 0;
+    const double args[][18] = {
+        {0,.1,.5,0,0, .37,.6,.25,0,0, .92,.85,-.05,0,0, 1,.8},
+        {.75}, {.55}, {.4}, {16,3.466711037884725}, {4.5}, {1e-7}, {.055,1e-7}, {.5,1}, {.5,4}, {.7,0}
+    };
+    const int lengths[] = {17,1,1,1,2,1,1,2,2,2,3};
+    double peak = 0;
+    for (int op = 11; op <= 21; ++op) {
+        enum { n = 271 };
+        uint64_t left[3*n], right[3*n];
+        int planes = op == 14 || op == 20 || op == 21 ? 3 : 1;
+        int channels = op == 14 ? 3 : 1;
+        int extra = (op >= 12 && op <= 14) || op == 17 || op == 18 || op == 20 || op == 21;
+        for (int i = 0; i < n; ++i) {
+            left[i] = cell((i-60)/160.f);
+            left[n+i] = cell(.75f); left[2*n+i] = cell(.25f);
+            right[i] = cell(.25f); right[n+i] = cell(.5f); right[2*n+i] = cell(.75f);
+        }
+        int ret = ap_apply(op, left, channels*n, extra ? right : NULL, planes*n, args[op-11], lengths[op-11]);
+        if (ret != 2) { fprintf(stderr, "Pass %d unexpectedly fell back\n", op); return 34; }
+        for (int i = 0; i < n; ++i) {
+            double x = (i-60)/160.f, target[] = {x,.75,.25};
+            double a = .25, lum = .2126*.25 + .7152*.5 + .0722*.75;
+            double t = fmax(0, 1-fabs(lum*2-1)/.5);
+            switch (op) {
+                case 11: x=clip01(x); target[0] = x<.37 ? .1+x*.5/.37 : x<.92 ?
+                              .6+(x-.37)*.25/.55 : .85-(x-.92)*.05/.08; break;
+                case 12: target[0] = a + (x-a)*.75; break;
+                case 13: target[0] = a - .55*x; break;
+                case 14:
+                    for (int c = 0; c < 3; ++c) target[c] = (c+1)*a +
+                        .4*((target[c]-(.2126*x+.7152*.75+.0722*.25))-((c+1)*a-lum));
+                    break;
+                case 15: target[0] = asinh(16*x)/asinh(16); break;
+                case 16: target[0] = x*5.5/(1+4.5*fabs(x)); break;
+                case 17: target[0] = a/fmax(1e-7,x); break;
+                case 18: target[0] = fmax(1e-7,x*(1-.75*.75/(.75+.055+1e-7))); break;
+                case 19: target[0] = .5; break;
+                case 20: target[0] = t*t*(3-2*t); break;
+                case 21: target[0] = .7*lum; break;
+            }
+            for (int c = 0; c < channels; ++c) {
+                double diff = fabs(value(left[c*n+i])-target[c]) / fmax(1, fabs(target[c]));
+                if (!isfinite(diff) || diff > .00001) {
+                    fprintf(stderr, "Pass %d sample %d channel %d got %.8g expected %.8g\n",
+                        op,i,c,value(left[c*n+i]),target[c]);
+                    return 35;
+                }
+                peak = fmax(diff, peak);
+            }
+        }
+    }
+    for (int mode = 0; mode < 4; ++mode) {
+        // The centre of each plane is a bright impulse. The upper-left
+        // corner is missing. Neighbour reads may not cross plane boundaries.
+        uint64_t data[18];
+        for (int i = 0; i < 18; ++i) data[i] = cell(i%9 == 0 ? NAN : i%9 == 4 ? 10 : i/9);
+        const double args[] = {3,3,mode,.5};
+        if (ap_points(22, data, 18, args, 4) != 2) return 36;
+        for (int i = 0; i < 18; ++i) {
+            if (i%9 == 0) { if (!isnan(value(data[i]))) return 37; continue; }
+            float expected = ((mode == 2 ? 10 : i/9)+(i%9 == 4 ? 10 : i/9))*.5f;
+            if (value(data[i]) != expected) return 38;
+        }
+    }
+    printf("Spline, mixing, nonlinear signal, deconvolution, masks, 3x3: max scaled error %.8g\n", peak);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int status = ap_gpu_status(), gpu = status > 0;
     printf("Device: %s / %s (probe %d)\n", ap_gpu_name(),
-        status == 1 ? "Vulkan" : status == 2 ? "Direct3D 12" : status == 3 ? "Direct3D 11" : "CPU", status);
+        status == 1 ? "Vulkan" : status == 2 ? "Direct3D 12" : status == 3 ? "Direct3D 11" : status == 4 ? "Metal" : "CPU", status);
     if (argc > 1 && gpu != (strcmp(argv[1], "gpu") == 0)) return 10;
     if (gpu && !*ap_gpu_name()) return 11;
     float x = 1;
@@ -130,6 +245,8 @@ int main(int argc, char **argv) {
     if (!err) err = check(2, 259, 117, 3, gpu);
     if (!err) err = check(0, 2051, 2093, 5, gpu);
     if (!err) err = check_points(gpu);
+    if (!err) err = check_levels(gpu);
+    if (!err) err = check_extended(gpu);
     ap_finish();
     if (!err && ap_compute_mode() != 0) return 13;
     return err;
