@@ -13,7 +13,8 @@ import {Member} from "./archives";
 import {LibraryNode} from "./library";
 import {exportNode, installDelivery, makePack, packageLabel} from "./packages";
 import {waitForInputPause} from "../interaction";
-import {cacheUsageInWorker} from "./worker";
+import {ComputeDevice} from "./compute";
+import {cacheUsageInWorker, deviceInWorker} from "./worker";
 import {GraphWorkspace, clearGraphCache, cancelTask, toolDemoFor, dialogStatus, hideToolHint, reloadLibrary, showLibrary, status} from "./session";
 
 // Scanning the object store can take seconds on a network or spinning disk.
@@ -45,6 +46,22 @@ export fn updateUsage(s: &GraphWorkspace, clear: bool = false) {
     if s.usageTask.peek() == null { s.usageTask.value = inspectCache(clone(s)); }
 }
 
+// Driver enumeration and shader compilation can block for seconds. They
+// must never happen inside a layout pass or an input-event handler.
+async fn inspectDevice(s: GraphWorkspace): null {
+    await sleep(1);
+    await ownFuture(waitForInputPause(clone(s.inputActivity)));
+    if s.studio.page.peek() == "settings" && s.studio.section.peek() == 1 {
+        const result = await ownFuture(deviceInWorker(clone(s.workers.files)));
+        match result {
+            Ok(device) => { s.device.value = device; },
+            Err(_) => { s.device.value = new ComputeDevice {detail: tr("Видеодрайвер недоступен")}; },
+        };
+    }
+    s.deviceTask.value = null;
+    return null;
+}
+
 export fn preferences(s: &GraphWorkspace, section: int) {
     hideToolHint(s);
     cancelTask(s.importTask);
@@ -58,9 +75,14 @@ export fn preferences(s: &GraphWorkspace, section: int) {
     s.studio.detail.value = -1;
     s.modal.value = "";
     s.notice.value = "";
+    if section == 1 && s.device.peek() == null && s.deviceTask.peek() == null {
+        s.deviceTask.value = inspectDevice(clone(s));
+    }
     if section == 2 { updateUsage(s); }
-    reloadLibrary(s);
-    match bundledExamples() { Ok(items) => { s.studio.examples.value = items; }, Err(error) => { s.notice.value = error; } };
+    if section == 4 {
+        reloadLibrary(s);
+        match bundledExamples() { Ok(items) => { s.studio.examples.value = items; }, Err(error) => { s.notice.value = error; } };
+    }
 }
 
 export fn acceptDelivery(s: &GraphWorkspace) {

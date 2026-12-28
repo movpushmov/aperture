@@ -6,7 +6,7 @@ import {resetEditor} from "std/ui/forms";
 import {reportFailure} from "../diagnostics";
 import {numberText} from "./values";
 import {apertureVersion} from "./version";
-import {checkForUpdates, chooseDirectory, computeDevice} from "./compute";
+import {checkForUpdates, chooseDirectory, ComputeDevice} from "./compute";
 import {fileName} from "std/path";
 import {min, max} from "std/math";
 import {clone} from "std/memory";
@@ -182,10 +182,11 @@ fn options(s: &GraphWorkspace, w: float, section: int): Node[] {
             entry(w, tr("Разрядность PNG"), "", choice(s, 650020, toString(p.depth) + tr(" бит на канал"), p.depth, [8, 16])),
             entry(w, tr("Цветовой профиль"), "", (new Text {value: "sRGB", width: 170.0, size: 14.0, align: Align.End, color: ink}).render())]);
     } else if section == 1 {
-        const device = computeDevice();
+        const detected = s.device.value;
+        const device = detected ?? new ComputeDevice {label: "GPU", detail: tr("Проверка…")};
         const available = device.label != "";
         const selectedMode = p.backend == 2 && !available ? 0 : p.backend;
-        const backend = optionLabel(650050, selectedMode, device.label);
+        const backend = detected == null && selectedMode == 0 ? tr("Автоматически") : optionLabel(650050, selectedMode, device.label);
         const note = tr("Тон, цвет, маски и фильтры") + (device.detail == "" ? "" : " · " + device.detail);
         rows.pushAll([caption(tr("Обработка")), entry(w, tr("Рабочая точность"), tr("Для всех этапов графа"), (new Text {value: "Float32", width: 170.0, size: 15.0, align: Align.End, color: accent}).render()),
             entry(w, tr("Ускорение"), note, choice(s, 650050, backend, selectedMode, available ? [0, 1, 2] : [0, 1], device.label)),

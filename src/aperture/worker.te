@@ -34,6 +34,7 @@ const workerFlag = "--aperture-graph-worker";
 const previewFlag = "--aperture-graph-preview";
 const thumbnailsFlag = "--aperture-thumbnails";
 const usageFlag = "--aperture-cache-usage";
+const deviceFlag = "--aperture-device";
 struct CacheRequest {quotaGB: int; retention: int; clear: bool;}
 const scanFlag = "--aperture-scan-sources";
 import {integrateSnr, SnrOptions, snrSummary} from "./snr";
@@ -50,7 +51,7 @@ export struct ThumbnailRequest {
 const previewEdge = 720;
 const detailEdge = 2560;
 
-import {configureWorker, finishWorker} from "./compute";
+import {computeDevice, ComputeDevice, configureWorker, finishWorker} from "./compute";
 import {CacheUsage, diskCache, pruneCache} from "./storage";
 import {Preferences, dataRoot} from "./studio_state";
 
@@ -189,7 +190,7 @@ fn makeThumbnails(directory: &string): Result<null, string> {
 }
 
 export fn isGraphWorker(args: &string[]): bool =>
-    args.length > 0 && (args[0] == liveFlag || args[0] == workerFlag || args[0] == branchFlag || args[0] == previewFlag || args[0] == thumbnailsFlag || args[0] == usageFlag || args[0] == scanFlag || args[0] == exportFlag);
+    args.length > 0 && (args[0] == liveFlag || args[0] == workerFlag || args[0] == branchFlag || args[0] == previewFlag || args[0] == thumbnailsFlag || args[0] == usageFlag || args[0] == deviceFlag || args[0] == scanFlag || args[0] == exportFlag);
 
 // Cache accounting is local to a persistent worker. New objects give an
 // upper bound until the next sweep. A periodic rescan picks up other windows.
@@ -218,6 +219,10 @@ fn maintain(ledger: &Shared<CacheLedger>): Result<null, string> {
 fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> {
     if isImageWorker(args) { return doImageWork(args); }
     if args.length == 3 && args[0] == exportFlag { return prepareExport(args[1], args[2]); }
+    if args.length == 2 && args[0] == deviceFlag {
+        writeTextAtomic(join(args[1], "device.json")?, batchJson(computeDevice())?, AtomicWriteMode.CreateNew)?;
+        return Ok(null);
+    }
     if args.length == 2 && args[0] == usageFlag {
         const job = parseBatchJson<CacheRequest>(readFileTextBounded(join(args[1], "limits.json")?, 4096)?)?;
         if job.quotaGB < 1 || job.quotaGB > 1024 || job.retention < 0 || job.retention > 365 { return Err("Invalid cache limits"); }
@@ -358,6 +363,14 @@ export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: 
     const report = loadGraphReport(progress)?;
     if !report.complete { return Err(tr("Неполный отчёт графа")); }
     return Ok(report);
+}
+
+export async fn deviceInWorker(lane: WorkerLane): Result<ComputeDevice, string> {
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-device-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const directory = canonicalize(temporary.path())?;
+    (await ownFuture(dispatchJob(lane, [deviceFlag, directory], directory, null, true, 30000)))?;
+    return parseBatchJson<ComputeDevice>(readFileTextBounded(join(directory, "device.json")?, 4096)?);
 }
 
 export async fn cacheUsageInWorker(lane: WorkerLane, quotaGB: int, days: int, clear: bool): Result<CacheUsage, string> {

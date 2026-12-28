@@ -122,8 +122,7 @@ export struct ComputeDevice {
     @cfg(os == "macos") {
         fn deviceRecipe(): int => 102;
         export fn computeDevice(): ComputeDevice {
-            const available = match configure(0, 0, 0, 0) { Ok(mode) => mode != 0, Err(_) => false };
-            return new ComputeDevice {label: available ? "Metal" : ""};
+            return new ComputeDevice {label: gpuStatus() > 0 ? "Metal" : ""};
         }
     } else {
         fn deviceRecipe(): int => 103;

@@ -1,10 +1,10 @@
-import {draftLane} from "./live-worker";
 import {editPause, InteractionDelay, postpone, remainingMillis, InputActivity, inputWait, noteInput, waitForInputPause} from "../interaction";
 import {tr} from "../localization";
 import {PreviewNav} from "./preview-nav";
 import {ViewportPointer, newViewportPointer} from "../viewport_geometry";
 import {CanvasIndex, sourceRow} from "./canvas-index";
-import {WorkerPool, newWorkerPool, stopWorkers} from "./live-worker";
+import {WorkerPool, newWorkerPool, stopWorkers, draftLane} from "./live-worker";
+import {ComputeDevice} from "./compute";
 import {resetEditor, editor} from "std/ui/forms";
 import {Field, field} from "std/forms";
 import {ProcessField, processParameter} from "../process_field";
@@ -151,6 +151,8 @@ export struct GraphWorkspace {
     editingDiagram: Store<bool> = store(false);
     inputActivity: InputActivity = new InputActivity {};
     preferenceTask: Store<Future<null> | null> = store<Future<null> | null>(null);
+    device: Store<ComputeDevice | null> = store<ComputeDevice | null>(null);
+    deviceTask: Store<Future<null> | null> = store<Future<null> | null>(null);
     usageTask: Store<Future<null> | null> = store<Future<null> | null>(null);
     usagePending: Store<bool> = store(false);
     clearPending: Store<bool> = store(false);
@@ -409,6 +411,7 @@ fn stopPreviewQueue(session: &GraphWorkspace) {
 import {discardSlider} from "./slider";
 export fn stopGraphWorkspace(session: &GraphWorkspace) {
     cancelTask(session.usageTask);
+    cancelTask(session.deviceTask);
     if session.preferenceTask.peek() != null { savePreferences(session); }
     cancelTask(session.saveTask);
     flushSaveQueue(session.saves);
