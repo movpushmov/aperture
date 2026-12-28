@@ -1,7 +1,7 @@
 import {tr} from "../localization";
 import {applyGhs, GhsSettings} from "./ghs";
 import {ToneLayer} from "./tone-map";
-import {applyTone} from "./tone-process";
+import {toneInPlace} from "./tone-process";
 import {applySignalTool} from "./signal";
 import {max, min} from "std/math";
 import {clone} from "std/memory";
@@ -9,11 +9,11 @@ import {toString, trim} from "std/text";
 import {applyBackground, parseBackground} from "../background";
 import {Image} from "../image";
 import {NamedImage} from "../image_views";
-import {CurveInterpolation, CurvePoint, IntensityChannel, applyCurve, makeCurve} from "../intensity";
+import {CurveInterpolation, CurvePoint, IntensityChannel, curveInPlace, makeCurve} from "../intensity";
 import {PixelMathSettings, applyPixelMath, parsePixelMath, pixelMathViewIds} from "../pixelmath";
 import {applyImageProcessWithViews, parseImageProcess, processByCommand} from "../processes";
 import {applyRangeMask, parseRangeMask} from "../range_mask";
-import {applyStretch, autoRange} from "../tone";
+import {stretchInPlace, autoRange} from "../tone";
 import {sha256} from "std/crypto/sha256_stream";
 import {encodeHex} from "std/encoding";
 import {supportsImage} from "../plugins/admission";
@@ -44,28 +44,49 @@ fn builtIn(source: &Image, command: &string, arguments: &string[], views: &Named
     return applyImageProcessWithViews(source, parseImageProcess(choice.id, arguments, 0)?, views, "");
 }
 
+fn hasTonePass(kind: &string, settings: &NodeSettings): bool =>
+    kind == "stretch" || kind == "curves" || ((kind == "red-blue" || kind == "saturation") && settings.tones != null);
+
+fn adjustTone(frame: &mut Image, kind: &string, settings: &NodeSettings): Result<null, string> {
+    match &settings.tones {
+        layers: ToneLayer[] => { return toneInPlace(frame, kind, layers); },
+        null => {},
+    }
+    const strength = max(0.0, min(1.0, settings.value));
+    if kind == "stretch" {
+        const range = autoRange(frame)?;
+        return stretchInPlace(frame, range, 0.5 - 0.46 * strength, true);
+    }
+    const shift = 0.24 * (strength - 0.5) * 2.0;
+    const curve = makeCurve(IntensityChannel.RGBK, CurveInterpolation.Pchip, [
+        new CurvePoint {x: 0.0, y: 0.0}, new CurvePoint {x: 0.25, y: 0.25 - shift},
+        new CurvePoint {x: 0.5, y: 0.5}, new CurvePoint {x: 0.75, y: 0.75 + shift},
+        new CurvePoint {x: 1.0, y: 1.0}])?;
+    return curveInPlace(frame, curve, true);
+}
+
+// Full-resolution worker loads and draft-frame clones are exclusive. The
+// masked path still needs the original samples until blending completes.
+export fn editToneFrame(frame: &mut Image, node: &GraphNode): Result<bool, string> {
+    if !hasTonePass(node.kind, node.settings) { return Ok(false); }
+    adjustTone(frame, node.kind, node.settings)?;
+    return Ok(true);
+}
+
 fn applyOperation(kind: &string, command: &string, arguments: &string[], settings: &NodeSettings,
     source: &Image, views: &NamedImage[]): Result<Image, string> {
     if kind == "ghs" { return applyGhs(source, clone(settings.ghs) ?? new GhsSettings {}); }
-    match &settings.tones {
-        layers: ToneLayer[] => { return applyTone(source, kind, layers); },
-        null => {},
-    };
+    if hasTonePass(kind, settings) {
+        let output = clone(source);
+        adjustTone(output, kind, settings)?;
+        return Ok(output);
+    }
     const strength = max(0.0, min(1.0, settings.value));
     return match kind {
         "background" => {
             const surface = settings.mode == "" ? "plane" : settings.mode;
             const model = applyBackground(source, parseBackground(["subtract", surface], 0)?)?;
             apertureMix(source, model, strength)
-        },
-        "stretch" => applyStretch(source, autoRange(source)?, 0.5 - 0.46 * strength, true),
-        "curves" => {
-            const shift = 0.24 * (strength - 0.5) * 2.0;
-            const curve = makeCurve(IntensityChannel.RGBK, CurveInterpolation.Pchip, [
-                new CurvePoint {x: 0.0, y: 0.0}, new CurvePoint {x: 0.25, y: 0.25 - shift},
-                new CurvePoint {x: 0.5, y: 0.5}, new CurvePoint {x: 0.75, y: 0.75 + shift},
-                new CurvePoint {x: 1.0, y: 1.0}])?;
-            applyCurve(source, curve, true)
         },
         "star-mask" => starMaskImage(source, settings),
         "range-mask" => applyRangeMask(source, parseRangeMask([toString(strength), "1", "0.05", toString(settings.radius)], 0)?),

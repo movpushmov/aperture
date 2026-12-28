@@ -28,7 +28,7 @@ import {join} from "std/path";
 import {GraphNode, NodeDefinition, NodeSettings, ProcessingGraph, graphInput, parameterValues, producesMask, nodeIndex, validatedOrder} from "./graph";
 import {maximumProjectBytes, isImage, inputEdge, edgeOutput, outputCount, imageInputRows, multiInput, missingInputs, portLabel} from "./graph";
 import {combineImages} from "./composite";
-import {checkGroupPlugins, runOperation} from "./operations";
+import {checkGroupPlugins, editToneFrame, runOperation} from "./operations";
 
 export struct GraphResult {
     id: int;
@@ -203,6 +203,20 @@ fn operationKey(recipe: int, node: &GraphNode, input: &BatchArtifact, mask: &Bat
     return batchRecipeKey("aperture-operation-v2", [toString(recipe), identity, input.sha256, maskHash]);
 }
 
+fn renderArtifact(node: &GraphNode, input: &BatchArtifact, mask: &BatchArtifact | null,
+    parameter: float | null): Result<Image, string> {
+    let image = loadBatchArtifact(input)?;
+    if mask == null && editToneFrame(image, node)? { return Ok(image); }
+    let views: NamedImage[] = [];
+    match &mask {
+        value: BatchArtifact => { views.pushMove(new NamedImage {id: "Mask", image: loadBatchArtifact(value)?}); },
+        null => {},
+    };
+    let output = node.kind == "plugin" ? pluginOutput(node, input, parameter)? : runOperation(node, image, views)?;
+    if views.length > 0 { blendWithMask(image, output, views[0].image, false)?; }
+    return Ok(output);
+}
+
 fn processArtifact(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtifact,
     mask: &BatchArtifact | null): Result<BatchArtifact, string> {
     if node.kind == "custom" { checkGroupPlugins(node)?; }
@@ -211,14 +225,7 @@ fn processArtifact(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtif
     const key = operationKey(recipe, node, input, mask)?;
     const hit = reuse(cache, key, producesMask(node));
     if hit != null { return Ok(hit); }
-    const image = loadBatchArtifact(input)?;
-    let views: NamedImage[] = [];
-    match &mask {
-        value: BatchArtifact => { views.pushMove(new NamedImage {id: "Mask", image: loadBatchArtifact(value)?}); },
-        null => {},
-    };
-    let output = node.kind == "plugin" ? pluginOutput(node, input, parameter)? : runOperation(node, image, views)?;
-    if views.length > 0 { blendWithMask(image, output, views[0].image, false)?; }
+    const output = renderArtifact(node, input, mask, parameter)?;
     const actual = filterRecipe(cache.backend, node.kind, mask != null);
     // If a device failed between channels, the result may contain both
     // arithmetic paths. A negative ID is never considered by the planner.

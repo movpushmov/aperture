@@ -63,16 +63,26 @@ fn stretch(value: float, range: &DisplayRange, midtone: float): float {
 export fn applyStretch(image: &Image, range: &DisplayRange, midtone: float, fast: bool = false): Result<Image, string> {
     const count = validateImage(image)?;
     validateStretch(range, midtone)?;
-    let samples = clone(image.samples);
-    if !fast || !pixelPass(PixelPass.Stretch, samples, [range.black, range.white, midtone]) {
+    let output = clone(image);
+    stretchPixels(output, count, range, midtone, fast);
+    return Ok(output);
+}
+
+export fn stretchInPlace(image: &mut Image, range: &DisplayRange, midtone: float, fast: bool): Result<null, string> {
+    const count = validateImage(image)?;
+    validateStretch(range, midtone)?;
+    stretchPixels(image, count, range, midtone, fast);
+    return Ok(null);
+}
+
+fn stretchPixels(image: &mut Image, count: int, range: &DisplayRange, midtone: float, fast: bool) {
+    if !fast || !pixelPass(PixelPass.Stretch, image.samples, [range.black, range.white, midtone]) {
         for (let index = 0; index < count; index += 1) {
             const sample = float(image.samples[index]);
-            samples[index] = isFinite(sample) ? f32(stretch(sample, range, midtone)) : missingSample();
+            image.samples[index] = isFinite(sample) ? f32(stretch(sample, range, midtone)) : missingSample();
         }
     }
-    let cards = clone(image.cards);
-    cards.push("HISTORY YASIP: nonlinear midtones transfer applied");
-    return Ok(new Image {width: image.width, height: image.height, channels: image.channels, samples: samples, cards: cards});
+    image.cards.push("HISTORY YASIP: nonlinear midtones transfer applied");
 }
 
 export struct PreviewSize {width: int; height: int; step: int;}

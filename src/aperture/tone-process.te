@@ -3,8 +3,8 @@ import {FLOAT32_MAX, absFloat, isFinite, max, min} from "std/math";
 import {clone} from "std/memory";
 import {Image, validateImage} from "../image";
 import {PixelPass, pixelPass, pointRecipe} from "./pixels";
-import {CurveSettings, appendDeviceCurve, applyCurve, applyHistogram, curveValue} from "../intensity";
-import {applyStretch, autoRange} from "../tone";
+import {CurveSettings, appendDeviceCurve, curveInPlace, histogramInPlace, curveValue} from "../intensity";
+import {stretchInPlace, autoRange} from "../tone";
 import {ToneLayer, compileCurve, layerIndex, levelSettings, validTone} from "./tone-map";
 
 @cfg(os == "windows") {
@@ -176,22 +176,32 @@ fn mapColor(image: &mut Image, maps: &ColorMaps): Result<null, string> {
 }
 
 export fn applyTone(source: &Image, kind: &string, layers: &ToneLayer[]): Result<Image, string> {
-    validateImage(source)?;
+    let output = clone(source);
+    toneInPlace(output, kind, layers)?;
+    return Ok(output);
+}
+
+// The caller owns a disposable working image. Never mutate the original
+// source, a cached draft, or the reference needed to blend a mask.
+export fn toneInPlace(result: &mut Image, kind: &string, layers: &ToneLayer[]): Result<null, string> {
+    validateImage(result)?;
     if !validTone(kind, layers) { return Err(tr("Проверьте уровни и контрольные точки")); }
     // A fixed evaluation order makes a preset independent of tab edit order.
     const channels = ["r", "g", "b", "rgb"];
-    let result = clone(source);
     for (let i = 0; i < channels.length; i += 1) {
         const at = layerIndex(layers, channels[i]);
         if at < 0 { continue; }
         const layer = &layers[at];
         if kind != "stretch" {
-            result = applyCurve(result, compileCurve(layer)?, true)?;
+            curveInPlace(result, compileCurve(layer)?, true)?;
         } else {
-            if layer.autoLevels { result = applyStretch(result, autoRange(result)?, 0.5, true)?; }
-            result = applyHistogram(result, levelSettings(layer), true)?;
+            if layer.autoLevels {
+                const levels = autoRange(result)?;
+                stretchInPlace(result, levels, 0.5, true)?;
+            }
+            histogramInPlace(result, levelSettings(layer), true)?;
         }
     }
     if kind != "stretch" { mapColor(result, compileColors(layers)?)?; }
-    return Ok(result);
+    return Ok(null);
 }

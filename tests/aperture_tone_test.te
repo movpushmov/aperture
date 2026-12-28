@@ -6,7 +6,7 @@ import {NodeSettings, GraphNode} from "../src/aperture/graph";
 import {batchJson, parseBatchJson} from "../src/batch_manifest";
 import {Image, missingSample} from "../src/image";
 import {CurvePoint} from "../src/intensity";
-import {runOperation} from "../src/aperture/operations";
+import {editToneFrame, runOperation} from "../src/aperture/operations";
 import {ToneLayer, flatChannel, originalLayer, validTone} from "../src/aperture/tone-map";
 import {applyTone} from "../src/aperture/tone-process";
 import {toneEditor, readToneNumbers, selectTone, resetToneEditor, startCurveDrag, dragTone, endToneDrag, queueToneDrag, flushToneDrag,
@@ -143,4 +143,29 @@ test "Tone drags apply at draw, release flushes the last sample and cancel disca
     endToneDrag(editor, true);
     flushToneDrag(editor);
     expect(currentLayer(editor).points[1].x).toBe(0.7);
+}
+
+test "owned tone edits match per-channel history and leave independent sources untouched" {
+    let input = colors();
+    input.cards.push("FILTER  = 'RGB'");
+    const kinds = ["stretch", "curves", "saturation", "red-blue"];
+    for (let i = 0; i < kinds.length; i += 1) {
+        const kind = kinds[i];
+        let layers = [originalLayer(kind, 0.4)];
+        if i < 2 {
+            let red = originalLayer(kind, 0.24);
+            red.channel = "r";
+            red.autoLevels = false;
+            layers.pushMove(red);
+        }
+        const node = new GraphNode {id: 2, title: kind, kind: kind, settings: new NodeSettings {tones: layers}};
+        const expected = runOperation(node, input, [])?;
+        let frame = clone(input);
+        expect(editToneFrame(frame, node)?).toBe(true);
+        expect(frame.cards.length).toBe(expected.cards.length);
+        for (let c = 0; c < frame.cards.length; c += 1) { expect(frame.cards[c]).toBe(expected.cards[c]); }
+        for (let j = 0; j < frame.samples.length; j += 1) { expect(frame.samples[j]).toBe(expected.samples[j]); }
+        expect(input.cards.length).toBe(1);
+        expect(input.samples[0]).toBe(f32(0.15));
+    }
 }

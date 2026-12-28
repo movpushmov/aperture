@@ -28,7 +28,7 @@ import {multiInput} from "./graph";
 import {SourceScan, scanSources} from "./sources";
 import {BranchLimits, branchFlag, runBranchWorker, GraphReport, evaluateGraph, previewOperation} from "./evaluate";
 import {GraphNode, ProcessingGraph, graphTool, maskResult, maximumProjectBytes, toolDefaults, toolName, validateGraph} from "./graph";
-import {runOperation} from "./operations";
+import {editToneFrame, runOperation} from "./operations";
 
 const workerFlag = "--aperture-graph-worker";
 const previewFlag = "--aperture-graph-preview";
@@ -148,9 +148,11 @@ fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Resu
             if extra.sourceWidth != frame.sourceWidth || extra.sourceHeight != frame.sourceHeight { return Err(tr("Сначала выровняйте маску")); }
             views.pushMove(new NamedImage {id: "Mask", image: view});
         }
-        let modified = previewOperation(draft, small, views)?;
-        if views.length > 0 { blendWithMask(small, modified, views[0].image, false)?; }
-        small = modified;
+        if views.length > 0 || !editToneFrame(small, draft)? {
+            let modified = previewOperation(draft, small, views)?;
+            if views.length > 0 { blendWithMask(small, modified, views[0].image, false)?; }
+            small = modified;
+        }
     }
     if request.tool != "" {
         if !graphTool(request.tool) { return Err(tr("Инструмент недоступен для предпросмотра")); }

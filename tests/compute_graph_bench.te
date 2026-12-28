@@ -15,7 +15,7 @@ import {GhsSettings} from "../src/aperture/ghs";
 import {signalTools} from "../src/aperture/signal_tools";
 import {ToneLayer, flatChannel} from "../src/aperture/tone-map";
 import {starBackground} from "../src/aperture/filters";
-import {runOperation} from "../src/aperture/operations";
+import {editToneFrame, runOperation} from "../src/aperture/operations";
 
 fn field(width: int, height: int, channels: int): Image {
     let frame = new Image {width: width, height: height, channels: channels, samples: [], cards: []};
@@ -38,7 +38,13 @@ fn compare(source: &Image, kind: &string, settings: NodeSettings): Result<float,
     }
     const actual = runOperation(node, source, [])?;
     if pointRecipe() != 4 { return Err("Device fallback in " + kind); }
-    return comparePixels(kind, expected, actual);
+    const baseline = comparePixels(kind, expected, actual)?;
+    if kind == "stretch" || kind == "curves" || node.settings.tones != null {
+        let owned = clone(source);
+        if !editToneFrame(owned, node)? || pointRecipe() != 4 ||
+            comparePixels(kind, actual, owned)? != 0.0 { return Err("In-place tone pass differs in " + kind); }
+    }
+    return Ok(baseline);
 }
 
 fn comparePixels(kind: &string, expected: &Image, actual: &Image): Result<float,string> {

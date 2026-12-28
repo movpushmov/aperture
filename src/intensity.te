@@ -164,14 +164,19 @@ export fn histogramValue(settings: &HistogramSettings, value: float): float {
 }
 
 export fn applyHistogram(image: &Image, settings: &HistogramSettings, fast: bool = false): Result<Image, string> {
-    checkHistogram(settings)?;
-    const region = selection(image, settings.channel)?;
     let output = clone<Image>(image);
-    if isIdentityHistogram(settings) { return Ok(output); }
+    histogramInPlace(output, settings, fast)?;
+    return Ok(output);
+}
+
+export fn histogramInPlace(output: &mut Image, settings: &HistogramSettings, fast: bool): Result<null, string> {
+    checkHistogram(settings)?;
+    const region = selection(output, settings.channel)?;
+    if isIdentityHistogram(settings) { return Ok(null); }
     if !fast || pointRecipe() != 4 || !pixelRange(PixelPass.Histogram, output.samples, region.first, region.end,
         [settings.shadows, settings.highlights, settings.midtones, settings.low, settings.high]) {
         for (let i = region.first; i < region.end; i += 1) {
-            const value = float(image.samples[i]);
+            const value = float(output.samples[i]);
             if isFinite(value) { output.samples[i] = f32(histogramValue(settings, value)); }
         }
     }
@@ -179,7 +184,7 @@ export fn applyHistogram(image: &Image, settings: &HistogramSettings, fast: bool
     output.cards.push("HISTORY Clipping " + toString(settings.shadows) + " " + toString(settings.highlights));
     output.cards.push("HISTORY Midtones " + toString(settings.midtones));
     output.cards.push("HISTORY Expansion " + toString(settings.low) + " " + toString(settings.high));
-    return Ok(output);
+    return Ok(null);
 }
 
 fn methodName(method: CurveInterpolation): string => match method {
@@ -391,9 +396,14 @@ export fn appendDeviceCurve(data: &mut float[], curve: &CurveSettings, axis: boo
 }
 
 export fn applyCurve(image: &Image, settings: &CurveSettings, fast: bool = false): Result<Image, string> {
-    const region = selection(image, settings.channel)?;
     let output = clone<Image>(image);
-    if settings.identity { return Ok(output); }
+    curveInPlace(output, settings, fast)?;
+    return Ok(output);
+}
+
+export fn curveInPlace(output: &mut Image, settings: &CurveSettings, fast: bool): Result<null, string> {
+    const region = selection(output, settings.channel)?;
+    if settings.identity { return Ok(null); }
     let applied = false;
     const last = settings.points.length - 1;
     if fast && last <= 127 && pointRecipe() == 4 {
@@ -405,7 +415,7 @@ export fn applyCurve(image: &Image, settings: &CurveSettings, fast: bool = false
     }
     if !applied {
         for (let i = region.first; i < region.end; i += 1) {
-            const value = float(image.samples[i]);
+            const value = float(output.samples[i]);
             if isFinite(value) { output.samples[i] = f32(curveValue(settings, value)); }
         }
     }
@@ -413,5 +423,5 @@ export fn applyCurve(image: &Image, settings: &CurveSettings, fast: bool = false
     for (let i = 0; i < settings.points.length; i += 1) {
         output.cards.push("HISTORY Curve point " + toString(settings.points[i].x) + " " + toString(settings.points[i].y));
     }
-    return Ok(output);
+    return Ok(null);
 }

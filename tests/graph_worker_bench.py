@@ -16,20 +16,21 @@ import tempfile
 import time
 
 
-def write_frame(path, width, height):
+def write_frame(path, width, height, channels=1):
     cards = [
         'SIMPLE  =                    T',
         'BITPIX  =                  -32',
-        'NAXIS   =                    2',
+        f'NAXIS   = {2 if channels == 1 else 3:20d}',
         f'NAXIS1  = {width:20d}',
         f'NAXIS2  = {height:20d}',
+        *([f'NAXIS3  = {channels:20d}'] if channels != 1 else []),
         'END',
     ]
     # A deterministic, non-uniform Float32 image with no user data.
     samples = b''.join(struct.pack('>f', (i * 191 % 2053) / 2053) for i in range(2053))
     with path.open('wb') as frame:
         frame.write(''.join(card.ljust(80) for card in cards).ljust(2880).encode('ascii'))
-        repeats, extra = divmod(width * height, 2053)
+        repeats, extra = divmod(width * height * channels, 2053)
         for _ in range(repeats):
             frame.write(samples)
         frame.write(samples[:extra * 4])
