@@ -349,16 +349,19 @@ fn branchJob(cache: &EvaluationCache, node: &GraphNode, input: BatchArtifact, ma
 // Evidence for one already completed request. Reusing its terminal report
 // requires every original source, every recipe and every object to match.
 // Aliased image rows carry no additional file dependencies.
-struct VerifiedItem {record: RecipeRecord; text: string = "";}
+struct VerifiedItem {row: int; record: RecipeRecord; text: string = "";}
 export struct GraphProof {
     sources: ImageAsset[] = [];
     items: VerifiedItem[] = [];
     complete: bool = false;
 }
 
-fn rememberHit(proof: &mut GraphProof, key: &string, item: &BatchArtifact, mask: bool = false) {
-    proof.items.pushMove(new VerifiedItem {record: new RecipeRecord {key: clone(key),
-        sha256: clone(item.sha256), bytes: item.bytes, mask: mask}});
+// Save the expected recipe before deciding whether to run the operation.
+// The artifact can arrive later from a compute worker. On the next request
+// both the exact record and corresponding content must still verify.
+fn rememberRecipe(proof: &mut GraphProof, row: int, key: &string, mask: bool = false) {
+    proof.items.pushMove(new VerifiedItem {row: row, record: new RecipeRecord {key: clone(key),
+        sha256: "", bytes: 0, mask: mask}});
 }
 
 export fn checkGraphProof(proof: &GraphProof, local: &BatchCache): bool {
@@ -408,17 +411,17 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, 
         const asset = loadImageAsset(node.path, assets)?;
         const index = resolveAssetIndex(asset, node.frame)?;
         const key = batchRecipeKey("aperture-source-v1", [asset.sha256, toString(index)])?;
+        rememberRecipe(proof, row, key);
         const hit = reuse(cache, key, producesMask(node));
         if hit == null { return Ok(Calculation.Source(new SourceJob {asset: asset, index: index, key: key})); }
-        rememberHit(proof, key, hit);
         useCached(report, artifacts, row, hit);
         return Ok(null);
     }
     if multiInput(node.kind) {
         const group = compositeJob(cache, graph, node, 0, artifacts)?;
+        rememberRecipe(proof, row, group.key);
         const hit = reuse(cache, group.key, false);
         if hit == null { return Ok(Calculation.Composite(group)); }
-        rememberHit(proof, group.key, hit);
         useCached(report, artifacts, row, hit);
         return Ok(null);
     }
@@ -433,24 +436,22 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, 
         let missing = false;
         for (let i = row; i < end; i += 1) {
             const mask = report.results[i].lane == 0;
+            rememberRecipe(proof, i, mask ? keys.mask : keys.sky, mask);
             const hit = reuse(cache, mask ? keys.mask : keys.sky, mask);
             if hit == null { missing = true; }
-            else {
-                rememberHit(proof, mask ? keys.mask : keys.sky, hit, mask);
-                useCached(report, artifacts, i, hit);
-            }
+            else { useCached(report, artifacts, i, hit); }
         }
         if missing { return Ok(branchJob(cache, node, input, weights)); }
         return Ok(null);
     }
     const recipe = filterRecipe(cache.backend, node.kind, weights != null);
     const key = operationKey(recipe, node, input, weights)?;
+    rememberRecipe(proof, row, key, producesMask(node));
     const hit = reuse(cache, key, producesMask(node));
     if hit == null { return Ok(branchJob(cache, node, input, weights)); }
     // Cached results must not suppress validation of installed modules.
     if node.kind == "custom" { checkGroupPlugins(node)?; }
     if node.kind == "plugin" { const _ = pluginValue(node)?; }
-    rememberHit(proof, key, hit, producesMask(node));
     useCached(report, artifacts, row, hit);
     return Ok(null);
 }
@@ -688,13 +689,21 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
     }
     verifyFingerprints(assets)?;
     if receipt != null && allowReuse && target == 0 && report.failed == 0 && report.waiting == 0 &&
-        report.total > 0 && report.reused == report.total {
+        report.total > 0 && report.finished == report.total {
         proof.complete = true;
         for (let i = 0; i < graph.nodes.length; i += 1) {
             const node = &graph.nodes[i];
             if node.kind == "source" && !assets.has(node.path) { proof.complete = false; break; }
         }
         for (let i = 0; i < proof.items.length; i += 1) {
+            const row = proof.items[i].row;
+            match &report.results[row].artifact {
+                output: BatchArtifact => {
+                    proof.items[i].record.sha256 = clone(output.sha256);
+                    proof.items[i].record.bytes = output.bytes;
+                },
+                null => { proof.complete = false; break; },
+            }
             const text = recipeText(proof.items[i].record)?;
             proof.items[i].text = text;
         }

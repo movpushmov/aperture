@@ -232,8 +232,23 @@ fn replayableGraph(graph: &ProcessingGraph): bool {
     return true;
 }
 
-// Only the last fully cached, deterministic graph is kept. Exact request
+// Only the last complete, deterministic graph is kept. Exact request
 // bytes include preferences, ports, target, frame selections and settings.
+// The first reply still reports actual work. A verified repeat can only
+// return cached states, including the aliased blue image rows.
+fn cachedResponse(report: &GraphReport): string {
+    let result = clone(report);
+    result.reused = result.total;
+    for (let i = 0; i < result.results.length; i += 1) {
+        let item = clone(result.results[i].artifact);
+        if item == null { return ""; }
+        item.reused = true;
+        result.results[i].artifact = item;
+        result.results[i].state = "cached";
+    }
+    return match batchJson(result) { Ok(text) => text, Err(_) => "" };
+}
+
 struct LastGraph {input: string; root: string; response: string; proof: GraphProof; device: int;}
 let previousGraph: LastGraph | null = null;
 
@@ -301,14 +316,16 @@ fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> 
     const deadline = share(u64(0));
     const terminal = share("");
     const receipt = share(new GraphProof {});
+    const device = pointRecipe();
+    const eligible = prefs.reuse && request.target == 0 && input.length <= 1048576 && replayableGraph(request.graph);
     const report = evaluateGraph(request.graph, request.target, local,
         update => {
             if !writeWith(deadline, update, (next, value) => progressDue(next, value, monotonicNanos())) { return Ok(null); }
             return writeProgress(output, update, terminal);
-        }, clone(disk), mode, prefs.reuse, -1, limits, request.editing, clone(receipt))?;
-    if input.length <= 1048576 && read(receipt, value => value.complete) && replayableGraph(request.graph) {
-        const response = read(terminal, value => clone(value));
-        if response != "" {
+        }, clone(disk), mode, prefs.reuse, -1, limits, request.editing, eligible ? clone(receipt) : null)?;
+    if eligible && device == pointRecipe() && read(receipt, value => value.complete) {
+        const response = report.reused == report.total ? read(terminal, value => clone(value)) : cachedResponse(report);
+        if response != "" && response.length <= 1048576 {
             previousGraph = new LastGraph {input: input, root: local.objects, response: response,
                 proof: read(receipt, value => clone(value)), device: pointRecipe()};
         }

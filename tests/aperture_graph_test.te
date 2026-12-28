@@ -1,14 +1,14 @@
 import {AtomicWriteMode} from "std/fs/atomic";
 import {TempOptions, createDirectory} from "std/fs/temp";
 import {max} from "std/math";
-import {clone} from "std/memory";
+import {clone, share, read} from "std/memory";
 import {join} from "std/path";
 import {expect} from "std/testing";
 import {BatchArtifact, loadBatchArtifact, openBatchCache} from "../src/batch_cache";
 import {saveFits} from "../src/fits";
 import {Image} from "../src/image";
 import {CameraMotion, CameraPose, FoldOffset, advanceCamera, focusLayout, focusMember, projectFocus, projectRows} from "../src/aperture/graph_motion";
-import {GraphReport, GraphResult, evaluateGraph, graphResult, mergeGraphReports, retainedResults} from "../src/aperture/evaluate";
+import {GraphProof, checkGraphProof, GraphReport, GraphResult, evaluateGraph, graphResult, mergeGraphReports, retainedResults} from "../src/aperture/evaluate";
 import {GraphEdge, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeSettings, ProcessingGraph, arrangeGraph,
     appendOperation, upgradeGraph, resultImage, nodeIndex, connectGraph, graphInput, groupMembers, loadGraphProject, newSourceNode, saveGraphProject, transferGraph, validateGraph} from "../src/aperture/graph";
 import {starterGraphs} from "../src/aperture/graph_presets";
@@ -393,6 +393,35 @@ test "All starter graphs export without paths and render RGB data with the expec
 
 import {readFileBounded, writeBytes} from "std/fs";
 import {batchDigest, reusedBatchArtifact, storeBatchImage} from "../src/batch_cache";
+
+test "A freshly calculated graph proves its first repeat only while all artifacts still match" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-first-repeat-"})?;
+    defer { const _ = temp.cleanup(); }
+    const root = canonicalize(temp.path())?;
+    const source = join(root, "field.fits")?;
+    saveFits(source, sampleImage(), AtomicWriteMode.CreateNew)?;
+    const graph = new ProcessingGraph {title: "First repeat", nodes: [
+        newSourceNode(1, source, 0)?, operation(2, "ghs"), operation(3, "image")],
+        edges: [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 2, to: 3}]};
+    const cache = openBatchCache(root)?;
+    const proof = share(new GraphProof {});
+    const first = evaluateGraph(graph, 0, cache, _progress => Ok(null), null, 1, true, -1, null, false, clone(proof))?;
+    expect(first.reused).toBe(0);
+    expect(first.finished).toBe(3);
+    expect(read(proof, p => checkGraphProof(p, cache))).toBe(true);
+    const output = artifact(first, 3)?;
+    let bytes = readFileBounded(output.path, output.bytes)?;
+    bytes[2880] = bytes[2880] ^ u8(1);
+    writeBytes(output.path, bytes)?;
+    expect(read(proof, p => checkGraphProof(p, cache))).toBe(false);
+    const retry = evaluateGraph(graph, 0, cache, _progress => Ok(null))?;
+    expect(retry.reused).toBe(1);
+    expect(artifact(retry, 3)?.sha256).toBe(output.sha256);
+    expect(read(proof, p => checkGraphProof(p, cache))).toBe(true);
+    const untracked = share(new GraphProof {});
+    const _ = evaluateGraph(graph, 0, cache, _progress => Ok(null), null, 1, false, -1, null, false, clone(untracked))?;
+    expect(read(untracked, p => checkGraphProof(p, cache))).toBe(false);
+}
 
 test "A damaged cache object is rejected and repaired without corrupting its mirror" {
     const temp = createDirectory(new TempOptions {prefix: "aperture-cache-repair-"})?;

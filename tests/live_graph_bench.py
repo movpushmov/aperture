@@ -18,7 +18,7 @@ import time
 from graph_worker_bench import fan_out, write_frame
 
 
-def exercise(executable, folder, edge, nodes, runs):
+def exercise(executable, folder, edge, nodes, runs, backend=1, threads=3):
     source = folder / "field.fits"
     write_frame(source, edge, edge)
     graph = fan_out(source, nodes)
@@ -31,7 +31,7 @@ def exercise(executable, folder, edge, nodes, runs):
     env = dict(os.environ, APERTURE_HOME=home, HOME=home, TMPDIR=home + os.sep,
                TEMP=home, TMP=home, APERTURE_LIVE="1")
     job = folder / "input.json"
-    prefs = dict(backend=1, threads=3, memoryGB=3, disk=False, reuse=True)
+    prefs = dict(backend=backend, threads=threads, memoryGB=3, disk=False, reuse=True)
     sequence = 0
 
     def request():
@@ -53,6 +53,9 @@ def exercise(executable, folder, edge, nodes, runs):
         found = {r["id"]: r["artifact"] for r in result["results"]}
         if len(found) != nodes or any(a != found[i - 1] for i, a in found.items() if i > 1 and i % 2 == 1):
             raise ValueError("Lost a result image or its producer")
+        if result["reused"] == nodes and any(row["state"] != "cached" or not row["artifact"]["reused"]
+                                           for row in result["results"]):
+            raise ValueError("A completed cache hit contained a fresh or queued result")
         return elapsed, result["reused"], found
 
     with subprocess.Popen([executable, "--aperture-live-worker"], cwd=folder, env=env,
@@ -75,9 +78,8 @@ def exercise(executable, folder, edge, nodes, runs):
             if count != nodes - 2 or changed[2]["sha256"] == original[2]["sha256"]:
                 raise ValueError("Changing a single branch affected unrelated results")
             print(f"edited branch {elapsed:.2f} ms, reused {count}/{nodes}", flush=True)
-            # Let the worker remember the complete report again. A changed
-            # recipe with the same length and mtime must invalidate that proof.
-            request()
+            # Corrupt the record *before* the first hit after a fresh write.
+            # Neither the previous result nor the filename is sufficient proof.
             records = cache / ".yasip-batch-cache" / "recipes"
             path = next(path for path in sorted(records.glob("*.json"))
                         if json.loads(path.read_bytes())["sha256"] == changed[2]["sha256"])
@@ -146,10 +148,12 @@ if __name__ == "__main__":
     parser.add_argument("--edge", type=int, default=1536)
     parser.add_argument("--nodes", type=int, default=15)
     parser.add_argument("--runs", type=int, default=7)
+    parser.add_argument("--backend", type=int, default=1, choices=(0, 1, 2), help="0 automatic, 1 CPU, 2 GPU")
+    parser.add_argument("--threads", type=int, default=3, choices=(1, 2, 3))
     args = parser.parse_args()
     if not 32 <= args.edge <= 4096 or not 5 <= args.nodes <= 511 or args.nodes % 2 == 0 or args.runs < 1:
         parser.error("Choose 32–4096 pixels, an odd 5–511 node count and a positive run count")
     if args.edge**2 * (args.nodes + 1) * 4 > 4 * 1024**3:
         parser.error("Keep the cache below 4 GiB")
     with tempfile.TemporaryDirectory(prefix="aperture-live-graph-") as temp:
-        exercise(args.executable.resolve(strict=True), Path(temp).resolve(), args.edge, args.nodes, args.runs)
+        exercise(args.executable.resolve(strict=True), Path(temp).resolve(), args.edge, args.nodes, args.runs, args.backend, args.threads)
