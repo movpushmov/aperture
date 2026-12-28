@@ -6,7 +6,7 @@ import {encodeHex} from "std/encoding";
 import {Map} from "std/maps";
 import {clone, replace} from "std/memory";
 import {fromUtf8, trim, toString} from "std/text";
-import {BatchArtifact, BatchCache, batchRecipeKey, mirrorArtifact, loadBatchArtifact, reusedBatchArtifact, storeBatchImage} from "../batch_cache";
+import {BatchArtifact, BatchCache, batchRecipeKey, mirrorArtifact, loadBatchArtifact, reusedBatchArtifact, storeWorkingImage} from "../batch_cache";
 import {batchJson, parseBatchJson} from "../batch_manifest";
 import {Image} from "../image";
 import {NamedImage, blendWithMask} from "../image_views";
@@ -61,8 +61,8 @@ fn reuse(cache: &EvaluationCache, key: &string, mask: bool): BatchArtifact | nul
     return match mirrorArtifact(cache.local, key, hit, mask) { Ok(copy) => copy, Err(_) => null };
 }
 
-fn storeResult(cache: &EvaluationCache, key: &string, image: &Image, mask: bool): Result<BatchArtifact, string> {
-    return storeBatchImage(cache.local, key, image, clone(cache.shared), mask);
+fn storeResult(cache: &EvaluationCache, key: &string, image: &mut Image, mask: bool): Result<BatchArtifact, string> {
+    return storeWorkingImage(cache.local, key, image, clone(cache.shared), mask);
 }
 
 struct OperationIdentity {
@@ -225,7 +225,7 @@ fn processArtifact(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtif
     const key = operationKey(recipe, node, input, mask)?;
     const hit = reuse(cache, key, producesMask(node));
     if hit != null { return Ok(hit); }
-    const output = renderArtifact(node, input, mask, parameter)?;
+    let output = renderArtifact(node, input, mask, parameter)?;
     const actual = filterRecipe(cache.backend, node.kind, mask != null);
     // If a device failed between channels, the result may contain both
     // arithmetic paths. A negative ID is never considered by the planner.
@@ -263,12 +263,12 @@ fn compositeArtifact(cache: &EvaluationCache, node: &GraphNode, job: &CompositeJ
     const key = &job.key;
     if node.kind == "snr" {
         const options = clone(node.settings.snr) ?? new SnrOptions {};
-        const combined = integrateSnr(sources.length, options, i => loadBatchArtifact(sources[i]))?;
+        let combined = integrateSnr(sources.length, options, i => loadBatchArtifact(sources[i]))?;
         return storeResult(cache, key, combined, false);
     }
     let frames: Image[] = [];
     for (let i = 0; i < sources.length; i += 1) { frames.pushMove(loadBatchArtifact(sources[i])?); }
-    const result = combineImages(node.kind, frames, node.settings.value, job.connected, node.settings.mode)?;
+    let result = combineImages(node.kind, frames, node.settings.value, job.connected, node.settings.mode)?;
     const actual = filterRecipe(cache.backend, node.kind);
     const storageKey = actual == job.recipe ? clone(key) :
         batchRecipeKey("aperture-composite-mixed-" + toString(job.recipe), job.parts)?;
@@ -295,10 +295,10 @@ fn starPair(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtifact): R
     const skyHit = reuse(cache, skyKey, false);
     if maskHit != null && skyHit != null { return Ok([maskHit, skyHit]); }
     const image = loadBatchArtifact(input)?;
-    const mask = maskHit != null ? loadBatchArtifact(maskHit)? : starMaskImage(image, node.settings)?;
+    let mask = maskHit != null ? loadBatchArtifact(maskHit)? : starMaskImage(image, node.settings)?;
     const first = maskHit != null ? maskHit : storeResult(cache, maskKey, mask, true)?;
     if skyHit != null { return Ok([first, skyHit]); }
-    const sky = starBackground(image, mask);
+    let sky = starBackground(image, mask);
     const actual = starKeys(node, input, filterRecipe(cache.backend, node.kind))?;
     const second = storeResult(cache, actual.sky, sky, false)?;
     return Ok([first, second]);
@@ -396,7 +396,10 @@ fn processBranch(job: &BranchJob): Result<BatchArtifact[], string> {
 
 fn compute(cache: &EvaluationCache, node: &GraphNode, work: &Calculation): Result<BatchArtifact[], string> {
     return match &work {
-        Calculation.Source(job) => Ok([storeResult(cache, job.key, readAssetImage(job.asset, job.index)?, false)?]),
+        Calculation.Source(job) => {
+            let source = readAssetImage(job.asset, job.index)?;
+            Ok([storeResult(cache, job.key, source, false)?])
+        },
         Calculation.Composite(job) => Ok([compositeArtifact(cache, node, job)?]),
         Calculation.Branch(job) => processBranch(job),
     };

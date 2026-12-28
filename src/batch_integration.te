@@ -1,6 +1,6 @@
 import {clone, replace} from "std/memory";
 import {codeUnitAt, padEnd, slice, toString} from "std/text";
-import {BatchArtifact, BatchCache, batchRecipeKey, loadBatchArtifact, reusedBatchArtifact, storeBatchImage} from "./batch_cache";
+import {BatchArtifact, BatchCache, batchRecipeKey, loadBatchArtifact, reusedBatchArtifact, storeWorkingImage} from "./batch_cache";
 import {BatchFrame, BatchGroup} from "./batch_catalog";
 import {batchJson} from "./batch_manifest";
 import {BatchOptions} from "./batch_options";
@@ -193,11 +193,11 @@ export fn integrateBatchGroup(cache: &BatchCache, catalogue: &BatchFrame[], grou
     const coverage: BatchArtifact | null = match &mut output.coverage {
         item: Image => {
             stampProduct(item, group, frames.length, duration, sky.input);
-            storeBatchImage(cache, coverageKey, item)?
+            storeWorkingImage(cache, coverageKey, item)?
         },
         null => null,
     };
-    const result = storeBatchImage(cache, key, output.image)?;
+    const result = storeWorkingImage(cache, key, output.image)?;
     return Ok(new BatchGroupProduct {image: result, coverage: coverage, input: frameIds, weights: weights,
         reference: sky.input, issues: issues});
 }

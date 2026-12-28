@@ -122,19 +122,19 @@ fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRe
         import {packedReady, packFits, writePacked} from "./posix_fits";
     }
 
-    fn encodePacked(image: &Image, header: &u8[], data: u64, size: int): Result<string, string> {
+    fn encodePacked(image: &mut Image, header: &u8[], data: u64, size: int): Result<string, string> {
         const prefix = packedBytes(header).address();
         defer { unsafe free(unsafe fromAddress(prefix)); }
         unsafe copy(unsafe fromAddress(data), unsafe fromAddress(prefix), u64(header.length));
         const hash = (unsafe allocate(32)).address();
         if hash == 0 { return Err("Cannot allocate FITS digest"); }
         defer { unsafe free(unsafe fromAddress(hash)); }
-        // addressOf needs owned storage. No byte array proportional to the file
-        // is created and only the packed buffer survives during publication.
-        let pixels = clone(image.samples);
-        const first = (unsafe addressOf(pixels[0])).address();
-        if (unsafe addressOf(pixels[pixels.length - 1])).address() != first + u64(pixels.length - 1) * 8 ||
-            unsafe packFits(unsafe fromAddress(data), size, unsafe fromAddress(first), pixels.length,
+        // The graph owns this frame. Borrow its cells only for the duration
+        // of the synchronous pack. The native encoder never mutates them.
+        const count = image.samples.length;
+        const first = (unsafe addressOf(image.samples[0])).address();
+        if (unsafe addressOf(image.samples[count - 1])).address() != first + u64(count - 1) * 8 ||
+            unsafe packFits(unsafe fromAddress(data), size, unsafe fromAddress(first), count,
                 header.length, unsafe fromAddress(hash)) != 1 { return Err("Cannot encode cached FITS"); }
         return Ok(encodeHex(unsafe readBytes(unsafe fromAddress(hash), 32)?));
     }
@@ -148,27 +148,43 @@ fn publishPair(cache: &BatchCache, mirror: &BatchCache | null, record: &RecipeRe
         return Ok(true);
     }
 
-    fn storePacked(cache: &BatchCache, key: &string, image: &Image, mirror: &BatchCache | null,
-        mask: bool): Result<BatchArtifact | null, string> {
-        if !packedReady() || unsafe sizeOf<f32>() != 8 { return Ok(null); }
+    fn canPack(): bool => packedReady() && unsafe sizeOf<f32>() == 8;
+
+    fn storePacked(cache: &BatchCache, key: &string, image: &mut Image, mirror: &BatchCache | null,
+        mask: bool): Result<BatchArtifact, string> {
         const header = fitsHeader(image)?;
         const size = header.length + (image.samples.length * 4 + 2879) / 2880 * 2880;
         const data = (unsafe allocate(u64(size))).address();
         if data == 0 { return Err("Cannot allocate cached FITS"); }
         defer { unsafe free(unsafe fromAddress(data)); }
         const record = new RecipeRecord {key: key, sha256: encodePacked(image, header, data, size)?, bytes: size, mask: mask};
-        return Ok(publishPair(cache, mirror, record, path => publishPacked(path, data, size))?);
+        return publishPair(cache, mirror, record, path => publishPacked(path, data, size));
     }
 } else {
-    fn storePacked(cache: &BatchCache, key: &string, image: &Image, mirror: &BatchCache | null,
-        mask: bool): Result<BatchArtifact | null, string> => Ok(null);
+    fn canPack(): bool => false;
+    fn storePacked(cache: &BatchCache, key: &string, image: &mut Image, mirror: &BatchCache | null,
+        mask: bool): Result<BatchArtifact, string> => storePortable(cache, key, image, mirror, mask);
 }
 
 export fn storeBatchImage(cache: &BatchCache, key: &string, image: &Image,
     mirror: BatchCache | null = null, mask: bool = false): Result<BatchArtifact, string> {
     if !digestName(key) { return Err("Invalid batch recipe key"); }
-    const fast = storePacked(cache, key, image, mirror, mask)?;
-    if fast != null { return Ok(fast); }
+    if !canPack() { return storePortable(cache, key, image, mirror, mask); }
+    let owned = clone(image);
+    return storePacked(cache, key, owned, mirror, mask);
+}
+
+// Native publication can take the address of an exclusive working image.
+// Keep the borrowed entry point for batch masters that must remain shared.
+export fn storeWorkingImage(cache: &BatchCache, key: &string, image: &mut Image,
+    mirror: BatchCache | null = null, mask: bool = false): Result<BatchArtifact, string> {
+    if !digestName(key) { return Err("Invalid batch recipe key"); }
+    if canPack() { return storePacked(cache, key, image, mirror, mask); }
+    return storePortable(cache, key, image, mirror, mask);
+}
+
+fn storePortable(cache: &BatchCache, key: &string, image: &Image,
+    mirror: &BatchCache | null, mask: bool): Result<BatchArtifact, string> {
     const buffer = share(encodeFits(image)?);
     const record = new RecipeRecord {key: key, sha256: imageDigest(buffer)?, bytes: read(buffer, bytes => bytes.length), mask: mask};
     return publishPair(cache, mirror, record, path => read(buffer, bytes => writeBytesAtomic(path, bytes, AtomicWriteMode.Replace)));
