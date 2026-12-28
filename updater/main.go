@@ -25,7 +25,7 @@ func run(pid int) error {
 	if err != nil {
 		return err
 	}
-	next, asset, err := latest(kind)
+	next, asset, err := latest(updateExtension(kind))
 	if err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func run(pid int) error {
 	if err := waitForEditor(pid); err != nil {
 		return err
 	}
-	backup, err := replace(root, path, launch)
+	backup, err := replace(root, path, next, launch)
 	if err != nil && backup != "" {
 		clean = false
 	}

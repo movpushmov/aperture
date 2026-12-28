@@ -115,6 +115,12 @@ def make_wxs(app, number):
                   Language='1033', Manufacturer='Aperture Contributors')
     add(product, 'Package', InstallerVersion='500', Compressed='yes', InstallScope='perMachine')
     add(product, 'MajorUpgrade', DowngradeErrorMessage='A newer version of Aperture is already installed.')
+    # All components are private to Aperture. Refresh the entire payload,
+    # including binaries for which wixl emits no File.Version value.
+    add(product, 'Property', Id='REINSTALLMODE', Value='amus')
+    add(product, 'Property', Id='MsiLogging', Value='voicewarmupx')
+    add(product, 'Condition', Message='Enable Windows Installer rollback before upgrading Aperture.').text = (
+        'NOT WIX_UPGRADE_DETECTED OR NOT (RollbackDisabled OR DISABLEROLLBACK)')
     add(product, 'Media', Id='1', Cabinet='aperture.cab', EmbedCab='yes')
     add(product, 'Icon', Id='Aperture.ico', SourceFile='Aperture/Resources/aperture.ico')
     add(product, 'Property', Id='ARPPRODUCTICON', Value='Aperture.ico')
@@ -151,10 +157,83 @@ def digest(path):
     return checksum.digest()
 
 
+# wixl hard-codes MajorUpgrade immediately *before* InstallInitialize, so
+# failure during installation can leave the user without either version.
+# Retire the old registration only after committing the new product.
+# Stable component IDs let Windows keep every shared file during retirement.
+upgrade_condition = 'WIX_UPGRADE_DETECTED AND NOT Installed'
+repair_condition = 'Installed AND NOT REMOVE AND NOT REINSTALL AND NOT ADDLOCAL AND NOT ADDSOURCE AND NOT PATCH'
+
+
+def msi_rows(package, table):
+    rows = subprocess.check_output(['msiinfo', 'export', package, table], text=True).splitlines()
+    return [line.split('\t') for line in rows[3:]]
+
+
+def check_transaction(rows):
+    actions = {action: (condition, int(seq)) for action, condition, seq in rows}
+    order = ('InstallInitialize', 'ProcessComponents', 'InstallFiles', 'CreateShortcuts',
+             'RegisterProduct', 'PublishProduct', 'InstallFinalize', 'RemoveExistingProducts')
+    if not all(actions[a][1] < actions[b][1] for a, b in zip(order, order[1:])):
+        raise ValueError('Unsafe Windows Installer upgrade sequence')
+    if actions['RemoveExistingProducts'][0] != upgrade_condition:
+        raise ValueError('Missing upgrade guard')
+    condition, seq = actions['RepairAperture']
+    if condition != repair_condition or not 0 < seq < actions['CostInitialize'][1]:
+        raise ValueError('Missing same-version repair')
+
+
+def finalize_msi(package):
+    # Use the same database tools as wixl. Check the actual shipping tables,
+    # not just the authoring XML (wixl does not honor MajorUpgrade.Schedule).
+    sequence = 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES '
+    queries = [
+        f"UPDATE `InstallExecuteSequence` SET `Sequence` = 6700, `Condition` = '{upgrade_condition}' "
+        "WHERE `Action` = 'RemoveExistingProducts'",
+        # A second /i of the same package repairs a missing GUI and shortcut,
+        # without overriding explicit maintenance choices such as /x.
+        "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) "
+        "VALUES ('RepairAperture', 51, 'REINSTALL', 'ALL')",
+        sequence + f"('RepairAperture', '{repair_condition}', 799)",
+    ]
+    run('msibuild', package, *(arg for query in queries for arg in ('-q', query)))
+    check_transaction(msi_rows(package, 'InstallExecuteSequence'))
+
+
+def snapshot_list(app):
+    # Only known payload paths may be copied into Program Files during
+    # recovery. Do not traverse the user's tree or import untrusted paths.
+    files = []
+    directories = ['.']
+    for entry in sorted(app.rglob('*')):
+        rel = entry.relative_to(app)
+        name = str(rel).replace('/', '\\')
+        if not name.isascii() or any(c in name for c in '"!$\r\n') or len(name) > 200:
+            raise ValueError('Unsafe installer recovery path')
+        (directories if entry.is_dir() else files).append(name)
+    lines = ['; Generated from the verified MSI payload, never from the installed tree.']
+    for names, operation in [(directories, 'ProtectDirectory'), (files, 'ProtectFile')]:
+        for name in names:
+            lines += [f'  StrCpy $4 "{name}"', f'  Call {operation}', '  IfErrors failed']
+    return '\n'.join(lines) + '\n'
+
+
+def make_msi(app, number, work):
+    make_wxs(app, number).write(work / 'install.wxs', encoding='UTF-8', xml_declaration=True)
+    run('wixl', '-a', 'x64', '-o', 'Aperture.msi', 'install.wxs', cwd=work)
+    finalize_msi(work / 'Aperture.msi')
+
+
+def make_setup(app, number, work):
+    (work / 'snapshot.nsh').write_text(snapshot_list(app), encoding='ascii')
+    shutil.copyfile(root / 'windows/installer.nsi', work / 'installer.nsi')
+    shutil.copyfile(root / 'LICENSE', work / 'LICENSE.txt')
+    run('makensis', '-V2', '-DVERSION=' + number, 'installer.nsi', cwd=work)
+
+
 def windows(archive, work):
     app = desktop(archive, work, 'msi')
-    make_wxs(app, version).write(work / 'install.wxs', encoding='UTF-8', xml_declaration=True)
-    run('wixl', '-a', 'x64', '-o', 'Aperture.msi', 'install.wxs', cwd=work)
+    make_msi(app, version, work)
     # Check the actual cabinet, including hidden files in the compiler SDK.
     (work / 'check').mkdir()
     subprocess.run(['msiextract', '-C', 'check', 'Aperture.msi'], cwd=work,
@@ -166,9 +245,7 @@ def windows(archive, work):
     for item in app.rglob('*'):
         if item.is_file() and digest(item) != digest(folder / item.relative_to(app)):
             raise ValueError(f'MSI payload mismatch: {item.name}')
-    shutil.copyfile(root / 'windows/installer.nsi', work / 'installer.nsi')
-    shutil.copyfile(root / 'LICENSE', work / 'LICENSE.txt')
-    run('makensis', '-V2', '-DVERSION=' + version, 'installer.nsi', cwd=work)
+    make_setup(app, version, work)
     return {'msi': work / 'Aperture.msi', 'exe': work / 'Aperture-x64.exe'}
 
 

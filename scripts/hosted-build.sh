@@ -53,6 +53,7 @@ if [[ "$target" = Windows-x64 ]]; then
         apt-get update -qq
         apt-get install -y --no-install-recommends python3 wixl msitools nsis
         python3 scripts/installers.py Windows-x64
+        python3 scripts/installer_probe.py dist/Aperture-*-Windows-x64.zip dist/installer-checks
     '
 else
     if [[ "$target" = Linux-x64 ]]; then desktop-file-validate linux/aperture.desktop; fi

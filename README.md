@@ -56,7 +56,9 @@ sudo apt install zenity libsdl3-0 libcurl4t64 libpangocairo-1.0-0 libgssapi-krb5
 
 **Language** follows your system preferences at startup. Aperture uses the first supported language and falls back to English. Choose **System default**, **English** or **Русский** in **Settings → General → Interface language**. Changes take effect immediately and persist across launches.
 
-**Updates** are available under **Settings → General → Check for updates**. Aperture checks the latest stable release on GitHub on request. It asks for confirmation and checks the size and SHA-256 of the download. Save your work and quit the editor before installing. Windows installations made with EXE or MSI use Windows Installer. A DEB update opens the system package installer. Portable and macOS updates keep a copy of the previous version alongside the app.
+**Updates** are available under **Settings → General → Check for updates**. Aperture checks the latest stable release on GitHub on request. It asks for confirmation and checks the size and SHA-256 of the download. Save your work and quit the editor before installing. Windows installations made with EXE or MSI use the EXE setup that wraps the same Windows Installer package. A DEB update opens the system package installer. Portable and macOS updates keep a copy of the previous version alongside the app.
+
+If `Aperture.exe` is missing, close the editor and run the current Windows EXE installer again to repair it. Setup shows the log path on failure. For temporary access, extract the entire portable ZIP to a separate folder.
 
 ## What you can do
 

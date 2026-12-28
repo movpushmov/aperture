@@ -3,7 +3,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +29,36 @@ func packageType(root string) (string, error) {
 		}
 	}
 	return "", errors.New(localize("Неизвестный формат установки Aperture", "Unknown Aperture installation format"))
+}
+
+// The Windows setup wraps the same MSI as an enterprise installation.
+// Its independent backup and final GUI check also cover in-app upgrades.
+func updateExtension(kind string) string {
+	if kind == "msi" && platform == "Windows-x64" {
+		return "exe"
+	}
+	return kind
+}
+
+// Users may leave the confirmation dialog open while closing the editor.
+// Recheck the file after that wait, immediately before handing it to the OS.
+func checkInstaller(name string, a asset) error {
+	invalid := errors.New(localize("Установщик изменился после загрузки. Повторите обновление.", "The installer changed after downloading. Try the update again."))
+	entry, err := os.Lstat(name)
+	if err != nil || !entry.Mode().IsRegular() || entry.Size() != a.Size || a.Size <= 0 || a.Size > maxZIP {
+		return invalid
+	}
+	file, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	sum := sha256.New()
+	n, err := io.Copy(sum, io.LimitReader(file, a.Size+1))
+	if err != nil || n != a.Size || a.Digest != "sha256:"+hex.EncodeToString(sum.Sum(nil)) {
+		return invalid
+	}
+	return nil
 }
 
 func handoffInstaller(pid int, a asset) error {
@@ -53,12 +86,15 @@ func handoffInstaller(pid int, a asset) error {
 	if err := download(a, name); err != nil {
 		return err
 	}
-	question := localize("Установщик проверен. Сохраните проект, закройте Апертуру и нажмите OK. Откроется системный установщик.",
-		"Installer verified. Save your project and close Aperture, then choose OK to open the system installer.")
+	question := localize("Установщик проверен. Сохраните проект, закройте Апертуру и нажмите OK. Откроется установщик приложения.",
+		"Installer verified. Save your project and close Aperture, then choose OK to open the installer.")
 	if !message(question+"\n\n"+name, true) {
 		return nil
 	}
 	if err := waitForEditor(pid); err != nil {
+		return err
+	}
+	if err := checkInstaller(name, a); err != nil {
 		return err
 	}
 	keep = true // The OS installer can continue reading this file after we exit.

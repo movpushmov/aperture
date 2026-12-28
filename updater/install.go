@@ -107,9 +107,50 @@ func extract(f *zip.File, path string) error {
 	return closeErr
 }
 
+// Keep the old executable reachable under its normal name until the
+// replacement is ready. FAT volumes may not support hard links.
+func preserveProgram(source, dest string) error {
+	if os.Link(source, dest) == nil {
+		return nil
+	}
+	file, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(out, file)
+	if err == nil && n != info.Size() {
+		err = io.ErrUnexpectedEOF
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	closeErr := out.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(dest)
+	}
+	return err
+}
+
 // Keep a recoverable copy. On portable installations only the top-level
 // entries owned by the application move. A user's other files stay in place.
-func replace(root, staged string, launch func(string) error) (string, error) {
+func replace(root, staged, next string, launch func(string) error) (string, error) {
+	// The archive was verified before the user was asked to exit. Recheck
+	// both trees after that wait, before moving any installed component.
+	if err := verify(staged, next); err != nil {
+		return "", err
+	}
 	if err := verify(root, version); err != nil {
 		return "", err
 	}
@@ -117,26 +158,33 @@ func replace(root, staged string, launch func(string) error) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	type move struct{ from, to string }
-	var completed []move
+	layout := packageLayout()
+	var undo []func() error
 	rename := func(from, to string) error {
 		if err := os.Rename(from, to); err != nil {
 			return err
 		}
-		completed = append(completed, move{from, to})
+		undo = append(undo, func() error { return os.Rename(to, from) })
 		return nil
 	}
 	rollback := func(reason error) (string, error) {
-		for i := len(completed) - 1; i >= 0; i-- {
-			m := completed[i]
-			if err := os.Rename(m.to, m.from); err != nil {
-				return backup, fmt.Errorf(localize("Нужна ручная проверка резервной копии %s (%w)", "Check the backup manually at %s (%w)"), backup, err)
+		// A locked resource must not block independent recovery steps.
+		var problems []error
+		for i := len(undo) - 1; i >= 0; i-- {
+			if err := undo[i](); err != nil {
+				problems = append(problems, err)
 			}
+		}
+		if err := verify(root, version); err != nil {
+			problems = append(problems, err)
+		}
+		if len(problems) != 0 {
+			return backup, fmt.Errorf(localize("Проверьте резервную копию %s (%w)", "Check the backup at %s (%w)"), backup, errors.Join(append(problems, reason)...))
 		}
 		os.Remove(backup)
 		return "", fmt.Errorf(localize("Исходная версия сохранена. %w", "The original version has been preserved. %w"), reason)
 	}
-	entries := packageLayout().entries
+	entries := layout.entries
 	if entries == nil {
 		if err := rename(root, filepath.Join(backup, filepath.Base(root))); err != nil {
 			return rollback(err)
@@ -146,6 +194,9 @@ func replace(root, staged string, launch func(string) error) (string, error) {
 		}
 	} else {
 		for _, child := range entries {
+			if child == layout.main {
+				continue
+			}
 			installed := filepath.Join(root, child)
 			if err := rename(installed, filepath.Join(backup, child)); err != nil {
 				return rollback(err)
@@ -154,6 +205,25 @@ func replace(root, staged string, launch func(string) error) (string, error) {
 				return rollback(err)
 			}
 		}
+		installed := filepath.Join(root, layout.main)
+		replacement := filepath.Join(staged, layout.main)
+		previous := filepath.Join(backup, layout.main)
+		if err := preserveProgram(installed, previous); err != nil {
+			return rollback(err)
+		}
+		if err := os.Rename(replacement, installed); err != nil {
+			os.Remove(previous)
+			return rollback(err)
+		}
+		undo = append(undo, func() error {
+			// Retain the staged copy when possible, but restoring the old
+			// GUI always takes precedence over retaining the failed build.
+			_ = preserveProgram(installed, replacement)
+			return os.Rename(previous, installed)
+		})
+	}
+	if err := verify(root, next); err != nil {
+		return rollback(err)
 	}
 	if err := launch(root); err != nil {
 		return rollback(err)

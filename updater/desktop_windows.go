@@ -35,10 +35,20 @@ func launch(root string) error {
 }
 func checkPackage(path string) error { return nil }
 
+// Let the shell show the normal Windows elevation prompt. Do not wait
+// for setup here: this updater must exit before MSI replaces it.
 func openInstaller(path string) error {
-	engine := filepath.Join(os.Getenv("SystemRoot"), "System32", "msiexec.exe")
-	if !filepath.IsAbs(engine) {
-		return os.ErrNotExist
+	if !filepath.IsAbs(path) || filepath.Ext(path) != ".exe" {
+		return os.ErrInvalid
 	}
-	return exec.Command(engine, "/i", path).Start()
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	result, _, _ := syscall.NewLazyDLL("shell32.dll").NewProc("ShellExecuteW").Call(
+		0, 0, uintptr(unsafe.Pointer(name)), 0, 0, 1)
+	if result <= 32 {
+		return os.ErrInvalid
+	}
+	return nil
 }

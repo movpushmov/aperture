@@ -61,6 +61,30 @@ class Installers(TestCase):
         self.assertEqual({e.get('Id') for e in current.findall('.//ComponentRef')},
                          {e.get('Id') for e in current.findall('.//Component')})
 
+        conditions = current.findall('Product/Condition')
+        self.assertTrue(any('RollbackDisabled' in c.text for c in conditions))
+        self.assertEqual('amus', current.find("Product/Property[@Id='REINSTALLMODE']").get('Value'))
+        plan = installers.snapshot_list(app)
+        self.assertEqual(3, plan.count('Call ProtectFile'))
+        self.assertIn('Aperture.exe', plan)
+        self.assertIn(r'Resources\.standard-library.json', plan)
+        (app / 'unsafe$0').touch()
+        with self.assertRaises(ValueError):
+            installers.snapshot_list(app)
+
+    def test_msi_removal_is_after_commit_and_repair_does_not_run_on_uninstall(self):
+        actions = ['CostInitialize', 'InstallInitialize', 'ProcessComponents', 'InstallFiles',
+                   'CreateShortcuts', 'RegisterProduct', 'PublishProduct', 'InstallFinalize']
+        rows = [(name, '', 100 * (i + 1)) for i, name in enumerate(actions)]
+        repair = ('RepairAperture', installers.repair_condition, 99)
+        retire = ('RemoveExistingProducts', installers.upgrade_condition, 900)
+        installers.check_transaction(rows + [repair, retire])
+        for unsafe in [(retire[0], retire[1], n) for n in (150, 500, 800)] + [(retire[0], '', 900)]:
+            with self.assertRaises(ValueError):
+                installers.check_transaction(rows + [repair, unsafe])
+        with self.assertRaises(ValueError):
+            installers.check_transaction(rows + [('RepairAperture', 'Installed', 99), retire])
+
     def test_container_signatures(self):
         for suffix, marker in [('exe', b'MZ'), ('deb', b'!<arch>\n'), ('dmg', b'koly'),
                                ('msi', bytes.fromhex('d0cf11e0a1b11ae1'))]:

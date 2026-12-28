@@ -171,13 +171,13 @@ func TestLatestAndInstall(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := replace(root, stage, func(string) error { return errors.New("cannot start") }); err == nil {
+			if _, err := replace(root, stage, tag, func(string) error { return errors.New("cannot start") }); err == nil {
 				t.Fatal("expected rollback")
 			}
 			if err := verify(root, version); err != nil {
 				t.Fatal(err)
 			}
-			backup, err := replace(root, stage, func(dir string) error { return verify(dir, tag) })
+			backup, err := replace(root, stage, tag, func(dir string) error { return verify(dir, tag) })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -254,11 +254,15 @@ func TestManagedPackageSelection(t *testing.T) {
 			if _, _, err := selectAsset(info, kind); err == nil {
 				t.Fatal("a ZIP cannot replace a managed installation")
 			}
+			ext := updateExtension(kind)
+			if (kind == "msi" && ext != "exe") || (kind == "deb" && ext != "deb") || updateExtension("zip") != "zip" {
+				t.Fatal("wrong installer path", ext)
+			}
 			installer := info.Assets[0]
-			installer.Name = strings.TrimSuffix(installer.Name, "zip") + kind
-			installer.URL = strings.TrimSuffix(installer.URL, "zip") + kind
+			installer.Name = strings.TrimSuffix(installer.Name, "zip") + ext
+			installer.URL = strings.TrimSuffix(installer.URL, "zip") + ext
 			info.Assets = append(info.Assets, installer)
-			if _, got, err := selectAsset(info, kind); err != nil || got != installer {
+			if _, got, err := selectAsset(info, ext); err != nil || got != installer {
 				t.Fatal(got, err)
 			}
 			if err := os.WriteFile(file, []byte("unknown"), 0644); err != nil {
@@ -268,5 +272,99 @@ func TestManagedPackageSelection(t *testing.T) {
 				t.Fatal("unrecognized installation type")
 			}
 		})
+	}
+}
+
+func TestInstallerChangedDuringConfirmation(t *testing.T) {
+	setup(t, "Windows-x64")
+	file := filepath.Join(t.TempDir(), "Aperture setup.exe")
+	data := []byte("verified package")
+	a := release(data).Assets[0]
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkInstaller(file, a); err != nil {
+		t.Fatal(err)
+	}
+	data[0]++
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkInstaller(file, a); err == nil {
+		t.Fatal("accepted changed installer")
+	}
+}
+
+func TestWindowsUpdateRechecksTheStagedGUIAfterUserConfirmation(t *testing.T) {
+	setup(t, "Windows-x64")
+	temp := t.TempDir()
+	next := "1.10.0"
+	root, err := unpack(fixture(t, sample(t, version)), filepath.Join(temp, "installed"), version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := unpack(fixture(t, sample(t, next)), filepath.Join(temp, "download"), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(stage, "Aperture.exe")); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := replace(root, stage, next, func(string) error { t.Fatal("started an incomplete update"); return nil })
+	if err == nil || backup != "" {
+		t.Fatal("must reject before modifying a file", backup, err)
+	}
+	if err := verify(root, version); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range packageLayout().entries {
+		if name == "Resources" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || string(data) != version {
+			t.Fatal(name, err)
+		}
+	}
+}
+
+func TestRollbackContinuesPastALockedItem(t *testing.T) {
+	setup(t, "Windows-x64")
+	temp := t.TempDir()
+	next := "1.10.0"
+	root, err := unpack(fixture(t, sample(t, version)), filepath.Join(temp, "installed"), version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := unpack(fixture(t, sample(t, next)), filepath.Join(temp, "download"), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err := replace(root, stage, next, func(string) error {
+		// Non-empty destination prevents moving Resources back to staging.
+		blocked := filepath.Join(stage, "Resources")
+		if err := os.Mkdir(blocked, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(blocked, "held"), []byte("busy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return errors.New("start failed")
+	})
+	if err == nil || backup == "" || !strings.Contains(err.Error(), backup) {
+		t.Fatal(backup, err)
+	}
+	for _, name := range packageLayout().entries {
+		if name == "Resources" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || string(data) != version {
+			t.Fatal("failed to recover", name, err)
+		}
+	}
+	prior, err := os.ReadFile(filepath.Join(backup, packageLayout().marker))
+	if err != nil || string(prior) != version {
+		t.Fatal("backup missing", err)
 	}
 }
