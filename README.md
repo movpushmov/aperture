@@ -63,7 +63,7 @@ If `Aperture.exe` is missing, close the editor and run the current Windows EXE i
 ## What you can do
 
 - **Calibrate and stack.** Match bias, dark and flat frames, review star measurements, align exposures and inspect rejection maps.
-- **Work with linear data.** Inspect Float32 samples, preview faint detail with STF and adjust the permanent stretch separately.
+- **Work with linear data.** Inspect Float32 samples, preview faint detail with STF and adjust the permanent stretch separately. Export TIFF, FITS and XISF as Float32.
 - **Branch and compare.** Split stars from the background, process each result independently and keep the original frame in the project.
 - **Reuse your work.** Save an `.aproj` project or run a selected graph output from the command line. The [processing guide](docs/processing.ru.md) covers FITS, XISF, PixelMath, color, masks and batch integration.
 

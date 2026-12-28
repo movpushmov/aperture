@@ -45,7 +45,7 @@ python3 scripts/release.py
 
 Use a clean checkout. The source archive follows the Git index in a repository and an explicit list of public directories in a source ZIP. Keep new source files in the index before packaging. The release scanner rejects local paths, known credential formats, unsafe archive entries and private build files. Review the final diff and assets as well.
 
-The Windows and Linux scripts verify package digests from [MSYS2](../windows/msys.json) and [Debian plus Wasmtime](../linux/debian.json). `APERTURE_MSYS_CACHE` and `APERTURE_LINUX_CACHE` may point to persistent download caches. Linux uses CPU image processing. Windows supports Vulkan and Direct3D, and macOS supports Metal.
+The Windows and Linux scripts verify package digests from [MSYS2](../windows/msys.json) and [Debian plus Wasmtime](../linux/debian.json). `APERTURE_MSYS_CACHE` and `APERTURE_LINUX_CACHE` may point to persistent download caches. Linux and Windows use Vulkan where available. Windows can also use Direct3D 12 or 11. macOS uses Metal. The image worker checks the device with known Float32 samples and can fall back to the CPU.
 
 ## Run the tests
 
