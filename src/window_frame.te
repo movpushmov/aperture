@@ -39,6 +39,13 @@ export fn WindowFrame.changed(self: &Self, patch: &WindowPatch, restore: bool): 
         resizable: patch.resizable ?? (reset || self.resizable)};
 }
 
+@cfg(os == "windows") {
+    import native fn watchFrame(active: int): void from "aperture_desktop.dll" as "ap_watch_frame";
+    export fn watchWindowCreation(active: bool) { unsafe watchFrame(active ? 1 : 0); }
+} else {
+    export fn watchWindowCreation(_active: bool) {}
+}
+
 @cfg(os == "macos") {
     import {alignWindowButtons} from "./desktop_window";
     fn useNativeButtons(): bool => true;
@@ -65,7 +72,7 @@ export fn startWindowFrame(): WindowFrame {
     const inset = match configureCompactTitleBar(int(commandWidth)) {
         Ok(height) => height, Err(_) => 0,
     };
-    if inset > 0 { prepareButtons(inset); }
+    if inset > 0 { prepareButtons(inset); } else { watchWindowCreation(false); }
     return new WindowFrame {compact: inset > 0};
 }
 

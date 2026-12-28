@@ -27,7 +27,7 @@ import {monotonicNanos} from "std/time";
 import {Align, Button, Column, Dialog, EventKind, Justify, Modifier, Node, Overflow, Row, Scroll, ScrollAxis, Slider, Text,
     WindowControl, WindowSize, prepareUiRenderer, requestRedraw, window} from "std/ui";
 import {WindowRestore, applyWindowPatch, reducedWindowMotion, restoreWindow} from "./desktop_window";
-import {FrameLayout, WindowFrame, fitRow, framedToolbar, startWindowFrame} from "./window_frame";
+import {FrameLayout, WindowFrame, fitRow, framedToolbar, startWindowFrame, watchWindowCreation} from "./window_frame";
 import {apertureName, projectExtension} from "./aperture/graph";
 import {cancelLink} from "./aperture/canvas";
 import {flushWindowDrag, stopWindowDrag} from "./aperture/parameter-window";
@@ -2878,6 +2878,8 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     const failure = store<string | null>(null);
     const appliedLanguage = store(-1);
     const pointerPressed = share(false);
+    watchWindowCreation(true);
+    defer { watchWindowCreation(false); }
     const result = window(tr(apertureName), width, height, event => {
         if event.kind == EventKind.Started { viewer.windowFrame.value = startWindowFrame(); }
         if event.kind == EventKind.PointerDown { write(pointerPressed, down => { down = true; }); }

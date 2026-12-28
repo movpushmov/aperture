@@ -6,6 +6,8 @@
 #include <wchar.h>
 #include <commctrl.h>
 #include <windowsx.h>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_init.h>
 #include "../src/native/desktop-frame.h"
 #define API __declspec(dllexport)
 API int ap_update(int english) {
@@ -33,6 +35,38 @@ API int ap_scale(int percent) {
 API int ap_reduced(void) {
     BOOL enabled=TRUE;
     return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) && !enabled;
+}
+
+// Windows shows its caption before the renderer is ready. Remove it as soon
+// as SDL shows the document, then retire the watch at the first UI event.
+static DWORD opening_thread;
+static SDL_WindowID opening_window;
+
+static bool SDLCALL stage_window(void *unused,SDL_Event *event) {
+    (void)unused;
+    if (event->type!=SDL_EVENT_WINDOW_SHOWN || GetCurrentThreadId()!=opening_thread || opening_window) return true;
+    SDL_Window *window=SDL_GetWindowFromID(event->window.windowID);
+    if (window && !SDL_GetWindowParent(window) && (SDL_GetWindowFlags(window)&SDL_WINDOW_RESIZABLE)) {
+        opening_window=event->window.windowID;
+        SDL_SetWindowBordered(window,false);
+    }
+    return true;
+}
+
+API void ap_watch_frame(int begin) {
+    if (begin) {
+        if (opening_thread || !SDL_InitSubSystem(SDL_INIT_EVENTS)) return;
+        opening_thread=GetCurrentThreadId();
+        if (SDL_AddEventWatch(stage_window,NULL)) return;
+    } else if (opening_thread) {
+        SDL_RemoveEventWatch(stage_window,NULL);
+        // A host without compact hit testing must keep its system controls.
+        SDL_Window *window=opening_window ? SDL_GetWindowFromID(opening_window) : NULL;
+        if (window) SDL_SetWindowBordered(window,true);
+    } else return;
+    opening_thread=0;
+    opening_window=0;
+    SDL_QuitSubSystem(SDL_INIT_EVENTS);
 }
 
 static SDL_Window *editor(HWND *handle) {
@@ -65,6 +99,8 @@ static LRESULT CALLBACK frame_client(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_P
     return result;
 }
 API void ap_frame(int inset,int height) {
+    opening_window=0;
+    ap_watch_frame(0);
     HWND hwnd=NULL;
     SDL_Window *window=editor(&hwnd);
     if (!window) return;
