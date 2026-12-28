@@ -1181,6 +1181,7 @@ fn addWorkspace(messages: &mut Map<string, string>) {
     messages.set("Фокус на ноде", "Focus node");
     messages.set("Автораскладка", "Auto layout");
     messages.set("Пересчёт графа…", "Recomputing graph…");
+    messages.set("Проверка кэша…", "Checking cache…");
     messages.set("Пересчёт ", "Computing ");
     messages.set(" · в кэше ", " · cached ");
     messages.set("Пересчитано", "Computed");

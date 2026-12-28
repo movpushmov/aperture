@@ -97,15 +97,21 @@ async fn checkQueue(s: GraphWorkspace, count: int): Result<null, string> {
         await sleep(7);
         noteInput(s.inputActivity, monotonicNanos());
         if s.currentTask.peek() == null { return Err("Ran during sustained input"); }
+        if s.processing.peek() { return Err("Started graph animation during sustained input"); }
     }
     const end = monotonicNanos();
     (await ownFuture(settled(clone(s))))?;
     const pause = int((monotonicNanos() - end)/1000000);
     if pause + 1 < editPause { return Err("Skipped the input pause"); }
     eprint("Post-input warmup " + toString(pause) + " ms");
+    let repaints = 0;
+    let backdropChanges = 0;
     for (let i = 0; i < 16; i += 1) {
+        const scene = s.sceneRevision.peek();
+        const backdrop = s.backdropRevision.peek();
         const start = monotonicNanos();
         runGraph(s);
+        if s.backdropRevision.peek() != backdrop { backdropChanges += 1; }
         let tick = start;
         let longest = u64(0);
         while s.currentTask.peek() != null || s.previewTask.peek() != null {
@@ -115,11 +121,14 @@ async fn checkQueue(s: GraphWorkspace, count: int): Result<null, string> {
             if now - start > u64(5000000000) { return Err("Queue timeout"); }
             tick = now;
         }
+        if s.sceneRevision.peek() != scene { repaints += 1; }
         const report = s.report.peek();
         if report == null || !report.complete || report.reused != count || report.finished != count ||
             report.failed != 0 || nodePreview(s, 3) == null { return Err("Stale results: " + s.notice.peek()); }
         eprint("QUEUE " + toString((tick-start)/1000) + " " + toString(longest/1000));
     }
+    eprint("Warm cache invalidations: canvas " + toString(repaints) + ", backdrop " + toString(backdropChanges));
+    if repaints != 0 || backdropChanges != 0 { return Err("Cached graph invalidated the canvas"); }
     if initial != s.previewRevision.peek() || read(counters, counts => counts[0]+counts[1]) != 0 {
         return Err("Cached graph published intermediate work or reloaded an image");
     }

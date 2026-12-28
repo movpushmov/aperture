@@ -926,7 +926,7 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
         // Only rigid, fully settled content can be reprojected. Draw dynamic
         // overlays, the minimap and grid at the live camera position.
         const stable = pose.fold == 0.0 && pose.focus == 0.0 && pose.focusId == 0 &&
-            link.start.id == 0 && link.hot.id == 0 && glow == 0.0 && session.currentTask.value == null &&
+            link.start.id == 0 && link.hot.id == 0 && glow == 0.0 && !session.processing.value &&
             !read(session.drag, drag => drag.mode == "node") &&
             (reduced || now >= scene.appearance.until);
         const layer = stable ? beginLayer(session, view, canvas, moving) : 0;
@@ -958,7 +958,7 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
         moving: moving,
         sourceCount: scene.sourceCount,
         loading: session.previewTask.value != null,
-        processing: session.currentTask.value != null
+        processing: session.processing.value
     };
     const pulse = reduced || !results.processing ? 0.0 : processingWave(elapsedMillis(0, now));
     const index = &scene.index;
@@ -1404,7 +1404,7 @@ fn graphBehindSheet(s: &GraphWorkspace, area: &Canvas, scale: float): Result<nul
     const link = s.link.peek();
     // The job can keep publishing progress while a user types. Paint a
     // changing revision directly and cache only frames that repeat.
-    const busy = s.currentTask.peek() != null || s.previewTask.peek() != null;
+    const busy = s.processing.peek() || s.previewTask.peek() != null;
     const revision = s.sceneRevision.peek();
     if (busy && !read(s.scene, scene => scene.revision == revision)) ||
         read(s.camera, camera => cameraMoving(camera, now)) || read(s.drag, drag => drag.active) ||

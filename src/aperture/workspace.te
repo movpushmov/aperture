@@ -121,7 +121,8 @@ fn statusLabel(session: &GraphWorkspace, width: float): Node {
     };
     let message = session.notice.value;
     if busy {
-        message = tr("Пересчёт графа…");
+        message = !session.processing.value && session.studio.prefs.value.reuse ?
+            tr("Проверка кэша…") : tr("Пересчёт графа…");
         if report != null && !report.complete && report.total > report.reused {
             const total = report.total - report.reused;
             const active = min(total, report.finished - report.reused + 1);

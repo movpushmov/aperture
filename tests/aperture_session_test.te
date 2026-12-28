@@ -317,6 +317,38 @@ test "Only the same full workspace request skips creating another snapshot" {
     expect(read(calls, n => n)).toBe(6);
 }
 
+test "Only identical complete cache results keep the scene and its backdrop" {
+    const s = newGraphWorkspace();
+    defer { stopGraphWorkspace(s); }
+    let row = new GraphResult {id: 2, lane: 0, state: "cached",
+        artifact: new BatchArtifact {path: "saved.fits", sha256: "a", bytes: 1024, reused: true}};
+    let result = new GraphReport {results: [clone(row)], total: 1, finished: 1, reused: 1, complete: true};
+    s.report.value = clone(result);
+    const initial = s.sceneRevision.peek();
+    const snapshot = s.backdropRevision.peek();
+    s.report.value = clone(result);
+    expect(s.sceneRevision.peek()).toBe(initial);
+    expect(s.backdropRevision.peek()).toBe(snapshot);
+    expect(s.processing.peek()).toBe(false);
+    row.artifact = new BatchArtifact {path: "saved.fits", sha256: "b", bytes: 1024, reused: true};
+    result.results[0] = clone(row);
+    s.report.value = clone(result);
+    const changed = s.sceneRevision.peek();
+    expect(changed != initial).toBe(true);
+    result.results[0].lane = 1;
+    s.report.value = clone(result);
+    expect(s.sceneRevision.peek() != changed).toBe(true);
+    result.complete = false;
+    result.finished = 0;
+    result.reused = 0;
+    result.results[0].state = "running";
+    result.results[0].artifact = null;
+    s.report.value = clone(result);
+    expect(s.processing.peek()).toBe(true);
+    s.report.value = null;
+    expect(s.processing.peek()).toBe(false);
+}
+
 test "Progress coalesces short jobs and always writes the terminal snapshot" {
     let next = u64(0);
     let update = new GraphReport {total: 512, results: [new GraphResult {id: 7, state: "queued"}]};

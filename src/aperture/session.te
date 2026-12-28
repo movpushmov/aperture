@@ -22,7 +22,7 @@ import {absFloat, max, min} from "std/math";
 import {SnapshotCursor, maximumRequestBytes, snapshotSlice} from "./project-snapshot";
 import {clone, read, readWith, replace, share, write} from "std/memory";
 import {fileName, isFullyQualified, join} from "std/path";
-import {Signal, Store, computed, computedLazy, store} from "std/reactivity";
+import {Signal, Store, computed, computedLazy, store, storeBy} from "std/reactivity";
 import {DocumentDialogError} from "std/system/documents/dialogs";
 import {documentDialogs} from "../file_panels";
 import {Future, ownFuture, sleep} from "std/tasks";
@@ -189,6 +189,7 @@ export struct GraphWorkspace {
     previews: Store<PreviewSlot[]>;
     notice: Store<string>;
     currentTask: Store<Future<null> | null>;
+    processing: Signal<bool>;
     previewTask: Store<Future<null> | null>;
     importTask: Store<Future<null> | null>;
     revision: Store<int>;
@@ -243,6 +244,32 @@ export struct GraphWorkspace {
 // matching IDs. Navigation changes the transform, not the scene contents.
 const canvasSequence = share(u64(0));
 
+fn sameCachedArtifact(left: &BatchArtifact | null, right: &BatchArtifact | null): bool {
+    if left == null || right == null { return false; }
+    return left.reused && right.reused && left.bytes == right.bytes &&
+        left.sha256 == right.sha256 && left.path == right.path;
+}
+
+// Do not invalidate any scene or thumbnail subscribers for the exact cached
+// result already on screen. This comparison happens only after the worker
+// has verified every input and artifact. Partial or changed rows always win.
+fn sameCachedRows(before: &GraphReport | null, after: &GraphReport | null): bool {
+    if before == null || after == null { return before == null && after == null; }
+    if !before.complete || !after.complete || before.total <= 0 || before.total != after.total ||
+        before.finished != before.total || after.finished != after.total ||
+        before.reused != before.total || after.reused != after.total ||
+        before.failed != 0 || after.failed != 0 || before.waiting != 0 || after.waiting != 0 ||
+        before.results.length != after.results.length { return false; }
+    for (let i = 0; i < before.results.length; i += 1) {
+        const a = &before.results[i];
+        const b = &after.results[i];
+        if a.id != b.id || a.lane != b.lane || a.state != "cached" || b.state != "cached" ||
+            a.detail != b.detail { return false; }
+        if !sameCachedArtifact(a.artifact, b.artifact) { return false; }
+    }
+    return true;
+}
+
 export fn newGraphWorkspace(): GraphWorkspace {
     const nav = store(new GraphNavigation {});
     const parameters = store(new NodeSettings {});
@@ -264,7 +291,15 @@ export fn newGraphWorkspace(): GraphWorkspace {
     const book = new ProjectBook {revision: store(u64(0)),
         contents: share(new GraphBook {projects: [new ProjectTab {project: blankProject("Новый проект")}]})};
     const previews = store<PreviewSlot[]>([]);
-    const report = store<GraphReport | null>(null);
+    const report = storeBy<GraphReport | null>(null, sameCachedRows);
+    // A pending request is cancellable during the input pause and cache
+    // check. Animate the canvas only when a worker has reported real work.
+    const processing = computedLazy(() => match report.read<bool>(r => {
+        if r == null { return false; }
+        return !r.complete;
+    }) {
+        Ok(active) => active, Err(error) => { panic(error); },
+    });
     const compare = store(new GraphCompare {});
     const currentTask = store<Future<null> | null>(null);
     const previewTask = store<Future<null> | null>(null);
@@ -298,7 +333,6 @@ export fn newGraphWorkspace(): GraphWorkspace {
     const backdropRevision = computedLazy(() => {
         const version = sceneRevision.value;
         reportFailure(nav.inspect(_ => {}));
-        reportFailure(currentTask.inspect(_ => {}));
         return write(canvasSequence, sequence => { sequence += 1; return sequence; });
     });
     return new GraphWorkspace {backdropRevision: backdropRevision, workers: newWorkerPool(), studio: studio, book: clone(book),
@@ -310,7 +344,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         drag: share(new GraphDrag {}), link: store(new Link {}), picker: store(new Socket {}),
         listOffset: store(0.0), stackOffset: store(0.0), lastCanvas: share<Canvas | null>(null), report: clone(report),
         previews: clone(previews), notice: store(""),
-        currentTask: currentTask, previewTask: clone(previewTask),
+        currentTask: currentTask, processing: processing, previewTask: clone(previewTask),
         importTask: store<Future<null> | null>(null), revision: store(0), previewRevision: store(0),
         stf: clone(display), region: store(new RegionPick {}), pointer: newViewportPointer(), previewNav: store(new PreviewNav {}), previewPending: store(false),
         cache: store<TempEntry | null>(null), tone: share(toneEditor(parameters)), parameters: clone(parameters), number: clone(number),
@@ -445,6 +479,7 @@ export fn cancelGraphRun(session: &GraphWorkspace) {
     clearDraft(session);
     session.revision.value += 1;
     cancelTask(session.currentTask);
+    if !session.processing.peek() { return; }
     match session.report.value {
         report: GraphReport => {
             if !report.complete {
@@ -846,7 +881,7 @@ export fn toolDemoFor(session: &GraphWorkspace, kind: &string): ToolDemo | null 
 export fn graphFrameInterval(session: &GraphWorkspace, now: u64): float {
     if session.reducedMotion.value || !session.studio.prefs.value.motion || session.modal.value != "" || session.studio.page.value != "" { return 0.0; }
     if read(session.camera, value => cameraMoving(value, now)) || read(session.scene, value => value.appearance.until > now) { return 12.0; }
-    if session.currentTask.value != null { return 24.0; }
+    if session.processing.value { return 24.0; }
     if read(session.railMotion, value => value.start != 0 && elapsedMillis(value.start, now) < railFadeMillis) ||
         read(session.selectionStart, start => start != 0 && elapsedMillis(start, now) < nodeSelectMillis) { return 24.0; }
     const hover = session.hoveredTool.value;
