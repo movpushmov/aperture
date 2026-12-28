@@ -42,22 +42,31 @@ export fn WindowFrame.changed(self: &Self, patch: &WindowPatch, restore: bool): 
 @cfg(os == "macos") {
     import {alignWindowButtons} from "./desktop_window";
     fn useNativeButtons(): bool => true;
-    fn prepareButtons() {
+    fn prepareButtons(_inset: int) {
         match alignWindowButtons() { Ok(_) => {}, Err(_) => {} };
     }
 } else {
     fn useNativeButtons(): bool => false;
-    fn prepareButtons() {}
+    @cfg(os == "windows") {
+        import native fn prepareFrame(inset: int, height: int): void from "aperture_desktop.dll" as "ap_frame";
+    } else {
+        @cfg(os == "linux") {
+            import native fn prepareFrame(inset: int, height: int): void from "libaperture_desktop.so" as "ap_frame";
+        } else {
+            fn prepareFrame(_inset: int, _height: int) {}
+        }
+    }
+    fn prepareButtons(inset: int) { unsafe prepareFrame(inset, int(toolbarHeight)); }
 }
 
 // Aperture runs its own event loop. Configure the same native hit testing
 // as UIApplication on the first Started event, while the host window exists.
 export fn startWindowFrame(): WindowFrame {
-    const integrated = match configureCompactTitleBar(int(commandWidth)) {
-        Ok(height) => height > 0, Err(_) => false,
+    const inset = match configureCompactTitleBar(int(commandWidth)) {
+        Ok(height) => height, Err(_) => 0,
     };
-    if integrated { prepareButtons(); }
-    return new WindowFrame {compact: integrated};
+    if inset > 0 { prepareButtons(inset); }
+    return new WindowFrame {compact: inset > 0};
 }
 
 export fn toolbarHeightFor(scale: int): float =>

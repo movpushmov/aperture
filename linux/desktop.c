@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "../src/native/desktop-frame.h"
 
 extern char **environ;
 static int scale=100;
@@ -16,7 +17,7 @@ int ap_scale(int percent){
 int ap_update(int english) {
     char file[PATH_MAX], pid[32];
     ssize_t n=readlink("/proc/self/exe",file,sizeof file);
-    if (n<=0 || n>=sizeof file) return 0;
+    if (n<=0 || (size_t)n>=sizeof file) return 0;
     file[n]=0;
     char *base=strrchr(file,'/');
     if (!base || base-file+sizeof("/aperture-update")>sizeof file) return 0;
@@ -44,6 +45,10 @@ static SDL_Window *editor(void) {
     SDL_Window *result=all && count ? all[0] : NULL;
     SDL_free(all);
     return result;
+}
+void ap_frame(int inset,int height) {
+    SDL_Window *window=editor();
+    if (window) install_frame_hit(window,&scale,inset,height);
 }
 int ap_language(int english) {
     SDL_Window *window=editor();

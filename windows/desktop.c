@@ -6,7 +6,7 @@
 #include <wchar.h>
 #include <commctrl.h>
 #include <windowsx.h>
-#include <SDL3/SDL_video.h>
+#include "../src/native/desktop-frame.h"
 #define API __declspec(dllexport)
 API int ap_update(int english) {
     wchar_t exe[32768], args[128], temp[32768];
@@ -64,10 +64,16 @@ static LRESULT CALLBACK frame_client(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_P
     }
     return result;
 }
+API void ap_frame(int inset,int height) {
+    HWND hwnd=NULL;
+    SDL_Window *window=editor(&hwnd);
+    if (!window) return;
+    SetWindowSubclass(hwnd,frame_client,2,0);
+    install_frame_hit(window,&scale,inset,height);
+}
 API int ap_language(int english) {
     HWND hwnd=NULL;
     if (!editor(&hwnd)) return 0;
-    SetWindowSubclass(hwnd,frame_client,2,0);
     WCHAR title[64];
     if (!GetWindowTextW(hwnd,title,64)) return 0;
     if (wcscmp(title,L"Апертура") && wcscmp(title,L"Aperture")) return 1;
