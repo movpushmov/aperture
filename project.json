@@ -1,6 +1,6 @@
 {
     "name": "aperture",
-    "version": "0.3.13",
+    "version": "0.3.14",
     "type": "app",
     "entry": "src/main.te",
     "targets": {
