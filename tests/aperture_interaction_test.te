@@ -434,6 +434,7 @@ test "Tone cards show short names, reserve sockets for wiring and show their ful
     expect(toolMatches("stretch", "histogram transform")).toBe(true);
     expect(toolMatches("curves", "кривые")).toBe(true);
     expect(toolMatches("apply-mask", "apply mask")).toBe(true);
+    expect(nodeReadout(new GraphNode {id: 1, title: "GHS", kind: "ghs", settings: new NodeSettings {}})).toBe("");
 }
 
 test "Rendered graph reuses its scene across wheel samples and hit tests and refreshes on report changes" {

@@ -373,7 +373,7 @@ export fn stepLabel(kind: &string): string {
     if i >= 0 { return tr(signalTools[i].parameter); }
     return match kind {
         "curves" => tr("Контраст"), "background" => tr("Сила"), "star-mask" => tr("Порог выделения"), "remove-stars" => tr("Порог выделения"),
-        "denoise" => tr("Шумоподавление"), "plugin" => tr("Значение"), _ => tr("Интенсивность"),
+        "range-mask" => tr("Нижний порог"), "denoise" => tr("Шумоподавление"), "plugin" => tr("Значение"), _ => tr("Интенсивность"),
     };
 }
 
