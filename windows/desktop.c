@@ -6,6 +6,7 @@
 #include <wchar.h>
 #include <commctrl.h>
 #include <windowsx.h>
+#include <SDL3/SDL_video.h>
 #define API __declspec(dllexport)
 API int ap_update(int english) {
     wchar_t exe[32768], args[128], temp[32768];
@@ -34,23 +35,48 @@ API int ap_reduced(void) {
     return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) && !enabled;
 }
 
-static BOOL CALLBACK find_window(HWND hwnd, LPARAM result) {
-    RECT client;
-    if (!IsWindowVisible(hwnd) || GetWindow(hwnd,GW_OWNER) || !GetClientRect(hwnd,&client) ||
-        client.right<100 || client.bottom<100) return TRUE;
-    *(HWND *)result=hwnd;
-    return FALSE;
+static SDL_Window *editor(HWND *handle) {
+    int count=0;
+    SDL_Window **windows=SDL_GetWindows(&count),*result=NULL;
+    for (int i=0;windows && i<count;i++) {
+        HWND hwnd=SDL_GetPointerProperty(SDL_GetWindowProperties(windows[i]),SDL_PROP_WINDOW_WIN32_HWND_POINTER,NULL);
+        if (hwnd && GetWindowThreadProcessId(hwnd,NULL)==GetCurrentThreadId() && !GetWindow(hwnd,GW_OWNER)) {
+            *handle=hwnd;
+            result=windows[i];
+            break;
+        }
+    }
+    SDL_free(windows);
+    return result;
+}
+
+// An iconic borderless window can report the icon's size as its client area.
+// Keep it empty while minimized so SDL retains the last valid drawable size.
+static LRESULT CALLBACK frame_client(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data) {
+    (void)data;
+    if (msg==WM_NCDESTROY) RemoveWindowSubclass(hwnd,frame_client,id);
+    LRESULT result=DefSubclassProc(hwnd,msg,w,l);
+    if (msg==WM_NCCALCSIZE && l && IsIconic(hwnd)) {
+        RECT *area=w ? &((NCCALCSIZE_PARAMS *)l)->rgrc[0] : (RECT *)l;
+        area->right=area->left;
+        area->bottom=area->top;
+        return 0;
+    }
+    return result;
 }
 API int ap_language(int english) {
     HWND hwnd=NULL;
-    EnumThreadWindows(GetCurrentThreadId(),find_window,(LPARAM)&hwnd);
+    if (!editor(&hwnd)) return 0;
+    SetWindowSubclass(hwnd,frame_client,2,0);
     WCHAR title[64];
-    if (!hwnd || !GetWindowTextW(hwnd,title,64)) return 0;
+    if (!GetWindowTextW(hwnd,title,64)) return 0;
     if (wcscmp(title,L"Апертура") && wcscmp(title,L"Aperture")) return 1;
     return SetWindowTextW(hwnd,english ? L"Aperture" : L"Апертура");
 }
 static struct {
     HWND hwnd;
+    SDL_Window *window;
+    SDL_WindowFlags flags;
     RECT bounds;
     LONG_PTR style;
     wchar_t title[4096],current[4096];
@@ -79,6 +105,8 @@ API int ap_restore(void) {
     if (!hwnd || !IsWindow(hwnd)) return 1;
     RECT r=original.bounds;
     RemoveWindowSubclass(hwnd,drag,1);
+    SDL_SetWindowResizable(original.window,(original.flags&SDL_WINDOW_RESIZABLE)!=0);
+    SDL_SetWindowBordered(original.window,(original.flags&SDL_WINDOW_BORDERLESS)==0);
     SetWindowLongPtrW(hwnd,GWL_STYLE,original.style);
     SetWindowTextW(hwnd,original.title);
     original.hwnd=NULL;
@@ -89,30 +117,31 @@ API int ap_patch(const wchar_t *title,int changeTitle,int visible,int resize,int
                  int movable,int width,int height,double x,double y) {
     if (!original.hwnd) {
         HWND hwnd=NULL;
-        EnumThreadWindows(GetCurrentThreadId(),find_window,(LPARAM)&hwnd);
-        if (!hwnd || !GetWindowRect(hwnd,&original.bounds)) return 0;
+        original.window=editor(&hwnd);
+        if (!original.window || !GetWindowRect(hwnd,&original.bounds)) return 0;
+        original.flags=SDL_GetWindowFlags(original.window);
         original.style=GetWindowLongPtrW(hwnd,GWL_STYLE);
         GetWindowTextW(hwnd,original.title,4096);
         lstrcpynW(original.current,original.title,4096);
-        // A plugin that only changes the document must keep SDL's compact frame.
-        original.visible=1;original.unified=(original.style&WS_CAPTION)!=WS_CAPTION;original.movable=0;
+        // SDL can retain WS_CAPTION for a resizable borderless window.
+        original.visible=1;original.unified=(original.flags&SDL_WINDOW_BORDERLESS)!=0;original.movable=0;
         original.buttons=original.unified || (original.style&WS_SYSMENU)!=0;
-        original.resize=!!(original.style&WS_THICKFRAME);
+        original.resize=(original.flags&SDL_WINDOW_RESIZABLE)!=0;
         if (!SetWindowSubclass(hwnd,drag,1,0)) return 0;
         original.hwnd=hwnd;
     }
     HWND hwnd=original.hwnd;
     if (changeTitle) lstrcpynW(original.current,title,4096);
     if (visible>=0) original.visible=visible;
+    if (resize>=0 && !SDL_SetWindowResizable(original.window,resize!=0)) return 0;
     if (resize>=0) original.resize=resize;
     if (buttons>=0) original.buttons=buttons;
+    if (unified>=0 && !SDL_SetWindowBordered(original.window,!unified)) return 0;
     if (unified>=0) original.unified=unified;
     if (movable>=0) original.movable=movable;
     LONG_PTR style=GetWindowLongPtrW(hwnd,GWL_STYLE);
-    if (unified>=0 || buttons>=0 || resize>=0) {
-        style&=~(WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_THICKFRAME);
-        if (!original.unified) style|=WS_CAPTION;
-        if (original.resize) style|=WS_THICKFRAME;
+    if (!original.unified && (unified>=0 || buttons>=0 || resize>=0)) {
+        style&=~(WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX);
         if (original.buttons) style|=WS_SYSMENU|WS_MINIMIZEBOX|(original.resize?WS_MAXIMIZEBOX:0);
     }
     RECT r;
@@ -123,7 +152,8 @@ API int ap_patch(const wchar_t *title,int changeTitle,int visible,int resize,int
     int maxW=bounds.right-bounds.left,maxH=bounds.bottom-bounds.top;
     if (width>0 && height>0) {
         RECT client={0,0,width*scale/100,height*scale/100};
-        AdjustWindowRectEx(&client,(DWORD)style,FALSE,(DWORD)GetWindowLongPtrW(hwnd,GWL_EXSTYLE));
+        if (!original.unified)
+            AdjustWindowRectEx(&client,(DWORD)style,FALSE,(DWORD)GetWindowLongPtrW(hwnd,GWL_EXSTYLE));
         w=min(client.right-client.left,maxW);
         h=min(client.bottom-client.top,maxH);
     }
