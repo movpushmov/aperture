@@ -270,16 +270,18 @@ fn compositeArtifact(cache: &EvaluationCache, node: &GraphNode, job: &CompositeJ
 
 struct StarKeys {mask: string; sky: string;}
 
-fn starKeys(node: &GraphNode, input: &BatchArtifact): Result<StarKeys, string> {
+fn starKeys(node: &GraphNode, input: &BatchArtifact, recipe: int): Result<StarKeys, string> {
     const parts = [input.sha256, batchJson(node.settings)?];
+    // PSF detection is shared. Only interpolation varies with the device.
+    const sky = "aperture-remove-stars-background-v1" + (recipe >= 100 ? "-" + toString(recipe) : "");
     return Ok(new StarKeys {mask: batchRecipeKey("aperture-remove-stars-mask-v1", parts)?,
-        sky: batchRecipeKey("aperture-remove-stars-background-v1", parts)?});
+        sky: batchRecipeKey(sky, parts)?});
 }
 
 // One PSF analysis supplies both named outputs. A result image only aliases
 // the artifact, so fan-out never copies a FITS file or mutates its samples.
 fn starPair(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtifact): Result<BatchArtifact[], string> {
-    const keys = starKeys(node, input)?;
+    const keys = starKeys(node, input, filterRecipe(cache.backend, node.kind))?;
     const maskKey = keys.mask;
     const skyKey = keys.sky;
     const maskHit = reuse(cache, maskKey, true);
@@ -288,7 +290,10 @@ fn starPair(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtifact): R
     const image = loadBatchArtifact(input)?;
     const mask = maskHit != null ? loadBatchArtifact(maskHit)? : starMaskImage(image, node.settings)?;
     const first = maskHit != null ? maskHit : storeResult(cache, maskKey, mask, true)?;
-    const second = skyHit != null ? skyHit : storeResult(cache, skyKey, starBackground(image, mask), false)?;
+    if skyHit != null { return Ok([first, skyHit]); }
+    const sky = starBackground(image, mask);
+    const actual = starKeys(node, input, filterRecipe(cache.backend, node.kind))?;
+    const second = storeResult(cache, actual.sky, sky, false)?;
     return Ok([first, second]);
 }
 
@@ -355,7 +360,7 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
     const job = branchJob(cache, graph, node, artifacts)?;
     if !cache.reuse { return Ok(Calculation.Branch(job)); }
     if node.kind == "remove-stars" {
-        const keys = starKeys(node, job.input)?;
+        const keys = starKeys(node, job.input, filterRecipe(cache.backend, node.kind))?;
         let missing = false;
         for (let i = row; i < end; i += 1) {
             const mask = report.results[i].lane == 0;

@@ -273,6 +273,34 @@ void main(uint3 pos : SV_DispatchThreadID) {
     int x = int(pos.x), y = int(pos.y);
     if (x >= width || y >= height) return;
     int at = y * width + x;
+    if (radius == -29) {
+        int frameHeight = height/2, n = frameHeight*width;
+        if (y >= frameHeight) return;
+        float original = samples[at], strength = samples[n+at];
+        // 0.025f rounds upward. The reference compares a Float32 mask
+        // with a double threshold, so equality with the rounded value
+        // belongs to the stellar region.
+        if (!validSample(original) || strength < 0.025f) { result[at] = original; return; }
+        float t = saturate((strength-0.025f)/0.145f);
+        float alpha = t*t*(3.0f-2.0f*t);
+        float sum = 0.0f, total = 0.0f;
+        for (int dir = 0; dir < 8; ++dir) {
+            int dx = dir == 2 || dir == 3 ? 0 : (dir%2)*2-1;
+            int dy = dir < 2 ? 0 : dir == 2 || dir == 4 || dir == 5 ? -1 : 1;
+            for (int stepIndex = 1; stepIndex <= 128; ++stepIndex) {
+                int sx = x+dx*stepIndex, sy = y+dy*stepIndex;
+                if (sx < 0 || sx >= width || sy < 0 || sy >= frameHeight) break;
+                int k = sy*width+sx;
+                if (samples[n+k] >= 0.025f || !validSample(samples[k])) continue;
+                float w = (dir < 4 ? 1.0f : 0.70710678f)/float(stepIndex);
+                sum += samples[k]*w;
+                total += w;
+                break;
+            }
+        }
+        result[at] = total > 0.0f ? (1.0f-alpha)*original+alpha*(sum/total) : original;
+        return;
+    }
     if (radius == -22) {
         float v = samples[at];
         if (!validSample(v)) { result[at] = v; return; }

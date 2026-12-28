@@ -170,8 +170,6 @@ static int neighbour_tiles(void *ctx, Submit submit, uint64_t *cells, int count,
     return ok;
 }
 
-// Cases with a second input read the destination (e.g. a smoothed plane)
-// and an immutable reference. Reduction passes can write a single plane.
 // Range masks use reflected edges and preserve missing samples at every pass.
 // Keep all planes private until both axes have succeeded on every tile.
 static int mirror_tiles(void *ctx, Submit submit, uint64_t *dest, int count, const double *p, int size) {
@@ -191,6 +189,59 @@ static int mirror_tiles(void *ctx, Submit submit, uint64_t *dest, int count, con
     return ok;
 }
 
+// RemoveStars reads up to 128 neighbours along each of eight rays. Tile
+// both axes so even a very wide panorama can retain the complete search
+// region. Every plane reads the same original mask and only the centre
+// rectangle is published. A failed readback leaves all input untouched.
+static int star_tiles(void *ctx, Submit submit, uint64_t *cells, int count, const uint64_t *mask,
+                      int area, const double *p, int size) {
+    if (!mask || !p || size != 2 || !(p[0] >= 1 && p[0] <= area && p[1] >= 1 && p[1] <= area) ||
+        count % area || (count/area != 1 && count/area != 3)) return 0;
+    int w = (int)p[0], h = (int)p[1];
+    if ((int64_t)w*h != area) return 0;
+    enum { STEP = 1024, BORDER = 128, EDGE = STEP + 2*BORDER };
+    _Static_assert(2*EDGE*EDGE <= TILE_PIXELS, "Star tile exceeds transfer buffer");
+    size_t samples = (size_t)(w < EDGE ? w : EDGE)*(h < EDGE ? h : EDGE);
+    float *tile = malloc(2*samples*sizeof(float)), *out = malloc((size_t)count*sizeof(float));
+    int ok = tile && out;
+    for (int y = 0; ok && y < h; y += STEP) {
+        int top = y > BORDER ? y-BORDER : 0;
+        int bottom = h-y > STEP+BORDER ? y+STEP+BORDER : h;
+        int rows = h-y < STEP ? h-y : STEP;
+        for (int x = 0; ok && x < w; x += STEP) {
+            int left = x > BORDER ? x-BORDER : 0;
+            int right = w-x > STEP+BORDER ? x+STEP+BORDER : w;
+            int cols = w-x < STEP ? w-x : STEP;
+            int width = right-left, height = bottom-top;
+            Filter f = {.width=width, .height=height*2, .radius=-29};
+            f.weights[775] = (float)(height*width);
+            for (int j = top; j < bottom; ++j)
+                pack_cells(tile+(j-top+height)*width,mask+(size_t)j*w+left,width);
+            for (int c = 0; ok && c < count; c += area) {
+                for (int j = top; j < bottom; ++j)
+                    pack_cells(tile+(j-top)*width,cells+c+(size_t)j*w+left,width);
+                ok = submit(ctx, f, tile, tile, y-top, rows);
+                for (int j = 0; ok && j < rows; ++j) {
+                    float *line = tile+j*width+x-left;
+                    int start = c+(y+j)*w+x;
+                    for (int i = 0; i < cols; ++i) {
+                        if (!isfinite(line[i]) && ((uint32_t)cells[start+i]&0x7f800000u) != 0x7f800000u) {
+                            ok = 0; break;
+                        }
+                    }
+                    memcpy(out+start, line, (size_t)cols*sizeof(float));
+                }
+            }
+        }
+    }
+    if (ok) commit_cells(cells, out, count);
+    free(tile);
+    free(out);
+    return ok;
+}
+
+// Cases with a second input read the destination (e.g. a smoothed plane)
+// and an immutable reference. Reduction passes can write a single plane.
 static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int capacity,
                        const uint64_t *source, int count, const double *p, int length) {
     //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27
@@ -198,6 +249,7 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
     static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 3, 1, 1};
     static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4, 0,16,16, 6, 6};
     if (!dest || count <= 0 || count > 100000000) return 0;
+    if (op == 29) return star_tiles(ctx, submit, dest, capacity, source, count, p, length);
     if (op == 28) return !source && capacity >= count && mirror_tiles(ctx, submit, dest, count, p, length);
     if (op < 1 || op > 27 || op == 23 ||
         (length != arg[op] && op != 11)) return 0;

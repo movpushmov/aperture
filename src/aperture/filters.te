@@ -142,6 +142,13 @@ export fn starMaskImage(image: &Image, settings: &NodeSettings): Result<Image, s
 // and HDR values and leave missing pixels untouched.
 export fn starBackground(image: &Image, mask: &Image): Image {
     let result = clone(image);
+    if pointRecipe() == 4 {
+        let reference = clone(mask.samples);
+        if pixelPair(PixelPass.StarBackground, result.samples, reference, [float(image.width), float(image.height)]) {
+            result.cards.push("HISTORY Aperture RemoveStars: interpolated PSF footprints");
+            return result;
+        }
+    }
     const dx = [-1, 1, 0, 0, -1, 1, -1, 1];
     const dy = [0, 0, -1, 1, -1, -1, 1, 1];
     const area = image.width * image.height;
