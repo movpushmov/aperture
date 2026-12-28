@@ -1,6 +1,6 @@
 import {tr} from "../localization";
-import {clone} from "std/memory";
-import {PixelPass, pixelPass, pointRecipe} from "./pixels";
+import {clone, replace} from "std/memory";
+import {PixelPass, pixelPair, pointRecipe} from "./pixels";
 import {FLOAT32_MAX, absFloat, isFinite} from "std/math";
 import {cardKey} from "../fits";
 import {Image, missingSample, rowsTopDown, sampleCount, validateImage} from "../image";
@@ -32,7 +32,9 @@ fn aligned(stars: &RegistrationReference, cards: &string[], frame: &Image, metho
     return alignRegistrationFrame(new StackFrame {image: clone(frame), mapping: clone(fit.mapping)}, cards, method);
 }
 
-export fn combineImages(kind: &string, frames: &Image[], amount: float, connected: int = 15, mode: string = ""): Result<Image, string> {
+// Graph and draft workers own these frames. Consume them so mixing can
+// reuse the first plane and avoid materializing an extra packed image.
+export fn combineImages(kind: &string, frames: Image[], amount: float, connected: int = 15, mode: string = ""): Result<Image, string> {
     if kind == "align" {
         if frames.length != 2 { return Err(tr("Подключите опору и кадр")); }
         return aligned(referenceStars(frames[0])?, frames[0].cards, frames[1],
@@ -63,7 +65,8 @@ export fn combineImages(kind: &string, frames: &Image[], amount: float, connecte
 
 // Inputs are registered, plane-major images. Preserve the reference geometry
 // and WCS, without labelling the composite as a single filter or CFA mosaic.
-fn mergePlanes(kind: &string, frames: &Image[], amount: float, connected: int): Result<Image, string> {
+fn mergePlanes(kind: &string, inputs: Image[], amount: float, connected: int): Result<Image, string> {
+    let frames = inputs;
     const ports = imagePorts(kind);
     // The bit positions are R, G, B, L. Compact arrays never renumber sparse ports.
     let slots = [-1, -1, -1, -1];
@@ -92,7 +95,6 @@ fn mergePlanes(kind: &string, frames: &Image[], amount: float, connected: int): 
     const channels = mix ? base.channels : 3;
     const count = sampleCount(base.width, base.height, channels)?;
     let result = new Image {width: base.width, height: base.height, channels: channels, samples: []};
-    result.samples.reserve(count);
     for (let j = 0; j < base.cards.length; j += 1) {
         const key = cardKey(base.cards[j]);
         if key != "FILTER" && key != "BAYERPAT" && key != "BAYOFFX" && key != "BAYOFFY" &&
@@ -102,37 +104,26 @@ fn mergePlanes(kind: &string, frames: &Image[], amount: float, connected: int): 
     }
     result.cards.push("HISTORY Aperture " + kind);
     if mix {
-        if amount == 0.0 || amount == 1.0 {
-            result.samples.pushAll(frames[amount == 0.0 ? 0 : 1].samples);
-        } else {
-            if pointRecipe() == 4 && count <= 50000000 {
-                let pair = clone(base.samples);
-                pair.pushAll(frames[1].samples);
-                if pixelPass(PixelPass.Mix, pair, [amount]) {
-                    for (let i = 0; i < count; i += 1) { result.samples.push(pair[i]); }
-                    return Ok(result);
-                }
-            }
-            for (let i = 0; i < count; i += 1) {
-                result.samples.push(sample((1.0 - amount) * float(base.samples[i]) + amount * float(frames[1].samples[i]))?);
-            }
+        result.samples = replace(frames[amount == 1.0 ? 1 : 0].samples, []);
+        if amount == 0.0 || amount == 1.0 { return Ok(result); }
+        if pointRecipe() == 4 && pixelPair(PixelPass.MixPair, result.samples, frames[1].samples, [amount]) {
+            return Ok(result);
+        }
+        for (let i = 0; i < count; i += 1) {
+            result.samples[i] = sample((1.0 - amount) * float(result.samples[i]) + amount * float(frames[1].samples[i]))?;
         }
         return Ok(result);
     }
-    const n = base.width * base.height;
+    const n = result.width * result.height;
+    result.samples.reserve(count);
     for (let c = 0; c < 3; c += 1) {
         const index = slots[c] >= 0 ? slots[c] : slots[3];
         if index >= 0 { result.samples.pushAll(frames[index].samples); }
         else { for (let i = 0; i < n; i += 1) { result.samples.push(f32(0.0)); } }
     }
     if slots[3] >= 0 && amount != 0.0 && connected != 8 {
-        if pointRecipe() == 4 && n <= 25000000 {
-            let planes = clone(result.samples);
-            planes.pushAll(frames[slots[3]].samples);
-            if pixelPass(PixelPass.Luminance, planes, [amount]) {
-                for (let i = 0; i < count; i += 1) { result.samples[i] = planes[i]; }
-                return Ok(result);
-            }
+        if pointRecipe() == 4 && pixelPair(PixelPass.LuminancePair, result.samples, frames[slots[3]].samples, [amount]) {
+            return Ok(result);
         }
         // Replace linear Rec.709 luminance while preserving R-G and B-G.
         for (let i = 0; i < n; i += 1) {

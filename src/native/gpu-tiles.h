@@ -271,6 +271,13 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
     static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 3, 1, 1, 0, 0, 3};
     static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4, 0,16,16, 6, 6, 0, 0, 0};
     if (!dest || count <= 0 || count > 100000000) return 0;
+    // Reuse the packed LRGB / Mix shaders with a separate final plane.
+    // count is the length of this read-only plane, capacity covers RGB or A.
+    int composite = op == 31 || op == 32;
+    if (composite) {
+        if (!source) return 0;
+        op = op == 31 ? 8 : 9;
+    }
     if (op == 29) return star_tiles(ctx, submit, dest, capacity, source, count, p, length);
     if (op == 28) return !source && capacity >= count && mirror_tiles(ctx, submit, dest, count, p, length);
     if (op < 1 || op > 30 || op == 23 ||
@@ -278,12 +285,23 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
     Filter f = {.radius = -op, .width = 1024};
     if (!build_params(&f, op, p, length)) return 0;
     int pair = (op >= 12 && op <= 14) || op == 17 || op == 18;
-    int planes = pair ? in[op]/2 : in[op], channels = out[op];
+    int planes = composite ? 1 : pair ? in[op]/2 : in[op], channels = out[op];
     if (count % planes || (pair && !source)) return 0;
     int n = count / planes;
     if (capacity < n*channels) return 0;
     if (op == 22) return source ? 0 : neighbour_tiles(ctx, submit, dest, count, p);
     if (!source && capacity < count) return 0;
+    // Inputs are read once per tile. Resolve each plane once so the second
+    // input cannot accidentally be indexed with the destination's stride.
+    const uint64_t *inputs[6];
+    if (in[op] > 6) return 0;
+    for (int c = 0; c < in[op]; ++c) {
+        if (composite) inputs[c] = c < channels ? dest+c*n : source;
+        else {
+            const uint64_t *base = pair ? (c < planes ? dest : source) : source ? source : dest;
+            inputs[c] = base+(c%planes)*n;
+        }
+    }
     int tile = TILE_PIXELS / in[op];
     if (tile > n) tile = n;
     size_t size = ((size_t)tile*in[op] + 1023)/1024 * 1024;
@@ -297,8 +315,7 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
         f.height = (length*in[op] + f.width-1) / f.width;
         f.weights[775] = (float)length;
         for (int c = 0; c < in[op]; ++c) {
-            const uint64_t *base = pair ? (c < planes ? dest : source) : source ? source : dest;
-            pack_cells(stage+c*length, base+(c%planes)*n+at, length);
+            pack_cells(stage+c*length, inputs[c]+at, length);
         }
         int rows = (length*channels + f.width-1) / f.width;
         if (!submit(ctx, f, stage, stage, 0, rows)) { ok = 0; break; }
@@ -310,13 +327,13 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
                 if (isfinite(src[i])) continue;
                 // A missing estimate stays missing even when its smoothed
                 // correction is finite. Other pair passes retain the reference.
-                const uint64_t *base = source && op != 18 ? source : dest;
-                uint32_t bits = (uint32_t)base[c*n+at+i];
+                const uint64_t *base = inputs[pair && op != 18 ? c+planes : c];
+                uint32_t bits = (uint32_t)base[at+i];
                 if ((bits & 0x7f800000u) == 0x7f800000u) continue;
                 if (isnan(src[i]) && (op == 7 || op == 8 || op == 9 || op == 21 || op == 27)) {
                     int missing = 0;
-                    for (int j = 0; j < planes; ++j)
-                        missing |= ((uint32_t)base[j*n+at+i] & 0x7f800000u) == 0x7f800000u;
+                    for (int j = 0; j < in[op]; ++j)
+                        missing |= ((uint32_t)inputs[j][at+i] & 0x7f800000u) == 0x7f800000u;
                     if (missing) continue;
                 }
                 ok = 0;

@@ -57,6 +57,8 @@ static float value(uint64_t bits) {
     return v;
 }
 
+int ap_apply(int, uint64_t *, int, const uint64_t *, int, const double *, int);
+
 static int check_points(int gpu) {
     const int planes[] = {0,1,1,1,3,3,3,3,4,2};
     const int lengths[] = {0,3,16,2,1,1,1,1,1,1};
@@ -78,9 +80,23 @@ static int check_points(int gpu) {
         }
         ap_configure(2, 2);
         if (ap_point_mode() != (gpu ? 4 : 0)) return 21;
-        int mode = ap_points(op, cells, n * planes[op], coeff[op], lengths[op]);
-        if (mode != (gpu ? 2 : op == 1 ? 1 : 0)) return 22;
-        if (!mode) { free(cells); continue; }
+        if (op == 8 || op == 9) {
+            const int code = op == 8 ? 31 : 32, dst = n * outputs[op];
+            const size_t size = (size_t)dst * sizeof(uint64_t);
+            uint64_t *pair = malloc(size);
+            if (!pair) return 43;
+            memcpy(pair, cells, size);
+            if (ap_apply(code, pair, dst-1, cells+dst, n, coeff[op], 1) ||
+                memcmp(cells, pair, size)) return 44;
+            ap_configure(2, 2);
+            if (ap_apply(code, pair, dst, cells+dst, n, coeff[op], 1) != (gpu ? 2 : 0)) return 45;
+            if (ap_points(op, cells, n * planes[op], coeff[op], lengths[op]) != (gpu ? 2 : 0) ||
+                memcmp(cells, pair, size)) return 46;
+            free(pair);
+        } else if (ap_points(op, cells, n * planes[op], coeff[op], lengths[op]) != (gpu ? 2 : op == 1 ? 1 : 0)) {
+            return 22;
+        }
+        if (!gpu && op != 1) { free(cells); continue; }
         for (int i = 0; i < n; ++i) {
             double v = (float)(i % 113) / 112, g = .75, b = .25;
             double l = .2126*v + .7152*g + .0722*b;
@@ -113,8 +129,6 @@ static int check_points(int gpu) {
     printf("Point passes: %s, max error %.8g\n", gpu ? "9 GPU" : "CPU fallback", peak);
     return 0;
 }
-
-int ap_apply(int, uint64_t *, int, const uint64_t *, int, const double *, int);
 
 static double clip01(double x) { return fmax(0, fmin(1, x)); }
 static int check_levels(int gpu) {

@@ -14,6 +14,7 @@ import {GraphNode, NodeSettings} from "../src/aperture/graph";
 import {GhsSettings} from "../src/aperture/ghs";
 import {signalTools} from "../src/aperture/signal_tools";
 import {ToneLayer, flatChannel} from "../src/aperture/tone-map";
+import {combineImages} from "../src/aperture/composite";
 import {starBackground} from "../src/aperture/filters";
 import {editToneFrame, runOperation} from "../src/aperture/operations";
 
@@ -88,6 +89,26 @@ fn removeStars(width: int, height: int, channels: int): Result<float, string> {
     return comparePixels("RemoveStars", expected, actual);
 }
 
+fn composite(kind: &string, width: int, height: int, connected: int): Result<float, string> {
+    let frames: Image[] = [];
+    const mix = kind == "mix";
+    for (let i = 0; i < 4; i += 1) {
+        if (connected & (1 << i)) == 0 { continue; }
+        let plane = field(width, height, mix ? 3 : 1);
+        plane.samples[i] = missingSample();
+        plane.samples[4] = f32(float(i) * 1.3 - 0.7);
+        frames.pushMove(plane);
+    }
+    const cpu = configureWorker(1, 2, 0)?;
+    const expected = combineImages(kind, clone(frames), 0.61, connected)?;
+    const auto = configureWorker(0, 2, 0)?;
+    const actual = combineImages(kind, frames, 0.61, connected)?;
+    if pointRecipe() != 4 || filterRecipe(cpu, kind) == filterRecipe(auto, kind) {
+        return Err("Device fallback or aliased recipe in " + kind);
+    }
+    return comparePixels(kind, expected, actual);
+}
+
 fn timings(): Result<null, string> {
     const frame = field(2048, 2048, 1);
     let tone = flatChannel("stretch", "rgb");
@@ -113,7 +134,10 @@ fn timings(): Result<null, string> {
 fn check(): Result<null, string> {
     const source = field(157, 123, 3);
     let peak = 0.0;
-    let passes = 0;
+    peak = max(peak, composite("mix", 1027, 701, 3)?);
+    peak = max(peak, composite("lrgb-combine", 1049, 1013, 15)?);
+    peak = max(peak, composite("lrgb-combine", 155, 79, 9)?);
+    let passes = 3;
     for (let i = 0; i < signalTools.length; i += 1) {
         peak = max(peak, compare(source, signalTools[i].kind, new NodeSettings {value: 0.361, radius: 1.3})?);
         passes += 1;
