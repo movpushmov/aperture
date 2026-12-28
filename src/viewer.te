@@ -5,7 +5,7 @@ import {extensionLabel, extensionParameter, tr, isEnglish} from "./localization"
 import {control, ink, label, muted, panel, primary, processInput} from "./classic_widgets";
 import {reportFailure} from "./diagnostics";
 import {InteractionDelay, postpone, remainingMillis, noteInput, inputWait, waitForInputPause, editPause} from "./interaction";
-import {cancelDisplayEdit} from "./documents";
+import {DisplayLevels, cancelDisplayEdit, displayMidtone, queueDisplayEdit, selectedDisplay} from "./documents";
 import {checkDraft, cancelTask} from "./aperture/session";
 import {scaleWindow, localizeWindow} from "./aperture/compute";
 import {FileMetadata, canonicalize} from "std/fs";
@@ -977,7 +977,7 @@ fn saveDocumentAs(viewer: &Viewer, stretched: bool, format: AstroFormat) {
     const active = owner.image.value;
     const suffix = format == AstroFormat.Fits ? ".fits" : ".xisf";
     let options = new EditorExport {suffix: suffix, options: new ExportParameters {}};
-    if stretched { options.stretch = clone(active.range); options.midtone = active.linear ? 0.5 : active.midtone; }
+    if stretched { options.stretch = clone(active.range); options.midtone = displayMidtone(selectedDisplay(owner, active)); }
     startFrameSave(viewer, owner, new FrameSave {
         frames: [new LiveImage {id: owner.id, image: clone(active.source)}], options: options,
         filename: (stretched ? "stretched" : "image-copy") + suffix, completed: astroFormatName(format) + tr(" сохранён")});
@@ -985,11 +985,12 @@ fn saveDocumentAs(viewer: &Viewer, stretched: bool, format: AstroFormat) {
 
 fn saveDocument(viewer: &Viewer, stretched: bool) { saveDocumentAs(viewer, stretched, AstroFormat.Fits); }
 
-fn applyDisplay(viewer: &Viewer, owner: &OpenDocument, toggleMode: bool, midtone: float) {
+fn applyDisplay(viewer: &Viewer, owner: &OpenDocument, levels: &DisplayLevels) {
     let next = owner.image.value;
-    if toggleMode { next.linear = !next.linear; }
-    else { next.midtone = midtone; next.linear = false; }
-    const level = next.linear ? 0.5 : next.midtone;
+    if next.linear == levels.linear && next.midtone == levels.midtone { return; }
+    next.linear = levels.linear;
+    next.midtone = levels.midtone;
+    const level = displayMidtone(levels);
     const range = clone(next.range);
     match makeBackdrop(next.reduced, range, level) {
         Ok(raster) => {
@@ -1010,20 +1011,15 @@ async fn commitDisplay(viewer: Viewer, owner: OpenDocument): null {
     const latest = owner.pendingLevel.peek();
     owner.pendingLevel.value = null;
     owner.levelTask.value = null;
-    if latest != null && !owner.closed.peek() { applyDisplay(viewer, owner, false, latest); }
+    if latest != null && !owner.closed.peek() { applyDisplay(viewer, owner, latest); }
     return null;
 }
 
 fn changePreview(viewer: &Viewer, toggleMode: bool, midtone: float) {
     const owner = activeDocument(viewer);
     if owner == null { return; }
-    if toggleMode {
-        cancelDisplayEdit(owner);
-        applyDisplay(viewer, owner, true, midtone);
-        return;
-    }
     noteInput(viewer.graph.inputActivity, monotonicNanos());
-    owner.pendingLevel.value = midtone;
+    queueDisplayEdit(owner, toggleMode, midtone);
     if owner.levelTask.peek() == null { owner.levelTask.value = commitDisplay(clone(viewer), clone(owner)); }
 }
 
@@ -1510,7 +1506,8 @@ async fn commitEdit(viewer: Viewer, owner: OpenDocument, original: Shared<Image>
     if owner.closed.value || owner.generation.value != revision { return Ok(null); }
     const previous = owner.image.value;
     const title = edit.newFrame ? previous.title + " · " + edit.label : previous.title;
-    const document = finishImage(pixels, title, previous.linear, previous.midtone)?;
+    const levels = selectedDisplay(owner, previous);
+    const document = finishImage(pixels, title, levels.linear, levels.midtone)?;
     match acceptEdit(history, draft) {
         Ok(_) => {},
         Err(error) => { reportFailure(document.raster.close()); return Err(error); },
@@ -1618,7 +1615,8 @@ async fn restoreInViewer(viewer: Viewer, owner: OpenDocument, index: int, revisi
     match loaded {
         Ok(image) => {
             const active = owner.image.value;
-            match finishImage(image, active.title, active.linear, active.midtone) {
+            const levels = selectedDisplay(owner, active);
+            match finishImage(image, active.title, levels.linear, levels.midtone) {
                 Ok(document) => {
                     viewer.lastPreview.value = previousPreview(active, history.entries[history.cursor]);
                     history.cursor = index;
@@ -2382,8 +2380,9 @@ fn inspector(viewer: &Viewer, document: &Document, key: u64): Node {
     const target = clone(viewer);
     const format = document.channels == 1 ? tr("Моно") : "RGB";
     const current = activeDocument(viewer);
-    const pending = current != null ? current.pendingLevel.value : null;
-    const mode = document.linear && pending == null ? tr("Линейный") : tr("Растяжка");
+    const levels = current != null ? selectedDisplay(current, document) :
+        new DisplayLevels {linear: document.linear, midtone: document.midtone};
+    const mode = levels.linear ? tr("Линейный") : tr("Растяжка");
     const stats = document.stats.valid == 0 ? [label(tr("Нет конечных отсчётов"), 13.0, muted)] : [
         label(tr("Минимум   ") + toString(document.stats.minimum), 13.0, muted),
         label(tr("Максимум   ") + toString(document.stats.maximum), 13.0, muted),
@@ -2397,7 +2396,7 @@ fn inspector(viewer: &Viewer, document: &Document, key: u64): Node {
         {action(key, mode, 178.0, false, () => changePreview(target, true, defaultMidtone))}
         {label(tr("Средние тона"), 13.0, muted)}
         <Slider key={key + u64(1)} width={188.0} min={0.02} max={0.50} step={0.01}
-            label={tr("Средние тона")} value={pending ?? (document.linear ? 0.5 : document.midtone)}
+            label={tr("Средние тона")} value={displayMidtone(levels)}
             accent={primary} track={control} knob={ink}
             onCommit={value => changePreview(target, false, value)}/>
         {action(key + u64(2), tr("Области и масштаб"), 182.0, false, () => showNavigation(target, null, false))}

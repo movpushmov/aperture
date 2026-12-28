@@ -1,6 +1,7 @@
 import {clone, read, share} from "std/memory";
 import {expect} from "std/testing";
 import {navigateDocuments, previewSources} from "../src/document_navigation";
+import {cancelDisplayEdit, displayMidtone, queueDisplayEdit, selectedDisplay} from "../src/documents";
 import {DocumentMask, Documents, OpenDocument, closeOpenDocument, defaultMidtone, openImage, prepareImage} from "../src/documents";
 import {EditHistory} from "../src/edit_history";
 import {Image} from "../src/image";
@@ -12,6 +13,27 @@ fn tiny(): Image => new Image {width:3,height:2,channels:1,samples:[f32(4.0),f32
 fn openTiny(name: &string): Result<OpenDocument,string> {
     const display = prepareImage(share(tiny()), name, false, defaultMidtone)?;
     return Ok(openImage(name, display, new EditHistory {}, new DocumentMask {}, ""));
+}
+
+test "rapid mode toggles and levels keep the last visible choice for export without rebuilding the raster" {
+    const doc = openTiny("Sky")?;
+    defer { closeOpenDocument(doc); }
+    const original = doc.image.peek();
+    const old = doc.displayRevision.peek();
+    for (let i = 0; i < 50; i += 1) { queueDisplayEdit(doc, false, float(i) / 100.0); }
+    for (let i = 0; i < 21; i += 1) { queueDisplayEdit(doc, true, defaultMidtone); }
+    const linear = selectedDisplay(doc, original);
+    expect(linear.linear).toBe(true);
+    expect(displayMidtone(linear)).toBe(0.5);
+    queueDisplayEdit(doc, true, defaultMidtone);
+    expect(displayMidtone(selectedDisplay(doc, original))).toBe(0.49);
+    queueDisplayEdit(doc, true, defaultMidtone);
+    queueDisplayEdit(doc, false, 0.21);
+    expect(displayMidtone(selectedDisplay(doc, original))).toBe(0.21);
+    expect(doc.displayRevision.peek()).toBe(old);
+    expect(doc.image.peek().midtone).toBe(defaultMidtone);
+    cancelDisplayEdit(doc);
+    expect(displayMidtone(selectedDisplay(doc, original))).toBe(defaultMidtone);
 }
 
 test "linked navigation updates the active region of each document and leaves hidden views alone" {

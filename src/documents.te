@@ -36,6 +36,8 @@ export struct Document {
     linear: bool = false;
 }
 
+export struct DisplayLevels { linear: bool; midtone: float; }
+
 export struct DocumentMask { id: string | null = null; enabled: bool = false; inverted: bool = false; visible: bool = false; }
 export struct MaskOverlay { protection: Shared<Image>; raster: PreviewRaster; }
 
@@ -54,7 +56,7 @@ export struct OpenDocument {
     caption: Store<string>;
     viewState: Store<ViewState>;
     displayRevision: Store<int>;
-    pendingLevel: Store<float | null> = store<float | null>(null);
+    pendingLevel: Store<DisplayLevels | null> = store<DisplayLevels | null>(null);
     levelTask: Store<Future<null> | null> = store<Future<null> | null>(null);
 }
 
@@ -240,6 +242,22 @@ export fn cancelDocumentJob(doc: &OpenDocument) {
     match doc.task.value {
         job: Future<null> => { doc.task.value = null; job.cancel(); }, null => {},
     };
+}
+
+// The inspector and a save requested during the input pause must agree,
+// even though the old raster is still on screen.
+export fn selectedDisplay(doc: &OpenDocument, frame: &Document): DisplayLevels =>
+    doc.pendingLevel.value ?? new DisplayLevels {linear: frame.linear, midtone: frame.midtone};
+
+export fn displayMidtone(levels: &DisplayLevels): float => levels.linear ? 0.5 : levels.midtone;
+
+export fn queueDisplayEdit(doc: &OpenDocument, toggle: bool, midtone: float) {
+    if toggle {
+        const levels = selectedDisplay(doc, doc.image.peek());
+        doc.pendingLevel.value = new DisplayLevels {linear: !levels.linear, midtone: levels.midtone};
+    } else {
+        doc.pendingLevel.value = new DisplayLevels {linear: false, midtone: midtone};
+    }
 }
 
 export fn cancelDisplayEdit(doc: &OpenDocument) {
