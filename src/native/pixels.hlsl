@@ -17,7 +17,7 @@ RWStructuredBuffer<float> result : register(u0, space1);
 cbuffer Filter : register(b0, space2) {
 #endif
     int width, height, radius, vertical;
-    float4 weights[82];
+    float4 weights[194];
 };
 
 bool validSample(float v) {
@@ -67,13 +67,68 @@ float maskValue(float v, float g, float b, float4 p) {
     return t*t*(3.0f - 2.0f*t);
 }
 
+// Generalized hyperbolic stretch. The worker evaluates the protected
+// wings and normalisation once in double precision. Keep the analytic
+// function between the knots, including the logarithmic limits at b=-1,0.
+float logOnePlus(float x) {
+    if (abs(x) >= 0.0625f) return log(1.0f+x);
+    return x*(1.0f+x*(-0.5f+x*(0.333333333f+x*(-0.25f+x*(0.2f+x*(-0.166666667f+x*0.142857143f))))));
+}
+
+float expMinusOne(float x) {
+    if (abs(x) >= 0.0625f) return exp(x)-1.0f;
+    return x*(1.0f+x*(0.5f+x*(0.166666667f+x*(0.041666667f+x*(0.008333333f+x*0.001388889f)))));
+}
+
+float ghsWing(float x, float4 wing, float d, float b, bool undo) {
+    float u = d*x;
+    if (!undo) {
+        if (x >= wing.x) return wing.y+(x-wing.x)*wing.z;
+        if (b == -1.0f) return logOnePlus(u)/d;
+        if (b == 0.0f) return -expMinusOne(-u)/d;
+        if (b == 1.0f) return x/(1.0f+u);
+        if (b < 0.0f) {
+            float t = logOnePlus(-b*u)/b;
+            return -expMinusOne((b+1.0f)*t)/(d*(b+1.0f));
+        }
+        return -expMinusOne(-logOnePlus(b*u)/b)/d;
+    }
+    if (x >= wing.y) return wing.x+(x-wing.y)/wing.z;
+    if (b == -1.0f) return expMinusOne(u)/d;
+    if (b == 0.0f) return -logOnePlus(-u)/d;
+    if (b == 1.0f) return x/(1.0f-u);
+    if (b < 0.0f) {
+        float t = logOnePlus(-(b+1.0f)*u)/(b+1.0f);
+        return -expMinusOne(b*t)/(b*d);
+    }
+    return expMinusOne(-b*logOnePlus(-u))/(b*d);
+}
+
+float applyGhs(float x, float4 p, float4 low, float4 high, float4 extra) {
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    bool undo = extra.x > 0.0f;
+    // Evaluate the protected linear ends from zero/one directly.
+    if (!undo) {
+        if (x < extra.z) return x*(low.z/p.w);
+        if (x > extra.w) return 1.0f-(1.0f-x)*(high.z/p.w);
+    } else {
+        if (x*p.w < extra.z*low.z) return x*(p.w/low.z);
+        if ((1.0f-x)*p.w < (1.0f-extra.w)*high.z) return 1.0f-(1.0f-x)*(p.w/high.z);
+    }
+    precise float shift = undo ? x*p.w-low.w : (x-p.z)-extra.y;
+    float t = ghsWing(abs(shift), shift < 0.0f ? low : high, p.x, p.y, undo);
+    float delta = shift < 0.0f ? -t : t;
+    return saturate(undo ? p.z+delta : (low.w+delta)/p.w);
+}
+
 #ifdef AP_METAL
 inline void pointPass(int i, device const float *samples, device float *result,
                       int radius, constant float4 *weights) {
 #else
 void pointPass(int i) {
 #endif
-    int n = int(weights[81].w);
+    int n = int(weights[193].w);
     if (i >= n) return;
     float4 p = weights[0];
     float v = samples[i];
@@ -97,19 +152,21 @@ void pointPass(int i) {
     } else if (radius == -10) {
         result[i] = ok ? transferLevels(v, p, weights[1]) : v;
     } else if (radius == -11) {
-        // Up to 64 irregular intervals, arbitrary interpolation polynomials.
-        int lo = 0, hi = int(weights[81].x);
+        // Up to 127 irregular intervals, arbitrary interpolation polynomials.
+        int lo = 0, hi = int(weights[193].x);
         if (!ok || v <= 0.0f || v >= 1.0f) {
-            result[i] = !ok ? v : v <= 0.0f ? p.x : weights[81].y;
+            result[i] = !ok ? v : v <= 0.0f ? p.x : weights[193].y;
             return;
         }
         while (hi - lo > 1) {
             int k = (hi + lo) / 2;
-            if (v < weights[64+k/4][k%4]) hi = k;
+            precise float distanceToKnot = (v-weights[128+k/4][k%4])-weights[160+k/4][k%4];
+            if (distanceToKnot < 0.0f) hi = k;
             else lo = k;
         }
-        float left = weights[64+lo/4][lo%4], right = weights[64+hi/4][hi%4];
-        float t = (v-left)/(right-left);
+        float left = weights[128+lo/4][lo%4], right = weights[128+hi/4][hi%4];
+        float dl = weights[160+lo/4][lo%4], dr = weights[160+hi/4][hi%4];
+        precise float t = ((v-left)-dl)/((right-left)+(dr-dl));
         float4 poly = weights[lo];
         result[i] = saturate(poly.x + t * (poly.y + t * (poly.z + t * poly.w)));
     } else if (radius == -12 || radius == -13) {
@@ -132,6 +189,8 @@ void pointPass(int i) {
         float delta = samples[n+i] - 1.0f;
         float damp = abs(delta) / (abs(delta) + p.x + p.y);
         result[i] = !ok || !validSample(delta) ? v : max(p.y, v * (1.0f + damp*delta));
+    } else if (radius == -24) {
+        result[i] = ok ? applyGhs(v, p, weights[1], weights[2], weights[3]) : v;
     } else if (radius == -19) {
         result[i] = maskValue(v, 0.0f, 0.0f, p);
     } else {
@@ -149,7 +208,12 @@ void pointPass(int i) {
             return;
         }
         float3 rgb = float3(v,g,b);
-        if (radius == -8) {
+        if (radius == -25) {
+            if (valid && validSample(l) && l > 0.0f) {
+                float gain = applyGhs(l, p, weights[1], weights[2], weights[3])/l;
+                rgb *= min(gain, 1.0f/max(v, max(g,b)));
+            }
+        } else if (radius == -8) {
             rgb += p.x * (samples[3*n+i] - l);
         } else if (radius == -14) {
             float3 a = float3(samples[3*n+i], samples[4*n+i], samples[5*n+i]);

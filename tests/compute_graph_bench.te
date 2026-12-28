@@ -10,6 +10,7 @@ import {CurvePoint} from "../src/intensity";
 import {configureWorker, filterRecipe, finishWorker} from "../src/aperture/compute";
 import {pointRecipe} from "../src/aperture/pixels";
 import {GraphNode, NodeSettings} from "../src/aperture/graph";
+import {GhsSettings} from "../src/aperture/ghs";
 import {signalTools} from "../src/aperture/signal_tools";
 import {ToneLayer, flatChannel} from "../src/aperture/tone-map";
 import {runOperation} from "../src/aperture/operations";
@@ -101,6 +102,30 @@ fn check(): Result<null, string> {
         peak = max(peak, compare(source, "curves", new NodeSettings {tones: [line]})?);
         passes += 2;
     }
+    const shapes = [-2.2, -1.0, -0.45, 0.0, 0.7, 1.0, 3.0];
+    const spaces = ["rgb", "r", "g", "b", "lum"];
+    for (let i = 0; i < shapes.length; i += 1) {
+        for (let j = 0; j < spaces.length; j += 1) {
+            for (let reverse = 0; reverse < 2; reverse += 1) {
+                const map = new GhsSettings {intensity: shapes[i], channel: spaces[j],
+                    low: 0.07, symmetry: 0.32, high: 0.87, inverse: reverse == 1};
+                peak = max(peak, compare(source, "ghs", new NodeSettings {ghs: map})?);
+                passes += 1;
+            }
+        }
+    }
+    const mono = field(257, 129, 1);
+    peak = max(peak, compare(mono, "ghs", new NodeSettings {ghs: new GhsSettings {}})?);
+    peak = max(peak, compare(mono, "ghs", new NodeSettings {ghs: new GhsSettings {inverse: true}})?);
+    passes += 2;
+    let dense: CurvePoint[] = [];
+    for (let i = 0; i < 128; i += 1) {
+        const x = float(i)/127.0;
+        dense.pushMove(new CurvePoint {x: x, y: x*x});
+    }
+    const fine = new ToneLayer {channel: "rgb", points: dense};
+    peak = max(peak, compare(source, "curves", new NodeSettings {tones: [fine]})?);
+    passes += 1;
     eprint(toString(passes) + " operations matched, max scaled error " + toString(peak));
     return timings();
 }

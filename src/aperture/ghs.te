@@ -1,3 +1,4 @@
+import {pixelRange, PixelPass, pointRecipe} from "./pixels";
 import {tr} from "../localization";
 import {absFloat, isFinite, max, min} from "std/math";
 import {clone} from "std/memory";
@@ -110,6 +111,19 @@ export fn ghsValue(map: &GhsMap, x: float): float {
     return max(0.0, min(1.0, result));
 }
 
+fn accelerate(map: &GhsMap, s: &GhsSettings, values: &mut f32[], first: int, end: int, lum: bool): bool {
+    // A steep inverse can amplify a one-ulp residual in the compressed
+    // tail into many visible levels. Keep those maps on the reference path.
+    if map.d < 1e-6 || map.d > 1e6 || (map.inverse &&
+        min(map.left.slope, map.right.slope) < 0.005 * map.scale) { return false; }
+    if pointRecipe() != 4 { return false; }
+    return pixelRange(lum ? PixelPass.GhsLum : PixelPass.Ghs, values, first, end, [
+        map.d, map.b, map.center, map.scale,
+        map.left.radius, map.left.value, map.left.slope, map.left.extent,
+        map.right.radius, map.right.value, map.right.slope, map.right.extent,
+        map.inverse ? 1.0 : 0.0, 0.0, s.low, s.high]);
+}
+
 export fn applyGhs(image: &Image, settings: &GhsSettings): Result<Image,string> {
     validateImage(image)?;
     const map = ghsMap(settings)?;
@@ -118,7 +132,11 @@ export fn applyGhs(image: &Image, settings: &GhsSettings): Result<Image,string> 
     if image.channels == 1 && channel != "rgb" && channel != "lum" { return Err(tr("Для выбора канала нужен кадр RGB")); }
     let output = clone(image);
     if settings.strength == 0.0 { return Ok(output); }
-    if channel == "lum" && image.channels == 3 {
+    const lum = channel == "lum" && image.channels == 3;
+    const start = channel == "g" ? n : channel == "b" ? n * 2 : 0;
+    const end = channel == "rgb" || lum ? image.samples.length : start + n;
+    const applied = accelerate(map, settings, output.samples, start, end, lum);
+    if !applied && lum {
         for (let i = 0; i < n; i += 1) {
             const r = float(image.samples[i]);
             const g = float(image.samples[n + i]);
@@ -131,9 +149,7 @@ export fn applyGhs(image: &Image, settings: &GhsSettings): Result<Image,string> 
             output.samples[i + n] = f32(g * factor);
             output.samples[i + 2 * n] = f32(b * factor);
         }
-    } else {
-        const start = channel == "g" ? n : channel == "b" ? n * 2 : 0;
-        const end = channel == "rgb" ? image.samples.length : start + n;
+    } else if !applied {
         for (let i = start; i < end; i += 1) {
             output.samples[i] = f32(ghsValue(map, float(image.samples[i])));
         }

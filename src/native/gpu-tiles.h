@@ -19,7 +19,7 @@ static int probe_filter(void *ctx, Submit submit) {
     for (int i = 0; i < 6; ++i)
         if (!isfinite(result[i]) || fabsf(result[i] - expected[i]) > 1e-5f) return 0;
     f = (Filter){.width = 3, .height = 2, .radius = -10,
-                 .weights = {0, 0, 4, .25f, 0, 1, 1, .75f, [327] = 6}};
+                 .weights = {0, 0, 4, .25f, 0, 1, 1, .75f, [775] = 6}};
     const float levels[] = {-1, 2, 1, NAN, 4, 5};
     if (!submit(ctx, f, levels, result, 0, 2)) return 0;
     return result[0] == 0 && fabsf(result[1]-.75f) < 1e-5f && fabsf(result[2]-.5f) < 1e-5f &&
@@ -58,21 +58,24 @@ static int blur_tiles(void *ctx, Submit submit, float *data, int w, int h, const
 }
 
 static int build_params(Filter *f, int op, const double *a, int size) {
-    if (!a || size < 1 || size > 326) return 0;
+    if (!a || size < 1 || size > 770) return 0;
     for (int i = 0; i < size; ++i) if (!isfinite(a[i]) || fabs(a[i]) > FLT_MAX) return 0;
     float *w = f->weights;
     if (op == 11) {
         // Each segment supplies x, y, linear, quadratic, cubic, then the last x,y.
         int segments = (size-2)/5;
-        if (segments < 1 || segments > 64 || size != 5*segments+2 ||
+        if (segments < 1 || segments > 127 || size != 5*segments+2 ||
             a[0] != 0 || a[5*segments] != 1) return 0;
         for (int i = 0; i <= segments; ++i) {
-            w[256+i] = (float)a[5*i];
-            if (i > 0 && w[256+i]-w[255+i] < 1e-5f) return 0;
+            if (i > 0 && a[5*i]-a[5*i-5] < 1e-8) return 0;
+            // Retain the residual so adjacent knots can share a rounded high
+            // part. A narrow transfer curve must not shift a faint signal.
+            w[512+i] = (float)a[5*i];
+            w[640+i] = (float)(a[5*i] - w[512+i]);
             if (i < segments) for (int j = 0; j < 4; ++j) w[4*i+j] = (float)a[5*i+1+j];
         }
-        w[324] = (float)segments;
-        w[325] = (float)a[5*segments+1];
+        w[772] = (float)segments;
+        w[773] = (float)a[5*segments+1];
         return 1;
     }
     for (int i = 0; i < size; ++i) w[i] = (float)a[i];
@@ -104,6 +107,10 @@ static int build_params(Filter *f, int op, const double *a, int size) {
         w[2] = (float)log(2*a[0]);
     }
     if (op == 20) w[2] = 1;
+    if (op == 24 || op == 25) {
+        if (w[0] <= 0 || w[3] <= 0 || (w[12] != 0 && (w[6] <= 0 || w[10] <= 0))) return 0;
+        w[13] = (float)(a[2] - w[2]);
+    }
     return 1;
 }
 
@@ -156,11 +163,11 @@ static int neighbour_tiles(void *ctx, Submit submit, uint64_t *cells, int count,
 // and an immutable reference. Reduction passes can write a single plane.
 static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int capacity,
                        const uint64_t *source, int count, const double *p, int length) {
-    //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
-    static const int in[]  = {0,1,1,1,3,3,3,3,4,2, 1, 1, 2, 2, 6, 1, 1, 2, 2, 1, 3, 3, 1};
-    static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1};
-    static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4};
-    if (!dest || count <= 0 || count > 100000000 || op < 1 || op > 22 ||
+    //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25
+    static const int in[]  = {0,1,1,1,3,3,3,3,4,2, 1, 1, 2, 2, 6, 1, 1, 2, 2, 1, 3, 3, 1, 0, 1, 3};
+    static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 3};
+    static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4, 0,16,16};
+    if (!dest || count <= 0 || count > 100000000 || op < 1 || op > 25 || op == 23 ||
         (length != arg[op] && op != 11)) return 0;
     Filter f = {.radius = -op, .width = 1024};
     if (!build_params(&f, op, p, length)) return 0;
@@ -182,7 +189,7 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
     for (int at = 0; ok && at < n; at += tile) {
         int length = n-at < tile ? n-at : tile;
         f.height = (length*in[op] + f.width-1) / f.width;
-        f.weights[327] = (float)length;
+        f.weights[775] = (float)length;
         for (int c = 0; c < in[op]; ++c) {
             const uint64_t *base = pair ? (c < planes ? dest : source) : source ? source : dest;
             pack_cells(stage+c*length, base+(c%planes)*n+at, length);

@@ -379,7 +379,7 @@ export fn applyCurve(image: &Image, settings: &CurveSettings, fast: bool = false
     if settings.identity { return Ok(output); }
     let applied = false;
     const last = settings.points.length - 1;
-    if fast && last <= 64 && pointRecipe() == 4 {
+    if fast && last <= 127 && pointRecipe() == 4 {
         let coefficients: float[] = [];
         coefficients.reserve(last*5 + 2);
         for (let i = 0; i < last; i += 1) {
