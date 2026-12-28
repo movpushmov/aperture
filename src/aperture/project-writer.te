@@ -12,7 +12,7 @@ import {reportFailure} from "../diagnostics";
 import {tr} from "../localization";
 import {WorkerLane} from "./live-worker";
 import {stageExport} from "./export-worker";
-import {GraphProject, NodeRevision, maximumProjectBytes, saveGraphProject} from "./graph";
+import {GraphProject, maximumProjectBytes, saveGraphProject} from "./graph";
 import {SnapshotCursor, snapshotSlice} from "./project-snapshot";
 
 export struct PendingSave {
@@ -25,38 +25,22 @@ export struct PendingSave {
 export struct SaveQueue {private entries: Shared<PendingSave[]>;}
 export fn newSaveQueue(): SaveQueue => new SaveQueue {entries: share<PendingSave[]>([])};
 
-// Small projects finish in less time than it takes to launch a worker.
-export fn needsSaveWorker(project: &GraphProject): bool {
-    let items = 0;
-    for (let i = 0; i < project.graphs.length; i += 1) {
-        const graph = &project.graphs[i];
-        items += graph.nodes.length + graph.edges.length;
-        if items > 96 { return true; }
-        for (let j = 0; j < graph.nodes.length; j += 1) {
-            const node = &graph.nodes[j];
-            if node.definition != null { return true; }
-            match &node.history {
-                edits: NodeRevision[] => { items += edits.length; },
-                null => {},
-            };
-            if items > 96 { return true; }
-        }
-    }
-    return false;
-}
-
 export fn nextSave(queue: &SaveQueue): PendingSave | null =>
     read(queue.entries, rows => rows.length == 0 ? null : clone(rows[rows.length - 1]));
 
-export fn enqueueSave(queue: &SaveQueue, path: &string, revision: u64, project: &GraphProject): Result<null, string> {
+export fn enqueueSave(queue: &SaveQueue, path: &string, revision: u64, project: &GraphProject, createOnly: bool = false): Result<null, string> {
     const prior = read(queue.entries, rows => {
         for (let i = 0; i < rows.length; i += 1) {
             if rows[i].file == path { return i; }
         }
         return -1;
     });
-    if prior >= 0 && read(queue.entries, rows => rows[prior].revision == revision) { return Ok(null); }
-    const job = new PendingSave {file: clone(path), revision: revision, before: metadata(path)?, snapshot: share(clone(project))};
+    if prior >= 0 && !createOnly && read(queue.entries, rows => rows[prior].revision == revision) { return Ok(null); }
+    const before = metadata(path)?;
+    if createOnly && (prior >= 0 || before != null) {
+        return Err(tr("Такой файл уже есть. Выберите другое имя"));
+    }
+    const job = new PendingSave {file: clone(path), revision: revision, before: before, snapshot: share(clone(project))};
     write(queue.entries, rows => {
         if prior >= 0 { rows[prior] = clone(job); }
         else { rows.insert(0, clone(job)); }

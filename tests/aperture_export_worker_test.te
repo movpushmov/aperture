@@ -9,7 +9,7 @@ import {batchDigest, batchSubdirectory, openBatchCache, storeBatchImage} from ".
 import {batchJson} from "../src/batch_manifest";
 import {Image} from "../src/image";
 import {loadFits, saveFits} from "../src/fits";
-import {enqueueSave, finishSave, flushSaveQueue, needsSaveWorker, newSaveQueue, nextSave, publishProject} from "../src/aperture/project-writer";
+import {enqueueSave, finishSave, flushSaveQueue, newSaveQueue, nextSave, publishProject} from "../src/aperture/project-writer";
 import {SnapshotCursor, snapshotSlice} from "../src/aperture/project-snapshot";
 import {fieldGraph} from "./save_graph_fixture";
 import {checkExportTarget, publishExport, publishPrepared} from "../src/atomic_publish";
@@ -126,8 +126,6 @@ test "A newer explicit save supersedes only its own file, with a stable snapshot
     const queue = newSaveQueue();
     let initial = new GraphProject {version: 2, title: "A", graphs: [fieldGraph(3)]};
     initial.graphs[0].nodes[0].path = join(root, "field.fits")?;
-    expect(needsSaveWorker(initial)).toBe(false);
-    expect(needsSaveWorker(new GraphProject {version: 2, title: "Large", graphs: [fieldGraph(511)]})).toBe(true);
     enqueueSave(queue, a, 10, initial)?;
     const previous = nextSave(queue);
     if previous == null { return Err("No queued project"); }
@@ -145,6 +143,24 @@ test "A newer explicit save supersedes only its own file, with a stable snapshot
     expect(loadGraphProject(b)?.title).toBe("B");
     flushSaveQueue(queue);
     expect(loadGraphProject(a)?.title).toBe("A2");
+}
+
+test "Queued Save As never replaces an existing, outstanding or newly occupied path" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-create-new-"})?;
+    defer { const _ = temp.cleanup(); }
+    const root = canonicalize(temp.path())?;
+    const file = join(root, "Fresh.aperture-project")?;
+    const queue = newSaveQueue();
+    let draft = new GraphProject {version: 2, title: "Small", graphs: [fieldGraph(3)]};
+    draft.graphs[0].nodes[0].path = join(root, "field.fits")?;
+    enqueueSave(queue, file, 1, draft, true)?;
+    expect(enqueueSave(queue, file, 2, draft, true)).toBeErr();
+    expect(exists(file)?).toBe(false);
+    writeTextAtomic(file, "external", AtomicWriteMode.CreateNew)?;
+    flushSaveQueue(queue);
+    expect(fromUtf8(readFileBounded(file, 64)?)?).toBe("external");
+    expect(enqueueSave(queue, file, 3, draft, true)).toBeErr();
+    expect(nextSave(queue) == null).toBe(true);
 }
 
 test "Only a current project save may replace an existing destination with a flushed file" {

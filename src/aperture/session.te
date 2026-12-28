@@ -13,9 +13,8 @@ import {ParameterWindow, hideParameters} from "./parameter-window";
 import {ToneEditor, toneEditor, resetToneEditor, readToneNumbers} from "./tone-state";
 import {toneTool} from "./tone-map";
 import {numberText} from "./values";
-import {canonicalize, FileKind, metadata} from "std/fs";
-import {SaveQueue, enqueueSave, finishSave, flushSaveQueue, needsSaveWorker, newSaveQueue, nextSave, publishProject, saveQueuedProject} from "./project-writer";
-import {AtomicWriteMode} from "std/fs/atomic";
+import {canonicalize, FileKind, FileMetadata, metadata} from "std/fs";
+import {SaveQueue, enqueueSave, finishSave, flushSaveQueue, newSaveQueue, nextSave, publishProject, saveQueuedProject} from "./project-writer";
 import {stageExport} from "./export-worker";
 import {TempEntry, TempOptions, createDirectory} from "std/fs/temp";
 import {absFloat, max, min} from "std/math";
@@ -45,7 +44,7 @@ import {Socket, Link} from "./wiring";
 import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
     ProcessingGraph, arrangeGraph, blankGraph, blankProject, connectGraph, disconnectGraph, graphInput, groupMembers, parameterValues, stepSettings,
     maskResult, producesMask, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
-    removeGraphNode, saveGraphProject, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
+    removeGraphNode, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
 import {FoldOffset, FocusLayout, CameraMotion, GraphAppearance, cameraMoving} from "./graph_motion";
 import {suggestedImageName} from "./image_export";
 import {readProject} from "./documents";
@@ -1816,13 +1815,6 @@ export fn markProjectSaved(session: &GraphWorkspace, file: &string, title: strin
     session.notice.value = tr("Проект сохранён");
 }
 
-fn writeProject(session: &GraphWorkspace, path: &string, mode: AtomicWriteMode): Result<null, string> {
-    const file = endsWith(path, projectExtension) ? path : path + projectExtension;
-    fromBook<Result<null, string>>(session, book => saveGraphProject(file, book.projects[book.active].project, mode))?;
-    markProjectSaved(session, canonicalize(file)?);
-    return Ok(null);
-}
-
 async fn runSaveQueue(s: GraphWorkspace): null {
     await sleep(1);
     while true {
@@ -1842,14 +1834,12 @@ async fn runSaveQueue(s: GraphWorkspace): null {
     return null;
 }
 
-fn saveExisting(s: &GraphWorkspace, path: &string): Result<null, string> {
+// Even a tiny project may live on a slow volume. Coalesce identical
+// shortcuts here and leave encoding, validation and staging to the file lane.
+fn queueProjectSave(s: &GraphWorkspace, path: &string, createOnly: bool = false): Result<null, string> {
     const file = endsWith(path, projectExtension) ? path : path + projectExtension;
-    if s.saveTask.peek() == null &&
-        !fromBook<bool>(s, book => needsSaveWorker(book.projects[book.active].project)) {
-        return writeProject(s, file, AtomicWriteMode.Replace);
-    }
     const revision = s.book.revision.peek();
-    fromBook<Result<null, string>>(s, book => enqueueSave(s.saves, file, revision, book.projects[book.active].project))?;
+    fromBook<Result<null, string>>(s, book => enqueueSave(s.saves, file, revision, book.projects[book.active].project, createOnly))?;
     if s.saveTask.peek() == null { s.saveTask.value = runSaveQueue(clone(s)); }
     return Ok(null);
 }
@@ -1858,12 +1848,12 @@ export fn chooseSaveGraph(session: &GraphWorkspace, saveAs: bool = false) {
     cancelTask(session.autosaveTask);
     if !saveAs {
         const path = fromBook<string>(session, book => clone(book.projects[book.active].path));
-        if path != "" { status(session, saveExisting(session, path)); return; }
+        if path != "" { status(session, queueProjectSave(session, path)); return; }
     }
     const target = clone(session);
     const title = fromBook<string>(session, book => clone(book.projects[book.active].project.title));
     dialogStatus(session, documentDialogs().withSaveFile(title + projectExtension,
-        path => writeProject(target, path, AtomicWriteMode.CreateNew)));
+        path => queueProjectSave(target, path, true)));
 }
 
 // Validate and prepare the complete graph before switching the target tab.
@@ -2220,8 +2210,9 @@ fn currentForAutosave(s: &GraphWorkspace, revision: u64): bool =>
     s.book.revision.peek() == revision && s.modal.peek() == "" && s.studio.page.peek() == "" &&
     s.exportTask.peek() == null && s.studio.prefs.peek().autoSave;
 
-async fn stageAutosave(s: GraphWorkspace, path: string, revision: u64): Result<null, string> {
-    const previous = metadata(path)?;
+async fn stageAutosave(s: GraphWorkspace, path: string, revision: u64,
+    observed: Result<FileMetadata | null, string>): Result<null, string> {
+    const previous = observed?;
     if previous == null || previous.kind != FileKind.File { return Err(tr("Файл проекта перемещён или изменён")); }
     const temporary = createDirectory(new TempOptions {prefix: "aperture-autosave-"})?;
     defer { reportFailure(temporary.cleanup()); }
@@ -2236,10 +2227,11 @@ async fn stageAutosave(s: GraphWorkspace, path: string, revision: u64): Result<n
     return Ok(null);
 }
 
-async fn backgroundAutosave(s: GraphWorkspace, path: string, revision: u64): null {
+async fn backgroundAutosave(s: GraphWorkspace, path: string, revision: u64,
+    observed: Result<FileMetadata | null, string>): null {
     await sleep(1);
     if currentForAutosave(s, revision) {
-        const outcome = await ownFuture(stageAutosave(clone(s), path, revision));
+        const outcome = await ownFuture(stageAutosave(clone(s), path, revision, observed));
         // Superseded work stays dirty and retries on the next quiet interval.
         // I/O failures must not trigger a retry on every idle tick.
         if currentForAutosave(s, revision) {
@@ -2273,6 +2265,8 @@ export fn autosaveAt(s: &GraphWorkspace, now: u64) {
         return tab.dirty ? tab.path : "";
     });
     if endsWith(path, projectExtension) {
-        s.autosaveTask.value = backgroundAutosave(clone(s), path, s.book.revision.peek());
+        // Take the destination stamp once at submission. An edit between this
+        // idle tick and the first worker yield must also prevent replacement.
+        s.autosaveTask.value = backgroundAutosave(clone(s), path, s.book.revision.peek(), metadata(path));
     } else { write(s.lastSave, value => { value = now; }); }
 }
