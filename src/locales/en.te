@@ -504,7 +504,7 @@ fn addGraph(messages: &mut Map<string, string>) {
     messages.set("Применить маску", "Apply Mask");
     messages.set("Размытие (σ)", "Blur (σ)");
     messages.set("Белые участки маски сохраняют сигнал, чёрные обнуляют его. Серый ослабляет сигнал пропорционально яркости маски.", "White areas preserve the signal, black areas set it to zero. Gray scales the signal in proportion to mask brightness.");
-    messages.set("Чёрное защищает исходные пиксели, белое даёт полный эффект операции.", "Black protects the original pixels. White applies the full effect.");
+    messages.set("Чёрное защищает, белое пропускает эффект.", "Black protects pixels. White applies the full effect.");
     messages.set("Для защиты областей соедините маску с ромбом на операции.", "To protect areas, connect the mask to the diamond on an operation.");
     messages.set("Маска диапазона", "Range mask");
     messages.set("Локальные детали", "Local detail");
@@ -619,8 +619,10 @@ fn addInspector(messages: &mut Map<string, string>) {
     messages.set("Выберите ноду на графе", "Select a node in the graph");
     messages.set("Результат появится после пересчёта", "The result will appear after processing");
     messages.set("Моно", "Mono");
-    messages.set("В A", "Set A");
-    messages.set("В B", "Set B");
+    messages.set("Задать A", "Set A");
+    messages.set("Задать B", "Set B");
+    messages.set("Предыдущий кадр", "Previous frame");
+    messages.set("Следующий кадр", "Next frame");
     messages.set("Экспорт…", "Export…");
     messages.set("Применить", "Apply");
     messages.set("Опора задаёт сетку. Второй кадр совмещается по звёздам со сдвигом, поворотом и масштабом.", "The reference defines the grid. Stars in the second frame determine the shift, rotation and scale.");
@@ -1133,6 +1135,9 @@ fn addTonePanel(messages: &mut Map<string, string>) {
     messages.set("Удалить", "Delete");
     messages.set("Вход X", "Input X");
     messages.set("Выход Y", "Output Y");
+    messages.set("Предыдущая точка", "Previous point");
+    messages.set("Следующая точка", "Next point");
+    messages.set("Удалить точку", "Delete point");
     messages.set("Выход · гистограмма превью", "Output · preview histogram");
     messages.set("Вход · тени, полутона и света", "Input · shadows, midtones and highlights");
     messages.set("Тоновая кривая", "Tone curve");
@@ -1254,7 +1259,7 @@ fn addWorkspace2(messages: &mut Map<string, string>) {
     messages.set("+  Создать ноду", "+  Create node");
     messages.set("Группа операций", "Operation group");
     messages.set("Своя нода", "Custom node");
-    messages.set("Сохраните цепочку до выбранной ноды. Начало можно отметить кнопкой «В A». Параметр последней операции будет доступен снаружи.", "Save the chain up to the selected node. Use “Set A” to mark the start. The last operation’s parameter will be exposed.");
+    messages.set("Сохраните цепочку до выбранной ноды. Начало можно отметить кнопкой «Задать A». Параметр последней операции будет доступен снаружи.", "Save the chain up to the selected node. Use “Set A” to mark the start. The last operation’s parameter will be exposed.");
     messages.set("Код PixelMath", "PixelMath code");
     messages.set("$T — входной кадр, amount — параметр ноды, Mask — подключённая маска.", "$T is the input frame, amount is the node parameter and Mask is the connected mask.");
     messages.set("Сохранить и добавить", "Save and add");

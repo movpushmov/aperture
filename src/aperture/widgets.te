@@ -6,15 +6,15 @@ import {monotonicNanos} from "std/time";
 import {Align, Button, Canvas, Column, Font, Icon, Justify, Node, Row, Text, TextInput,
     TextInputMode, path, rect, strokeRect, styledText, withClip} from "std/ui";
 import {TextEditor} from "std/ui/input";
-import {accent, blue, field, ink, muted, paper, secondary, tint} from "./appearance";
+import {accent, blue, field, headingWeight, ink, labelSize, muted, paper, secondary, tint} from "./appearance";
 import {RailMotion, hoverAmount, translucent} from "./motion";
 
-export fn caption(value: &string, size: float = 13.0, color: u32 = muted, bold: bool = false, lines: int = 1): Node =>
-    (new Text {value: value, color: color, size: size, bold: bold, maxLines: lines}).render();
+export fn caption(value: &string, size: float = labelSize, color: u32 = muted, bold: bool = false, lines: int = 1): Node =>
+    (new Text {value: value, color: color, size: size, fontWeight: bold ? headingWeight : 400, maxLines: lines}).render();
 
 export fn checkOption(key: u64, title: &string, w: float, enabled: bool, press: fn(): void): Node {
     const label = clone(title);
-    return (new Button {key: key, value: title, width: w, height: 22.0, background: u32(0), color: ink,
+    return (new Button {key: key, value: title, width: w, height: 22.0, padding: 0.0, background: u32(0), color: ink,
         onClick: press, drawContent: c => {
             rect(c.x, c.y + 3.0, 16.0, 16.0, 4.0, enabled ? blue : field);
             if enabled { path(iconPath("check"), c.x + 1.0, c.y + 4.0, 0.59, u32(0), ink, 2.0); }
@@ -25,13 +25,33 @@ export fn checkOption(key: u64, title: &string, w: float, enabled: bool, press: 
 }
 
 export fn action(key: u64, label: &string, width: float, press: fn(): void, primary: bool = false, active: bool = false): Node =>
-    (new Button {key: key, value: label, height: 34.0, width: width, size: 13.0, radius: 10.0,
-        padding: 7.0, align: Align.Center, color: primary ? u32(0xffffffff) : active ? accent : ink,
+    (new Button {key: key, value: label, height: 34.0, width: width, size: labelSize, radius: 8.0,
+        padding: 6.0, align: Align.Center, color: primary ? u32(0xffffffff) : active ? accent : ink,
         background: primary ? blue : active ? tint : field, onClick: press}).render();
 
+// Custom painters receive the inner box. Reserve spacing once, here,
+// instead of combining native button padding with icon and text insets.
+export fn choiceButton(key: u64, label: &string, width: float, press: fn(): void,
+    open: bool, icon: string = "", tall: bool = false, busy: bool = false): Node {
+    const title = clone(label);
+    const arrow = iconPath(open ? "up" : "down");
+    const art = icon == "" ? "" : iconPath(icon);
+    return (new Button {key: key, value: title, width: width, height: tall ? 40.0 : 34.0,
+        padding: 0.0, radius: 8.0, background: open ? tint : field, color: ink, disabled: busy, onClick: press,
+        drawContent: c => {
+            const center = c.y + c.height * 0.5;
+            const start = art == "" ? 10.0 : 36.0;
+            if art != "" { path(art, c.x + 10.0, center - 8.0, 0.67, u32(0), secondary, 1.55); }
+            styledText(title, c.x + start, center - (tall ? 9.0 : 8.0), c.width - start - 28.0,
+                tall ? 14.0 : labelSize, open ? accent : ink, 0, 1);
+            path(arrow, c.x + c.width - 24.0, center - 8.0, 0.67, u32(0), secondary, 1.7);
+            return Ok(null);
+        }}).render();
+}
+
 export fn menuItem(key: u64, label: &string, width: float, press: fn(): void, active: bool = false): Node =>
-    (new Button {key: key, value: label, width: width, height: 28.0, size: 12.5, radius: 6.0,
-        padding: 9.0, color: active ? accent : ink, background: active ? tint : u32(0), onClick: press}).render();
+    (new Button {key: key, value: label, width: width, height: 28.0, size: labelSize, radius: 6.0,
+        padding: 5.0, color: active ? accent : ink, background: active ? tint : u32(0), onClick: press}).render();
 
 // Fixed-height controls in a long graph should cost about one viewport.
 // The renderer keeps the same rows during small wheel deltas; stable keys
@@ -85,6 +105,7 @@ export fn iconPath(name: &string): string => match name {
     "lrgb-combine" => "M3 3H7C12 3 12 12 16 12H21 M3 9H7L14 12 M3 15H7L14 12 M3 21H7C12 21 12 12 16 12",
     "mix" => "M3 6H6C11 6 12 12 16 12H21 M3 18H6C11 18 12 12 16 12",
     "down" => "m7 10 5 5 5-5",
+    "separator" => "M15 3L9 21",
     "custom" => "m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5M12 12v9",
     "plugin" => "m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5M12 12v9",
     "source" => "M4 5H20V19H4Z M4 16L9 11L13 15L15 13L20 17 M15 8H16V9H15Z",

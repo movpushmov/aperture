@@ -1,7 +1,7 @@
-import {max, min} from "std/math";
+import {ceil, max, min} from "std/math";
 import {clone, read, replace, share, write} from "std/memory";
 import {Store, store} from "std/reactivity";
-import {Event, EventKind, UiPoint, UiRect, requestRedraw} from "std/ui";
+import {Canvas, Event, EventKind, Node, UiPoint, UiRect, requestRedraw} from "std/ui";
 
 struct WindowDrag {
     offset: UiPoint | null = null;
@@ -11,6 +11,7 @@ struct WindowDrag {
 // Window state stays outside the graph and its render and draft dependencies.
 export struct ParameterWindow {
     node: Store<int> = store(0);
+    inputsFor: Store<int> = store(0);
     baseline: Store<string> = store("");
     position: Store<UiPoint | null> = store<UiPoint | null>(null);
     private bounds: Shared<UiRect | null> = share<UiRect | null>(null);
@@ -23,12 +24,82 @@ export fn stopWindowDrag(panel: &ParameterWindow) {
 
 export fn hideParameters(panel: &ParameterWindow) {
     stopWindowDrag(panel);
+    if panel.inputsFor.peek() != 0 { panel.inputsFor.value = 0; }
     if panel.node.peek() != 0 { panel.node.value = 0; }
 }
 
+fn insetFor(width: float): float => width < 380.0 ? 8.0 : 16.0;
+export fn parameterWidth(width: float): float => min(410.0, width - 2.0 * insetFor(width));
+export fn parameterLimit(width: float, height: float): float => height - 2.0 * insetFor(width);
+
+// Outside native painting font metrics may be unavailable. Use an upper
+// bound only to decide if scrolling is necessary. For a form that fits,
+// leave the height unset and let native layout wrap and measure the text.
+fn rowHeight(node: &Node, width: float): float => match &node {
+    Node.Text(label) => ceil(label.size * 1.35) * float(max(1, label.maxLines)),
+    Node.Button(button) => button.height ?? 34.0,
+    Node.TextInput(input) => input.height ?? ceil(input.size * 1.3) + 2.0 * input.padding,
+    Node.Slider(slider) => slider.height,
+    Node.Custom(canvas) => canvas.height,
+    Node.Scroll(scroll) => scroll.height ?? 0.0,
+    Node.Row(row) => {
+        if row.height != null { return row.height ?? 0.0; }
+        let tallest = 0.0;
+        for (let i = 0; i < row.children.length; i += 1) {
+            tallest = max(tallest, rowHeight(row.children[i], width));
+        }
+        return 2.0 * row.padding + tallest;
+    },
+    Node.Column(column) => column.height ?? (2.0 * column.padding +
+        parameterRowsHeight(column.children, (column.width ?? width) - 2.0 * column.padding, column.gap)),
+    _ => 34.0,
+};
+
+export fn parameterRowsHeight(rows: &Node[], width: float, gap: float): float {
+    let height = 0.0;
+    for (let i = 0; i < rows.length; i += 1) {
+        if i > 0 { height += gap; }
+        height += rowHeight(rows[i], width);
+    }
+    return height;
+}
+
+// Keep the full controls above the footer when a short window has to
+// scroll. Only the plot gives up height, not its handles or input fields.
+export fn fitParameterRows(rows: &mut Node[], width: float, gap: float, limit: float): float | null {
+    let total = parameterRowsHeight(rows, width, gap);
+    if total <= limit { return null; }
+    for (let i = 0; i < rows.length; i += 1) {
+        match &mut rows[i] {
+            Node.Custom(plot) => {
+                if plot.key == 685030 || plot.key == 695006 {
+                    const shrink = min(total - limit, max(0.0, plot.height - 132.0));
+                    plot.height -= shrink;
+                    total -= shrink;
+                }
+            },
+            _ => {},
+        }
+    }
+    if total <= limit { return null; }
+    let end = 0.0;
+    for (let i = 0; i < rows.length; i += 1) {
+        const next = end + (i == 0 ? 0.0 : gap) + rowHeight(rows[i], width);
+        if next > limit { break; }
+        end = next;
+    }
+    return end > 0.0 && end >= limit - 40.0 ? end : limit;
+}
+
+export fn noteParameterBounds(panel: &ParameterWindow, canvas: &Canvas) {
+    write(panel.bounds, area => {
+        area = new UiRect {x: canvas.x, y: canvas.y, width: canvas.width, height: canvas.height};
+    });
+}
+
 export fn parameterFrame(panel: &ParameterWindow, width: float, height: float, top: float, preferred: float): UiRect {
-    const inset = width < 380.0 ? 8.0 : 16.0;
-    const w = min(410.0, width - 2.0 * inset);
+    const inset = insetFor(width);
+    const w = parameterWidth(width);
     const h = min(preferred, height - 2.0 * inset);
     const right = width - w - inset;
     const point = panel.position.value ?? new UiPoint {x: right, y: top + inset};

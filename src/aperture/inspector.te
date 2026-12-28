@@ -12,9 +12,11 @@ import {tonePanel} from "./tone-panel";
 import {toneBins} from "./tone-histogram";
 import {clone, read} from "std/memory";
 import {toString} from "std/text";
-import {moveParameterWindow, parameterFrame} from "./parameter-window";
+import {moveParameterWindow, parameterFrame, parameterWidth, parameterLimit, parameterRowsHeight,
+    fitParameterRows, noteParameterBounds} from "./parameter-window";
 import {Dialog, UiPoint, UiRect, ScrollAxis, Align, TextInput, Text, Button, Row, Canvas, Column, Custom, EventKind, Node, Overflow, Popup, Scroll, Slider, line, rect, strokeRect, styledText, withClip} from "std/ui";
-import {raised, portTint, accent, amber, fault, field, ink, muted, outline, paper, secondary, surface} from "./appearance";
+import {raised, portTint, accent, amber, fault, field, ink, muted, outline, paper, secondary, surface,
+    headingSize, headingWeight, headingStyle, labelSize, noteSize} from "./appearance";
 import {Socket} from "./wiring";
 import {sourceDisplay} from "./sources";
 import {sourceRow} from "./canvas-index";
@@ -61,13 +63,13 @@ fn interactivePreview(session: &GraphWorkspace, image: &GraphThumbnail, key: u64
 
 fn previewControls(session: &GraphWorkspace, width: float): Node {
     const target = clone(session);
-    const compact = width < 280.0;
-    const cell = compact ? 55.0 : 103.0;
+    const compact = width < 290.0;
+    const cell = compact ? 50.0 : 104.0;
     return bar([previewAction(692010, compact ? "STF" : "STF · Ctrl+A", cell, () => toggleStf(target), session.stf.value),
         (new Custom {key: 692012, label: tr("Масштаб"), width: width - cell - 84.0, height: 18.0,
             draw: c => {
                 const zoom = target.previewNav.peek().factor;
-                const label = zoom == 1.0 ? tr("Ctrl + колесо") : numberText(round(zoom * 100.0) / 100.0) + "×";
+                const label = zoom == 1.0 && c.width >= 92.0 ? tr("Ctrl + колесо") : numberText(round(zoom * 100.0) / 100.0) + "×";
                 styledText(label, c.x, c.y + 1.0, c.width, 12.0, muted, 0, 1, Align.Center);
             }}).render(),
         previewAction(692011, tr("Вписать"), 72.0, () => {
@@ -165,8 +167,6 @@ fn comparison(session: &GraphWorkspace, mode: &GraphCompare, width: float, heigh
         (left.info.sourceWidth == right.info.sourceWidth && left.info.sourceHeight == right.info.sourceHeight);
     const pair = mode.mode == "pair";
     const cell = (width - 12.0) * 0.5;
-    const imageHeight = (pair || !sameSize ? cell : width) * 0.96;
-    const top = max(10.0, (height - imageHeight - 273.0) * 0.5);
     const toggle = (new Row {width: 168.0, height: 36.0, padding: 3.0, radius: 10.0, gap: 2.0, background: paper, children: [
         (new Button {key: 610212, value: tr("Рядом"), width: 61.0, height: 30.0, padding: 3.0, size: 13.0, align: Align.Center,
             color: pair ? ink : muted, background: pair ? field : u32(0), radius: 7.0, onClick: () => setCompareMode(target, "pair")}).render(),
@@ -174,11 +174,10 @@ fn comparison(session: &GraphWorkspace, mode: &GraphCompare, width: float, heigh
             color: pair ? muted : ink, background: pair ? u32(0) : field, radius: 7.0, onClick: () => setCompareMode(target, "split")}).render(),
     ]}).render();
     const close = iconButton(610211, tr("Закрыть"), "close", 28.0, () => setCompareMode(target, "off"), 16.0);
-    const title = width < 330.0 ? bar([caption(tr("Сравнение"), 16.0, ink), spacer(), close]) :
-        bar([caption(tr("Сравнение"), 16.0, ink), close, spacer(), clone(toggle)]);
-    let panel = [gap(top), title, previewControls(session, width)];
+    const title = width < 330.0 ? bar([caption(tr("Сравнение"), headingSize, ink, true), close]) :
+        bar([caption(tr("Сравнение"), headingSize, ink, true), clone(toggle), close]);
+    let panel = [title, previewControls(session, width)];
     if width < 330.0 { panel.pushMove(toggle); }
-    else { panel.pushMove(gap(0.0)); }
     panel.pushMove((new Row {width: width, height: 39.0, gap: 12.0, align: Align.Center, children: [
         compareKey("A", tr("До"), before, cell, true), compareKey("B", tr("После"), after, cell, false)
     ]}).render());
@@ -187,10 +186,11 @@ fn comparison(session: &GraphWorkspace, mode: &GraphCompare, width: float, heigh
         return panel;
     }
     if mode.mode == "split" && sameSize {
-        panel.pushMove(splitPreview(session, left, right, width, width * 0.96));
+        panel.pushMove(splitPreview(session, left, right, width, photoHeight(width, height, left)));
     } else {
-        panel.pushMove(bar([interactivePreview(session, left, 610215, cell, cell * 0.96, before),
-            interactivePreview(session, right, 610216, cell, cell * 0.96, after)], 12.0));
+        const both = max(photoHeight(cell, height, left), photoHeight(cell, height, right));
+        panel.pushMove(bar([interactivePreview(session, left, 610215, cell, both, before),
+            interactivePreview(session, right, 610216, cell, both, after)], 12.0));
         if !pair { panel.pushMove(caption(tr("Для разделителя нужны кадры одного размера"), 12.0, amber, false, 2)); }
     }
     const format = left.info.channels == right.info.channels ?
@@ -225,6 +225,22 @@ fn previewAction(key: u64, label: &string, width: float, press: fn(): void, chos
         align: Align.Center, background: chosen ? u32(0xff29384f) : u32(0), color: chosen ? accent : muted,
         focusColor: accent, focusWidth: 1.0, padding: 4.0, onClick: press}).render();
 
+// Use the original dimensions, which do not change between the quick and
+// full preview. Extra height belongs to the photo, never to empty spacers.
+fn photoHeight(width: float, height: float, image: &GraphThumbnail): float {
+    const natural = width * float(image.info.sourceHeight) / max(1.0, float(image.info.sourceWidth));
+    const limit = max(144.0, height - 272.0);
+    return round(min(limit, max(width * 0.5, natural)));
+}
+
+fn metadataRow(left: &string, right: &string, width: float, tint: u32): Node {
+    const end = min(136.0, width * 0.54);
+    return (new Row {width: width, align: Align.Center, gap: 8.0, children: [
+        (new Text {value: left, size: noteSize, color: secondary, width: width - end - 8.0, maxLines: 1}).render(),
+        (new Text {value: right, size: noteSize, color: tint, width: end, maxLines: 1, align: Align.End}).render()
+    ]}).render();
+}
+
 fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, height: float): Node[] {
     const target = clone(session);
     const compare = session.compare.value;
@@ -236,37 +252,39 @@ fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, 
     const hasDraft = draft != null;
     const updating = editing && session.draftTask.value != null;
     const output = draft == null ? nodePreview(session, id) : draft;
-    let rows: Node[] = [gap(max(0.0, (height - width * 0.96 - 244.0) * 0.5)),
-        (new Row {width: width, height: 26.0, gap: 10.0, align: Align.Start, children: [glyph(node.kind, 20.0), caption(nodeLabel(node), 16.0, ink)]}).render()];
+    let rows: Node[] = [(new Row {width: width, height: 24.0, gap: 8.0, align: Align.Center,
+        children: [glyph(node.kind, 20.0), caption(nodeLabel(node), headingSize, ink, true)]}).render()];
     if output == null {
         const record = shownResult(session, id);
         const needed = fromGraph<string>(session, graph => missingInputs(graph, node, shownLane(node)));
         const message = needed != "" ? tr("Подключите входы ") + needed :
             record != null && record.detail != "" ? record.detail : tr("Результат появится после пересчёта");
-        rows.pushMove(emptyPreview(width, width * 0.96, message));
-        rows.pushMove(bar([caption(sourceLabel(session, id), 13.0), spacer(), caption("Float32", 11.5)], 5.0));
-        rows.pushMove(caption(" ", 11.5));
+        rows.pushMove(emptyPreview(width, min(160.0, width * 0.6), message));
+        rows.pushMove(metadataRow(sourceLabel(session, id), "Float32", width, muted));
     } else {
         rows.pushMove(previewControls(session, width));
-        rows.pushMove(interactivePreview(session, output, 610219, width, width * 0.96, nodeLabel(node)));
+        rows.pushMove(interactivePreview(session, output, 610219, width, photoHeight(width, height, output), nodeLabel(node)));
         const imageType = producesMask(node) ? tr("Маска") : output.info.channels == 3 ? "RGB" : tr("Моно");
         const size = toString(output.info.sourceWidth) + " × " + toString(output.info.sourceHeight);
-        rows.pushMove(bar([(new Text {value: sourceLabel(session, id), size: 13.0, color: muted, width: width - 110.0, maxLines: 1}).render(),
-            (new Text {value: imageType + " · Float32", width: 105.0, align: Align.End, color: muted, size: 12.0}).render()], 5.0));
-        rows.pushMove(gap(max(1.0, (height - width * 0.96 - 300.0) * 0.5)));
         const state = updating ? tr("Обновление…") : hasDraft ? tr("Быстрое превью") : "";
-        rows.pushMove(bar([caption(size, 11.5), spacer(), caption(state, 11.5, accent)], 3.0));
+        rows.pushMove((new Column {width: width, gap: 4.0, children: [
+            metadataRow(sourceLabel(session, id), imageType + " · Float32", width, muted),
+            metadataRow(size, state, width, accent),
+        ]}).render());
         if output.info.snr != "" { rows.pushMove(stackReport(output.info.snr, width, 696012)); }
     }
+    rows.pushMove(rule(width));
     if hasDraft || updating {
         rows.pushMove(caption(tr("Примените изменения для экспорта"), 12.0, muted, false, 2));
         return rows;
     }
+    const narrow = width < 278.0;
+    const buttonWidth = narrow ? 40.0 : 80.0;
     rows.pushMove(bar([
-        previewAction(610220, tr("В A"), 45.0, () => assignCompare(target, id, true), compare.a == id),
-        previewAction(610221, tr("В B"), 45.0, () => assignCompare(target, id, false), compare.b == id),
+        action(610220, narrow ? "A" : tr("Задать A"), buttonWidth, () => assignCompare(target, id, true), false, compare.a == id),
+        action(610221, narrow ? "B" : tr("Задать B"), buttonWidth, () => assignCompare(target, id, false), false, compare.b == id),
         spacer(),
-        previewAction(610222, tr("Экспорт…"), 80.0, () => startImageExport(target)),
+        action(610222, tr("Экспорт…"), min(100.0, width - 2.0 * buttonWidth - 18.0), () => startImageExport(target)),
     ]));
     return rows;
 }
@@ -274,7 +292,10 @@ fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, 
 fn sliderField(slider: &Shared<SliderSample | null>, key: u64, label: &string, spelling: &string, value: float, low: float, high: float, step: float,
     width: float, change: fn(float): void): Node =>
     (new Column {gap: 4.0, width: width, children: [
-        bar([caption(label, 12.0, muted), spacer(), caption(spelling, 12.0, ink)]),
+        (new Row {width: width, height: 20.0, gap: 8.0, align: Align.Center, children: [
+            (new Text {value: label, width: width - 94.0, maxLines: 1, size: labelSize, color: secondary}).render(),
+            (new Text {value: spelling, width: 86.0, maxLines: 1, size: labelSize, color: ink, align: Align.End}).render()
+        ]}).render(),
         frameSlider(slider, new Slider {key: key, label: label, min: low, max: high, step: step, value: max(low, min(high, value)),
             accent: accent, track: field, width: width, onChange: change}),
     ]}).render();
@@ -287,6 +308,7 @@ fn parameterInput(key: u64, label: &string, input: &Field<string>, width: float)
             color={ink}
             field={input}
             focusColor={accent}
+            height={36.0}
             key={key}
             label={label}
             padding={9.0}
@@ -460,7 +482,7 @@ fn laneSelector(session: &GraphWorkspace, node: &GraphNode, width: float): Node 
     return bar([iconButton(618224, tr("Предыдущий выход"), "left", 31.0,
         () => selectLane(target, id, (lane + count - 1) % count)), spacer(),
         (new Text {value: outputName(node, lane) + "  ·  " + toString(lane + 1) + tr(" из ") + toString(count),
-            width: width - 106.0, align: Align.Center, maxLines: 1, size: 13.0, color: accent, bold: true}).render(), spacer(),
+            width: width - 106.0, align: Align.Center, maxLines: 1, size: labelSize, color: accent, fontWeight: headingWeight}).render(), spacer(),
         iconButton(618225, tr("Следующий выход"), "right", 31.0, () => selectLane(target, id, (lane + 1) % count))]);
 }
 
@@ -475,8 +497,8 @@ fn inputRow(session: &GraphWorkspace, graph: &ProcessingGraph, id: int, optional
         text = other.kind == "source" ? sourceDisplay(other) : nodeLabel(other) + "  ·  #" + toString(other.id);
     }
     const socket = new Socket {id: id, port: name};
-    let row = [(new Text {value: portLabel(name), width: 47.0, color: portTint(name), size: 13.0, bold: true}).render(),
-        action(key, text, width - (idx < 0 ? 53.0 : 89.0), () => {
+    let row = [(new Text {value: portLabel(name), width: 54.0, color: portTint(name), size: labelSize, maxLines: 1}).render(),
+        action(key, text, width - (idx < 0 ? 60.0 : 96.0), () => {
             target.listOffset.value = 0.0;
             target.picker.value = clone(socket); target.modal.value = "pick-output"; target.notice.value = "";
         })];
@@ -487,29 +509,28 @@ fn inputRow(session: &GraphWorkspace, graph: &ProcessingGraph, id: int, optional
     return bar(row);
 }
 
-fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
+fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float, separate: bool = false): Node[] {
     const id = node.id;
-    const heading = caption(tr("Входы"), 13.0, ink, true);
     if node.kind == "snr" && node.slots > 5 {
         const target = clone(session);
         const list = windowedRows(696013, 693000, width, 135.0, node.slots, 40.0, session.stackOffset,
             (i, key) => fromGraph<Node>(target, graph =>
                 inputRow(target, graph, id, false, "F" + toString(i + 1), i, key, width - 8.0)));
-        return [(new Column {width: width, gap: 6.0, children: [heading, list, rule(width - 8.0)]}).render()];
+        return [(new Column {width: width, gap: 6.0, children: [caption(tr("Входы"), labelSize, ink, true), list, rule(width - 8.0)]}).render()];
     }
     const ports = inputPorts(node);
     const optional = node.kind == "lrgb-combine";
     const protective = !requiresMask(node.kind);
     return fromGraph<Node[]>(session, graph => {
-        let rows: Node[] = [clone(heading)];
+        let rows: Node[] = [];
         for (let i = 0; i < ports.length; i += 1) {
             const mask = protective && ports[i] == "mask";
             rows.pushMove(inputRow(session, graph, id, optional || mask, ports[i], i, u64(693000 + i), width));
             if mask && graphInput(graph, id, "mask") != 0 {
-                rows.pushMove(caption(tr("Чёрное защищает исходные пиксели, белое даёт полный эффект операции."), 12.0, muted, false, 3));
+                rows.pushMove(caption(tr("Чёрное защищает, белое пропускает эффект."), noteSize, muted, false, width >= 330.0 ? 1 : 2));
             }
         }
-        rows.pushMove(rule(width));
+        if !separate { rows.pushMove(rule(width)); }
         return rows;
     });
 }
@@ -518,9 +539,8 @@ fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float, compa
     const target = clone(session);
     const id = node.id;
     let rows: Node[] = [];
-    // On short displays keep the active curve and its handles above the fold.
-    const controlsFirst = compact && (toneTool(node.kind) || node.kind == "ghs");
-    if !isImage(node) && !controlsFirst { rows.pushAll(inputRows(session, node, width)); }
+    if compact && session.panel.inputsFor.value == id { return inputRows(session, node, width, true); }
+    if !isImage(node) && !compact { rows.pushAll(inputRows(session, node, width)); }
     if node.kind == "source" {
         rows.pushMove(caption(node.path, 12.0, muted, false, 3));
         rows.pushMove(action(618223, tr("Добавить исходники…"), width, () => chooseGraphSource(target, false, 0)));
@@ -540,7 +560,6 @@ fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float, compa
         rows.pushMove(action(610245, tr("Экспорт результата…"), width, () => startImageExport(target), true));
     } else {
         rows.pushAll(operationParameters(session, node, width, compact));
-        if controlsFirst { rows.pushAll(inputRows(session, node, width)); }
         const error = session.draftError.value;
         if error != "" { rows.pushMove(caption(error, 12.0, fault, false, 3)); }
     }
@@ -570,34 +589,29 @@ fn canApply(node: &GraphNode): bool {
     return definition == null || definition.kind != "group" || definition.exposed >= 0;
 }
 
-// Reserve a stable viewport while values, errors and preview rasters change.
-fn preferredHeight(node: &GraphNode, fields: int): float {
-    if node.kind == "image" && producesMask(node) { return 374.0; }
-    if requiresMask(node.kind) { return 362.0; }
-    if node.kind == "source" || node.kind == "image" { return 280.0; }
-    if node.kind == "snr" || node.kind == "ghs" || toneTool(node.kind) { return 720.0; }
-    const base = 190.0 + 46.0 * float(inputPorts(node).length);
-    if node.kind == "deconvolution" { return base + 260.0; }
-    if node.kind == "align" || node.kind == "lrgb-combine" { return base + 257.0; }
-    if node.kind == "builtin" { return min(680.0, base + float(fields) * 70.0 + 12.0); }
-    if node.kind == "plugin" || node.kind == "custom" { return min(680.0, base + float(fields) * 70.0 + 212.0); }
-    return base + (signalIndex(node.kind) >= 0 ? 182.0 : 137.0);
-}
-
-fn parameterTitle(session: &GraphWorkspace, node: &GraphNode, box: &UiRect, width: float): Node {
+fn parameterTitle(session: &GraphWorkspace, node: &GraphNode, box: &UiRect, width: float, compact: bool): Node {
     const target = clone(session);
     const panel = clone(session.panel);
     const frame = clone(box);
     const title = nodeLabel(node);
-    const grip = (new Custom {key: 619021, width: width - 40.0, height: 32.0, label: tr("Переместить окно"),
+    const grip = (new Custom {key: 619021, width: width - (compact ? 152.0 : 40.0), height: 32.0, label: tr("Переместить окно"),
         capturePointer: true, drawResult: c => {
             for (let i = 0; i < 6; i += 1) {
                 rect(c.x + 2.0 + 5.0 * float(i % 2), c.y + 10.0 + 5.0 * float(i / 2), 2.3, 2.3, 1.15, muted);
             }
-            styledText(title, c.x + 20.0, c.y + 6.0, c.width - 20.0, 15.5, ink, 1, 1, Align.Start);
+            styledText(title, c.x + 22.0, c.y + 6.0, c.width - 22.0, headingSize, ink, headingStyle(), 1, Align.Start);
             return Ok(null);
         }, handle: (event, _) => moveParameterWindow(panel, frame, event)}).render();
-    return bar([grip, iconButton(619022, tr("Закрыть"), "close", 34.0, () => dismissGraphParameters(target))]);
+    let buttons = [grip];
+    if compact {
+        const id = node.id;
+        const inputs = session.panel.inputsFor.value == id;
+        buttons.pushMove((new Button {key: 619026, value: inputs ? tr("Параметры") : tr("Входы"), width: 106.0,
+            height: 30.0, padding: 5.0, radius: 8.0, size: labelSize, align: Align.Center, color: ink, background: field,
+            onClick: () => { panel.inputsFor.value = inputs ? 0 : id; }}).render());
+    }
+    buttons.pushMove(iconButton(619022, tr("Закрыть"), "close", 34.0, () => dismissGraphParameters(target)));
+    return bar(buttons);
 }
 
 fn parameterFooter(session: &GraphWorkspace, node: &GraphNode, width: float): Node {
@@ -621,18 +635,35 @@ fn parameterFooter(session: &GraphWorkspace, node: &GraphNode, width: float): No
 export fn parameterWindow(session: &GraphWorkspace, width: float, height: float, top: float): Node {
     const node = currentGraphNode(session);
     if node == null || session.panel.node.value != node.id { return gap(0.0); }
-    const box = parameterFrame(session.panel, width, height, top, preferredHeight(node, session.fields.value.length));
-    const content = box.width - 28.0;
-    const bodyHeight = box.height - 136.0;
+    const inset = 16.0;
+    const gapSize = 8.0;
+    const chrome = 2.0 * inset + 4.0 * gapSize + 32.0 + 34.0 + 2.0;
+    const content = parameterWidth(width) - 2.0 * inset;
     const formWidth = max(280.0, content);
-    const form = (new Scroll {key: u64(770000000) + u64(node.id), width: formWidth, height: bodyHeight,
-        gap: 11.0, padding: 0.0, children: parameterPane(session, node, formWidth - 6.0, bodyHeight < 515.0)}).render();
+    const gutter = 2.0;
+    const rowWidth = formWidth - 2.0 * gutter;
+    const available = parameterLimit(width, height) - chrome - 2.0 * gutter;
+    const tone = toneTool(node.kind) || node.kind == "ghs";
+    const rowGap = tone ? (available < 585.0 ? 6.0 : 8.0) : 10.0;
+    const compact = tone && available < (node.kind == "curves" ? 470.0 : 580.0);
+    let rows = parameterPane(session, node, rowWidth, compact);
+    const viewport = fitParameterRows(rows, rowWidth, rowGap, available);
+    const preferred = chrome + 2.0 * gutter + (viewport ?? parameterRowsHeight(rows, rowWidth, rowGap));
+    const box = parameterFrame(session.panel, width, height, top, preferred);
+    const bodyHeight = max(1.0, box.height - chrome);
+    const natural = viewport == null && content >= formWidth;
+    const form = (new Scroll {key: u64(770000000) + u64(node.id), width: formWidth, height: natural ? null : bodyHeight,
+        gap: rowGap, padding: gutter, children: rows}).render();
     const body = content < formWidth ?
         (new Scroll {key: 619025, axis: ScrollAxis.Horizontal, width: content, height: bodyHeight, padding: 0.0,
             children: [form]}).render() : form;
-    const card = (new Column {width: box.width, height: box.height, padding: 14.0, gap: 10.0, radius: 18.0,
-        drawBackground: c => panelShadow(c, 18.0, raised, false), children: [
-            parameterTitle(session, node, box, content), rule(content), body, rule(content), parameterFooter(session, node, content),
+    const panel = clone(session.panel);
+    const card = (new Column {width: box.width, padding: inset, gap: gapSize, radius: 16.0,
+        drawBackground: c => {
+            noteParameterBounds(panel, c);
+            return panelShadow(c, 16.0, raised, false);
+        }, children: [
+            parameterTitle(session, node, box, content, compact), rule(content), body, rule(content), parameterFooter(session, node, content),
         ]}).render();
     return (new Dialog {key: 619020, open: true, modal: false, width: box.width, padding: 0.0, gap: 0.0, margin: 0.0,
         anchorPoint: new UiPoint {x: box.x - 4.0, y: box.y - 4.0}, borderWidth: 0.0, background: u32(0),
@@ -647,9 +678,9 @@ fn sections(session: &GraphWorkspace, history: bool, width: float, id: int): Nod
         const selected = history == (i == 1);
         const showHistory = i == 1;
         const text = showHistory ? tr("История") : tr("Превью");
-        options.pushMove((new Button {key: showHistory ? u64(610203) : u64(610201), value: text, width: slot, height: 56.0,
+        options.pushMove((new Button {key: showHistory ? u64(610203) : u64(610201), value: text, width: slot, height: 48.0,
             padding: 0.0, color: selected ? ink : muted, background: u32(0), drawContent: c => {
-                styledText(text, c.x, c.y + 20.0, c.width, 13.8, selected ? ink : muted, 0, 1, Align.Center);
+                styledText(text, c.x, c.y + 15.0, c.width, 14.0, selected ? ink : muted, 0, 1, Align.Center);
                 if selected { rect(c.x + (c.width - 54.0) * 0.5, c.y + c.height - 2.0, 54.0, 2.0, 0.0, accent); }
                 return Ok(null);
             }, onClick: () => { target.menu.value = GraphMenu.Closed; target.historyVisible.value = showHistory; }}).render());
@@ -658,20 +689,19 @@ fn sections(session: &GraphWorkspace, history: bool, width: float, id: int): Nod
     if id != 0 {
         options.pushMove(iconButton(610202, tr("Параметры"), "parameters", 34.0, () => openGraphParameters(target, id)));
     }
-    return (new Row {width: width, height: 56.0, gap: 0.0, align: Align.Center, children: options}).render();
+    return (new Row {width: width, height: 48.0, gap: 0.0, align: Align.Center, children: options}).render();
 }
 
 export fn inspectorPane(session: &GraphWorkspace, width: float, height: float, allowMenu: bool): Node {
     const content = max(1.0, width - 34.0);
     const history = session.historyVisible.value;
     const node = currentGraphNode(session);
-    let body: Node[] = [];
+    let body: Node[] = [gap(4.0)];
     if node != null && outputCount(node) > 1 && !history { body.pushMove(laneSelector(session, node, content)); }
-    const offset = body.length > 0 ? 46.0 : 0.0;
+    const offset = body.length > 1 ? 44.0 : 0.0;
     if !history { body.pushAll(previewPane(session, node, content, height - offset)); }
-    else if node == null { body = [caption(tr("Выберите ноду на графе"), 13.0)]; }
+    else if node == null { body.pushMove(caption(tr("Выберите ноду на графе"), labelSize)); }
     else {
-        body.pushMove(gap(12.0));
         const preview = nodePreview(session, node.id);
         let image: Node[] = [];
         if preview != null { image.pushMove(framePreview(preview, 610217, content * 0.25, content * 0.24, nodeLabel(node))); }
@@ -691,11 +721,12 @@ export fn inspectorPane(session: &GraphWorkspace, width: float, height: float, a
         body.pushMove(gap(3.0));
         body.pushAll(nodeHistory(session, node, content));
     }
+    body.pushMove(gap(6.0));
     const revision = (history ? "history" : "preview") + "/" + toString(node?.id ?? 0) + "/" + session.compare.value.mode;
     const panel = panelMotion("graph-inspector", revision,
         (new Column {width: content, gap: 12.0, children: body}).render(), true);
     return (new Column {width: width - 6.0, height: height, padding: 0.0, gap: 0.0, background: surface, align: Align.Center, children: [
         sections(session, history, content, node?.id ?? 0), rule(content),
-        (new Scroll {key: 610204, width: content, height: max(1.0, height - 58.0), padding: 0.0, children: [panel]}).render(),
+        (new Scroll {key: 610204, width: content, height: max(1.0, height - 49.0), padding: 0.0, children: [panel]}).render(),
     ]}).render();
 }

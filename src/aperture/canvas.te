@@ -11,7 +11,7 @@ import {absFloat, floor, isFinite, max, min, pow, round} from "std/math";
 import {clone, read, readWith, share, write, writeWith} from "std/memory";
 import {toString} from "std/text";
 import {monotonicNanos} from "std/time";
-import {Align, path, Canvas, Custom, Event, EventKind, Modifier, Node, UiPoint, UiRect, line, rect, requestRedraw, strokeRect, styledText, withClip} from "std/ui";
+import {Align, path, Canvas, Custom, Event, EventKind, Modifier, Node, UiPoint, UiRect, line, rect, requestRedraw, strokeRect, styledText, textWidth, withClip} from "std/ui";
 import {overParameters} from "./parameter-window";
 import {ViewportPointer, viewportPointerLocation} from "../viewport_geometry";
 import {portTint, activeWire, accent, amber, fault, field, green, ink, muted, outline, paper, purple, surface} from "./appearance";
@@ -376,9 +376,9 @@ fn drawSockets(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasScene, po
         const empty = dynamic ? stack[j] < 0 : !occupiedPort(graph, scene.index, position, name);
         markSocket(new Socket {id: node.id, port: name}, link, input, py, tint, opacity, branch, empty);
         if namedInputs(node.kind) {
-            const x = reverse ? input - 58.0 * scale : input + 16.0 * scale;
-            styledText(portLabel(name), x, py - 7.5 * scale, 42.0 * scale, 12.5 * scale, translucent(tint, opacity),
-                1, 1, reverse ? Align.End : Align.Start);
+            const x = reverse ? input - 62.0 * scale : input + 16.0 * scale;
+            styledText(portLabel(name), x, py - 8.0 * scale, 46.0 * scale, 13.0 * scale, translucent(tint, opacity),
+                0, 1, reverse ? Align.End : Align.Start);
         }
     }
     const count = outputCount(node);
@@ -393,7 +393,7 @@ fn drawSockets(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasScene, po
                     7.0 * scale, translucent(0xff713b46, opacity * 0.78));
             }
             styledText(title, area.x + (reverse ? 20.0 : 38.0) * scale, y - 8.0 * scale, area.width - 58.0 * scale,
-                13.0 * scale, translucent(chosen ? ink : muted, opacity), 1, 1, reverse ? Align.Start : Align.End);
+                13.0 * scale, translucent(chosen ? ink : muted, opacity), 0, 1, reverse ? Align.Start : Align.End);
         }
         dot(output, y, translucent(maskAt(node, i) ? purple : u32(0xfff59899), opacity), 2.8);
     }
@@ -435,12 +435,12 @@ fn drawLink(graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, scene
         if forward { wire(first, last, firstY, lastY, false, true, 1.0, reverse[at], flipped, 1.0, color); }
         else { wire(last, first, lastY, firstY, false, true, 1.0, flipped, reverse[at], 1.0, color); }
     }
-    const width = min(canvas.width - 20.0, max(172.0, float(text.length) * 7.25 + 36.0));
+    const width = min(canvas.width - 20.0, max(172.0, textWidth(text, 13.0, 0) + 24.0));
     const x = max(canvas.x + 10.0, min(canvas.x + canvas.width - width - 10.0, link.x - width * 0.5));
     const y = link.y < canvas.y + 60.0 ? link.y + 25.0 : min(canvas.y + canvas.height - 40.0, link.y - 49.0);
     rect(x, y, width, 30.0, 11.0, surface);
     strokeRect(x, y, width, 30.0, 11.0, 1.0, outline);
-    styledText(text, x + 6.0, y + 7.0, width - 12.0, 12.5, color, 0, 1, Align.Center);
+    styledText(text, x + 6.0, y + 7.0, width - 12.0, 13.0, color, 0, 1, Align.Center);
 }
 
 struct CanvasResults {
@@ -518,22 +518,22 @@ fn drawCard(canvas: &Canvas, results: &CanvasResults, scene: &CanvasScene, posit
         if thumb != null || !results.moving {
             roundPhoto(area.x + 9.0 * scale, area.y + 9.0 * scale, size, 144.0 * scale, 11.0 * scale, translucent(fill, opacity));
         }
-        path(iconPath(node.kind), x, area.y + 165.0 * scale, 0.8 * scale, u32(0), color, 1.55);
+        path(iconPath(node.kind), area.x + 11.0 * scale, area.y + 165.0 * scale, 0.8 * scale, u32(0), color, 1.55);
         const named = node.kind == "source" && results.sourceCount > 1;
         const label = named ? sourceDisplay(node) : nodeLabel(node);
-        styledText(label, x + 26.0 * scale, area.y + 164.0 * scale, width - 26.0 * scale, (label.length >= 14 ? 11.4 : named || label.length > 11 ? 13.0 : 15.0) * scale, text, 0, 1);
+        const labelWidth = area.width - 43.0 * scale;
+        const labelSize = textWidth(label, 14.0 * scale, 0) <= labelWidth ? 14.0 : 13.0;
+        styledText(label, area.x + 34.0 * scale, area.y + (174.0 - 0.6 * labelSize) * scale, labelWidth,
+            labelSize * scale, text, 0, 1);
     } else if expandedCard(node) {
-        path(iconPath(node.kind), x, area.y + 9.0 * scale, 0.8 * scale, u32(0), color, 1.45);
-        const label = nodeLabel(node);
-        const size = label.length >= 14 ? 12.0 : 14.0;
-        styledText(label, x + 23.0 * scale, area.y + (16.0 - size * 0.5) * scale,
-            width - 16.0 * scale, size * scale, text, 0, 1);
+        path(iconPath(node.kind), area.x + 12.0 * scale, area.y + 9.0 * scale, 0.8 * scale, u32(0), color, 1.45);
+        styledText(nodeLabel(node), area.x + 36.0 * scale, area.y + 9.0 * scale,
+            area.width - 46.0 * scale, 14.0 * scale, text, 0, 1);
     } else {
         path(iconPath(node.kind), x, area.y + 16.0 * scale, 1.16 * scale, u32(0), color, 1.45);
         const amount = nodeReadout(node);
-        if amount != "" { styledText(amount, x + 30.0 * scale, area.y + 20.0 * scale, width - 30.0 * scale, 15.6 * scale, color, 0, 1, Align.End); }
-        const label = nodeLabel(node);
-        styledText(label, x, area.y + 69.0 * scale, width, (label.length >= 14 ? 14.4 : 16.5) * scale, text, 0, 1);
+        if amount != "" { styledText(amount, x + 30.0 * scale, area.y + 20.0 * scale, width - 30.0 * scale, 15.0 * scale, color, 0, 1, Align.End); }
+        styledText(nodeLabel(node), x, area.y + 69.0 * scale, width, 16.0 * scale, text, 0, 1);
     }
     if phase == "failed" || phase == "running" || phase == "queued" || (phase == "cached" && results.processing) {
         const label = phase == "failed" ? tr("Ошибка") : phase == "running" ? tr("Пересчёт") : phase == "cached" ? tr("Из кэша") : tr("В очереди");
@@ -549,7 +549,7 @@ fn drawCard(canvas: &Canvas, results: &CanvasResults, scene: &CanvasScene, posit
         const ty = area.y - tag - 7.0 * scale;
         rect(tx, ty, tag, tag, tag * 0.29, translucent(first ? u32(0xff3c344b) : u32(0xff29384f), opacity));
         styledText(first ? "A" : "B", tx, ty + tag * 0.14, tag, tag * 0.57,
-            translucent(first ? u32(0xffd8c6fc) : accent, opacity), 1, 1, Align.Center);
+            translucent(first ? u32(0xffd8c6fc) : accent, opacity), 0, 1, Align.Center);
     }
 }
 

@@ -23,7 +23,7 @@ import {updateUsage, openExample, acceptDelivery, catalogInstall, confirmUpdate,
 import {panelMotion} from "./motion";
 import {packageLabel} from "./packages";
 import {GraphWorkspace, toolDemoFor, chooseLocalNode, clearGraphCache, queuePreferences, savePreferences, status} from "./session";
-import {action, bar, caption, checkOption, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
+import {action, bar, caption, checkOption, choiceButton, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
 
 const names = ["Основные", "Вычисления", "Кэш", "Интерфейс", "Плагины"];
 const symbols = ["settings", "layout", "cache", "focus", "plugin"];
@@ -118,7 +118,7 @@ fn choice(s: &GraphWorkspace, key: u64, label: &string, value: int, choices: &in
     return (new Popup {key: key + 8500, open: open, width: trigger, popupWidth: key == 650020 || key == 650059 ? 195.0 : 174.0, padding: 7.0, gap: 2.0,
         radius: 11.0, offset: 5.0, background: raised, border: outline, borderWidth: 1.0,
         dismissLabel: tr("Закрыть список"), captureWheel: true, onDismiss: () => { target.studio.dropdown.value = u64(0); },
-        children: [action(key, label + "    ⌄", trigger, () => { target.studio.dropdown.value = open ? u64(0) : key; }, false, open)],
+        children: [choiceButton(key, label, trigger, () => { target.studio.dropdown.value = open ? u64(0) : key; }, open)],
         content: menu}).render();
 }
 

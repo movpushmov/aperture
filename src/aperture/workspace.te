@@ -14,7 +14,7 @@ import {clone, read, share} from "std/memory";
 import {fileName} from "std/path";
 import {indexOf, toLowerCase, toString, trim} from "std/text";
 import {Align, Button, Column, Custom, Dialog, Event, EventKind, Font, Node, Overflow, Popup, Row, Scroll, Text, TextInput,
-    UiPoint, UiRenderer, WindowSize, path, rect, requestRedraw, styledText, withClip} from "std/ui";
+    UiPoint, UiRenderer, WindowSize, path, rect, requestRedraw, styledText, textWidth, withClip} from "std/ui";
 import {documentDialogs} from "../file_panels";
 import {currentTheme, withTheme} from "std/ui/theme";
 import {supportsImage} from "../plugins/admission";
@@ -137,10 +137,9 @@ fn statusLabel(session: &GraphWorkspace, width: float): Node {
     if !busy && session.focused.get() && (message == "" || indexOf(message, tr("Автораскладка"), 0) == 0) { message = tr("Фокус на ноде"); }
     if message == "" && report != null { message = tr("В кэше · ") + toString(report.finished); }
     if message == "" { return spacer(); }
-    const available = min(340.0, min(width, float(message.length) * 6.8 + 4.0));
-    return (new Row {width: available + 25.0, gap: 8.0, align: Align.Center, children: [
+    return (new Row {fitWidth: true, maxWidth: width + 25.0, gap: 8.0, align: Align.Center, children: [
         glyph(busy ? "clock" : message == tr("Фокус на ноде") ? "focus" : "cache", 17.0, busy ? amber : muted),
-        (new Text {value: message, size: 13.0, color: busy ? amber : muted, width: available, maxLines: 1, align: Align.Start}).render()
+        (new Text {value: message, size: 13.0, color: busy ? amber : muted, maxLines: 1, align: Align.Start}).render()
     ]}).render();
 }
 
@@ -222,17 +221,18 @@ fn commandList(session: &GraphWorkspace, host: &GraphHost, width: float, height:
 
 fn projectTrigger(title: &string, width: float, open: bool, press: fn(): void): Node {
     const label = clone(title);
-    const arrowWidth = 16.0;
-    return (new Button {key: 610014, value: label + "  ⌄", width: width,
-        height: 32.0, padding: 7.0, radius: 8.0, focusColor: muted,
+    const arrow = iconPath(open ? "up" : "down");
+    const button = (new Button {key: 610014, value: label + "  ▾", size: 14.0,
+        height: 32.0, padding: 8.0, radius: 8.0,
         background: open ? field : u32(0), onClick: press, drawContent: canvas => {
-            const titleWidth = canvas.width - arrowWidth;
-            if !styledText(label, canvas.x, canvas.y, titleWidth, 14.0, ink, 0, 1, Align.Start) ||
-                !styledText("⌄", canvas.x + titleWidth, canvas.y, arrowWidth, 12.5, muted, 0, 1, Align.Center) {
+            const titleWidth = min(textWidth(label, 14.0, 0) + 1.0, canvas.width - 12.0);
+            if !styledText(label, canvas.x - 2.0, canvas.y - 1.0, titleWidth, 14.0, ink, 0, 1, Align.Start) ||
+                !path(arrow, canvas.x + titleWidth + 2.0, canvas.y, 16.0 / 24.0, u32(0), secondary, 1.7) {
                 return Err(tr("Не удалось отрисовать название проекта"));
             }
             return Ok(null);
         }}).render();
+    return (new Column {fitWidth: true, minWidth: 52.0, maxWidth: width, children: [button]}).render();
 }
 
 fn projectMenuRow(key: u64, title: &string, width: float, symbol: &string, selected: bool, press: fn(): void): Node {
@@ -281,19 +281,33 @@ fn projectOptions(session: &GraphWorkspace, width: float, height: float): Node[]
     ];
 }
 
-fn projectPicker(session: &GraphWorkspace, available: float, height: float, allowed: bool): Node {
+fn projectPicker(session: &GraphWorkspace, available: float, height: float, allowed: bool, graphTitle: string): Node {
     const target = clone(session);
     const label = fromBook<string>(session, book => {
         const owner = &book.projects[book.active];
         return projectLabel(owner.project.title) + (owner.dirty ? " •" : "");
     });
-    const triggerWidth: float = max(126.0, min(min(236.0, float(label.length) * 8.2 + 28.0), available));
+    const triggerWidth = max(62.0, min(236.0, available));
     const open = allowed && session.menu.value == GraphMenu.Projects;
-    return (new Popup {key: 610015, open: open, width: triggerWidth, popupWidth: 248.0,
+    const groupWidth = graphTitle == "" ? triggerWidth : min(470.0, available);
+    // Let native layout measure each label with an active drawing context.
+    // Both names use single-line fitting even for very long user titles.
+    let names = [projectTrigger(label, triggerWidth, open, () => toggleGraphMenu(target, GraphMenu.Projects))];
+    if graphTitle != "" {
+        names.pushMove(glyph("separator", 16.0, muted));
+        names.pushMove((new Column {fitWidth: true, maxWidth: 210.0, children: [
+            (new Button {key: 610016, value: graphTitle, height: 32.0, size: 14.0, background: u32(0), padding: 6.0,
+                drawContent: c => {
+                    styledText(graphTitle, c.x, c.y + 1.0, c.width, 14.0, secondary, 0, 1, Align.Start);
+                    return Ok(null);
+                }, onClick: () => { target.modal.value = "graphs"; }}).render()
+        ]}).render());
+    }
+    return (new Popup {key: 610015, open: open, width: groupWidth, popupWidth: 248.0,
         padding: 8.0, gap: 4.0, radius: 14.0, offset: 8.0, background: u32(0xff26282d), border: outline, borderWidth: 1.0,
         dismissLabel: tr("Закрыть список проектов"), captureWheel: true,
         onDismiss: () => { target.menu.value = GraphMenu.Closed; },
-        children: [projectTrigger(label, triggerWidth, open, () => toggleGraphMenu(target, GraphMenu.Projects))],
+        children: [(new Row {width: groupWidth, height: 32.0, align: Align.Center, gap: 4.0, children: names}).render()],
         content: open ? projectOptions(session, 232.0, height) : [],
     }).render();
 }
@@ -328,17 +342,12 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
     if branded {
         content.pushMove((new Row {width: 1.0}).render());
         content.pushMove(glyph("aperture", 24.0));
-        content.pushMove((new Text {value: tr(apertureName), size: 16.0, color: ink, width: 78.0, maxLines: 1}).render());
+        content.pushMove((new Text {value: tr(apertureName), size: 15.0, fontWeight: 600, color: ink, width: 78.0, maxLines: 1}).render());
         content.pushMove((new Column {width: 1.0, height: 20.0, background: outline}).render());
     }
     content.pushMove(menu);
-    content.pushMove(projectPicker(session, width - (branded ? 304.0 : 144.0), height, allowMenu));
-    if !graph.empty && width > 790.0 {
-        content.pushMove((new Text {value: "/", width: 8.0, size: 16.0, color: muted}).render());
-        content.pushMove((new Column {width: min(220.0, width * 0.17), children: [(new Button {key: 610016, value: graphLabel(graph.title), width: min(220.0, width * 0.17), height: 32.0,
-            color: muted, size: 14.0, background: u32(0), padding: 4.0, align: Align.Start,
-            onClick: () => { target.modal.value = "graphs"; }}).render()]}).render());
-    }
+    const title = !graph.empty && width > 790.0 ? graphLabel(graph.title) : "";
+    content.pushMove(projectPicker(session, width - (branded ? 304.0 : 144.0), height, allowMenu, title));
     content.pushMove(spacer());
     if width > 890.0 { content.pushMove(statusLabel(session, min(430.0, width - 795.0))); }
     content.pushMove(iconButton(610017, tr("Настройки"), "settings", 36.0, () => {
@@ -346,7 +355,7 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
     }, 21.0));
     if branded { content.pushMove((new Row {width: 1.0}).render()); }
     const toolbarWidth = max(width, host.extension ? 1050.0 : 270.0);
-    const row = (new Row {padding: host.frame.padding(), height: toolbarHeight, width: toolbarWidth, gap: 11.0,
+    const row = (new Row {padding: host.frame.padding(), height: toolbarHeight, width: toolbarWidth, gap: 8.0,
         align: Align.Center, background: header, children: host.decorate("toolbar", content, width, toolbarHeight)}).render();
     return framedToolbar(host.frame, fitRow(610009, row, width, toolbarWidth, toolbarHeight), windowWidth, toolbarHeight, header);
 }
@@ -623,7 +632,7 @@ fn libraryList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[
     rows.pushMove(menuItem(610518, tr("Создать пак…"), width, () => {
         target.studio.picked.value = []; target.notice.value = ""; target.modal.value = "pack";
     }));
-    return [bar([(new Text {value: tr("Библиотека нод"), width: width - 43.0, size: 15.0, color: ink, bold: true}).render(), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target), 15.0)]),
+    return [bar([(new Text {value: tr("Библиотека нод"), width: width - 43.0, size: 15.0, color: ink, fontWeight: 600}).render(), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target), 15.0)]),
         (new TextInput {key: 610515, label: tr("Поиск нод"), placeholder: tr("Поиск нод"), model: clone(session.studio.query),
             width: width, padding: 10.0, radius: 9.0, color: ink, background: field}).render(),
         scrollDialog(610513, width, max(90.0, min(size.height - 288.0, 194.0)), rows),
@@ -639,7 +648,7 @@ fn authoring(session: &GraphWorkspace, width: float, group: bool): Node[] {
         fieldEditor(610520, tr("Название"), session.nodeName, width, tr("Мягкая проявка")),
         fieldEditor(610521, tr("Идентификатор"), session.nodeId, width, "local.soft-stretch")];
     if group {
-        rows.pushMove(caption(tr("Сохраните цепочку до выбранной ноды. Начало можно отметить кнопкой «В A». Параметр последней операции будет доступен снаружи."),
+        rows.pushMove(caption(tr("Сохраните цепочку до выбранной ноды. Начало можно отметить кнопкой «Задать A». Параметр последней операции будет доступен снаружи."),
             13.0, muted, false, 4));
     } else {
         rows.pushMove(fieldEditor(610522, tr("Код PixelMath"), session.expression, width, "$T * amount", true));
@@ -781,7 +790,7 @@ fn channelsDialog(session: &GraphWorkspace, size: &WindowSize, width: float): No
         const label = match target.channels.read<string>(items => i < items.length ? sourceLabelText(items[i]) : "") {
             Ok(value) => value, Err(error) => { panic(error); },
         };
-        let row = [(new Text {value: portLabel(port), size: 14.0, bold: true, width: labelWidth, color: portTint(port)}).render(),
+        let row = [(new Text {value: portLabel(port), size: 14.0, fontWeight: 600, width: labelWidth, color: portTint(port)}).render(),
             (new Text {value: label, size: 14.0, width: remaining, maxLines: 1, color: ink}).render(), spacer()];
         if i > 0 { row.pushMove(iconButton(u64(690000 + i * 2), tr("Вверх"), "up", 30.0, () => swapChannels(target, i, i - 1))); }
         if i + 1 < count { row.pushMove(iconButton(u64(690001 + i * 2), tr("Вниз"), "down", 30.0, () => swapChannels(target, i, i + 1))); }
@@ -827,9 +836,9 @@ fn toolTooltip(session: &GraphWorkspace, hover: &GraphToolHover, width: float): 
     const target = clone(session);
     const kind = hover.kind;
     const mediaWidth = width - 32.0;
-    let rows: Node[] = [bar([(new Text {value: railTitle(kind), width: mediaWidth - 36.0, size: 15.0, color: ink, bold: true}).render(), spacer(),
+    let rows: Node[] = [bar([(new Text {value: railTitle(kind), width: mediaWidth - 36.0, size: 15.0, color: ink, fontWeight: 600}).render(), spacer(),
         iconButton(610594, tr("Скрыть подсказку"), "close", 20.0, () => hideToolHint(target), 14.0)]),
-        caption(toolDetails(kind), 12.5, muted, false, 2)];
+        caption(toolDetails(kind), 13.0, muted, false, 2)];
     if kind != "library" {
         const before = nodePreview(session, fromGraph<int>(session, graph => graph.selected));
         const after = session.toolPreview.value;

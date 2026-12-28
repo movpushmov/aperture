@@ -3,13 +3,13 @@ import {tr} from "../localization";
 import {min, max, absFloat, round} from "std/math";
 import {clone, read, write} from "std/memory";
 import {toString, split, replaceAll} from "std/text";
-import {Canvas, Column, Custom, Event, EventKind, Node, Scroll, Slider, requestRedraw, strokeRect} from "std/ui";
+import {Align, Canvas, Column, Custom, Event, EventKind, Node, Scroll, Slider, Text, requestRedraw, strokeRect} from "std/ui";
 import {SnrArea, SnrOptions, validSnr} from "./snr";
 import {RegionPick, GraphWorkspace, GraphThumbnail, fromGraph, nodePreview, refreshGraphPreview} from "./session";
 import {GraphNode, nodeIndex, stackSources} from "./graph";
 import {sourceDisplay} from "./sources";
 import {numberText} from "./values";
-import {action, bar, caption, checkOption, spacer} from "./widgets";
+import {action, bar, caption, checkOption, iconButton} from "./widgets";
 import {accent, amber, green, field, ink, muted, fault} from "./appearance";
 
 fn options(session: &GraphWorkspace): SnrOptions => clone(session.parameters.value.snr) ?? new SnrOptions {};
@@ -112,9 +112,11 @@ export fn snrPanel(session: &GraphWorkspace, node: &GraphNode, width: float): No
         if at < 0 { return tr("Выберите опорный кадр"); }
         return graph.nodes[at].kind == "source" ? sourceDisplay(graph.nodes[at]) : clone(graph.nodes[at].title);
     });
-    rows.pushMove(bar([action(696001, "‹", 36.0, () => changeReference(target, index <= 0 || index >= count ? count - 1 : index - 1)),
-        caption(tr("Опора  ") + toString(index + 1) + " / " + toString(count), 13.0, ink), spacer(),
-        action(696002, "›", 36.0, () => changeReference(target, (index + 1) % count))]));
+    rows.pushMove(bar([iconButton(696001, tr("Предыдущий кадр"), "left", 32.0,
+            () => changeReference(target, index <= 0 || index >= count ? count - 1 : index - 1)),
+        (new Text {value: tr("Опора  ") + toString(index + 1) + " / " + toString(count), size: 13.0,
+            color: ink, maxLines: 1, align: Align.Center, width: width - 76.0}).render(),
+        iconButton(696002, tr("Следующий кадр"), "right", 32.0, () => changeReference(target, (index + 1) % count))]));
     rows.pushMove(caption(name, 12.0, muted));
     rows.pushMove(checkOption(696003, tr("Выровнять по звёздам"), width, s.align, () => {
         let current = options(target);

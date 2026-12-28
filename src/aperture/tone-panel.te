@@ -3,14 +3,14 @@ import {tr} from "../localization";
 import {absFloat, max, min} from "std/math";
 import {clone} from "std/memory";
 import {toString} from "std/text";
-import {Canvas, Custom, Event, EventKind, Node, TextInput, Column, UiRect, line, rect, strokeRect, text} from "std/ui";
+import {Align, Button, Canvas, Custom, Event, EventKind, Node, Row, Text, TextInput, Column, UiRect, line, rect, strokeRect, text} from "std/ui";
 import {curveValue, histogramValue} from "../intensity";
-import {accent, amber, fault, green, ink, muted, outline, paper, portTint, purple} from "./appearance";
+import {accent, amber, fault, green, ink, labelSize, muted, outline, paper, portTint, purple, secondary, tint} from "./appearance";
 import {autoClip} from "./tone-histogram";
 import {ToneLayer, byLuminance, compileCurve, layerIndex, levelSettings, toneChannels} from "./tone-map";
 import {ToneEditor, currentLayer, dragTone, queueToneDrag, endToneDrag, moveSelection, readToneNumbers, removePoint, resetLayers,
     saveLayer, selectTone, startCurveDrag} from "./tone-state";
-import {action, bar, caption, checkOption, spacer} from "./widgets";
+import {action, bar, caption, checkOption, iconButton, spacer} from "./widgets";
 
 fn bounds(c: &Canvas): UiRect => new UiRect {x: c.x + 10.0, y: c.y + 10.0,
     width: max(1.0, c.width - 20.0), height: c.height - 34.0};
@@ -142,22 +142,24 @@ fn description(channel: &string): string => match channel {
     _ => tr("Клик добавляет точку, правый клик удаляет"),
 };
 
-export fn numbers(editor: &ToneEditor, width: float, names: &string[], offset: int): Node {
-    const cell = (width + 6.0) / float(names.length) - 6.0;
+fn numberInput(editor: &ToneEditor, index: int, width: float, label: &string): Node {
     const target = clone(editor);
     const commit: fn():Result<null, string> = () => {
         match readToneNumbers(target) { Ok(_) => {}, Err(reason) => { target.issue.value = reason; } };
         return Ok(null);
     };
+    return <TextInput background={paper} color={ink} field={clone(editor.inputs[index])} focusColor={accent}
+        key={u64(685100 + index)} label={label} onBlur={clone(commit)} onSubmit={clone(commit)}
+        padding={6.0} radius={7.0} size={labelSize} height={30.0} width={width} />;
+}
+
+export fn numbers(editor: &ToneEditor, width: float, names: &string[], offset: int): Node {
+    const cell = (width + 6.0) / float(names.length) - 6.0;
     let list: Node[] = [];
     for (let i = 0; i < names.length; i += 1) {
-        const input = clone(editor.inputs[offset + i]);
-        const label = names[i];
-        const key = u64(685100) + u64(offset + i);
         list.pushMove(<Column gap={4.0} width={cell}>
-            {caption(label, 12.0)}
-            <TextInput background={paper} color={ink} field={input} focusColor={accent} key={key}
-                label={label} onBlur={clone(commit)} onSubmit={clone(commit)} padding={6.0} radius={7.0} size={12.0} width={cell} />
+            {caption(names[i], 12.0)}
+            {numberInput(editor, offset + i, cell, names[i])}
         </Column>);
     }
     return bar(list);
@@ -191,6 +193,15 @@ fn levelControls(editor: &ToneEditor, width: float, bins: &int[]): Node[] {
     return rows;
 }
 
+fn segment(key: u64, name: &string, width: float, active: bool, press: fn(): void): Node =>
+    (new Button {key: key, value: name, width: width, height: 26.0, size: labelSize, padding: 3.0,
+        align: Align.Center, color: active ? accent : secondary, background: active ? tint : u32(0),
+        radius: 6.0, onClick: press}).render();
+
+fn segments(width: float, children: Node[]): Node =>
+    (new Row {width: width, height: 32.0, gap: 2.0, padding: 3.0, align: Align.Center,
+        background: paper, radius: 8.0, children: children}).render();
+
 fn curveControls(editor: &ToneEditor, width: float): Node[] {
     const target = clone(editor);
     const layer = currentLayer(editor);
@@ -201,20 +212,34 @@ fn curveControls(editor: &ToneEditor, width: float): Node[] {
     let buttons: Node[] = [];
     for (let i = 0; i < methods.length; i += 1) {
         const method = methods[i];
-        buttons.pushMove(action(u64(685150) + u64(i), labels[i], (width - 18.0) / 4.0, () => {
+        buttons.pushMove(segment(u64(685150) + u64(i), labels[i], (width - 12.0) / 4.0, layer.method == method, () => {
             let edited = currentLayer(target);
             edited.method = method;
             saveLayer(target, edited, target.point.value);
-        }, false, layer.method == method));
+        }));
     }
-    let points = [action(685120, "‹", 34.0, () => moveSelection(target, -1)),
-        caption(toString(point + 1) + " / " + toString(count), 13.0, ink),
-        action(685121, "›", 34.0, () => moveSelection(target, 1))];
+    const counter = (new Row {width: 122.0, height: 32.0, gap: 0.0, align: Align.Center, children: [
+        iconButton(685120, tr("Предыдущая точка"), "left", 30.0, () => moveSelection(target, -1)),
+        (new Text {value: toString(point + 1) + " / " + toString(count), width: 62.0, maxLines: 1,
+            align: Align.Center, size: labelSize, color: ink}).render(),
+        iconButton(685121, tr("Следующая точка"), "right", 30.0, () => moveSelection(target, 1))
+    ]}).render();
+    let points = [counter];
+    const inline = width >= 340.0;
+    if inline {
+        const cell = (width - 122.0 - 30.0 - 5.0 * 6.0 - 24.0) * 0.5;
+        points.pushMove((new Text {value: "X", width: 12.0, size: labelSize, color: muted}).render());
+        points.pushMove(numberInput(editor, 0, cell, tr("Вход X")));
+        points.pushMove((new Text {value: "Y", width: 12.0, size: labelSize, color: muted}).render());
+        points.pushMove(numberInput(editor, 1, cell, tr("Выход Y")));
+    } else { points.pushMove(spacer()); }
     if point > 0 && point + 1 < count {
-        points.pushMove(spacer());
-        points.pushMove(action(685122, tr("Удалить"), 84.0, () => removePoint(target, target.point.value)));
+        points.pushMove(iconButton(685122, tr("Удалить точку"), "trash", 30.0, () => removePoint(target, target.point.value)));
     }
-    return [bar(points), numbers(editor, width, [tr("Вход X"), tr("Выход Y")], 0), bar(buttons)];
+    let rows = [bar(points)];
+    if !inline { rows.pushMove(numbers(editor, width, [tr("Вход X"), tr("Выход Y")], 0)); }
+    rows.pushMove(segments(width, buttons));
+    return rows;
 }
 
 export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], output: int[], compact: bool = false): Node[] {
@@ -231,14 +256,14 @@ export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], output: int[
         const perRow = channels.length == 7 && first == 0 ? 2 : first == 4 && channels.length == 13 ? 6 :
             first == 2 && channels.length == 7 ? 5 : 4;
         const count = min(channels.length - first, perRow);
-        const w = (width + 6.0) / float(count) - 6.0;
+        const w = (width - 4.0) / float(count) - 2.0;
         for (let i = first; i < first + count; i += 1) {
             const channel = channels[i];
             const marked = layerIndex(layers, channel) >= 0 && channel != layer.channel;
-            list.pushMove(action(u64(685000) + u64(i), channelTitle(channel) + (marked ? "·" : ""), w,
-                () => selectTone(target, channel), false, channel == layer.channel));
+            list.pushMove(segment(u64(685000) + u64(i), channelTitle(channel) + (marked ? "·" : ""), w,
+                channel == layer.channel, () => selectTone(target, channel)));
         }
-        rows.pushMove(bar(list));
+        rows.pushMove(segments(width, list));
         first += count;
     }
     let distributionRows: Node[] = [];

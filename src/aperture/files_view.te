@@ -36,7 +36,7 @@ import {framePreview} from "./inspector";
 import {panelMotion} from "./motion";
 import {GraphThumbnail, GraphWorkspace, activeGraph, markProjectSaved, assignCompare, chooseGraphSource, dialogStatus,
     nodePreview, openGraphSource, openNameSheet, openGraphParameters, startImageExport, status} from "./session";
-import {windowedRows, action, bar, caption, checkOption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, roundPhoto, rule, spacer} from "./widgets";
+import {windowedRows, action, bar, caption, checkOption, choiceButton, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, roundPhoto, rule, spacer} from "./widgets";
 
 fn countOperations(graph: &ProcessingGraph): string {
     let n = 0;
@@ -335,18 +335,8 @@ fn fileField(key: u64, label: &string, model: &Store<TextEditor>, width: float, 
         background: field, children: parts}).render());
 }
 
-fn fileChoice(key: u64, value: &string, icon: &string, width: float, press: fn(): void, busy: bool = false): Node {
-    const art = icon == "" ? "" : iconPath(icon);
-    const title = clone(value);
-    return (new Button {key: key, value: value, disabled: busy, width: width, height: 40.0, radius: 9.0, background: field,
-        color: ink, onClick: press, drawContent: c => {
-            if art != "" { path(art, c.x + 12.0, c.y + 12.0, 0.67, u32(0), muted, 1.5); }
-            const inset = art == "" ? 12.0 : 38.0;
-            styledText(title, c.x + inset, c.y + 11.0, max(1.0, c.width - inset - 34.0), 14.0, ink, 0, 1);
-            path("M4 8L12 16L20 8", c.x + c.width - 28.0, c.y + 12.0, 0.65, u32(0), muted, 1.6);
-            return Ok(null);
-        }}).render();
-}
+fn fileChoice(key: u64, value: &string, icon: &string, width: float, press: fn(): void, busy: bool = false): Node =>
+    choiceButton(key, value, width, press, false, clone(icon), true, busy);
 
 fn exportChoice(s: &GraphWorkspace, depth: bool, w: float): Node {
     const key = depth ? u64(660016) : u64(660053);
@@ -906,7 +896,7 @@ export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: Fram
                 maxLines: 1, size: 13.0, color: muted}).render(), spacer(), sortChoice]}).render(), gap(small ? 8.0 : 12.0),
         rows,
         gap(16.0), (new Button {key: 660022, value: tr("Импортировать граф"), width: sidebar - 41.0,
-            size: 14.0, height: 38.0, radius: 10.0, background: raised, color: ink, align: Align.Center,
+            size: 14.0, height: 38.0, radius: 10.0, padding: 0.0, background: raised, color: ink, align: Align.Center,
             drawContent: c => {
                 path(iconPath("import"), c.x + c.width * 0.5 - 85.0, c.y + 10.0, 0.75, u32(0), secondary, 1.55);
                 styledText(tr("Импортировать граф"), c.x + 24.0, c.y + 10.5, c.width - 24.0, 14.0, ink, 0, 1, Align.Center);

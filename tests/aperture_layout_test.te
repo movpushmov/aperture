@@ -1,0 +1,106 @@
+import {expect} from "std/testing";
+import {clone} from "std/memory";
+import {Button, Node, Scroll} from "std/ui";
+import {newGraphWorkspace, stopGraphWorkspace, addTool, dismissGraphParameters, openGraphParameters} from "../src/aperture/session";
+import {parameterWindow} from "../src/aperture/inspector";
+import {parameterRowsHeight} from "../src/aperture/parameter-window";
+import {checkOption, choiceButton} from "../src/aperture/widgets";
+
+fn findChild(rows: &Node[], key: u64): Node | null {
+    for (let i = 0; i < rows.length; i += 1) {
+        const found = find(rows[i], key);
+        if found != null { return found; }
+    }
+    return null;
+}
+
+fn find(node: &Node, key: u64): Node | null => match &node {
+    Node.Button(b) => b.key == key ? clone(node) : null,
+    Node.Custom(c) => c.key == key ? clone(node) : null,
+    Node.TextInput(i) => i.key == key ? clone(node) : null,
+    Node.Slider(s) => s.key == key ? clone(node) : null,
+    Node.Shared(layer) => find(layer.child(), key),
+    Node.Dialog(dialog) => findChild(dialog.children, key),
+    Node.Column(column) => findChild(column.children, key),
+    Node.Row(row) => findChild(row.children, key),
+    Node.Scroll(scroll) => scroll.key == key ? clone(node) : findChild(scroll.children, key),
+    _ => null,
+};
+
+fn button(window: &Node, key: u64): Button => match find(window, key) {
+    Node.Button(value) => value,
+    _ => panic("Missing settings button"),
+};
+
+fn form(window: &Node): Scroll => match find(window, 770000001) {
+    Node.Scroll(value) => value,
+    _ => panic("Missing form viewport"),
+};
+
+test "A short mask form uses its content height, including wrapped help on Apply Mask" {
+    const kinds = ["range-mask", "apply-mask", "soften-mask"];
+    for (let i = 0; i < kinds.length; i += 1) {
+        const kind = kinds[i];
+        const session = newGraphWorkspace();
+        defer { stopGraphWorkspace(session); }
+        addTool(session, kind);
+        const window = parameterWindow(session, 1000.0, 848.0, 52.0);
+        const body = form(window);
+        expect(body.height == null).toBe(true);
+        const rows = parameterRowsHeight(body.children, 374.0, body.gap);
+        expect(rows > 70.0 && rows < 240.0).toBe(true);
+        if kind != "apply-mask" { expect(find(window, 610242) != null).toBe(true); }
+        expect(find(window, 619023) != null).toBe(true);
+    }
+}
+
+test "The Curves point counter and both numeric fields fit above the footer at 720p and 900p" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    addTool(session, "curves");
+    const sizes = [668.0, 848.0];
+    for (let i = 0; i < sizes.length; i += 1) {
+        const height = sizes[i];
+        const window = parameterWindow(session, 888.0, height, 52.0);
+        const body = form(window);
+        expect(body.height == null).toBe(true);
+        expect(parameterRowsHeight(body.children, 374.0, body.gap) + 136.0 <= height - 32.0).toBe(true);
+        expect(find(window, 693000) != null && find(window, 693001) != null).toBe(true);
+        expect(find(window, 685120) != null && find(window, 685121) != null).toBe(true);
+        expect(find(window, 685100) != null && find(window, 685101) != null).toBe(true);
+        expect(find(window, 685030) != null && find(window, 610243) != null).toBe(true);
+    }
+}
+
+test "Compact tone windows keep inputs reachable without committing, resetting or reprocessing the graph" {
+    const kinds = ["curves", "stretch", "ghs"];
+    for (let i = 0; i < kinds.length; i += 1) {
+        const kind = kinds[i];
+        const session = newGraphWorkspace();
+        defer { stopGraphWorkspace(session); }
+        addTool(session, kind);
+        const before = session.revision.peek();
+        const initial = parameterWindow(session, 680.0, 588.0, 52.0);
+        expect(find(initial, 693000) == null).toBe(true);
+        const toggle = button(initial, 619026);
+        toggle.onClick();
+        const inputs = parameterWindow(session, 680.0, 588.0, 52.0);
+        expect(find(inputs, 693000) != null && find(inputs, 693001) != null).toBe(true);
+        expect(form(inputs).height == null).toBe(true);
+        expect(session.revision.peek()).toBe(before);
+        const back = button(inputs, 619026);
+        back.onClick();
+        expect(find(parameterWindow(session, 680.0, 588.0, 52.0), 693000) == null).toBe(true);
+        toggle.onClick();
+        dismissGraphParameters(session);
+        openGraphParameters(session, 1);
+        expect(session.panel.inputsFor.peek()).toBe(0);
+    }
+}
+
+test "Custom checkboxes and pickers own their padding exactly once" {
+    const check = checkOption(1, "Enabled", 280.0, true, () => {});
+    const menu = choiceButton(2, "Project", 250.0, () => {}, false, "folder", true);
+    expect(button(check, 1).padding).toBe(0.0);
+    expect(button(menu, 2).padding).toBe(0.0);
+}
