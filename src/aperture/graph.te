@@ -9,7 +9,7 @@ import {Map} from "std/maps";
 import {absFloat, isFinite, max, min} from "std/math";
 import {clone, replace} from "std/memory";
 import {isFullyQualified} from "std/path";
-import {indexOf, toString, trim, utf8} from "std/text";
+import {indexOf, toLowerCase, toString, trim, utf8} from "std/text";
 import {batchJson, parseBatchJson} from "../batch_manifest";
 import {validPluginId} from "../plugins/bundle";
 import {processByCommand} from "../processes";
@@ -298,8 +298,8 @@ export fn toolName(kind: &string): string => match kind {
     "image" => "Изображение",
     "remove-stars" => "Удаление звёзд",
     "background" => "Коррекция фона",
-    "stretch" => "Растяжение",
-    "curves" => "Кривые",
+    "stretch" => "Hist",
+    "curves" => "Curves",
     "star-mask" => "Маска звёзд",
     "range-mask" => "Маска диапазона",
     "apply-mask" => "Применить маску",
@@ -309,6 +309,50 @@ export fn toolName(kind: &string): string => match kind {
     "soften-mask" => "Уточнение маски",
     _ => { const index = signalIndex(kind); index >= 0 ? signalTools[index].title : "Операция" },
 };
+
+// Display names can change without altering operation IDs, recipes or
+// the commands stored in projects and extension manifests.
+export fn transformTitle(kind: &string): string => match kind {
+    "stretch" => "Histogram Transform",
+    "curves" => "Curves Transform",
+    _ => "",
+};
+
+export fn toolMatches(kind: &string, query: &string): bool {
+    if query == "" { return true; }
+    // Keep old searches working after changing the UI language.
+    const aliases = match kind {
+        "stretch" => "ht histogram transformation histogramtransform levels " + "гистограмма растяжение стретч",
+        "curves" => "ct curves transformation curvestransform tone curve " + "кривые курвы",
+        "remove-stars" => "removestars star_mask background",
+        "apply-mask" => "apply mask applymask " + "применить маску применение маски",
+        "soften-mask" => "blur feather " + "размытие растушёвка",
+        _ => "",
+    };
+    const label = toolName(kind);
+    return indexOf(toLowerCase(tr(label) + " " + label + " " + kind + " " + aliases), query, 0) >= 0;
+}
+
+fn legacyTransformTitle(kind: &string, title: &string): bool =>
+    (kind == "stretch" && (title == "Растяжение" || title == "Stretch")) ||
+    (kind == "curves" && title == "Кривые");
+
+export fn stepTitle(step: &GraphStep): string {
+    if step.title != "" && !legacyTransformTitle(step.kind, step.title) { return step.title; }
+    return step.kind == "builtin" ? step.command : tr(toolName(step.kind));
+}
+
+// Authored levels and curves evaluate their channel maps. The scalar is
+// meaningful only in older recipes that predate those maps.
+export fn stepUsesAmount(step: &GraphStep): bool =>
+    step.settings.tones == null && step.kind != "builtin" && step.kind != "ghs";
+
+export fn defaultExposedStep(steps: &GraphStep[]): int {
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+        if stepUsesAmount(steps[i]) { return i; }
+    }
+    return -1;
+}
 
 export fn toolDefaults(kind: &string): NodeSettings => match kind {
     "lrgb-combine" => new NodeSettings {value: 1.0},
@@ -1023,9 +1067,9 @@ export fn upgradeGraph(old: &ProcessingGraph): Result<ProcessingGraph, string> {
     return Ok(graph);
 }
 
-// Earlier v2 projects tagged the advanced Range Mask result as a plain
-// image. Repair just that producer's generated image on import, before
-// validating links. Never infer a mask from a user title or file name.
+// Update generated results on import, before validating links. Earlier
+// v2 projects tagged advanced Range Mask results as plain images. Use
+// producer IDs, never a user title or file name, to identify their type.
 export fn upgradeToolResults(graph: &mut ProcessingGraph) {
     if graph.nodes.length > maximumGraphNodes || graph.edges.length > maximumGraphEdges { return; }
     let rows = Map<int,int>.make();
@@ -1037,6 +1081,12 @@ export fn upgradeToolResults(graph: &mut ProcessingGraph) {
         if from < 0 || to < 0 || graph.nodes[to].kind != "image" { continue; }
         if graph.nodes[from].kind == "builtin" && graph.nodes[from].command == "range-mask" && graph.nodes[to].command == "" {
             graph.nodes[to].command = "mask";
+        }
+        const kind = graph.nodes[from].kind;
+        const title = graph.nodes[from].title;
+        if legacyTransformTitle(kind, title) {
+            if graph.nodes[to].title == title { graph.nodes[to].title = toolName(kind); }
+            graph.nodes[from].title = toolName(kind);
         }
     }
 }
@@ -1061,6 +1111,7 @@ export fn upgradeProject(input: GraphProject): Result<GraphProject, string> {
 // extension name or user-supplied project title is never a catalog key.
 export fn nodeLabel(node: &GraphNode): string {
     if node.kind == "custom" || node.kind == "plugin" || node.definition != null { return node.title; }
+    if legacyTransformTitle(node.kind, node.title) { return toolName(node.kind); }
     if node.kind != "image" && node.title != toolName(node.kind) { return node.title; }
     return tr(node.title);
 }

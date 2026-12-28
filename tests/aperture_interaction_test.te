@@ -4,7 +4,7 @@ import { clone, read, share, write, same } from "std/memory";
 import { Canvas, Event, EventKind, UiRect } from "std/ui";
 import { newViewportPointer, trackViewportPointer } from "../src/viewport_geometry";
 import { processParameter } from "../src/process_field";
-import { changeGraphZoom, zoomLabel, handleGraph, graphCanvas, trackGraphSockets } from "../src/aperture/canvas";
+import { changeGraphZoom, zoomLabel, handleGraph, graphCanvas, nodeReadout, nodeSummary, trackGraphSockets } from "../src/aperture/canvas";
 import {
     GraphNavigation,
     activeGraph,
@@ -12,7 +12,7 @@ import {
     newGraphWorkspace,
     publishGraph
 } from "../src/aperture/session";
-import { GraphEdge, GraphNode, NodeSettings } from "../src/aperture/graph";
+import { GraphEdge, GraphNode, NodeSettings, toolName, transformTitle, nodeLabel, toolMatches } from "../src/aperture/graph";
 
 fn input(kind: int, x: float, y: float): Event => new Event {
     kind: kind,
@@ -379,6 +379,61 @@ fn paint(node: &Node, canvas: &Canvas): Result<null, string> {
         _ => {},
     }
     return Err("Missing graph canvas");
+}
+
+test "Tone cards show short names, reserve sockets for wiring and show their full name only on body hover" {
+    const kinds = ["stretch", "curves"];
+    const labels = ["Hist", "Curves"];
+    const titles = ["Histogram Transform", "Curves Transform"];
+    const old = ["Растяжение", "Кривые"];
+    for (let i = 0; i < kinds.length; i += 1) {
+        const session = newGraphWorkspace();
+        defer { stopGraphWorkspace(session); }
+        session.reducedMotion.value = true;
+        session.studio.prefs.value.minimap = false;
+        session.studio.prefs.value.hints = true;
+        let graph = activeGraph(session);
+        let node = new GraphNode {id: 7, kind: kinds[i], title: old[i], settings: new NodeSettings {value: 0.83}};
+        expect(toolName(kinds[i])).toBe(labels[i]);
+        expect(nodeLabel(node)).toBe(labels[i]);
+        expect(nodeReadout(node)).toBe("");
+        expect(nodeSummary(node)).toBe(titles[i]);
+        node.settings.tones = [];
+        expect(nodeReadout(node)).toBe("");
+        node.title = "My transform";
+        expect(nodeLabel(node)).toBe("My transform");
+        node.title = labels[i];
+        appendOperation(graph, node);
+        publishGraph(session, graph, false, true);
+        session.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+        const canvas = new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: false};
+        const view = graphCanvas(session, newViewportPointer(), 900.0, 700.0);
+        paint(view, canvas)?;
+        const scene = read(session.scene, value => value.revision);
+        const generation = session.revision.peek();
+        let event = input(EventKind.PointerMove, 569.0, 396.0);
+        event.key = 0;
+        trackGraphSockets(session, event, true);
+        expect(session.link.peek().hintId).toBe(7);
+        expect(session.link.peek().hot.id).toBe(0);
+        expect(transformTitle(kinds[i])).toBe(titles[i]);
+        event.x += 8.0;
+        trackGraphSockets(session, event, true);
+        paint(view, canvas)?;
+        expect(read(session.scene, value => value.revision)).toBe(scene);
+        expect(session.revision.peek()).toBe(generation);
+        trackGraphSockets(session, event, false);
+        expect(session.link.peek().hintId).toBe(0);
+        trackGraphSockets(session, event, true);
+        expect(session.link.peek().hintId).toBe(7);
+        changeGraphZoom(session, 900.0, 700.0, 1.2);
+        expect(session.link.peek().hintId).toBe(0);
+    }
+    expect(toolMatches("stretch", "растяжение")).toBe(true);
+    expect(toolMatches("stretch", "гистограмма")).toBe(true);
+    expect(toolMatches("stretch", "histogram transform")).toBe(true);
+    expect(toolMatches("curves", "кривые")).toBe(true);
+    expect(toolMatches("apply-mask", "apply mask")).toBe(true);
 }
 
 test "Rendered graph reuses its scene across wheel samples and hit tests and refreshes on report changes" {

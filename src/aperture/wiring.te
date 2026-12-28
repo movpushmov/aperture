@@ -12,6 +12,7 @@ export struct Socket {id: int = 0; lane: int = 0; port: string = "";}
 export struct Link {
     start: Socket = new Socket {};
     hot: Socket = new Socket {};
+    hintId: int = 0;
     x: float = 0.0; y: float = 0.0;
     downX: float = 0.0; downY: float = 0.0;
     pressed: bool = false; moved: bool = false;

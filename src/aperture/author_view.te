@@ -5,6 +5,7 @@ import {graphLabel} from "./graph";
 import {reportFailure} from "../diagnostics";
 import {editorLineCount, chainLayout, chainSlot, chainGap, chainCenter, chainOffset, chainHit} from "./author_layout";
 import {signalIndex, signalTools, signalValue} from "./signal_tools";
+import {numberText} from "./values";
 import {absFloat, max, min, round} from "std/math";
 import {clone, read, write} from "std/memory";
 import {fileName} from "std/path";
@@ -15,13 +16,10 @@ import {accent, activeWire, blue, field, green, header, ink, muted, outline, pap
 import {supportsImage} from "../plugins/admission";
 import {addControl, removeControl, makePrimary, addPluginStep, addStep, buildNode, changeEditorMode, leavePage, removeStep, selectSource} from "./author";
 import {grid} from "./canvas";
-import {GraphStep, maskResult, stepLabel, toolName} from "./graph";
+import {GraphStep, maskResult, stepLabel, stepTitle as stepName, stepUsesAmount, toolMatches, toolName, transformTitle} from "./graph";
 import {panelMotion} from "./motion";
 import {fromGraph, GraphWorkspace} from "./session";
 import {action, bar, caption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, rule, spacer} from "./widgets";
-
-fn stepName(step: &GraphStep): string =>
-    step.title != "" ? step.title : step.kind == "builtin" ? step.command : tr(toolName(step.kind));
 
 const palette = ["background", "stretch", "curves", "star-mask", "detail", "deconvolution", "denoise"];
 
@@ -98,7 +96,7 @@ fn graphParts(s: &GraphWorkspace, width: float, h: float): Node {
     let rows: Node[] = [];
     for (let i = 0; i < tools.length; i += 1) {
         const kind = tools[i];
-        if query != "" && indexOf(toLowerCase(tr(toolName(kind))), query, 0) < 0 { continue; }
+        if !toolMatches(kind, query) { continue; }
         rows.pushMove(paletteChoice(u64(640020) + u64(i), tr(toolName(kind)), kind, w, () => addStep(target, kind)));
     }
     const plugins = s.plugins.value;
@@ -222,15 +220,19 @@ fn innerGraph(s: &GraphWorkspace, w: float, h: float): Node {
                 const inset = (n > 2 ? 14.0 : 16.0) * k;
                 const left = x + inset;
                 const title = stepName(op);
-                const label = op.kind == "stretch" ? tr("Интенсивность") : tr("Сила");
                 const barWidth = g.card - inset * 2.0;
                 const trackY = y + g.halfHeight - 22.0 * k;
+                if transformTitle(op.kind) != "" || !stepUsesAmount(op) {
+                    path(iconPath(op.kind), left, y - 11.0 * k, 0.9 * k, u32(0), accent, 1.65);
+                    styledText(title, left + 28.0 * k, y - 10.0 * k, barWidth - 28.0 * k, 15.4 * k, ink, 0, 1);
+                    continue;
+                }
                 path(iconPath(op.kind), left, top + inset, 0.83 * k, u32(0), accent, 1.65);
                 styledText(title, left + 27.0 * k, top + inset, barWidth - 27.0 * k,
                     (n > 2 ? 14.0 : 15.4) * k, ink, 0, 1);
                 const digits = signalValue(op.kind, op.settings.value);
                 const digitsWidth = (signalIndex(op.kind) >= 0 ? 65.0 : 43.0) * k;
-                styledText(label, left, y - 3.0 * k, barWidth - digitsWidth, 13.0 * k, secondary, 0, 1);
+                styledText(tr("Сила"), left, y - 3.0 * k, barWidth - digitsWidth, 13.0 * k, secondary, 0, 1);
                 styledText(digits, left, y - 3.0 * k, barWidth, 13.0 * k, secondary, 0, 1, Align.End);
                 rect(left, trackY, barWidth, 3.4 * k, 1.7 * k, outline);
                 rect(left, trackY, value * barWidth, 3.4 * k, 1.7 * k, activeWire);
@@ -423,6 +425,9 @@ fn portRow(width: float, title: &string, format: &string, output: bool): Node {
     ]}).render();
 }
 
+fn amountText(step: &GraphStep): string =>
+    transformTitle(step.kind) != "" ? numberText(step.settings.value) : signalValue(step.kind, step.settings.value);
+
 fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
     const a = &s.studio;
     const target = clone(s);
@@ -453,45 +458,49 @@ fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
             const primary = a.exposed.value == index;
             if edit { rows.pushMove(bar([glyph(op.kind, 18.0, accent), caption(stepName(op), 16.0, ink)])); }
             else { rows.pushMove(operationMenu(s, w)); }
-            if primary && !edit { rows.pushMove(fieldEditor(640042, tr("Параметр"), a.parameter, w)); }
-            const parameter = stepLabel(op.kind);
-            rows.pushMove(bar([(new Text {value: edit ? parameter : tr("По умолчанию"), width: w - 104.0, size: 13.0, color: secondary}).render(),
-                (new Text {value: signalValue(op.kind, op.settings.value), width: 98.0, size: 13.0, color: secondary, align: Align.End}).render()]));
-            const tool = signalIndex(op.kind);
-            if tool >= 0 { rows.pushMove(caption(tr(signalTools[tool].note), 12.0, muted, false, 4)); }
-            let low = 0.0;
-            let high = 1.0;
-            if op.kind == "plugin" {
-                const plugins = s.plugins.value;
-                for (let i = 0; i < plugins.length; i += 1) {
-                    if plugins[i].manifest.id != op.command { continue; }
-                    const parameter = clone(plugins[i].manifest.parameter);
-                    if parameter != null {
-                        low = max(parameter.minimum, min(0.0, op.settings.value));
-                        high = min(parameter.maximum, max(2.0, op.settings.value * 2.0));
-                        if low >= high { low = parameter.minimum; high = parameter.maximum; }
+            if !stepUsesAmount(op) {
+                rows.pushMove(caption(tr("Значения операций заданы внутри ноды."), 13.0, muted, false, 2));
+            } else {
+                if primary && !edit { rows.pushMove(fieldEditor(640042, tr("Параметр"), a.parameter, w)); }
+                const parameter = stepLabel(op.kind);
+                rows.pushMove(bar([(new Text {value: edit ? parameter : tr("По умолчанию"), width: w - 104.0, size: 13.0, color: secondary}).render(),
+                    (new Text {value: amountText(op), width: 98.0, size: 13.0, color: secondary, align: Align.End}).render()]));
+                const tool = signalIndex(op.kind);
+                if tool >= 0 { rows.pushMove(caption(tr(signalTools[tool].note), 12.0, muted, false, 4)); }
+                let low = 0.0;
+                let high = 1.0;
+                if op.kind == "plugin" {
+                    const plugins = s.plugins.value;
+                    for (let i = 0; i < plugins.length; i += 1) {
+                        if plugins[i].manifest.id != op.command { continue; }
+                        const parameter = clone(plugins[i].manifest.parameter);
+                        if parameter != null {
+                            low = max(parameter.minimum, min(0.0, op.settings.value));
+                            high = min(parameter.maximum, max(2.0, op.settings.value * 2.0));
+                            if low >= high { low = parameter.minimum; high = parameter.maximum; }
+                        }
                     }
                 }
+                const stepStore = clone(a.steps);
+                rows.pushMove(frameSlider(a.slider, new Slider {key: 640043, label: parameter, width: w, min: low, max: high,
+                    step: 0.01, value: min(high, max(low, op.settings.value)), accent: accent, track: field,
+                    onChange: value => { reportFailure(stepStore.update(ops => { if index < ops.length { ops[index].settings.value = round(value * 100.0) / 100.0; } })); }}));
+                if !primary {
+                    rows.pushMove(action(640044, tr("Сделать основным параметром"), w, () => makePrimary(target, index)));
+                }
+                if edit && primary { rows.pushMove(fieldEditor(640042, tr("Название параметра"), a.parameter, w)); }
             }
-            const stepStore = clone(a.steps);
-            rows.pushMove(frameSlider(a.slider, new Slider {key: 640043, label: tr("Сила"), width: w, min: low, max: high,
-                step: 0.01, value: min(high, max(low, op.settings.value)), accent: accent, track: field,
-                onChange: value => { reportFailure(stepStore.update(ops => { if index < ops.length { ops[index].settings.value = round(value * 100.0) / 100.0; } })); }}));
-            if !primary {
-                rows.pushMove(action(640044, tr("Сделать основным параметром"), w, () => makePrimary(target, index)));
-            }
-            if edit && primary { rows.pushMove(fieldEditor(640042, tr("Название параметра"), a.parameter, w)); }
             const controls = a.groupControls.value;
             const exposed = a.exposed.value;
-            if edit || !primary || controls.length > 0 {
+            if exposed >= 0 && (edit || !primary || controls.length > 0) {
                 rows.pushMove(rule(w));
                 rows.pushMove(caption(edit ? tr("Внешние параметры") : tr("Основной параметр"), 14.0, ink));
-                if exposed >= 0 && exposed < steps.length {
+                if exposed < steps.length && stepUsesAmount(steps[exposed]) {
                     const base = &steps[exposed];
                     const field = clone(a.parameter);
                     rows.pushMove(bar([glyph(base.kind, 16.0), jsxNode(() => menuItem(640071, field.value.text(), w - 103.0,
                         () => { target.studio.selected.value = exposed; })), spacer(),
-                        caption(signalValue(base.kind, base.settings.value), 13.0, secondary)]));
+                        caption(amountText(base), 13.0, secondary)]));
                 }
             }
             for (let i = 0; i < controls.length; i += 1) {
@@ -507,7 +516,11 @@ fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
             if primary && controls.length == 0 && edit {
                 rows.pushMove(menuItem(640073, tr("Скрыть внешний параметр"), w, () => { target.studio.exposed.value = -1; }));
             }
-            if exposed >= 0 && controls.length + 1 < steps.length {
+            let adjustable = 0;
+            for (let i = 0; i < steps.length; i += 1) {
+                if stepUsesAmount(steps[i]) { adjustable += 1; }
+            }
+            if exposed >= 0 && controls.length + 1 < adjustable {
                 rows.pushMove((new Button {key: 640050, value: tr("Добавить параметр"), width: w, height: 28.0, padding: 0.0, size: 13.0, color: accent, background: u32(0), onClick: () => addControl(target)}).render());
             }
 

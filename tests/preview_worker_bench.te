@@ -4,6 +4,7 @@ import {configureRuntime} from "../src/aperture/resources";
 // Add --sources with a prefix followed by 510 numbered FITS files to measure import responsiveness.
 // Add --queue to measure a 33-node graph, --large-queue for 511 nodes and a small FITS.
 // Add --capacity with a small FITS (e.g. 320x320) to exercise eviction and A/B.
+// Add --masks to finish an edit before its frame and mask become available.
 import {args, stopGroup} from "std/process";
 import {canonicalize, writeBytes} from "std/fs";
 import {createFile, TempOptions} from "std/fs/temp";
@@ -17,7 +18,7 @@ import {toString} from "std/text";
 import {monotonicNanos} from "std/time";
 import {UiPoint} from "std/ui";
 import {isGraphWorker, runGraphWorker} from "../src/aperture/worker";
-import {GraphNode, GraphEdge, NodeSettings} from "../src/aperture/graph";
+import {GraphNode, GraphEdge, NodeSettings, appendOperation, connectGraph} from "../src/aperture/graph";
 import {PreviewNav} from "../src/aperture/preview-nav";
 import {GraphToolHover, GraphWorkspace, activeGraph, assignCompare, setCompareMode, checkDraft, hideToolHint, newGraphWorkspace, nodePreview,
     acceptFrames, cancelSourceScan, openGraphSources, publishGraph, resetGraph, refreshGraphPreview, runGraph, selectGraphNode, openGraphParameters, setPreviewNavigation, showToolHint, stopGraphWorkspace,
@@ -133,6 +134,48 @@ async fn checkQueue(s: GraphWorkspace, count: int): Result<null, string> {
         return Err("Cached graph published intermediate work or reloaded an image");
     }
     eprint("No queued or intermediate reports, no image reloads");
+    return Ok(null);
+}
+
+async fn maskDraft(path: string): Result<null, string> {
+    const scope = createScope();
+    defer { const _ = scope.dispose(); }
+    const s = scoped<GraphWorkspace>(scope, () => newGraphWorkspace());
+    defer { stopGraphWorkspace(s); }
+    s.studio.prefs.value.backend = 1;
+    s.studio.prefs.value.threads = 1;
+    s.studio.prefs.value.disk = false;
+    s.studio.prefs.value.livePreview = true;
+    let graph = activeGraph(s);
+    graph.nodes.pushMove(new GraphNode {id: 1, kind: "source", title: "Field", path: path, settings: new NodeSettings {}});
+    const mask = appendOperation(graph, new GraphNode {id: 2, kind: "range-mask", title: "Mask", settings: new NodeSettings {value: 0.1}});
+    appendOperation(graph, new GraphNode {id: 4, kind: "denoise", title: "Denoise", settings: new NodeSettings {}});
+    connectGraph(graph, 1, 2, "image")?;
+    connectGraph(graph, 1, 4, "image")?;
+    connectGraph(graph, mask, 4, "mask")?;
+    graph.selected = 4;
+    publishGraph(s, graph, false, true);
+    syncParameters(s);
+    openGraphParameters(s, 4);
+    // Withhold the report until the debounce has expired. Avoid depending on
+    // the machine being slower than the timer to reproduce the race.
+    s.parameters.value.radius = 5.5;
+    checkDraft(s);
+    (await ownFuture(settled(clone(s))))?;
+    for (let i = 0; i < 100; i += 1) { checkDraft(s); }
+    if s.draftTask.peek() != null || s.draftImage.peek() != null { return Err("Polled an unavailable mask"); }
+    runGraph(s);
+    (await ownFuture(settled(clone(s))))?;
+    const revision = s.revision.peek();
+    if nodePreview(s, mask) == null { return Err("Missing mask: " + s.notice.peek()); }
+    checkDraft(s);
+    (await ownFuture(settled(clone(s))))?;
+    if s.draftImage.peek() == null || s.draftKey.peek() != s.draftSignature.peek() || s.parameters.peek().radius != 5.5 {
+        return Err("Lost edit when the mask arrived: " + s.draftError.peek());
+    }
+    for (let i = 0; i < 100; i += 1) { checkDraft(s); }
+    if s.draftTask.peek() != null || s.revision.peek() != revision { return Err("Resubmitted a completed draft"); }
+    eprint("Deferred mask draft resumed once with the final radius");
     return Ok(null);
 }
 
@@ -361,12 +404,15 @@ async fn main(): int {
     match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; }, }
     const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
     if isGraphWorker(input) { return runGraphWorker(input); }
+    if input.length == 2 && input[1] == "--masks" {
+        return match await ownFuture(maskDraft(input[0])) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+    }
     if input.length == 2 && input[1] == "--sources" {
         return match await ownFuture(probeSources(input[0])) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
     }
     const capacity = input.length == 2 && input[1] == "--capacity";
     const large = input.length == 2 && input[1] == "--large-queue";
     const queue = large || (input.length == 2 && input[1] == "--queue");
-    if !capacity && !queue && input.length != 1 { eprint("Supply a test FITS file and optional --capacity, --queue or --large-queue"); return 1; }
+    if !capacity && !queue && input.length != 1 { eprint("Supply a test FITS file and optional --capacity, --queue, --large-queue or --masks"); return 1; }
     return match await ownFuture(probe(input[0], capacity, queue, large)) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
 }

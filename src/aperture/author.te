@@ -16,7 +16,7 @@ import {parseValue, probeBundle} from "../plugins/runner";
 import {compileChannel, gainSource, wasmInstructions} from "./compiler";
 import {store} from "std/reactivity";
 import {ParameterEditor} from "./studio_state";
-import {updateResult, maskResult, stepLabel, ExternalParameter, parameterValues, toolName, GraphStep, NodeDefinition, nodeIndex, toolDefaults, validateGraph} from "./graph";
+import {updateResult, maskResult, stepLabel, defaultExposedStep, stepUsesAmount, ExternalParameter, parameterValues, toolName, GraphStep, NodeDefinition, nodeIndex, toolDefaults, validateGraph} from "./graph";
 import {LibraryNode, useWasmNode, useLibraryNode} from "./library";
 import {channelBundle, installDelivery, nodeBytes, readDelivery} from "./packages";
 import {GraphWorkspace, activeGraph, fromGraph, cancelTask, currentGraphNode, dialogStatus, groupedSteps, invalidate,
@@ -126,7 +126,9 @@ export fn editSelection(s: &GraphWorkspace) {
         Ok(ops) => {
             openAuthor(s, 0);
             s.studio.selected.value = ops.length - 1;
-            s.studio.exposed.value = ops.length - 1;
+            const exposed = defaultExposedStep(ops);
+            s.studio.exposed.value = exposed;
+            if exposed >= 0 { resetEditor(s.studio.parameter, stepLabel(ops[exposed].kind)); }
             s.studio.steps.value = ops;
         },
         Err(error) => { s.notice.value = error; },
@@ -153,7 +155,7 @@ export fn addControl(s: &GraphWorkspace) {
     if a.exposed.value < 0 { makePrimary(s, index); return; }
     for (let n = 0; n < ops.length; n += 1) {
         const at = (index + n) % ops.length;
-        if at == a.exposed.value { continue; }
+        if at == a.exposed.value || !stepUsesAmount(ops[at]) { continue; }
         let found = false;
         for (let j = 0; j < fields.length; j += 1) { if fields[j].step == at { found = true; } }
         if found { continue; }
@@ -179,7 +181,7 @@ export fn makePrimary(s: &GraphWorkspace, index: int) {
     const a = &s.studio;
     const old = a.exposed.value;
     const steps = a.steps.value;
-    if index < 0 || index >= steps.length { return; }
+    if index < 0 || index >= steps.length || !stepUsesAmount(steps[index]) { return; }
     if old < 0 { resetEditor(a.parameter, stepLabel(steps[index].kind)); }
     let fields = a.groupControls.value;
     for (let i = 0; i < fields.length; i += 1) {
@@ -238,7 +240,10 @@ export fn removeStep(s: &GraphWorkspace) {
             exposed = fields[0].step;
             s.studio.parameter.value = fields[0].label.value;
             fields.splice(0, 1);
-        } else { exposed = next; }
+        } else {
+            exposed = next >= 0 && stepUsesAmount(steps[next]) ? next : defaultExposedStep(steps);
+            if exposed >= 0 { resetEditor(s.studio.parameter, stepLabel(steps[exposed].kind)); }
+        }
     } else if exposed > at { exposed -= 1; }
     s.studio.groupControls.value = fields;
     s.studio.exposed.value = exposed;

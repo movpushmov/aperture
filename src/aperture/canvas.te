@@ -1,5 +1,5 @@
 import {tr} from "../localization";
-import {nodeLabel} from "./graph";
+import {nodeLabel, transformTitle} from "./graph";
 import {CanvasIndex, Diagram, occupiedPort, visibleResultRows, updateCanvasIndex} from "./canvas-index";
 import {Preferences} from "./studio_state";
 import {wire, wireVisible} from "./graph-wire";
@@ -132,6 +132,8 @@ export fn zoomLabel(session: &GraphWorkspace, width: float, height: float): stri
 }
 
 export fn navigateGraph(session: &GraphWorkspace, nav: GraphNavigation) {
+    // A zoom can move the hovered card without another pointer event.
+    if session.link.peek().hintId != 0 { reportFailure(session.link.update(link => { link.hintId = 0; })); }
     session.nav.value = nav;
     requestRedraw();
 }
@@ -269,6 +271,8 @@ export fn nodeSummary(node: &GraphNode): string {
     if node.kind == "source" { return sourceDisplay(node); }
     if node.kind == "image" { return tr("Обработанный снимок"); }
     if requiresMask(node.kind) { return tr("Кадр") + " × " + tr("Маска"); }
+    const transform = transformTitle(node.kind);
+    if transform != "" { return transform; }
     if node.settings.tones != null { return node.kind == "stretch" ? tr("Уровни каналов") : tr("Кривые каналов"); }
     if node.kind == "snr" { return tr("Веса SNR²"); }
     if node.kind == "ghs" { return tr("Гиперболическое"); }
@@ -302,8 +306,8 @@ fn port(x: float, y: float, color: u32, opacity: float, mask: bool) {
     }
 }
 
-fn readout(node: &GraphNode): string {
-    if requiresMask(node.kind) { return ""; }
+export fn nodeReadout(node: &GraphNode): string {
+    if requiresMask(node.kind) || transformTitle(node.kind) != "" || node.settings.tones != null { return ""; }
     if node.kind == "deconvolution" { return toString(node.settings.iterations) + tr(" ит."); }
     if node.kind == "soften-mask" { return numberText(node.settings.radius) + " px"; }
     if node.kind == "plugin" || (node.kind == "custom" && (node.settings.value < -1.0 || node.settings.value > 1.0)) {
@@ -314,6 +318,7 @@ fn readout(node: &GraphNode): string {
     if definition != null && definition.kind == "group" {
         const steps = clone(definition.steps) ?? [];
         if definition.exposed < 0 || definition.exposed >= steps.length { return ""; }
+        if steps[definition.exposed].settings.tones != null { return ""; }
         return signalValue(steps[definition.exposed].kind, node.settings.value);
     }
     return signalValue(node.kind, node.settings.value);
@@ -522,7 +527,8 @@ fn drawCard(canvas: &Canvas, results: &CanvasResults, scene: &CanvasScene, posit
         styledText(nodeLabel(node), x + 24.0 * scale, area.y + 9.0 * scale, width - 20.0 * scale, 14.0 * scale, text, 0, 1);
     } else {
         path(iconPath(node.kind), x, area.y + 16.0 * scale, 1.16 * scale, u32(0), color, 1.45);
-        styledText(readout(node), x + 30.0 * scale, area.y + 20.0 * scale, width - 30.0 * scale, 15.6 * scale, color, 0, 1, Align.End);
+        const amount = nodeReadout(node);
+        if amount != "" { styledText(amount, x + 30.0 * scale, area.y + 20.0 * scale, width - 30.0 * scale, 15.6 * scale, color, 0, 1, Align.End); }
         const label = nodeLabel(node);
         styledText(label, x, area.y + 69.0 * scale, width, (label.length >= 14 ? 14.4 : 16.5) * scale, text, 0, 1);
     }
@@ -944,6 +950,9 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
             paintNodes(session, canvas, data, pose, view, compare, link, scene, reduced, glow, now, moving);
         }
         if moving { endZoomTiles(); }
+        if link.hintId != 0 && prefs.hints && !moving && !dragging && session.modal.peek() == "" {
+            drawTransformHint(canvas, data, scene, view, link.hintId);
+        }
         if prefs.minimap {
             // The minimap has no result labels or thumbnails. A worker
             // progress update changes the cards, but not the map texture.
@@ -1004,8 +1013,27 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
     drawLink(graph, view, canvas, scene, link);
 }
 
-fn findSocket(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event, start: &Socket,
-    scene: &CanvasScene | null): Socket {
+// Paint above the retained graph texture. Pointer motion inside one card
+// must not invalidate that texture or move the tooltip with each sample.
+fn drawTransformHint(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasScene, view: &ViewGeometry, id: int) {
+    const at = nodeIndex(graph, id);
+    if at < 0 || (view.focusId != 0 && !scene.focus.visible[at]) { return; }
+    const title = transformTitle(graph.nodes[at].kind);
+    if title == "" { return; }
+    const box = screenCard(scene, at, view);
+    const width = min(canvas.width - 16.0, title == "Histogram Transform" ? 166.0 : 146.0);
+    const x = max(canvas.x + 8.0, min(canvas.x + canvas.width - width - 8.0, box.x + (box.width - width) * 0.5));
+    const y = box.y >= canvas.y + 45.0 ? box.y - 38.0 : box.y + box.height + 8.0;
+    if y < canvas.y || y + 30.0 > canvas.y + canvas.height || width < 100.0 { return; }
+    rect(x, y, width, 30.0, 9.0, surface);
+    strokeRect(x, y, width, 30.0, 9.0, 1.0, outline);
+    styledText(title, x + 5.0, y + 7.0, width - 10.0, 12.5, ink, 0, 1, Align.Center);
+}
+
+struct PointerTarget {socket: Socket = new Socket {}; hintId: int = 0;}
+
+fn findTarget(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event, start: &Socket,
+    scene: &CanvasScene | null): PointerTarget {
     for (let i = graph.nodes.length - 1; i >= 0; i -= 1) {
         const node = &graph.nodes[i];
         const area = scene == null ? card(view, node) : screenCard(scene, i, view);
@@ -1013,15 +1041,18 @@ fn findSocket(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], ev
             event.y < area.y - 16.0 || event.y > area.y + area.height + 16.0 { continue; }
         if view.focusId != 0 && !(scene != null ? scene.focus.visible[i] : focusMember(graph, view.focusId, node.id)) { continue; }
         const site = socketAt(graph, node, area, reverse[i], event.x, event.y, start);
-        if site.id != 0 { return site; }
-        if includes(area, event.x, event.y) { break; }
+        if site.id != 0 { return new PointerTarget {socket: site}; }
+        if includes(area, event.x, event.y) {
+            if start.id == 0 && transformTitle(node.kind) != "" { return new PointerTarget {hintId: node.id}; }
+            break;
+        }
     }
-    return new Socket {};
+    return new PointerTarget {};
 }
 
 export fn cancelLink(session: &GraphWorkspace) {
     const link = session.link.value;
-    if link.start.id != 0 || link.hot.id != 0 { session.link.value = new Link {}; requestRedraw(); }
+    if link.start.id != 0 || link.hot.id != 0 || link.hintId != 0 { session.link.value = new Link {}; requestRedraw(); }
 }
 
 fn finishLink(session: &GraphWorkspace, from: &Socket, to: &Socket) {
@@ -1053,38 +1084,41 @@ fn pressSocket(session: &GraphWorkspace, event: &Event, site: Socket) {
 
 // Hit-test the exact geometry that was drawn. No graph clone, layout or
 // edge search on pointer motion, including folded and focused views.
-fn presentedSocket(session: &GraphWorkspace, event: &Event, canvas: &Canvas, start: &Socket): Socket {
+fn presentedTarget(session: &GraphWorkspace, event: &Event, canvas: &Canvas, start: &Socket): PointerTarget {
     const revision = session.layoutRevision.peek();
     const shown = read(session.camera, camera => clone(camera.shown));
     if shown != null && read(session.scene, scene => scene.layoutRevision == revision) {
         const view = geometry(shown, new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0}, canvas);
-        return fromGraph<Socket>(session, graph => readWith(session.scene, graph, (scene, data) =>
-            findSocket(data, view, scene.reverse, event, start, scene)));
+        return fromGraph<PointerTarget>(session, graph => readWith(session.scene, graph, (scene, data) =>
+            findTarget(data, view, scene.reverse, event, start, scene)));
     }
     let graph = activeGraph(session);
     const view = presentedCamera(session, graph, canvas);
     let index = new CanvasIndex {};
     updateCanvasIndex(index, graph, 0);
-    return findSocket(graph, view, reversedPorts(graph, index, null), event, start, null);
+    return findTarget(graph, view, reversedPorts(graph, index, null), event, start, null);
 }
 
 fn trackSockets(session: &GraphWorkspace, event: &Event, canvas: &Canvas) {
     let link = session.link.value;
     if link.pressed && (absFloat(event.x - link.downX) > 4.0 || absFloat(event.y - link.downY) > 4.0) { link.moved = true; }
     if event.kind == EventKind.PointerUp && !link.pressed { return; }
-    const site = presentedSocket(session, event, canvas, link.start);
+    const target = presentedTarget(session, event, canvas, link.start);
+    const site = &target.socket;
     if event.kind == EventKind.PointerUp {
         if link.moved { finishLink(session, link.start, site); return; }
         link.pressed = false;
     }
     const active = link.start.id != 0;
-    const changed = !sameSocket(site, link.hot);
+    const changed = target.hintId != link.hintId || !sameSocket(site, link.hot);
     if !active && !changed { return; }
     if changed {
         const start = clone(link.start);
+        const endpoint = clone(site);
         link.error = active && site.id != 0 && site.id != start.id ?
-            fromGraph<string>(session, graph => linkProblem(graph, start, site)) : "";
-        link.hot = site;
+            fromGraph<string>(session, graph => linkProblem(graph, start, endpoint)) : "";
+        link.hot = endpoint;
+        link.hintId = target.hintId;
     }
     link.x = event.x;
     link.y = event.y;
@@ -1101,12 +1135,16 @@ export fn trackGraphSockets(session: &GraphWorkspace, event: &Event, overGraph: 
         cancelLink(session);
         return;
     }
-    if event.kind != EventKind.PointerMove || event.key != 0 { return; }
-    if !overGraph {
+    if event.kind != EventKind.PointerMove { return; }
+    if !overGraph || overParameters(session.panel, event.x, event.y) {
         const state = session.link.value;
-        if state.hot.id != 0 { reportFailure(session.link.update(value => { value.hot = new Socket {}; value.error = ""; })); requestRedraw(); }
+        if state.hot.id != 0 || state.hintId != 0 {
+            reportFailure(session.link.update(value => { value.hot = new Socket {}; value.hintId = 0; value.error = ""; }));
+            requestRedraw();
+        }
         return;
     }
+    if event.key != 0 { return; }
     const canvas = read(session.lastCanvas, last => clone(last));
     if canvas != null { trackSockets(session, event, canvas); }
 }
@@ -1134,8 +1172,8 @@ fn hitGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeomet
             centerX: view.bounds.x + x * view.bounds.width, centerY: view.bounds.y + y * view.bounds.height});
     }
     const link = session.link.value;
-    const site = findSocket(graph, view, reverse, event, link.start, scene);
-    if link.start.id != 0 || site.id != 0 { return GraphHit.Port(site); }
+    const target = findTarget(graph, view, reverse, event, link.start, scene);
+    if link.start.id != 0 || target.socket.id != 0 { return GraphHit.Port(clone(target.socket)); }
     const first = session.studio.rangeStart.value;
     const branch = selectedBranch(graph, first);
     if branch.length > 1 {
@@ -1591,7 +1629,7 @@ fn storedGraph(canvas: &Canvas, diagram: &Diagram, zoom: float, center: &UiPoint
         styledText(terminal ? (input ? tr("Вход") : tr("Выход")) : nodeLabel(node), x + 28.0 * k, y,
             a.width - (terminal ? 42.0 : 46.0) * k, (terminal ? 13.8 : 15.5) * k, ink, 0, 1);
         if !terminal {
-            const amount = readout(node);
+            const amount = nodeReadout(node);
             const label = node.kind == "star-mask" ? tr("Порог") : node.kind == "deconvolution" ? tr("Итерации") :
                 node.kind == "custom" ? node.definition?.parameter ?? "" : stepLabel(node.kind);
             const sw = (amount.length > 4 ? 65.0 : 42.0) * k;

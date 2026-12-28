@@ -1,6 +1,6 @@
 import {frameSlider, SliderSample} from "./slider";
 import {tr} from "../localization";
-import {nodeLabel} from "./graph";
+import {nodeLabel, stepTitle} from "./graph";
 import {signalIndex, signalTools, signalValue} from "./signal_tools";
 import {numberText, intensityText} from "./values";
 import {Field} from "std/forms";
@@ -407,7 +407,7 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float,
             let names = "";
             for (let i = 0; i < steps.length; i += 1) {
                 if i != 0 { names += "  +  "; }
-                names += steps[i].title == "" ? tr(toolName(steps[i].kind)) : steps[i].title;
+                names += stepTitle(steps[i]);
             }
             rows.pushMove(caption(names, 13.0, muted, false, 4));
             rows.pushMove(action(610249, tr("Открыть внутренний граф"), width, () => openAuthor(target, 0, true)));

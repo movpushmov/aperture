@@ -28,7 +28,7 @@ import {Diagram} from "./canvas-index";
 import {grid, shelfCanvas, templateCanvas, prepareDiagram, drawGraphStamp} from "./canvas";
 import {addTemplate, readShelf, readTemplate, saveTemplate, templateGraph} from "./documents";
 import {addTool, cancelTask, fromBook, fromGraph, firstProjectSource, prepareProjectSave, projectLabels, shownResult, writeProjectRequest} from "./session";
-import {producesMask} from "./graph";
+import {producesMask, stepTitle, stepUsesAmount, transformTitle} from "./graph";
 import {nodeBytes} from "./packages";
 import {isImage, appendOperation, GraphStep, maskResult, stepLabel, NodeSettings, GraphNode, GraphEdge, blankGraph, NodeDefinition, toolName, ProcessingGraph, nodeIndex, projectExtension, maximumProjectBytes, validNodeTitle} from "./graph";
 import {exportBits, imageSuffix, withFileSuffix} from "./image_export";
@@ -169,7 +169,7 @@ fn finishFile(s: &GraphWorkspace, kind: &string, path: &string): Result<null, st
         const op = &ops[at];
         const label = stepLabel(op.kind);
         const def = new NodeDefinition {id: trim(s.nodeId.value.text()), name: trim(s.nodeName.value.text()), kind: "group",
-            mask: maskResult(ops[ops.length - 1].kind), exposed: keep ? at : -1, parameter: label, initial: op.settings.value, steps: clone(ops)};
+            mask: maskResult(ops[ops.length - 1].kind), exposed: keep && stepUsesAmount(op) ? at : -1, parameter: label, initial: op.settings.value, steps: clone(ops)};
         writeBytesAtomic(path, nodeBytes(def, [])?, AtomicWriteMode.CreateNew)?;
     } else if kind == "export-graph" || kind == "save-template" {
         let graph = activeGraph(s);
@@ -309,7 +309,7 @@ fn branchDiagram(ops: &GraphStep[], width: float, title: &Store<TextEditor>, sel
     for (let i = 0; i < ops.length; i += 1) {
         const id = input + 1;
         branch.edges.pushMove(new GraphEdge {from: input, to: id});
-        input = appendOperation(branch, new GraphNode {id: id, kind: ops[i].kind, title: toolName(ops[i].kind),
+        input = appendOperation(branch, new GraphNode {id: id, kind: ops[i].kind, title: stepTitle(ops[i]),
             settings: clone(ops[i].settings), x: float(id - 1) * 226.0});
     }
     branch.selected = selected * 2 + 2;
@@ -509,19 +509,24 @@ fn nodeExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, ops: &Graph
     for (let i = 0; i < ops.length; i += 1) {
         const step = &ops[i];
         const at = i;
-        const label = step.title == "" ? tr(toolName(step.kind)) : step.title;
-        const value = stepLabel(step.kind) + " · " + signalValue(step.kind, step.settings.value);
-        controls.pushMove((new Button {key: u64(662000) + u64(i), value: label + " · " + value, width: w, height: 21.0,
+        const label = stepTitle(step);
+        const value = transformTitle(step.kind) != "" || !stepUsesAmount(step) ? "" :
+            stepLabel(step.kind) + " · " + signalValue(step.kind, step.settings.value);
+        controls.pushMove((new Button {key: u64(662000) + u64(i), value: value == "" ? label : label + " · " + value, width: w, height: 21.0,
             padding: 0.0, radius: 5.0, background: u32(0), focusColor: outline,
             onClick: () => { target.studio.exposed.value = at; }, drawContent: c => {
-                styledText(label, c.x, c.y + 2.0, c.width * 0.49, 14.0, ink, 0, 1);
-                styledText(value, c.x + c.width * 0.5, c.y + 2.0, c.width * 0.5, 13.0, muted, 0, 1, Align.End);
+                styledText(label, c.x, c.y + 2.0, value == "" ? c.width : c.width * 0.49, 14.0, ink, 0, 1);
+                if value != "" { styledText(value, c.x + c.width * 0.5, c.y + 2.0, c.width * 0.5, 13.0, muted, 0, 1, Align.End); }
                 return Ok(null);
             }}).render());
     }
     const controlsHeight: float = min(87.0, float(controls.length) * 33.0 - 12.0);
     rows.pushMove((new Column {width: w, gap: 16.0, children: [rule(w),
         (new Scroll {key: 660033, width: w, height: controlsHeight, padding: 0.0, gap: 12.0, children: controls}).render()]}).render());
+    if !stepUsesAmount(ops[selected]) {
+        rows.pushMove(caption(tr("Значения операций заданы внутри ноды."), 13.0, muted, false, 2));
+        return;
+    }
     const checked = s.studio.savePreview.value;
     rows.pushMove(checkOption(660034, tr("Вывести «") + stepLabel(ops[selected].kind) + tr("» в параметры ноды"),
         w, checked, () => { target.studio.savePreview.value = !checked; }));

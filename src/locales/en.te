@@ -494,6 +494,12 @@ fn addGraph(messages: &mut Map<string, string>) {
     messages.set("Коррекция фона", "Background correction");
     messages.set("Растяжение", "Stretch");
     messages.set("Кривые", "Curves");
+    messages.set("Кривые по точкам", "Curves by points");
+    messages.set("Маска диапазона (расш.)", "Range mask (advanced)");
+    messages.set("гистограмма растяжение стретч", "histogram stretch levels");
+    messages.set("кривые курвы", "curves tone curve");
+    messages.set("применить маску применение маски", "apply mask multiply");
+    messages.set("размытие растушёвка", "blur feathering");
     messages.set("Маска звёзд", "Star mask");
     messages.set("Применить маску", "Apply Mask");
     messages.set("Размытие (σ)", "Blur (σ)");

@@ -43,7 +43,7 @@ import {SourceInput, SourceScan, scanSources, orderChannels, canStack, suggested
 import {Socket, Link} from "./wiring";
 import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
     ProcessingGraph, arrangeGraph, blankGraph, blankProject, connectGraph, disconnectGraph, graphInput, groupMembers, parameterValues, stepSettings,
-    maskResult, producesMask, requiresMask, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
+    maskResult, producesMask, requiresMask, defaultExposedStep, stepLabel, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
     removeGraphNode, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
 import {FoldOffset, FocusLayout, CameraMotion, GraphAppearance, cameraMoving} from "./graph_motion";
 import {suggestedImageName} from "./image_export";
@@ -134,6 +134,7 @@ export struct CanvasScene {
 
 struct DraftActivity {
     seen: u64 = 0;
+    awaitingInputs: bool = false;
     delay: InteractionDelay = new InteractionDelay {};
 }
 
@@ -631,10 +632,15 @@ async fn executeGraph(session: GraphWorkspace, target: int, cache: string, revis
             // branch to merge. A cached run usually has all its textures too.
             if complete { session.report.value = report; }
             else { session.report.value = mergeGraphReports(report, initial); }
-            // A draft may have run before the newly connected source was
-            // ready. Retry it through the regular input debounce just once.
-            if draftEnabled(session) && session.draftKey.peek() == "inputs-changed" {
-                write(session.draftActivity, state => { state.seen = 0; });
+            // A draft can finish its debounce before the frame or its mask
+            // arrives. Rearm only that draft, once per published result.
+            if draftEnabled(session) {
+                write(session.draftActivity, state => {
+                    if state.awaitingInputs {
+                        state.awaitingInputs = false;
+                        state.seen = 0;
+                    }
+                });
             }
             if cached && session.previewNav.peek().factor <= 1.0 { refreshAvailablePreview(session); }
             else { refreshGraphPreview(session); }
@@ -1257,6 +1263,7 @@ async fn renderDraft(session: GraphWorkspace): null {
     const version = session.draftInputs.peek();
     write(session.draftActivity, state => {
         state.seen = version;
+        state.awaitingInputs = false;
         state.delay = new InteractionDelay {};
     });
     const key = session.draftSignature.peek();
@@ -1270,7 +1277,11 @@ async fn renderDraft(session: GraphWorkspace): null {
     if key == session.draftKey.peek() { reportFailure(session.draftTask.set(null)); return null; }
     let draft = match draftSources(session) {
         value: DraftSources => value,
-        null => { reportFailure(session.draftTask.set(null)); return null; },
+        null => {
+            write(session.draftActivity, state => { state.awaitingInputs = true; });
+            reportFailure(session.draftTask.set(null));
+            return null;
+        },
     };
     draft.node.settings = match readParameters(session) {
         Ok(settings) => settings, Err(_) => { reportFailure(session.draftTask.set(null)); return null; },
@@ -1411,7 +1422,7 @@ fn inputsChanged(session: &GraphWorkspace, id: int) {
         flushSlider(session.studio.slider);
         if pendingParameters(session) {
             clearDraft(session);
-            session.draftKey.value = "inputs-changed";
+            session.draftKey.value = session.panel.baseline.peek();
             return;
         }
     }
@@ -2173,10 +2184,12 @@ fn saveGroupNode(session: &GraphWorkspace): Result<null, string> {
     const graph = activeGraph(session);
     const compare = session.compare.value;
     const steps = groupedSteps(graph, compare.a, graph.selected)?;
-    const exposed = steps.length - 1;
-    const initial = steps[exposed].settings.value;
+    const exposed = defaultExposedStep(steps);
+    const initial = exposed < 0 ? 0.5 : steps[exposed].settings.value;
+    const label = exposed < 0 ? tr("Значение") : stepLabel(steps[exposed].kind);
+    const mask = maskResult(steps[steps.length - 1].kind);
     const entry = new LibraryNode {definition: new NodeDefinition {kind: "group", id: trim(session.nodeId.value.text()),
-        name: trim(session.nodeName.value.text()), mask: maskResult(steps[exposed].kind), steps: steps, exposed: exposed, initial: initial}};
+        name: trim(session.nodeName.value.text()), mask: mask, steps: steps, exposed: exposed, parameter: label, initial: initial}};
     installLibraryNode(entry)?;
     showLibrary(session);
     session.notice.value = tr("Последовательность сохранена в библиотеке");

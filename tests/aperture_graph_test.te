@@ -17,6 +17,7 @@ import {runOperation, validateNodeCode} from "../src/aperture/operations";
 import {NamedImage} from "../src/image_views";
 import {processGraphFrame} from "../src/aperture/evaluate";
 import {availableImages, disconnectGraph, groupStep, inputPorts, missingInputs, producesMask, upgradeProject} from "../src/aperture/graph";
+import {defaultExposedStep, stepTitle} from "../src/aperture/graph";
 
 fn operation(id: int, kind: &string): GraphNode =>
     new GraphNode {id: id, kind: kind, title: kind, settings: new NodeSettings {}};
@@ -136,6 +137,38 @@ test "Advanced Range Mask results from v2 projects are reusable without changing
     connectGraph(restored, mask, 5, "mask")?;
     connectGraph(restored, 4, 5, "image")?;
     validateGraph(restored)?;
+}
+
+test "Renamed transforms retain old recipes and never export an ineffective strength for an authored curve" {
+    let graph = new ProcessingGraph {title: "Legacy transforms", nodes: [], edges: []};
+    let stretch = operation(1, "stretch");
+    stretch.title = "Растяжение";
+    stretch.settings.value = 0.42;
+    appendOperation(graph, stretch);
+    let curve = operation(3, "curves");
+    curve.title = "Кривые";
+    curve.settings.tones = [];
+    appendOperation(graph, curve);
+    graph.nodes[3].title = "Nebula detail";
+    let legacy = operation(5, "builtin");
+    legacy.command = "histogram";
+    legacy.title = "Гистограмма";
+    legacy.arguments = ["rgb", "0", "0.5", "1", "0", "1"];
+    appendOperation(graph, legacy);
+    const project = upgradeProject(new GraphProject {version: 2, title: "Test", graphs: [graph]})?;
+    const nodes = &project.graphs[0].nodes;
+    expect(nodes[0].title).toBe("Hist");
+    expect(nodes[1].title).toBe("Hist");
+    expect(nodes[0].kind).toBe("stretch");
+    expect(nodes[0].settings.value).toBe(0.42);
+    expect(nodes[2].title).toBe("Curves");
+    expect(nodes[3].title).toBe("Nebula detail");
+    expect(nodes[4].command).toBe("histogram");
+    expect(runOperation(nodes[4], sampleImage(), [])?.samples[1]).toBe(f32(0.25));
+    const fixed = new GraphStep {kind: "curves", title: "Кривые", settings: new NodeSettings {tones: []}};
+    expect(stepTitle(fixed)).toBe("Curves");
+    expect(defaultExposedStep([clone(fixed)])).toBe(-1);
+    expect(defaultExposedStep([new GraphStep {kind: "exposure", settings: new NodeSettings {}}, fixed])).toBe(0);
 }
 
 test "A required mask waits for both inputs, fans out to protected edits and invalidates dependent cache entries" {
@@ -462,6 +495,34 @@ test "A selected mask is exportable as a terminal operation, a second external i
     expect(groupMembers(graph, 1, 2)?.length).toBe(2);
     expect(groupMembers(graph, 2, 1)?.length).toBe(2);
     expect(groupMembers(graph, 1, 3)).toBeErr();
+}
+
+test "The portable mask example uses the same frame and weights for selective Curves and Apply Mask" {
+    const stored = readTemplate("examples/Aperture-Masks.agraph")?;
+    expect(stored.nodes[0].path).toBe("");
+    const temp = createDirectory(new TempOptions {prefix: "aperture-example-"})?;
+    defer { const _ = temp.cleanup(); }
+    const input = join(temp.path(), "field.fits")?;
+    let data: f32[] = [];
+    for (let i = 0; i < 32 * 16; i += 1) {
+        data.push(i % 32 < 16 ? f32(0.01) : f32(0.35));
+    }
+    saveFits(input, new Image {width: 32, height: 16, channels: 1, samples: data, cards: []}, AtomicWriteMode.CreateNew)?;
+    const graph = transferGraph(stored, input, 0)?;
+    expect(graphInput(graph, 6, "image")).toBe(3);
+    expect(graphInput(graph, 6, "mask")).toBe(5);
+    expect(graphInput(graph, 8, "image")).toBe(3);
+    expect(graphInput(graph, 8, "mask")).toBe(5);
+    const cache = openBatchCache(canonicalize(temp.path())?)?;
+    const report = evaluateGraph(graph, 0, cache, _progress => Ok(null))?;
+    expect(report.failed).toBe(0);
+    const hist = loadBatchArtifact(artifact(report, 3)?)?;
+    const curves = loadBatchArtifact(artifact(report, 7)?)?;
+    const applied = loadBatchArtifact(artifact(report, 9)?)?;
+    expect(curves.samples[0]).toBe(hist.samples[0]);
+    expect(applied.samples[0]).toBe(f32(0.0));
+    expect(curves.samples[31] > hist.samples[31]).toBe(true);
+    expect(applied.samples[31]).toBe(hist.samples[31]);
 }
 
 test "All starter graphs export without paths and render RGB data with the expected mask branches" {

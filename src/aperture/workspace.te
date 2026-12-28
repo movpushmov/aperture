@@ -26,7 +26,7 @@ import {trackGraphSockets, grid, changeGraphZoom, navigateGraph, graphCanvas, no
 import {ToolDemo, toolDemoHeight, toolDemoView} from "./demo";
 import {openNameSheet, shownResult} from "./session";
 import {inputChoices, socketName} from "./wiring";
-import {graphInput, GraphNode, apertureName, imagePorts, portLabel, nodeIndex, toolName} from "./graph";
+import {graphInput, GraphNode, apertureName, imagePorts, portLabel, nodeIndex, toolName, toolMatches, transformTitle} from "./graph";
 import {suggestedComposition, sourceLabelText, sourceName, sourceDisplay} from "./sources";
 import {inspectorPane, parameterWindow} from "./inspector";
 import {panelMotion} from "./motion";
@@ -354,7 +354,11 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
 const railTools = ["background", "stretch", "curves", "remove-stars", "detail", "library"];
 
 fn railKey(index: int): u64 => u64(610130) + u64(index);
-fn railTitle(kind: &string): string => kind == "library" ? tr("Библиотека нод") : tr(toolName(kind));
+fn railTitle(kind: &string): string {
+    if kind == "library" { return tr("Библиотека нод"); }
+    const title = transformTitle(kind);
+    return title == "" ? tr(toolName(kind)) : title;
+}
 
 const railLeft = 16.0;
 const railWidth = 54.0;
@@ -584,7 +588,7 @@ fn libraryList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[
     first = true;
     for (let i = 0; i < tools.length; i += 1) {
         const kind = tools[i];
-        if indexOf(toLowerCase(tr(toolName(kind)) + " " + kind + (kind == "curves" ? " ct curves transformation" : kind == "stretch" ? " ht histogram transformation" : kind == "remove-stars" ? " removestars star_mask background" : "")), query, 0) < 0 { continue; }
+        if !toolMatches(kind, query) { continue; }
         if first { rows.pushMove(caption(tr("Инструменты"))); first = false; }
         rows.pushMove(bar([glyph(kind, 17.0, muted), menuItem(u64(611000) + u64(i), tr(toolName(kind)), width - 30.0, () => addTool(target, kind))]));
     }
@@ -602,9 +606,13 @@ fn libraryList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[
     const builtins = builtInProcesses();
     for (let i = 0; i < builtins.length; i += 1) {
         const choice = clone(builtins[i]);
-        if indexOf(toLowerCase(tr(choice.name) + " " + choice.name + " " + choice.command), query, 0) < 0 { continue; }
+        // Keep the command executable for existing graphs and the CLI.
+        if choice.command == "histogram" { continue; }
+        const label = choice.command == "range-mask" ? tr("Маска диапазона (расш.)") :
+            choice.command == "curves" ? tr("Кривые по точкам") : tr(choice.name);
+        if indexOf(toLowerCase(label + " " + choice.name + " " + choice.command), query, 0) < 0 { continue; }
         if first { rows.pushMove(caption(tr("Штатные процессы"))); first = false; }
-        rows.pushMove(bar([glyph("builtin", 17.0, muted), menuItem(u64(611250) + u64(i), tr(choice.name), width - 30.0, () => addBuiltin(target, choice))]));
+        rows.pushMove(bar([glyph("builtin", 17.0, muted), menuItem(u64(611250) + u64(i), label, width - 30.0, () => addBuiltin(target, choice))]));
     }
     if rows.length == 0 { rows.pushMove(caption(tr("Ноды не найдены"))); }
     rows.pushMove(rule(width));
