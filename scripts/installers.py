@@ -121,6 +121,7 @@ def make_wxs(app, number):
     add(product, 'Property', Id='MsiLogging', Value='voicewarmupx')
     add(product, 'Condition', Message='Enable Windows Installer rollback before upgrading Aperture.').text = (
         'NOT WIX_UPGRADE_DETECTED OR NOT (RollbackDisabled OR DISABLEROLLBACK)')
+    add(product, 'Binary', Id='ApertureRecovery', SourceFile='recovery.dll')
     add(product, 'Media', Id='1', Cabinet='aperture.cab', EmbedCab='yes')
     add(product, 'Icon', Id='Aperture.ico', SourceFile='Aperture/Resources/aperture.ico')
     add(product, 'Property', Id='ARPPRODUCTICON', Value='Aperture.ico')
@@ -162,6 +163,16 @@ def digest(path):
 # Retire the old registration only after committing the new product.
 # Stable component IDs let Windows keep every shared file during retirement.
 upgrade_condition = 'WIX_UPGRADE_DETECTED AND NOT Installed'
+# Immediate planning passes a transaction ID to the deferred backup and
+# its corresponding rollback and commit actions. No paths come from MSI
+# properties, the command line or the installed filesystem.
+recovery_condition = '(WIX_UPGRADE_DETECTED OR (Installed AND REINSTALL)) AND NOT REMOVE'
+recovery_actions = (
+    ('AperturePlan', 1),                      # DLL
+    ('ApertureRestore', 1 + 1024 + 2048 + 256),  # deferred, system, rollback
+    ('ApertureBackup', 1 + 1024 + 2048),
+    ('ApertureCommit', 1 + 1024 + 2048 + 512),   # deferred, system, commit
+)
 repair_condition = 'Installed AND NOT REMOVE AND NOT REINSTALL AND NOT ADDLOCAL AND NOT ADDSOURCE AND NOT PATCH'
 
 
@@ -172,12 +183,16 @@ def msi_rows(package, table):
 
 def check_transaction(rows):
     actions = {action: (condition, int(seq)) for action, condition, seq in rows}
-    order = ('InstallInitialize', 'ProcessComponents', 'InstallFiles', 'CreateShortcuts',
+    order = ('CostFinalize', 'ApertureMenu', 'InstallValidate', 'InstallInitialize', *(a for a, _ in recovery_actions), 'ProcessComponents', 'InstallFiles', 'CreateShortcuts',
              'RegisterProduct', 'PublishProduct', 'InstallFinalize', 'RemoveExistingProducts')
     if not all(actions[a][1] < actions[b][1] for a, b in zip(order, order[1:])):
         raise ValueError('Unsafe Windows Installer upgrade sequence')
+    if actions['ApertureMenu'][0] != 'ALLUSERS':
+        raise ValueError('Start menu location must match the installation scope')
     if actions['RemoveExistingProducts'][0] != upgrade_condition:
         raise ValueError('Missing upgrade guard')
+    if any(actions[name][0] != recovery_condition for name, _ in recovery_actions):
+        raise ValueError('Unsafe Windows Installer backup guard')
     condition, seq = actions['RepairAperture']
     if condition != repair_condition or not 0 < seq < actions['CostInitialize'][1]:
         raise ValueError('Missing same-version repair')
@@ -195,12 +210,25 @@ def finalize_msi(package):
         "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) "
         "VALUES ('RepairAperture', 51, 'REINSTALL', 'ALL')",
         sequence + f"('RepairAperture', '{repair_condition}', 799)",
+        "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) "
+        "VALUES ('ApertureMenu', 1, 'ApertureRecovery', 'ApertureMenu')",
+        sequence + "('ApertureMenu', 'ALLUSERS', 1100)",
     ]
+    for seq, (name, kind) in enumerate(recovery_actions, start=1501):
+        queries += [
+            "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) "
+            f"VALUES ('{name}', {kind}, 'ApertureRecovery', '{name}')",
+            sequence + f"('{name}', '{recovery_condition}', {seq})",
+        ]
     run('msibuild', package, *(arg for query in queries for arg in ('-q', query)))
+    actions = {row[0]: row[1:4] for row in msi_rows(package, 'CustomAction')}
+    for name, kind in (('ApertureMenu', 1), *recovery_actions):
+        if actions.get(name) != [str(kind), 'ApertureRecovery', name]:
+            raise ValueError(f'Invalid MSI recovery action {name}')
     check_transaction(msi_rows(package, 'InstallExecuteSequence'))
 
 
-def snapshot_list(app):
+def recovery_paths(app):
     # Only known payload paths may be copied into Program Files during
     # recovery. Do not traverse the user's tree or import untrusted paths.
     files = []
@@ -208,9 +236,17 @@ def snapshot_list(app):
     for entry in sorted(app.rglob('*')):
         rel = entry.relative_to(app)
         name = str(rel).replace('/', '\\')
-        if not name.isascii() or any(c in name for c in '"!$\r\n') or len(name) > 200:
+        if (not name.isascii() or not name.isprintable() or len(name) > 200 or
+                any(c in name for c in '"!$<>:?*|') or entry.is_symlink() or
+                any(part.endswith((' ', '.')) or '\\' in part for part in rel.parts) or
+                not (entry.is_dir() or entry.is_file())):
             raise ValueError('Unsafe installer recovery path')
         (directories if entry.is_dir() else files).append(name)
+    return directories, files
+
+
+def snapshot_list(app):
+    directories, files = recovery_paths(app)
     lines = ['; Generated from the verified MSI payload, never from the installed tree.']
     for names, operation in [(directories, 'ProtectDirectory'), (files, 'ProtectFile')]:
         for name in names:
@@ -218,7 +254,22 @@ def snapshot_list(app):
     return '\n'.join(lines) + '\n'
 
 
+def recovery_header(app):
+    folders, files = recovery_paths(app)
+    declarations = []
+    for key, items in [('directories', folders), ('files', files)]:
+        names = ['    L"' + item.replace('\\', '\\\\') + '",' for item in items]
+        declarations.append('static const wchar_t *const ' + key + '[] = {\n' +
+                            '\n'.join(names) + '\n};\n')
+    return ''.join(declarations)
+
+
 def make_msi(app, number, work):
+    (work / 'payload.h').write_text(recovery_header(app), encoding='ascii')
+    run(os.getenv('APERTURE_MINGW_CC', 'x86_64-w64-mingw32-gcc'),
+        '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-s', '-I.',
+        root / 'windows/installer-recovery.c', '-o', 'recovery.dll', '-lmsi', '-lshell32', '-lole32',
+        cwd=work)
     make_wxs(app, number).write(work / 'install.wxs', encoding='UTF-8', xml_declaration=True)
     run('wixl', '-a', 'x64', '-o', 'Aperture.msi', 'install.wxs', cwd=work)
     finalize_msi(work / 'Aperture.msi')

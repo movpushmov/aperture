@@ -68,6 +68,9 @@ class Installers(TestCase):
         self.assertEqual(3, plan.count('Call ProtectFile'))
         self.assertIn('Aperture.exe', plan)
         self.assertIn(r'Resources\.standard-library.json', plan)
+        plan = installers.recovery_header(app)
+        self.assertIn('L"Aperture.exe"', plan)
+        self.assertIn(r'L"Resources\\.standard-library.json"', plan)
         (app / 'unsafe$0').touch()
         with self.assertRaises(ValueError):
             installers.snapshot_list(app)
@@ -76,6 +79,9 @@ class Installers(TestCase):
         actions = ['CostInitialize', 'InstallInitialize', 'ProcessComponents', 'InstallFiles',
                    'CreateShortcuts', 'RegisterProduct', 'PublishProduct', 'InstallFinalize']
         rows = [(name, '', 100 * (i + 1)) for i, name in enumerate(actions)]
+        rows.extend([('CostFinalize', '', 130), ('ApertureMenu', 'ALLUSERS', 150), ('InstallValidate', '', 180)])
+        rows.extend((name, installers.recovery_condition, 210 + i)
+                    for i, (name, _) in enumerate(installers.recovery_actions))
         repair = ('RepairAperture', installers.repair_condition, 99)
         retire = ('RemoveExistingProducts', installers.upgrade_condition, 900)
         installers.check_transaction(rows + [repair, retire])
@@ -84,6 +90,24 @@ class Installers(TestCase):
                 installers.check_transaction(rows + [repair, unsafe])
         with self.assertRaises(ValueError):
             installers.check_transaction(rows + [('RepairAperture', 'Installed', 99), retire])
+
+        for target, _ in (('ApertureMenu', 1), *installers.recovery_actions):
+            invalid = [(a, '' if a == target else c, i) for a, c, i in rows]
+            with self.assertRaises(ValueError):
+                installers.check_transaction(invalid + [repair, retire])
+
+    def test_backup_only_uses_literal_package_paths(self):
+        app = self.temp / 'Aperture'
+        app.mkdir()
+        for name in ['bad:name', 'quoted"', 'wild*', 'file?', 'file.', 'end ', 'line\nfeed', 'bad\\dir']:
+            path = app / name
+            path.touch()
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                installers.recovery_header(app)
+            path.unlink()
+        (app / 'shortcut').symlink_to(self.temp)
+        with self.assertRaises(ValueError):
+            installers.recovery_header(app)
 
     def test_container_signatures(self):
         for suffix, marker in [('exe', b'MZ'), ('deb', b'!<arch>\n'), ('dmg', b'koly'),

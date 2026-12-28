@@ -74,11 +74,11 @@ Each installer is built from the corresponding tested ZIP in dist. Run the insta
 
 | Output | Host | Command |
 | --- | --- | --- |
-| EXE and MSI | Debian 13 with Python, wixl, msitools and NSIS | `python3 scripts/installers.py Windows-x64` |
+| EXE and MSI | Debian 13 with Python, wixl, msitools, NSIS and gcc-mingw-w64-x86-64-win32 | `python3 scripts/installers.py Windows-x64` |
 | DEB | Linux with Python and dpkg-deb | `python3 scripts/installers.py Linux-x64` |
 | DMG | macOS with Python and hdiutil | `python3 scripts/installers.py macOS-arm64` |
 
-The Windows wizard embeds the same MSI offered to managed desktops. Windows Installer owns the files and Start menu shortcut in either case. The release job checks them by installing and removing each variant on a clean Windows runner. Debian installs dependencies through APT and verifies the CLI and compiler before removal. macOS mounts the image read-only, checks the application signature and verifies the Applications shortcut.
+The Windows wizard embeds the same MSI offered to managed desktops. Windows Installer owns the files and Start menu shortcut in either case. The MSI backs up only known package files and the shortcut during a managed upgrade or repair. A rollback restores missing files before discarding the temporary copy. The release job tests each installer on a clean Windows runner, including a deliberate failure after writing files, a missing executable, an upgrade and an uninstall. Debian installs dependencies through APT and verifies the CLI and compiler before removal. macOS mounts the image read-only, checks the application signature and verifies the Applications shortcut.
 
 ## Publish a stable release
 

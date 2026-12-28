@@ -51,7 +51,7 @@ if [[ "$target" = Windows-x64 ]]; then
     docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/src/dist" -w /src \
         -e DEBIAN_FRONTEND=noninteractive -e PYTHONDONTWRITEBYTECODE=1 debian:trixie-slim bash -ec '
         apt-get update -qq
-        apt-get install -y --no-install-recommends python3 wixl msitools nsis
+        apt-get install -y --no-install-recommends python3 wixl msitools nsis gcc-mingw-w64-x86-64-win32
         python3 scripts/installers.py Windows-x64
         python3 scripts/installer_probe.py dist/Aperture-*-Windows-x64.zip dist/installer-checks
     '

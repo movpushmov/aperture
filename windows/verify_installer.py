@@ -49,7 +49,12 @@ def check(archive, fixtures):
                         break
                 raise RuntimeError(f'{file.name} returned {result.returncode}')
 
+        def verify_cleanup():
+            if any(location.parent.glob('Aperture.restore-*')):
+                raise RuntimeError('Aperture left an obsolete installer backup in Program Files')
+
         def verify():
+            verify_cleanup()
             if not exe.is_file() or not shortcut.is_file():
                 raise RuntimeError('Missing installed application or Start menu entry')
             if (location / 'Resources/Installation').read_text().strip() != 'msi':
@@ -86,6 +91,9 @@ def check(archive, fixtures):
             note = location / 'session.aproj'
             note.write_bytes(b'keep this project')
             install(fixtures / ('failure.' + suffix), failure=True)
+            verify_cleanup()
+            if note.read_bytes() != b'keep this project':
+                raise RuntimeError('Failed update modified a user project')
             if not shortcut.exists() or any(p.read_bytes() != data for p, data in original.items()):
                 raise RuntimeError('Interrupted update lost the installed application or shortcut')
             install(file)
