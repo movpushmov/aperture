@@ -1,5 +1,5 @@
 from pathlib import Path
-import concurrent.futures, hashlib, subprocess, sys, json, os
+import concurrent.futures, hashlib, subprocess, sys, json, os, tempfile
 cache = Path(os.environ.get('APERTURE_MSYS_CACHE','pkgs'))
 def fetch(item):
     package,(name,sha)=item
@@ -10,7 +10,15 @@ def fetch(item):
         else: return package
     dest=Path('deps')/package
     dest.mkdir(parents=True,exist_ok=True)
-    subprocess.run(['tar','-C',str(dest),'-xf',str(path),'ucrt64'],check=True)
+    if sys.platform == 'darwin' and path.suffix == '.zst':
+        # macOS bsdtar can close the zstd pipe before the decompressor has
+        # finished. Check each step separately with a seekable temporary file.
+        with tempfile.TemporaryFile(dir=dest) as archive:
+            subprocess.run(['zstd', '-dc', '--', path], stdout=archive, check=True)
+            archive.seek(0)
+            subprocess.run(['tar', '-C', dest, '-xf', '-', 'ucrt64'], stdin=archive, check=True)
+    else:
+        subprocess.run(['tar', '-C', dest, '-xf', path, 'ucrt64'], check=True)
     print('OK',package,flush=True)
 if __name__ == '__main__':
     lock = json.loads(Path('msys.json').read_text())
