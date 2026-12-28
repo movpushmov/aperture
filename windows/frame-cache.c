@@ -8,7 +8,9 @@
 #include <string.h>
 #include <wchar.h>
 
-#define LIMIT 32
+// One read lease per graph node prevents a long chain from evicting the
+// start of the next pass. The pixel budget below is independent of this cap.
+#define LIMIT 512
 #define MIB (1024u * 1024u)
 typedef struct {
     HANDLE file;

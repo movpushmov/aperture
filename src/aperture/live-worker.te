@@ -173,7 +173,7 @@ export fn stopWorkers(pool: &WorkerPool) {
     export async fn dispatchJob(lane: WorkerLane | null, args: string[], directory: string, watch: Shared<JobWatch> | null = null,
         reusable: bool = false, limitMs: int = timeout): Result<null, string> {
         const program = executablePath()?;
-        if lane != null && reuseProcess(reusable && watch == null) {
+        if lane != null && reuseProcess(reusable) {
             const payload = utf8(batchJson(args)? + "\n")?;
             if payload.length <= 65535 {
                 const child = acquire(lane, program);

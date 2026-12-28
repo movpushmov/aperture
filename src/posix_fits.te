@@ -14,6 +14,7 @@ import {resolve} from "./native_symbols";
 }
 
 struct FitsLibrary {
+    watch: u64 = 0;
     hash: u64 = 0;
     load: u64 = 0;
     unpack: u64 = 0;
@@ -26,6 +27,7 @@ let library: FitsLibrary | null = null;
 
 fn functions(handle: u64): Result<FitsLibrary, string> {
     return Ok(new FitsLibrary {
+        watch: match resolve(handle, "ap_watch_files") { Ok(value) => value, Err(_) => u64(0) },
         hash: resolve(handle, "ap_sha256_file")?,
         load: resolve(handle, "ap_fits_read")?,
         unpack: resolve(handle, "ap_fits_unpack")?,
@@ -56,6 +58,13 @@ fn api(): FitsLibrary {
     const loaded = match bindLibrary() { Ok(value) => value, Err(_) => new FitsLibrary {}, };
     library = clone(loaded);
     return loaded;
+}
+
+import native fn enableWatch(fnAddress: Pointer, enabled: int): void from "pointer";
+
+export fn watchInputs(enable: bool) {
+    const control = api().watch;
+    if control != 0 { unsafe enableWatch(unsafe fromAddress(control), enable ? 1 : 0); }
 }
 
 export fn packedReady(): bool => api().load != 0;

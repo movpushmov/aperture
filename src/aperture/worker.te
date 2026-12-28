@@ -275,10 +275,18 @@ fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> 
     return Ok(null);
 }
 
+@cfg(os == "macos" || os == "linux") {
+    import {watchInputs} from "../posix_fits";
+} else {
+    fn watchInputs(enable: bool) {}
+}
+
 export fn runGraphWorker(args: &string[]): int {
     defer { finishWorker(); }
     const ledger = share(new CacheLedger {});
     if args.length == 1 && args[0] == liveFlag {
+        watchInputs(true);
+        defer { watchInputs(false); }
         return serve(job => perform(job, ledger), () => { reportFailure(maintain(ledger)); });
     }
     match perform(args, ledger) { Ok(_) => {}, Err(error) => { eprint(error); return 1; } };
@@ -329,6 +337,7 @@ export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: 
         const kind = &graph.nodes[i].kind;
         if kind == "plugin" || kind == "custom" || kind == "builtin" { replayable = false; break; }
     }
+    const keepWorker = replayable && prefs.reuse;
     writeTextAtomic(input, evaluationPayload(graph, target, prefs)?, AtomicWriteMode.CreateNew)?;
     const watch = share(new JobWatch {last: monotonicNanos(), replayable: replayable});
     const monitor = follow(progress, clone(edits), report => {
@@ -338,7 +347,7 @@ export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: 
         if !report.complete { callback(report); }
     });
     defer { monitor.cancel(); }
-    (await ownFuture(dispatchJob(lane, [workerFlag, input, cache, progress], directory, watch)))?;
+    (await ownFuture(dispatchJob(lane, [workerFlag, input, cache, progress], directory, watch, keepWorker)))?;
     // The result is complete on disk. Stop the poller before yielding, so
     // it cannot decode or publish anything while the final read is deferred.
     monitor.cancel();

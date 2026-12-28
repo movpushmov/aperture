@@ -75,6 +75,10 @@
     "pool/main/m/mbedtls/libmbedcrypto16_3.6.6-0.1~deb13u1_amd64.deb",
     "b38baf2ecaca7b28b3005d34b8108ee9b17681426b20662813995e939aea6dfa"
   ],
+  "libmbedtls-dev": [
+    "pool/main/m/mbedtls/libmbedtls-dev_3.6.6-0.1~deb13u1_amd64.deb",
+    "6aa5f24c353339fa231703a6d9e9061407f67d245644d774b03b7419d29a361f"
+  ],
   "libmbedtls21": [
     "pool/main/m/mbedtls/libmbedtls21_3.6.6-0.1~deb13u1_amd64.deb",
     "9e280505afa5f5aa7034e494e7466c82d8e9af2eb3bf2edf46bab0bd7b62e1ac"

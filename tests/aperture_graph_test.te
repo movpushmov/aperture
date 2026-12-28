@@ -105,10 +105,23 @@ test "Aperture graph preserves signed Float32 and reuses branches after changing
     expect(exact.samples[0]).toBe(f32(-0.375));
     expect(exact.samples[2]).toBe(f32(0.875));
     graph.nodes[1].settings.value = 0.25;
-    const second = evaluateGraph(graph, 0, cache, _progress => Ok(null))?;
+    const second = evaluateGraph(graph, 0, cache, progress => {
+        for (let i = 0; i < progress.results.length; i += 1) {
+            const item = &progress.results[i];
+            if item.state == "queued" || (item.state == "running" && item.id != 2) {
+                return Err("An unchanged branch or image was scheduled for execution");
+            }
+        }
+        return Ok(null);
+    })?;
     expect(second.reused).toBe(3);
     expect(artifact(second, 3)?.sha256).toBe(artifact(first, 3)?.sha256);
     expect(loadBatchArtifact(artifact(second, 4)?)?.samples[0]).toBe(f32(-0.25));
+    const warm = evaluateGraph(graph, 0, cache, progress => {
+        if !progress.complete { return Err("Warm graph emitted an intermediate progress report"); }
+        return Ok(null);
+    })?;
+    expect(warm.reused).toBe(warm.total);
     const selective = evaluateGraph(graph, 3, cache, _progress => Ok(null))?;
     expect(selective.total).toBe(2);
     expect(selective.reused).toBe(2);
@@ -168,7 +181,10 @@ test "Persistent results survive a fresh session and safe eviction never touches
     expect(start.reused).toBe(0);
     const sizes = pruneCache(disk, i64(1073741824), 30)?;
     expect(sizes.count).toBe(2);
-    const next = evaluateGraph(graph, 0, second, _progress => Ok(null), clone(disk), 1, true)?;
+    const next = evaluateGraph(graph, 0, second, progress => {
+        if !progress.complete { return Err("A shared cache hit started a worker"); }
+        return Ok(null);
+    }, clone(disk), 1, true)?;
     expect(next.reused).toBe(3);
     const note = join(disk.objects, "keep.fits")?;
     writeText(note, "foreign")?;

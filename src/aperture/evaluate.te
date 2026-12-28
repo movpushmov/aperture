@@ -165,15 +165,6 @@ fn upstream(graph: &ProcessingGraph, id: int, port: &string, artifacts: &Map<str
     return artifacts.get(keyOf(cable.from, edgeOutput(cable)));
 }
 
-fn sourceArtifact(cache: &EvaluationCache, node: &GraphNode, assets: &mut Map<string,ImageAsset>): Result<BatchArtifact, string> {
-    const asset = loadImageAsset(node.path, assets)?;
-    const index = resolveAssetIndex(asset, node.frame)?;
-    const key = batchRecipeKey("aperture-source-v1", [asset.sha256, toString(index)])?;
-    const hit = reuse(cache, key, producesMask(node));
-    if hit != null { return Ok(hit); }
-    return storeResult(cache, key, readAssetImage(asset, index)?, false);
-}
-
 fn pluginValue(node: &GraphNode): Result<float | null, string> {
     const installed = installedBundle(node.command)?;
     const module = inspectBundle(installed.bytes)?;
@@ -233,8 +224,10 @@ fn processArtifact(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtif
     return storeResult(cache, storageKey, output, producesMask(node));
 }
 
-fn compositeArtifact(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
-    lane: int, artifacts: &Map<string,BatchArtifact>): Result<BatchArtifact, string> {
+struct CompositeJob {parts: string[]; sources: BatchArtifact[]; connected: int; recipe: int; key: string;}
+
+fn compositeJob(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
+    lane: int, artifacts: &Map<string,BatchArtifact>): Result<CompositeJob, string> {
     const missing = missingInputs(graph, node, lane);
     if missing != "" { return Err(tr("Подключите входы ") + missing); }
     const rows = imageInputRows(graph, node);
@@ -253,8 +246,12 @@ fn compositeArtifact(cache: &EvaluationCache, graph: &ProcessingGraph, node: &Gr
     }
     const recipe = filterRecipe(cache.backend, node.kind);
     const key = batchRecipeKey(recipe == 0 ? "aperture-composite-v1" : "aperture-composite-gpu-" + toString(recipe), parts)?;
-    const hit = reuse(cache, key, false);
-    if hit != null { return Ok(hit); }
+    return Ok(new CompositeJob {parts: parts, sources: sources, connected: connected, recipe: recipe, key: key});
+}
+
+fn compositeArtifact(cache: &EvaluationCache, node: &GraphNode, job: &CompositeJob): Result<BatchArtifact, string> {
+    const sources = &job.sources;
+    const key = &job.key;
     if node.kind == "snr" {
         const options = clone(node.settings.snr) ?? new SnrOptions {};
         const combined = integrateSnr(sources.length, options, i => loadBatchArtifact(sources[i]))?;
@@ -262,10 +259,10 @@ fn compositeArtifact(cache: &EvaluationCache, graph: &ProcessingGraph, node: &Gr
     }
     let frames: Image[] = [];
     for (let i = 0; i < sources.length; i += 1) { frames.pushMove(loadBatchArtifact(sources[i])?); }
-    const result = combineImages(node.kind, frames, node.settings.value, connected, node.settings.mode)?;
+    const result = combineImages(node.kind, frames, node.settings.value, job.connected, node.settings.mode)?;
     const actual = filterRecipe(cache.backend, node.kind);
-    const storageKey = actual == recipe ? key : batchRecipeKey(actual == 0 ?
-        "aperture-composite-v1" : "aperture-composite-gpu-" + toString(actual), parts)?;
+    const storageKey = actual == job.recipe ? clone(key) : batchRecipeKey(actual == 0 ?
+        "aperture-composite-v1" : "aperture-composite-gpu-" + toString(actual), job.parts)?;
     return storeResult(cache, storageKey, result, false);
 }
 
@@ -312,32 +309,70 @@ fn branchJob(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
     return Ok(new BranchJob {cache: clone(cache), node: clone(node), input: input, mask: mask});
 }
 
-// On Apple Silicon a local cache hit for a 1–3 MP mono image is usually
-// cheaper than starting a second copy of the editor to verify it.
-@cfg(os == "macos") {
-    const branchProbeBytes = 16 * 1024 * 1024;
-} else {
-    const branchProbeBytes = 4 * 1024 * 1024;
+// Only cache misses reserve a worker slot. A verified source, an image alias
+// and a hit of any size can be published without entering the work queue.
+struct SourceJob {asset: ImageAsset; index: int; key: string;}
+enum Calculation {Source(SourceJob), Composite(CompositeJob), Branch(BranchJob)}
+struct PendingJob {row: int; work: Calculation;}
+
+fn useCached(report: &mut GraphReport, artifacts: &mut Map<string,BatchArtifact>, row: int, hit: BatchArtifact) {
+    const id = report.results[row].id;
+    const lane = report.results[row].lane;
+    if hit.reused { report.reused += 1; }
+    report.finished += 1;
+    artifacts.set(keyOf(id, lane), clone(hit));
+    const state = hit.reused ? "cached" : "ready";
+    report.results[row] = new GraphResult {id: id, lane: lane, state: state, artifact: hit};
 }
 
-// Large checksums still run concurrently. Extensions must go through their
-// normal installed-module checks even for small inputs.
-fn cachedBranch(job: &BranchJob): Result<BatchArtifact[] | null, string> {
-    if !job.cache.reuse || job.input.bytes > branchProbeBytes ||
-        job.node.kind == "plugin" || job.node.kind == "custom" { return Ok(null); }
-    if job.node.kind == "remove-stars" {
-        const keys = starKeys(job.node, job.input)?;
-        const mask = reuse(job.cache, keys.mask, true);
-        if mask == null { return Ok(null); }
-        const sky = reuse(job.cache, keys.sky, false);
-        if sky == null { return Ok(null); }
-        return Ok([mask, sky]);
+fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
+    assets: &mut Map<string,ImageAsset>, artifacts: &mut Map<string,BatchArtifact>,
+    report: &mut GraphReport, row: int, end: int): Result<Calculation | null, string> {
+    if node.kind == "image" {
+        const item = upstream(graph, node.id, "image", artifacts);
+        if item == null { return Err(tr("Исходная ветка не рассчитана")); }
+        useCached(report, artifacts, row, item);
+        return Ok(null);
     }
-    const recipe = filterRecipe(job.cache.backend, job.node.kind, job.mask != null);
-    const key = operationKey(recipe, job.node, job.input, job.mask)?;
-    const hit = reuse(job.cache, key, producesMask(job.node));
-    if hit == null { return Ok(null); }
-    return Ok([hit]);
+    if node.kind == "source" {
+        const asset = loadImageAsset(node.path, assets)?;
+        const index = resolveAssetIndex(asset, node.frame)?;
+        const key = batchRecipeKey("aperture-source-v1", [asset.sha256, toString(index)])?;
+        const hit = reuse(cache, key, producesMask(node));
+        if hit == null { return Ok(Calculation.Source(new SourceJob {asset: asset, index: index, key: key})); }
+        useCached(report, artifacts, row, hit);
+        return Ok(null);
+    }
+    if multiInput(node.kind) {
+        const group = compositeJob(cache, graph, node, 0, artifacts)?;
+        const hit = reuse(cache, group.key, false);
+        if hit == null { return Ok(Calculation.Composite(group)); }
+        useCached(report, artifacts, row, hit);
+        return Ok(null);
+    }
+    const job = branchJob(cache, graph, node, artifacts)?;
+    if !cache.reuse { return Ok(Calculation.Branch(job)); }
+    if node.kind == "remove-stars" {
+        const keys = starKeys(node, job.input)?;
+        let missing = false;
+        for (let i = row; i < end; i += 1) {
+            const mask = report.results[i].lane == 0;
+            const hit = reuse(cache, mask ? keys.mask : keys.sky, mask);
+            if hit == null { missing = true; }
+            else { useCached(report, artifacts, i, hit); }
+        }
+        if missing { return Ok(Calculation.Branch(job)); }
+        return Ok(null);
+    }
+    const recipe = filterRecipe(cache.backend, node.kind, job.mask != null);
+    const key = operationKey(recipe, node, job.input, job.mask)?;
+    const hit = reuse(cache, key, producesMask(node));
+    if hit == null { return Ok(Calculation.Branch(job)); }
+    // Cached results must not suppress validation of installed modules.
+    if node.kind == "custom" { checkGroupPlugins(node)?; }
+    if node.kind == "plugin" { const _ = pluginValue(node)?; }
+    useCached(report, artifacts, row, hit);
+    return Ok(null);
 }
 
 fn processBranch(job: &BranchJob): Result<BatchArtifact[], string> {
@@ -345,16 +380,12 @@ fn processBranch(job: &BranchJob): Result<BatchArtifact[], string> {
     return Ok([processArtifact(job.cache, job.node, job.input, job.mask)?]);
 }
 
-fn compute(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
-    assets: &mut Map<string,ImageAsset>, artifacts: &Map<string,BatchArtifact>): Result<BatchArtifact[], string> {
-    if node.kind == "source" { return Ok([sourceArtifact(cache, node, assets)?]); }
-    if multiInput(node.kind) { return Ok([compositeArtifact(cache, graph, node, 0, artifacts)?]); }
-    if node.kind == "image" {
-        const item = upstream(graph, node.id, "image", artifacts);
-        if item == null { return Err(tr("Исходная ветка не рассчитана")); }
-        return Ok([item]);
-    }
-    return processBranch(branchJob(cache, graph, node, artifacts)?);
+fn compute(cache: &EvaluationCache, node: &GraphNode, work: &Calculation): Result<BatchArtifact[], string> {
+    return match &work {
+        Calculation.Source(job) => Ok([storeResult(cache, job.key, readAssetImage(job.asset, job.index)?, false)?]),
+        Calculation.Composite(job) => Ok([compositeArtifact(cache, node, job)?]),
+        Calculation.Branch(job) => processBranch(job),
+    };
 }
 
 // Independent unary operations use the same executable as the graph worker.
@@ -433,6 +464,8 @@ fn finishRows(report: &mut GraphReport, artifacts: &mut Map<string,BatchArtifact
     outcome: Result<BatchArtifact[], string>) {
     const id = report.results[row].id;
     for (let i = row; i < report.results.length && report.results[i].id == id; i += 1) {
+        // A sibling output can already be available (e.g. the star mask).
+        if report.results[i].artifact != null { continue; }
         const lane = report.results[i].lane;
         match &outcome {
             Ok(values) => {
@@ -477,7 +510,7 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
     let report = new GraphReport {results: []};
     let artifacts = Map<string,BatchArtifact>.make();
     let assets = Map<string,ImageAsset>.make();
-    let nodeRows: int[] = [];
+    let nodeRows: OutputRef[] = [];
     let waiting = Map<int,bool>.make();
     for (let i = 0; i < order.length; i += 1) {
         const node = &graph.nodes[order[i]];
@@ -491,63 +524,70 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
         }
         for (let k = 0; k < outputCount(node); k += 1) {
             if target != 0 && !needed.has(keyOf(node.id, k)) { continue; }
-            nodeRows.push(order[i]);
-            report.results.pushMove(new GraphResult {id: node.id, lane: k, state: "queued"});
+            nodeRows.pushMove(new OutputRef {index: order[i], lane: k});
         }
     }
-    report.total = report.results.length;
-    onProgress(report)?;
+    report.total = nodeRows.length;
+    const cap = limits == null ? 1 : max(1, min(3, min(limits.memory, limits.threads == 0 ? 3 : limits.threads)));
     let row = 0;
     while row < nodeRows.length {
-        // No two adjacent operations can depend on each other without an
-        // intervening image in the topological order.
-        let starts: int[] = [];
-        const cap = limits == null ? 1 : min(3, min(limits.memory, limits.threads == 0 ? 3 : limits.threads));
-        let end = row;
+        // Two adjacent operations cannot depend on each other without an
+        // intervening image. Reserve parallel slots only for real unary work.
+        let pending: PendingJob[] = [];
         let bytes = i64(0);
-        while end < nodeRows.length && starts.length < max(1, cap) {
-            const node = &graph.nodes[nodeRows[end]];
+        while row < nodeRows.length && pending.length < cap {
+            const node = &graph.nodes[nodeRows[row].index];
             const unary = !isImage(node) && !multiInput(node.kind);
-            if starts.length > 0 && !unary { break; }
+            if pending.length > 0 && !unary { break; }
             if unary && limits != null {
-                const item = upstream(graph, node.id, "image", artifacts);
-                bytes += i64(item?.bytes ?? 0) * 8;
-                if starts.length > 0 && bytes > i64(limits.memory) * 1073741824 { break; }
+                const input = upstream(graph, node.id, "image", artifacts);
+                const size = i64(input?.bytes ?? 0) * 8;
+                if pending.length > 0 && bytes + size > i64(limits.memory) * 1073741824 { break; }
             }
-            starts.push(end);
-            while end < nodeRows.length && report.results[end].id == node.id { report.results[end].state = "running"; end += 1; }
-            if !unary { break; }
+            const begin = row;
+            while row < nodeRows.length && nodeRows[row].index == nodeRows[begin].index {
+                report.results.pushMove(new GraphResult {id: node.id, lane: nodeRows[row].lane, state: "idle"});
+                row += 1;
+            }
+            match planNode(layers, graph, node, assets, artifacts, report, begin, row) {
+                Ok(candidate) => {
+                    const work = match candidate { value: Calculation => value, null => { continue; } };
+                    match &work {
+                        Calculation.Branch(job) => { bytes += i64(job.input.bytes) * 8; },
+                        _ => {},
+                    }
+                    for (let i = begin; i < row; i += 1) {
+                        if report.results[i].artifact == null { report.results[i].state = "running"; }
+                    }
+                    pending.pushMove(new PendingJob {row: begin, work: work});
+                    if !unary { break; }
+                },
+                Err(error) => { finishRows(report, artifacts, begin, Err(error)); },
+            }
         }
+        if pending.length == 0 { continue; }
         onProgress(report)?;
         let running: Running[] = [];
-        for (let i = 0; i < starts.length; i += 1) {
-            const startRow = starts[i];
-            const node = &graph.nodes[nodeRows[startRow]];
-            if limits != null && i + 1 < starts.length {
-                match branchJob(layers, graph, node, artifacts) {
-                    Ok(job) => {
-                        const cached = match cachedBranch(job) { Ok(hit) => hit, Err(_) => null };
-                        if cached != null {
-                            finishRows(report, artifacts, startRow, Ok(cached));
-                            continue;
-                        }
-                        match launch(job, startRow, limits, starts.length) {
+        for (let i = 0; i < pending.length; i += 1) {
+            const next = &pending[i];
+            if limits != null && i + 1 < pending.length {
+                match &next.work {
+                    Calculation.Branch(job) => {
+                        match launch(clone(job), next.row, limits, pending.length) {
                             Ok(task) => { running.pushMove(task); continue; },
                             Err(_) => {},
-                        };
+                        }
                     },
-                    Err(_) => {},
-                };
+                    _ => {},
+                }
             }
-            const outcome = compute(layers, graph, node, assets, artifacts);
-            finishRows(report, artifacts, startRow, outcome);
+            const outcome = compute(layers, graph.nodes[nodeRows[next.row].index], next.work);
+            finishRows(report, artifacts, next.row, outcome);
         }
         for (let i = 0; i < running.length; i += 1) {
             const outcome = collect(running[i]);
             finishRows(report, artifacts, running[i].row, outcome);
         }
-        onProgress(report)?;
-        row = end;
     }
     verifyFingerprints(assets)?;
     report.complete = true;

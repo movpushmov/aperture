@@ -12,7 +12,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #else
 // The Linux release bundles the same pinned mbed TLS runtime as libgit2.
-extern int mbedtls_sha256(const unsigned char *, size_t, unsigned char *, int);
+#include <mbedtls/sha256.h>
 #endif
 
 #define API __attribute__((visibility("default")))
@@ -54,32 +54,54 @@ static int read_all(int fd, unsigned char *data, int length, int offset) {
     return 1;
 }
 
-// No digest is reused across graph runs. For a large input on systems
-// without a native streaming provider, ask Teyra to use its bounded reader.
+#include "frame-watch.h"
+
+// Keep the scratch buffer bounded even when a FITS image is multiple GiB.
 API int ap_sha256_file(const char *path, int expected, unsigned char *out) {
     if (!path || !out || expected <= 0) return 0;
-#ifndef __APPLE__
-    if (expected > 32 * 1024 * 1024) return 0;
-#endif
     int fd = open_expected(path, expected);
     if (fd < 0) return 0;
-#ifdef __APPLE__
-    CC_SHA256_CTX ctx;
-    int n = expected < 262144 ? expected : 262144;
-    unsigned char *buf = malloc((size_t)n);
-    int ok = buf && CC_SHA256_Init(&ctx);
-    for (int at = 0; ok && at < expected;) {
-        if (n > expected - at) n = expected - at;
-        ok = read_all(fd, buf, n, at) && CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
-        at += n;
+    struct stat before, after;
+    if (fstat(fd, &before) || !S_ISREG(before.st_mode) || before.st_size != expected) {
+        close(fd); return 0;
     }
-    ok = ok && CC_SHA256_Final(out, &ctx);
+    int hit = 0, ok = 1;
+    FrameWatch *entry = watch_file(fd, &before, &hit);
+    if (hit) {
+        memcpy(out, entry->hash, 32);
+    } else {
+        int n = expected < 262144 ? expected : 262144;
+        unsigned char *buf = malloc((size_t)n);
+#ifdef __APPLE__
+        CC_SHA256_CTX ctx;
+        ok = buf && CC_SHA256_Init(&ctx);
 #else
-    unsigned char *buf = malloc((size_t)expected);
-    int ok = buf && read_all(fd, buf, expected, 0) && digest(buf, expected, out);
+        mbedtls_sha256_context ctx;
+        mbedtls_sha256_init(&ctx);
+        ok = buf && !mbedtls_sha256_starts(&ctx, 0);
 #endif
-    free(buf);
-    ok = ok && regular_size(fd, expected);
+        for (int at = 0; ok && at < expected;) {
+            if (n > expected - at) n = expected - at;
+            ok = read_all(fd, buf, n, at);
+#ifdef __APPLE__
+            ok = ok && CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+#else
+            ok = ok && !mbedtls_sha256_update(&ctx, buf, (size_t)n);
+#endif
+            at += n;
+        }
+#ifdef __APPLE__
+        ok = ok && CC_SHA256_Final(out, &ctx);
+#else
+        ok = ok && !mbedtls_sha256_finish(&ctx, out);
+        mbedtls_sha256_free(&ctx);
+#endif
+        free(buf);
+    }
+    if (entry) drain_changes();
+    ok = ok && (!entry || entry->age) && !fstat(fd, &after) && same_stamp(&before, &after);
+    if (entry && ok && !hit) memcpy(entry->hash, out, 32);
+    if (entry && !ok) retire_watch(entry);
     close(fd);
     return ok;
 }

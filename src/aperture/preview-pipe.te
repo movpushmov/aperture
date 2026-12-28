@@ -11,9 +11,10 @@ import native fn terminal(fd: int): int from "c" as "isatty";
 
 const limit = 65535;
 
-// Leave full graph runs and extensions in their own working directories.
-export fn reuseProcess(preview: bool): bool {
-    if !preview { return false; }
+// Only replayable built-in graphs and safe read requests share a process.
+// Plugin execution and arbitrary commands retain an isolated working directory.
+export fn reuseProcess(reusable: bool): bool {
+    if !reusable { return false; }
     return match environment("APERTURE_LIVE") { Ok(value) => (value ?? "") != "0", Err(_) => false };
 }
 
