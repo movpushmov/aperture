@@ -1,6 +1,7 @@
 """Build tiny inert upgrade fixtures. Never put these in a release directory."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import shutil
 import sys
 import zipfile
 
@@ -28,6 +29,7 @@ def build(archive, output):
             if number == '0.0.1':
                 msi.replace(output / 'baseline.msi')
                 continue
+            shutil.copyfile(msi, output / 'retry.msi')
             # Only the test MSI executes the file operations early. Force a
             # real rollback after writing the new files and before committing.
             sequence = 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES '

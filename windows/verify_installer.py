@@ -96,6 +96,12 @@ def check(archive, fixtures):
                 raise RuntimeError('Failed update modified a user project')
             if not shortcut.exists() or any(p.read_bytes() != data for p, data in original.items()):
                 raise RuntimeError('Interrupted update lost the installed application or shortcut')
+            # Retry the exact version that failed before the real upgrade.
+            # The first attempt may have lost the old UpgradeCode association.
+            install(fixtures / 'retry.msi')
+            if (location / 'Resources/Aperture.version').read_text().strip() != '0.0.2':
+                raise RuntimeError('Retry after a failed upgrade did not install the new version')
+            verify_cleanup()
             install(file)
             verify()
             remove()

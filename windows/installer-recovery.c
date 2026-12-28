@@ -3,6 +3,7 @@
 // unversioned file it replaced. Only the package manifest supplies names.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <msi.h>
 #include <msiquery.h>
 #include <shlobj.h>
 #include <strsafe.h>
@@ -21,6 +22,38 @@ static void message(MSIHANDLE msi, const wchar_t *text) {
         MsiProcessMessage(msi, INSTALLMESSAGE_INFO, record);
         MsiCloseHandle(record);
     }
+}
+
+// Windows Installer can retain a product after rollback but lose its
+// UpgradeCode association. Supplement FindRelatedProducts with the package's
+// known older machine-wide product IDs. Never uninstall anything here.
+ACTION(AperturePrevious) {
+    wchar_t products[4096] = {0};
+    DWORD length = COUNT(products);
+    UINT result = MsiGetPropertyW(msi, L"WIX_UPGRADE_DETECTED", products, &length);
+    if (result != ERROR_SUCCESS) return result;
+    BOOL changed = FALSE;
+    for (size_t i = 0; previous[i]; ++i) {
+        const wchar_t *code = previous[i];
+        const wchar_t *p = products;
+        while (*p) {
+            const wchar_t *end = wcschr(p, L';');
+            size_t n = end ? (size_t)(end - p) : wcslen(p);
+            if (n == 38 && !_wcsnicmp(p, code, n)) break;
+            p += n + (end != NULL);
+        }
+        if (*p) continue;
+        wchar_t name[64];
+        DWORD count = COUNT(name);
+        if (MsiGetProductInfoExW(code, NULL, MSIINSTALLCONTEXT_MACHINE, L"InstalledProductName",
+                                name, &count) != ERROR_SUCCESS || wcscmp(name, L"Aperture")) continue;
+        if ((products[0] && FAILED(StringCchCatW(products, COUNT(products), L";"))) ||
+            FAILED(StringCchCatW(products, COUNT(products), code))) return ERROR_INSTALL_FAILURE;
+        changed = TRUE;
+    }
+    if (!changed) return ERROR_SUCCESS;
+    message(msi, L"Aperture: recovered previous machine installation after rollback.");
+    return MsiSetPropertyW(msi, L"WIX_UPGRADE_DETECTED", products);
 }
 
 // Match the machine-wide installation even when the installer resolves

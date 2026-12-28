@@ -79,6 +79,8 @@ class Installers(TestCase):
         actions = ['CostInitialize', 'InstallInitialize', 'ProcessComponents', 'InstallFiles',
                    'CreateShortcuts', 'RegisterProduct', 'PublishProduct', 'InstallFinalize']
         rows = [(name, '', 100 * (i + 1)) for i, name in enumerate(actions)]
+        rows.extend([('FindRelatedProducts', '', 25), ('AperturePrevious', installers.previous_condition, 50),
+                     ('LaunchConditions', '', 60)])
         rows.extend([('CostFinalize', '', 130), ('ApertureMenu', 'ALLUSERS', 150), ('InstallValidate', '', 180)])
         rows.extend((name, installers.recovery_condition, 210 + i)
                     for i, (name, _) in enumerate(installers.recovery_actions))
@@ -91,10 +93,17 @@ class Installers(TestCase):
         with self.assertRaises(ValueError):
             installers.check_transaction(rows + [('RepairAperture', 'Installed', 99), retire])
 
-        for target, _ in (('ApertureMenu', 1), *installers.recovery_actions):
+        for target, _ in (('AperturePrevious', 1), ('ApertureMenu', 1), *installers.recovery_actions):
             invalid = [(a, '' if a == target else c, i) for a, c, i in rows]
             with self.assertRaises(ValueError):
                 installers.check_transaction(invalid + [repair, retire])
+
+    def test_fallback_matches_earlier_shipped_msi_ids_only(self):
+        old = ['{7CED58E9-0054-578C-8767-8ABA127929AC}', '{76344971-567E-5D21-B3C3-D881189831E6}']
+        self.assertEqual(old, installers.previous_codes('0.3.13'))
+        self.assertEqual(old[:1], installers.previous_codes('0.3.12'))
+        self.assertEqual([], installers.previous_codes('0.3.11'))
+        self.assertLessEqual(len(installers.previous_codes('8.2.65535')), 11)
 
     def test_backup_only_uses_literal_package_paths(self):
         app = self.temp / 'Aperture'

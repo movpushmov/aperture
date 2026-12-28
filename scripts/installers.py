@@ -104,13 +104,17 @@ Description: Graph-based astrophotography editor
     return {'deb': output}
 
 
+def product_code(number):
+    return str(uuid.uuid5(upgrade, 'version/' + number))
+
+
 def make_wxs(app, number):
     major, minor, build = map(int, number.split('.'))
     if not (0 <= major <= 255 and 0 <= minor <= 255 and 0 <= build <= 65535):
         raise ValueError('Windows Installer supports versions up to 255.255.65535')
     add = ET.SubElement
     document = ET.Element('Wix', xmlns='http://schemas.microsoft.com/wix/2006/wi')
-    product = add(document, 'Product', Id=str(uuid.uuid5(upgrade, 'version/' + number)),
+    product = add(document, 'Product', Id=product_code(number),
                   UpgradeCode=str(upgrade), Name='Aperture', Version=number,
                   Language='1033', Manufacturer='Aperture Contributors')
     add(product, 'Package', InstallerVersion='500', Compressed='yes', InstallScope='perMachine')
@@ -163,6 +167,7 @@ def digest(path):
 # Retire the old registration only after committing the new product.
 # Stable component IDs let Windows keep every shared file during retirement.
 upgrade_condition = 'WIX_UPGRADE_DETECTED AND NOT Installed'
+previous_condition = 'NOT Installed AND NOT REMOVE AND NOT WIX_DOWNGRADE_DETECTED'
 # Immediate planning passes a transaction ID to the deferred backup and
 # its corresponding rollback and commit actions. No paths come from MSI
 # properties, the command line or the installed filesystem.
@@ -183,10 +188,13 @@ def msi_rows(package, table):
 
 def check_transaction(rows):
     actions = {action: (condition, int(seq)) for action, condition, seq in rows}
-    order = ('CostFinalize', 'ApertureMenu', 'InstallValidate', 'InstallInitialize', *(a for a, _ in recovery_actions), 'ProcessComponents', 'InstallFiles', 'CreateShortcuts',
+    order = ('FindRelatedProducts', 'AperturePrevious', 'LaunchConditions', 'CostInitialize',
+             'CostFinalize', 'ApertureMenu', 'InstallValidate', 'InstallInitialize', *(a for a, _ in recovery_actions), 'ProcessComponents', 'InstallFiles', 'CreateShortcuts',
              'RegisterProduct', 'PublishProduct', 'InstallFinalize', 'RemoveExistingProducts')
     if not all(actions[a][1] < actions[b][1] for a, b in zip(order, order[1:])):
         raise ValueError('Unsafe Windows Installer upgrade sequence')
+    if actions['AperturePrevious'][0] != previous_condition:
+        raise ValueError('Unsafe previous product detection')
     if actions['ApertureMenu'][0] != 'ALLUSERS':
         raise ValueError('Start menu location must match the installation scope')
     if actions['RemoveExistingProducts'][0] != upgrade_condition:
@@ -205,6 +213,9 @@ def finalize_msi(package):
     queries = [
         f"UPDATE `InstallExecuteSequence` SET `Sequence` = 6700, `Condition` = '{upgrade_condition}' "
         "WHERE `Action` = 'RemoveExistingProducts'",
+        "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) "
+        "VALUES ('AperturePrevious', 1, 'ApertureRecovery', 'AperturePrevious')",
+        sequence + f"('AperturePrevious', '{previous_condition}', 50)",
         # A second /i of the same package repairs a missing GUI and shortcut,
         # without overriding explicit maintenance choices such as /x.
         "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) "
@@ -222,7 +233,7 @@ def finalize_msi(package):
         ]
     run('msibuild', package, *(arg for query in queries for arg in ('-q', query)))
     actions = {row[0]: row[1:4] for row in msi_rows(package, 'CustomAction')}
-    for name, kind in (('ApertureMenu', 1), *recovery_actions):
+    for name, kind in (('AperturePrevious', 1), ('ApertureMenu', 1), *recovery_actions):
         if actions.get(name) != [str(kind), 'ApertureRecovery', name]:
             raise ValueError(f'Invalid MSI recovery action {name}')
     check_transaction(msi_rows(package, 'InstallExecuteSequence'))
@@ -254,18 +265,32 @@ def snapshot_list(app):
     return '\n'.join(lines) + '\n'
 
 
-def recovery_header(app):
+def previous_codes(number):
+    # A rollback can drop the UpgradeCode association of a still installed
+    # product. Look up only earlier Aperture product IDs, never scan or edit
+    # the installer registry. Cover the legacy MSIs and recent patch releases.
+    major, minor, patch = current = tuple(map(int, number.split('.')))
+    versions = {(0, 3, 11), (0, 3, 12), (0, 3, 13)}
+    versions.update((major, minor, p) for p in range(max(0, patch - 8), patch))
+    return ['{' + product_code('.'.join(map(str, v))).upper() + '}'
+            for v in sorted(versions) if v < current and (v >= (0, 3, 11) or current < (0, 3, 11))]
+
+
+def recovery_header(app, number=version):
     folders, files = recovery_paths(app)
     declarations = []
     for key, items in [('directories', folders), ('files', files)]:
         names = ['    L"' + item.replace('\\', '\\\\') + '",' for item in items]
         declarations.append('static const wchar_t *const ' + key + '[] = {\n' +
                             '\n'.join(names) + '\n};\n')
+    previous = ['    L"' + code + '",' for code in previous_codes(number)]
+    declarations.append('static const wchar_t *const previous[] = {\n' +
+                        '\n'.join(previous) + '\n    NULL\n};\n')
     return ''.join(declarations)
 
 
 def make_msi(app, number, work):
-    (work / 'payload.h').write_text(recovery_header(app), encoding='ascii')
+    (work / 'payload.h').write_text(recovery_header(app, number), encoding='ascii')
     run(os.getenv('APERTURE_MINGW_CC', 'x86_64-w64-mingw32-gcc'),
         '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-s', '-I.',
         root / 'windows/installer-recovery.c', '-o', 'recovery.dll', '-lmsi', '-lshell32', '-lole32',
