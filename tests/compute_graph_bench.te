@@ -1,3 +1,4 @@
+import {configureRuntime} from "../src/aperture/resources";
 // Build beside the packaged device library and run with an actual GPU.
 // This is a strict integration probe: a fallback must not pass as GPU work.
 import {eprint} from "std/io";
@@ -105,6 +106,7 @@ fn check(): Result<null, string> {
 }
 
 fn main(): int {
+    match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; }, }
     defer { finishWorker(); }
     return match check() { Ok(_) => 0, Err(error) => { eprint(error); 1 } };
 }

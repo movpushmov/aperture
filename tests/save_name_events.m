@@ -172,3 +172,24 @@ int ap_viewer_save_begin(const char *directory) {
     });
     return 1;
 }
+
+// Schedule only a snapshot of the isolated regression-test window. No screen
+// recording permission or pixels from other apps or documents are involved.
+int ap_test_snapshot(void) {
+    const char *path = getenv("APERTURE_TEST_SNAPSHOT");
+    if (!path || !*path) return 0;
+    NSString *target = [NSString stringWithUTF8String:path];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSWindow *window in NSApp.windows) {
+            if (![window.title isEqualToString:@"Aperture · tone test"]) continue;
+            NSView *view = window.contentView;
+            NSBitmapImageRep *bitmap = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+            if (!bitmap) return;
+            [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
+            NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            [png writeToFile:target atomically:YES];
+            return;
+        }
+    });
+    return 1;
+}

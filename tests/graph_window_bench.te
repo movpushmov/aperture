@@ -1,3 +1,4 @@
+import {configureRuntime} from "../src/aperture/resources";
 import {clone, read, share, write} from "std/memory";
 import {monotonicNanos} from "std/time";
 import {eprint, print} from "std/io";
@@ -154,6 +155,16 @@ fn prepareSave(s: &GraphWorkspace, group: int, image: &PreviewRaster) {
     import native fn nextKey(callback: Pointer, length: int): int from "pointer";
     import native fn sending(callback: Pointer): int from "pointer";
 
+    fn saveSnapshot(): Result<null, string> {
+        if (environment("APERTURE_TEST_SNAPSHOT")? ?? "") == "" { return Ok(null); }
+        const path = join(parent(executablePath()?)? ?? "", "save_name_events.dylib")?;
+        const handle = codecHandle(path)?;
+        if handle == 0 { return Err("Build save_name_events.dylib beside the benchmark"); }
+        const snapshot = resolve(handle, "ap_test_snapshot")?;
+        if unsafe sending(unsafe fromAddress(snapshot)) == 0 { return Err("Snapshot unavailable"); }
+        return Ok(null);
+    }
+
     // Build the AppKit fixture beside the benchmark. Run it with
     // APERTURE_BENCH_KEYS=save, template, image or long for the focused path.
     // Use roundtrip only with a disposable APERTURE_HOME (preferences are written).
@@ -247,12 +258,14 @@ fn prepareSave(s: &GraphWorkspace, group: int, image: &PreviewRaster) {
     }
     fn keyMode(): Result<string, string> => Ok(environment("APERTURE_BENCH_KEYS")? ?? "");
 } else {
+    fn saveSnapshot(): Result<null, string> => Ok(null);
     fn keyMode(): Result<string, string> => Ok("");
     fn keyProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, mode: &string): Result<null, string> =>
         Err("AppKit is unavailable");
 }
 
-import {openGraphParameters, dismissGraphParameters, toneControls} from "../src/aperture/session";
+import {noteInput} from "../src/interaction";
+import {openGraphParameters, dismissGraphParameters, toneControls, checkDraft} from "../src/aperture/session";
 import {startCurveDrag, queueToneDrag, flushToneDrag, endToneDrag} from "../src/aperture/tone-state";
 import {environment as benchEnvironment} from "std/platform";
 
@@ -284,6 +297,7 @@ fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compac
     const width = compact ? 680 : 1440;
     const height = compact ? 480 : 900;
     const counter = share(0);
+    const lastFrame = share(u64(0));
     const renderer = prepareUiRenderer(new WindowSize {width: float(width), height: float(height)},
         size => graphWorkspaceView(s, host, size, true), () => requestRedraw())?;
     defer { const _ = renderer.close(); }
@@ -293,8 +307,14 @@ fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compac
         if e.kind != EventKind.Draw { return WindowControl.None; }
         const frame = write(counter, n => { n += 1; return n; });
         const start = monotonicNanos();
+        const interval = write(lastFrame, previous => {
+            const delta = start - previous;
+            previous = start;
+            return delta;
+        });
         if frame == 10 { startCurveDrag(editor, 0.5, 0.5, 1); }
         if frame >= 10 && frame < 130 {
+            noteInput(s.inputActivity, start);
             for (let i = 0; i < 20; i += 1) {
                 queueToneDrag(editor, 0.2 + float(((frame - 10) * 20 + i) % 1200) / 2000.0, 0.5);
             }
@@ -303,8 +323,17 @@ fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compac
         if frame == 130 { endToneDrag(editor, false); }
         if frame == 136 { dismissGraphParameters(s); }
         match renderer.dispatch(e) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; } }
+        checkDraft(s);
         const elapsed = int((monotonicNanos() - start) / 1000);
-        if frame >= 10 && frame < 130 { print("TONE " + toString(elapsed)); }
+        if frame >= 10 && frame < 130 {
+            if s.draftImage.peek() != null || s.draftError.peek() != "" {
+                eprint("A preview ran while dragging"); return -1;
+            }
+            print("TONE " + toString(elapsed) + " " + toString(int(interval/1000)));
+        }
+        if frame == 4 {
+            match saveSnapshot() { Ok(_) => {}, Err(error) => { eprint(error); return -1; }, }
+        }
         if frame == 4 || frame == 135 {
             const close = renderer.visibleButtonBounds(619022);
             const apply = renderer.visibleButtonBounds(610243);
@@ -330,6 +359,7 @@ fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compac
 }
 
 fn run(): Result<null, string> {
+    configureRuntime()?;
     const image = makeRaster()?;
     defer {const _ = image.close();}
     const s = newGraphWorkspace();

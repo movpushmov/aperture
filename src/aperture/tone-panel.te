@@ -1,4 +1,4 @@
-import {sampleTransfer, drawSamples} from "../plot_samples";
+import {sampleTransfer, drawSamples, paintBars} from "../plot_samples";
 import {tr} from "../localization";
 import {absFloat, max, min} from "std/math";
 import {clone} from "std/memory";
@@ -21,7 +21,7 @@ fn markers(layer: &ToneLayer): float[] => [layer.shadows,
 export fn distribution(box: &UiRect, bins: &int[], tint: u32) {
     let peak = 0;
     for (let i = 0; i < bins.length; i += 1) { peak = max(peak, bins[i]); }
-    if peak == 0 { return; }
+    if peak == 0 || paintBars(box, bins, peak, tint) { return; }
     const step = box.width / float(bins.length);
     for (let i = 0; i < bins.length; i += 1) {
         if bins[i] == 0 { continue; }

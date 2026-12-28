@@ -1,4 +1,4 @@
-import {sampleTransfer, drawSamples} from "./plot_samples";
+import {sampleTransfer, drawSamples, paintBars} from "./plot_samples";
 import {tr} from "./localization";
 import {insert, splice} from "std/collections";
 import {max, min} from "std/math";
@@ -73,7 +73,7 @@ fn drawAxes(canvas: &Canvas, box: &UiRect, bars: &PlotBars) {
     rect(canvas.x, canvas.y, canvas.width, canvas.height, 6.0, 0xff141d25);
     rect(box.x, box.y, box.width, box.height, 1.0, 0xff10181f);
     const last = bars.counts.length;
-    if bars.peak > 0 {
+    if bars.peak > 0 && !paintBars(box, bars.counts, bars.peak, 0xff3d657a) {
         const barWidth = box.width / float(last);
         for (let i = 0; i < last; i += 1) {
             if bars.counts[i] == 0 { continue; }

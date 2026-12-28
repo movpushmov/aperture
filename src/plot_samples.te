@@ -1,4 +1,7 @@
-import {UiRect, line} from "std/ui";
+import {UiRect, line, path} from "std/ui";
+import {max, min, round} from "std/math";
+import {TextBuilder, toString} from "std/text";
+import {clone, share, writeWith} from "std/memory";
 
 // Keep display samples in normalized coordinates. Scrolling moves the plot,
 // but does not require refitting a spline or evaluating an inverse GHS.
@@ -10,9 +13,114 @@ export fn sampleTransfer(steps: int, evaluate: &fn(float):float): float[] {
     return values;
 }
 
+// Generate one vector path instead of creating a separate texture for each
+// line or histogram column. These screen-space coordinates are never used
+// to evaluate the actual, full-precision transfer function.
+const precision = 16.0;
+fn fixed(value: float): string => toString(int(round(value*precision)));
+
+export fn plotAnchors(values: &float[], height: float): int[] {
+    // Bound the vertical deviation at every sample, including narrow peaks.
+    // Keep a segment only while its slope is inside all earlier constraints.
+    let keep: int[] = [];
+    if values.length == 0 { return keep; }
+    keep.push(0);
+    let start = 0;
+    let low = -1.0e20;
+    let high = 1.0e20;
+    for (let i = 1; i < values.length; i += 1) {
+        const slope = (values[i]-values[start])*height/float(i-start);
+        if slope < low || slope > high {
+            start = i-1;
+            keep.push(start);
+            low = -1.0e20;
+            high = 1.0e20;
+        }
+        const rise = (values[i]-values[start])*height;
+        const span = float(i-start);
+        low = max(low, (rise-0.1)/span);
+        high = min(high, (rise+0.1)/span);
+    }
+    if values.length > 1 { keep.push(values.length-1); }
+    return keep;
+}
+
+fn curvePath(box: &UiRect, values: &float[]): string {
+    const keep = plotAnchors(values, box.height);
+    let result = TextBuilder.make();
+    result.reserve(keep.length*12);
+    for (let k = 0; k < keep.length; k += 1) {
+        const i = keep[k];
+        result.append(k == 0 ? "M" : "L");
+        result.append(fixed(box.width*float(i)/float(values.length-1)));
+        result.append(" ");
+        result.append(fixed(box.height*(1.0-values[i])));
+    }
+    return result.finish();
+}
+
+struct Bars {
+    bins: int[];
+    width: float;
+    height: float;
+    data: string;
+}
+
+const recentBars = share<Bars[]>([]);
+
+fn barPath(bins: &int[], width: float, height: float, peak: int): string {
+    let result = TextBuilder.make();
+    result.reserve(16 + bins.length*12);
+    const bottom = fixed(height);
+    result.append("M0 ");
+    result.append(bottom);
+    let last = 0;
+    for (let i = 0; i < bins.length; i += 1) {
+        if bins[i] == last { continue; }
+        last = bins[i];
+        const y = last == 0 ? height : height - max(1.0, height*float(last)/float(peak));
+        result.append("H");
+        result.append(fixed(width*float(i)/float(bins.length)));
+        result.append("V");
+        result.append(fixed(y));
+    }
+    result.append("H");
+    result.append(fixed(width));
+    result.append("V");
+    result.append(bottom);
+    result.append("Z");
+    return result.finish();
+}
+
+fn sameBins(left: &int[], right: &int[]): bool {
+    if left.length != right.length { return false; }
+    for (let i = 0; i < left.length; i += 1) { if left[i] != right[i] { return false; } }
+    return true;
+}
+
+export fn paintBars(box: &UiRect, bins: &int[], peak: int, color: u32): bool {
+    if peak <= 0 || bins.length < 16 || bins.length > 1024 || box.width <= 0.0 || box.height <= 0.0 { return false; }
+    const width = box.width;
+    const height = box.height;
+    const data = writeWith(recentBars, bins, (cache, counts) => {
+        for (let i = 0; i < cache.length; i += 1) {
+            const entry = &cache[i];
+            if entry.width == width && entry.height == height && sameBins(entry.bins, counts) { return clone(entry.data); }
+        }
+        const shape = barPath(counts, width, height, peak);
+        let rows = [new Bars {bins: clone(counts), width: width, height: height, data: clone(shape)}];
+        for (let i = 0; i < cache.length && i < 3; i += 1) { rows.push(clone(cache[i])); }
+        cache = rows;
+        return shape;
+    });
+    return path(data, box.x, box.y, 1.0/precision, color, u32(0), 0.0);
+}
+
 export fn drawSamples(box: &UiRect, color: u32, values: &float[]) {
     const steps = values.length - 1;
     if steps <= 0 { return; }
+    if steps >= 12 && steps <= 1024 && box.width > 0.0 && box.height > 0.0 &&
+        path(curvePath(box, values), box.x, box.y, 1.0/precision, u32(0), color, 1.8) { return; }
     let last = box.y + box.height * (1.0 - values[0]);
     for (let i = 1; i <= steps; i += 1) {
         const t = float(i) / float(steps);

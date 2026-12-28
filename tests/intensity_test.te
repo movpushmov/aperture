@@ -1,3 +1,4 @@
+import {plotAnchors, sampleTransfer} from "../src/plot_samples";
 import {absFloat, isFinite} from "std/math";
 import {clone, read, share, write} from "std/memory";
 import {expect} from "std/testing";
@@ -312,4 +313,23 @@ test "parsers reject ambiguous coordinates, invalid levels and incompatible imag
     const broken = new Image {width: 2, height: 1, channels: 1, samples: [f32(0.5)]};
     expect(applyCurve(broken, parseCurve([], 0)?)).toBeErr();
     expect(applyHistogram(broken, parseHistogram([], 0)?)).toBeErr();
+}
+
+test "display curve simplification bounds every sample and keeps narrow peaks" {
+    expect(plotAnchors([], 190.0)).toBe([]);
+    expect(plotAnchors([0.25], 190.0)).toBe([0]);
+    expect(plotAnchors([0.0, 0.25, 0.5, 0.75, 1.0], 190.0)).toBe([0, 4]);
+    expect(plotAnchors([0.0, 0.0, 1.0, 0.0, 0.0], 190.0)).toBe([0, 1, 2, 3, 4]);
+    const levels = new HistogramSettings {midtones: 0.04, shadows: 0.02, highlights: 0.93};
+    const values = sampleTransfer(300, x => histogramValue(levels, x));
+    const points = plotAnchors(values, 190.0);
+    expect(points.length < 100).toBe(true);
+    for (let k = 1; k < points.length; k += 1) {
+        const lo = points[k-1];
+        const hi = points[k];
+        for (let i = lo; i <= hi; i += 1) {
+            const y = values[lo] + (values[hi]-values[lo])*float(i-lo)/float(hi-lo);
+            expect(absFloat(y-values[i])*190.0 < 0.100001).toBe(true);
+        }
+    }
 }
