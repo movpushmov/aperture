@@ -88,7 +88,7 @@ test "Editing a name preserves graph caches while navigation only expires the ba
     expect(s.editingDiagram.peek()).toBe(false);
 }
 
-import {inputWait, noteInput, InputActivity} from "../src/interaction";
+import {editPause, inputWait, noteInput, InputActivity} from "../src/interaction";
 import {monotonicNanos} from "std/time";
 
 test "Input bursts keep both reports and previews deferred until the same quiet period" {
@@ -96,14 +96,18 @@ test "Input bursts keep both reports and previews deferred until the same quiet 
     const preview = clone(edits);
     expect(inputWait(edits, 10)).toBe(0);
     noteInput(edits, 10000000);
-    expect(inputWait(preview, 11000000)).toBe(179);
-    noteInput(edits, 179000000);
-    expect(inputWait(preview, 358999999)).toBe(1);
-    expect(inputWait(preview, 359000000)).toBe(0);
+    expect(inputWait(preview, 11000000)).toBe(editPause - 1);
+    // Restart the quiet period while the first one is still pending.
+    const again = u64(140000000);
+    noteInput(edits, again);
+    const due = again + u64(editPause) * 1000000;
+    expect(inputWait(preview, due - 1)).toBe(1);
+    expect(inputWait(preview, due)).toBe(0);
+    expect(inputWait(preview, again + 150000000, 180)).toBe(30);
     for (let i = 0; i < 12; i += 1) { noteInput(edits, u64(400000000 + 100000000 * i)); }
-    expect(inputWait(edits, 1600000000)).toBe(80);
-    expect(inputWait(preview, 1600000000)).toBe(80);
-    expect(inputWait(preview, 1680000000)).toBe(0);
+    expect(inputWait(edits, 1600000000)).toBe(editPause - 100);
+    expect(inputWait(preview, 1600000000)).toBe(editPause - 100);
+    expect(inputWait(preview, u64(1500000000) + u64(editPause) * 1000000)).toBe(0);
 }
 
 test "Opening Save reserves time before the first key without creating an empty preview row" {
