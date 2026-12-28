@@ -142,7 +142,7 @@ fn description(channel: &string): string => match channel {
     _ => tr("Клик добавляет точку, правый клик удаляет"),
 };
 
-fn numberInput(editor: &ToneEditor, index: int, width: float, label: &string): Node {
+export fn numberInput(editor: &ToneEditor, index: int, width: float, label: &string, height: float = 30.0): Node {
     const target = clone(editor);
     const commit: fn():Result<null, string> = () => {
         match readToneNumbers(target) { Ok(_) => {}, Err(reason) => { target.issue.value = reason; } };
@@ -150,27 +150,32 @@ fn numberInput(editor: &ToneEditor, index: int, width: float, label: &string): N
     };
     return <TextInput background={paper} color={ink} field={clone(editor.inputs[index])} focusColor={accent}
         key={u64(685100 + index)} label={label} onBlur={clone(commit)} onSubmit={clone(commit)}
-        padding={6.0} radius={7.0} size={labelSize} height={30.0} width={width} />;
+        padding={height < 30.0 ? 4.0 : 6.0} radius={7.0} size={labelSize} height={height} width={width} />;
 }
 
-export fn numbers(editor: &ToneEditor, width: float, names: &string[], offset: int): Node {
+fn numbers(editor: &ToneEditor, width: float, names: &string[], offset: int): Node {
     const cell = (width + 6.0) / float(names.length) - 6.0;
     let list: Node[] = [];
     for (let i = 0; i < names.length; i += 1) {
+        const label = names.length == 5 && i == 3 ? tr("Мин.") : names.length == 5 && i == 4 ? tr("Макс.") : names[i];
         list.pushMove(<Column gap={4.0} width={cell}>
-            <Row height={17.0} align={Align.Center}>{caption(names[i], 12.0)}</Row>
+            <Row height={17.0} align={Align.Center}>{caption(label, 12.0)}</Row>
             {numberInput(editor, offset + i, cell, names[i])}
         </Column>);
     }
     return bar(list);
 }
 
-fn levelControls(editor: &ToneEditor, width: float, bins: &int[], tight: bool): Node[] {
+fn levelControls(editor: &ToneEditor, width: float, bins: &int[], available: float): Node[] {
     const target = clone(editor);
     const layer = currentLayer(editor);
-    let rows = [numbers(editor, width, [tr("Тени"), tr("Полутона"), tr("Света")], 0)];
+    const single = available < 350.0 && width >= 350.0;
+    let names = [tr("Тени"), tr("Полутона"), tr("Света")];
+    const limits = [tr("Нижняя граница"), tr("Верхняя граница")];
+    if single { names.pushAll(limits); }
+    let rows = [numbers(editor, width, names, 0)];
     let auto: Node[] = [];
-    const inline = tight && width >= 350.0 && layer.channel == "rgb" && bins.length > 0 && !layer.autoLevels;
+    const inline = available < 415.0 && width >= 350.0 && layer.channel == "rgb" && bins.length > 0 && !layer.autoLevels;
     if layer.channel == "rgb" {
         auto.pushMove(checkOption(685110, inline ? tr("Автодиапазон") : tr("Автодиапазон исходника"),
             inline ? width - 220.0 : width, layer.autoLevels, () => {
@@ -197,16 +202,16 @@ fn levelControls(editor: &ToneEditor, width: float, bins: &int[], tight: bool): 
         }));
         rows.pushMove(bar(actions));
     }
-    rows.pushMove(numbers(editor, width, [tr("Нижняя граница"), tr("Верхняя граница")], 3));
+    if !single { rows.pushMove(numbers(editor, width, limits, 3)); }
     return rows;
 }
 
-fn segment(key: u64, name: &string, width: float, active: bool, press: fn(): void): Node =>
+export fn segment(key: u64, name: &string, width: float, active: bool, press: fn(): void): Node =>
     (new Button {key: key, value: name, width: width, height: 26.0, size: labelSize, padding: 3.0,
         align: Align.Center, color: active ? accent : secondary, background: active ? tint : u32(0),
         radius: 6.0, onClick: press}).render();
 
-fn segments(width: float, children: Node[]): Node =>
+export fn segments(width: float, children: Node[]): Node =>
     (new Row {width: width, height: 32.0, gap: 2.0, padding: 3.0, align: Align.Center,
         background: paper, radius: 8.0, children: children}).render();
 
@@ -252,16 +257,17 @@ fn curveControls(editor: &ToneEditor, width: float): Node[] {
 
 // The output distribution belongs to the displayed preview. It uses its
 // cached bins so dragging a point never recomputes a histogram in the UI.
-export fn previewDistribution(width: float, output: int[]): Node =>
-    (new Column {width: width, gap: 6.0, children: [
-        caption(tr("Выход · гистограмма превью"), 12.0),
-        Node.Custom(new Custom {key: 685031, width: width, height: 56.0, flex: 0.0, label: tr("Выход"),
-            draw: c => {
-                rect(c.x, c.y, c.width, c.height, 6.0, paper);
-                distribution(new UiRect {x: c.x + 6.0, y: c.y + 6.0, width: c.width - 12.0, height: c.height - 12.0},
-                    output, 0xff5077a0);
-            }}),
-    ]}).render();
+export fn previewDistribution(width: float, output: int[], compact: bool = false): Node {
+    const title = tr("Выход · гистограмма превью");
+    const plot = Node.Custom(new Custom {key: 685031, width: width, height: compact ? 40.0 : 56.0,
+        flex: 0.0, label: clone(title), draw: c => {
+            rect(c.x, c.y, c.width, c.height, 6.0, paper);
+            distribution(new UiRect {x: c.x + 6.0, y: c.y + 6.0, width: c.width - 12.0, height: c.height - 12.0},
+                output, 0xff5077a0);
+        }});
+    if compact { return plot; }
+    return (new Column {width: width, gap: 6.0, children: [caption(title, 12.0), plot]}).render();
+}
 
 export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], compact: bool = false, available: float = 680.0): Node[] {
     const target = clone(editor);
@@ -298,7 +304,7 @@ export fn tonePanel(editor: &ToneEditor, width: float, bins: int[], compact: boo
     rows.pushMove(Node.Custom(new Custom {key: 685030, width: width, height: compact ? 148.0 : min(224.0, width * 0.77),
         flex: 0.0, capturePointer: true, label: tr("Тоновая кривая"),
         draw: c => plot(c, layer, point, bins, samples), handle: (event, canvas) => handleTone(target, event, canvas)}));
-    if stretch { rows.pushAll(levelControls(editor, width, bins, available < 415.0)); }
+    if stretch { rows.pushAll(levelControls(editor, width, bins, available)); }
     else { rows.pushAll(curveControls(editor, width)); }
     if editor.issue.value != "" { rows.pushMove(caption(editor.issue.value, 12.0, fault, false, 2)); }
     const half = (width - 6.0) * 0.5;

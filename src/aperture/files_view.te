@@ -37,6 +37,7 @@ import {panelMotion} from "./motion";
 import {GraphThumbnail, GraphWorkspace, activeGraph, markProjectSaved, assignCompare, chooseGraphSource, dialogStatus,
     nodePreview, openGraphSource, openNameSheet, openGraphParameters, startImageExport, status} from "./session";
 import {windowedRows, action, bar, caption, endCaption, checkOption, choiceButton, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, roundPhoto, rule, spacer} from "./widgets";
+import {parameterRowsHeight} from "./parameter-window";
 
 fn countOperations(graph: &ProcessingGraph): string {
     let n = 0;
@@ -522,7 +523,7 @@ fn nodeExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, ops: &Graph
         w, checked, () => { target.studio.savePreview.value = !checked; }));
 }
 
-fn imageExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, format: &string, mono: bool) {
+fn imageExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, format: &string, mono: bool, short: bool) {
     const target = clone(s);
     const formats = ["FITS", "XISF", "TIFF", "PNG", "JPEG"];
     let choices: Node[] = [];
@@ -536,9 +537,15 @@ fn imageExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, format: &s
     rows.pushMove(labeledControl(tr("Формат"), w, (new Row {width: w, height: 39.0, padding: 4.0, gap: 2.0,
         radius: 10.0, align: Align.Center, background: paper, children: choices}).render()));
     const scientific = format == "FITS" || format == "XISF";
-    if format == "PNG" { rows.pushMove(exportChoice(s, true, w)); }
-    else { rows.pushMove(fixedValue(tr("Разрядность"), format == "JPEG" ? tr("8 бит на канал") : "Float32", w)); }
-    rows.pushMove(scientific || (format == "TIFF" && mono) ? fixedValue(tr("Цветовой профиль"), tr("Без преобразования"), w) : exportChoice(s, false, w));
+    const paired = short && w >= 354.0;
+    const depthWidth = paired ? 160.0 : w;
+    const profileWidth = paired ? w - depthWidth - 10.0 : w;
+    const depth = format == "PNG" ? exportChoice(s, true, depthWidth) :
+        fixedValue(tr("Разрядность"), format == "JPEG" ? tr("8 бит на канал") : "Float32", depthWidth);
+    const profile = scientific || (format == "TIFF" && mono) ?
+        fixedValue(tr("Цветовой профиль"), tr("Без преобразования"), profileWidth) : exportChoice(s, false, profileWidth);
+    if paired { rows.pushMove(bar([depth, profile], 10.0)); }
+    else { rows.pushMove(depth); rows.pushMove(profile); }
 }
 
 struct FileSelection {id: int; title: string; label: string | null = null; source: string | null = null;}
@@ -591,7 +598,8 @@ fn graphExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, graph: &Fi
     }
 }
 
-export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale: float = 1.0): Node[] {
+export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale: float = 1.0,
+    formHeight: float = 0.0, spacing: float = 16.0): Node[] {
     if kind == "selection" || kind == "result" { return graphSelectionMenu(s, kind, available); }
     const target = clone(s);
     const dismiss = () => {
@@ -608,6 +616,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     // submitted values have either been published or returned for retry.
     const busy = s.exportTask.value != null;
     const wide = kind == "export-image" && available > 680.0;
+    const short = formHeight > 0.0 && formHeight < 425.0;
     const previewWidth = wide ? (available - 28.0) / 2.12 : 0.0;
     const w = wide ? available - previewWidth - 28.0 : available;
     const operation = clone(kind);
@@ -621,7 +630,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     const format = s.studio.exportFormat.value;
     const ext = kind == "export-node" ? ".anode" : kind == "save-project" ? projectExtension : kind == "export-project" ? (format == "ZIP" ? ".zip" : ".aproj") :
         kind == "export-image" ? imageSuffix(format) : ".agraph";
-    const compactPreview = !wide && (kind == "export-image" || kind == "save-project") && s.filePreviewRow.value;
+    const compactPreview = !wide && !short && (kind == "export-image" || kind == "save-project") && s.filePreviewRow.value;
     const thumb: GraphThumbnail | null = kind == "export-image" || compactPreview ? nodePreview(s, graph.id) : null;
     const closeButton = (new Button {key: 660041, value: tr("Закрыть"), width: 26.0, height: 26.0, padding: 0.0,
         focusColor: outline, focusWidth: 1.0, background: u32(0), onClick: clone(dismiss), drawContent: c => {
@@ -632,7 +641,6 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
         (new Row {width: available, height: 28.5, align: Align.Center, children: [
             (new Text {value: title, size: 19.0, color: ink, width: available - 52.0}).render(), spacer(), closeButton]}).render()]}).render();
     let rows: Node[] = [];
-    if !wide { rows.pushMove(clone(heading)); }
     if compactPreview && thumb == null {
         rows.pushMove((new Column {height: 70.0, children: [caption(tr("Предпросмотр недоступен"))]}).render());
     }
@@ -647,7 +655,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
         if selected < 0 || selected >= ops.length { return [caption(tr("Выберите операцию")), cancel]; }
         nodeExportFields(rows, s, w, ops, selected);
     } else if kind == "export-image" {
-        imageExportFields(rows, s, w, format, thumb != null && thumb.info.channels == 1);
+        imageExportFields(rows, s, w, format, thumb != null && thumb.info.channels == 1, short);
     } else if kind != "save-project" {
         graphExportFields(rows, s, w, graph, format, kind == "export-project", scale);
     }
@@ -683,22 +691,23 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     if wide {
         let media: Node[] = [];
         if thumb != null {
-            media.pushMove(framePreview(thumb, 660009, previewWidth, previewWidth * 0.96, graph.title));
+            const photo = short ? min(previewWidth * 0.96, max(144.0, min(258.0, formHeight - 48.0))) : previewWidth * 0.96;
+            media.pushMove(framePreview(thumb, 660009, previewWidth, photo, graph.title));
             media.pushMove(bar([caption(graph.label ?? graph.title),
                 endCaption(thumb.info.channels == 3 ? "RGB · Float32" : tr("Моно · Float32"), 13.0, muted, previewWidth * 0.46)]));
         } else { media.pushMove(caption(tr("Предпросмотр недоступен"))); }
         const columns = (new Row {gap: 28.0, width: available, align: Align.Start, children: [
             (new Column {width: previewWidth, gap: 12.0, children: media}).render(),
-            (new Column {width: w, gap: 16.0, children: rows}).render(),
+            (new Column {width: w, gap: short ? 10.0 : 16.0, children: rows}).render(),
         ]}).render();
-        rows = [heading, (new Column {width: available, gap: 24.0, children: [columns, rule(available)]}).render()];
+        rows = [(new Column {width: available, gap: short ? 12.0 : 24.0, children: [columns, rule(available)]}).render()];
     }
     if !wide && kind != "export-graph" && kind != "export-node" && !saving && kind != "export-project" { rows.pushMove(rule(available)); }
     let footer: Node[] = [];
     if kind == "export-image" {
         const note = format == "FITS" || format == "XISF" ? tr("Значения сохранятся в Float32") :
             tr("Мастер остаётся в Float32");
-        if wide { footer.pushMove((new Text {value: note, size: 12.0, color: muted, width: available - 280.0, maxLines: 2}).render()); }
+        if available >= 470.0 { footer.pushMove((new Text {value: note, size: 12.0, color: muted, width: available - 280.0, maxLines: 2}).render()); }
         else { rows.pushMove(caption(note, 12.0, muted, false, 3)); }
     }
     footer.pushMove(spacer());
@@ -709,8 +718,12 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
         footer.pushMove((new Button {key: 660019, value: submitLabel, disabled: true, height: 34.0, width: submitWidth,
             size: 13.0, radius: 10.0, padding: 7.0, align: Align.Center, color: muted, background: field}).render());
     } else { footer.pushMove(action(660019, submitLabel, submitWidth, () => submitFile(target, operation, ext), true)); }
-    rows.pushMove((new Column {gap: 4.0, width: available, children: [gap(0.0), bar(footer, 8.0)]}).render());
-    return rows;
+    let panel = [heading];
+    if formHeight > 0.0 && parameterRowsHeight(rows, available, spacing) > formHeight {
+        panel.pushMove((new Scroll {key: 660090, width: available, height: formHeight, gap: spacing, padding: 0.0, children: rows}).render());
+    } else { panel.pushAll(rows); }
+    panel.pushMove((new Column {gap: 4.0, width: available, children: [gap(0.0), bar(footer, 8.0)]}).render());
+    return panel;
 }
 
 fn shelfProject(s: &GraphWorkspace, width: float): Node {

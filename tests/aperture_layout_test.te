@@ -1,11 +1,13 @@
 import {expect} from "std/testing";
 import {clone} from "std/memory";
 import {Button, Node, Scroll} from "std/ui";
-import {newGraphWorkspace, stopGraphWorkspace, addTool, dismissGraphParameters, openGraphParameters} from "../src/aperture/session";
+import {newGraphWorkspace, stopGraphWorkspace, addTool, dismissGraphParameters, openGraphParameters,
+    toneControls, publishGraph, startImageExport} from "../src/aperture/session";
+import {fileDialog} from "../src/aperture/files_view";
+import {fieldGraph} from "./save_graph_fixture";
 import {parameterWindow} from "../src/aperture/inspector";
 import {fitParameterRows, parameterRowsHeight} from "../src/aperture/parameter-window";
 import {tonePanel, previewDistribution} from "../src/aperture/tone-panel";
-import {toneControls} from "../src/aperture/session";
 import {checkOption, choiceButton} from "../src/aperture/widgets";
 
 fn findChild(rows: &Node[], key: u64): Node | null {
@@ -66,7 +68,7 @@ test "The Curves point counter and both numeric fields fit above the footer at 7
         const window = parameterWindow(session, 888.0, height, 52.0);
         const body = form(window);
         expect(body.height == null).toBe(true);
-        expect(parameterRowsHeight(body.children, 374.0, body.gap) + 138.0 <= height - 32.0).toBe(true);
+        expect(parameterRowsHeight(body.children, 374.0, body.gap) + 136.0 <= height - 32.0).toBe(true);
         expect(find(window, 693000) != null && find(window, 693001) != null).toBe(true);
         expect(find(window, 685120) != null && find(window, 685121) != null).toBe(true);
         expect(find(window, 685100) != null && find(window, 685101) != null).toBe(true);
@@ -85,7 +87,7 @@ test "Scaled Curves retains all channels, point fields and reset buttons without
         const window = parameterWindow(session, 570.0, height, 52.0);
         const body = form(window);
         expect(body.height == null).toBe(true);
-        expect(parameterRowsHeight(body.children, 374.0, body.gap) <= height - (height < 510.0 ? 138.0 : 170.0)).toBe(true);
+        expect(parameterRowsHeight(body.children, 374.0, body.gap) <= height - (height < 510.0 ? 136.0 : 168.0)).toBe(true);
         for (let n = 0; n < 13; n += 1) { expect(find(window, u64(685000 + n)) != null).toBe(true); }
         expect(find(window, 685100) != null && find(window, 685101) != null).toBe(true);
         expect(find(window, 685140) != null && find(window, 685141) != null).toBe(true);
@@ -100,14 +102,30 @@ test "Hist keeps the output distribution with the preview and fits levels even w
     const editor = toneControls(session);
     const bins = [1, 0, 10, 4, 2];
     expect(find(previewDistribution(320.0, clone(bins)), 685031) != null).toBe(true);
-    const sizes = [498.0, 418.0, 354.0];
+    const sizes = [500.0, 420.0, 356.0, 292.0];
     for (let i = 0; i < sizes.length; i += 1) {
         const available = sizes[i];
         let rows = tonePanel(editor, 374.0, clone(bins), true, available);
-        expect(fitParameterRows(rows, 374.0, 6.0, available) == null).toBe(true);
+        expect(fitParameterRows(rows, 374.0, available < 350.0 ? 4.0 : 6.0, available) == null).toBe(true);
         expect(findChild(rows, 685031) == null && findChild(rows, 685030) != null).toBe(true);
         expect(findChild(rows, 685110) != null && findChild(rows, 685112) != null).toBe(true);
         expect(findChild(rows, 685104) != null && findChild(rows, 685141) != null).toBe(true);
+    }
+}
+
+test "All five GHS sliders remain paired with their fields in a low window" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    addTool(session, "ghs");
+    const sizes = [848.0, 668.0, 588.0, 524.0, 428.0];
+    for (let i = 0; i < sizes.length; i += 1) {
+        const window = parameterWindow(session, 570.0, sizes[i], 52.0);
+        const body = form(window);
+        expect(body.height == null).toBe(true);
+        expect(find(window, 695020) != null && find(window, 695005) != null).toBe(true);
+        for (let j = 0; j < 5; j += 1) {
+            expect(find(window, u64(695010 + j)) != null && find(window, u64(685100 + j)) != null).toBe(true);
+        }
     }
 }
 
@@ -142,4 +160,24 @@ test "Custom checkboxes and pickers own their padding exactly once" {
     const menu = choiceButton(2, "Project", 250.0, () => {}, false, "folder", true);
     expect(button(check, 1).padding).toBe(0.0);
     expect(button(menu, 2).padding).toBe(0.0);
+}
+
+test "A short export sheet fits every format and keeps both actions outside scrolling content" {
+    const s = newGraphWorkspace();
+    defer { stopGraphWorkspace(s); }
+    publishGraph(s, fieldGraph(3), false, true);
+    startImageExport(s);
+    const formats = ["TIFF", "FITS", "XISF", "PNG", "JPEG"];
+    for (let i = 0; i < formats.length; i += 1) {
+        s.studio.exportFormat.value = formats[i];
+        const rows = fileDialog(s, "export-image", 768.0, 1.5, 327.5, 10.0);
+        expect(parameterRowsHeight(rows, 768.0, 10.0) <= 420.0).toBe(true);
+        expect(findChild(rows, 660090) == null).toBe(true);
+        expect(findChild(rows, 660018) != null && findChild(rows, 660019) != null).toBe(true);
+        const narrow = fileDialog(s, "export-image", 338.0, 1.5, 190.0, 10.0);
+        expect(find(narrow[0], 660041) != null).toBe(true);
+        expect(find(narrow[1], 660090) != null && find(narrow[1], 660018) != null).toBe(true);
+        expect(find(narrow[2], 660019) != null && find(narrow[2], 660000) != null).toBe(true);
+        expect(parameterRowsHeight(narrow, 338.0, 10.0) <= 283.0).toBe(true);
+    }
 }

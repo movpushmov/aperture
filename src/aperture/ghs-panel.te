@@ -2,13 +2,13 @@ import {frameSlider, SliderSample} from "./slider";
 import {tr} from "../localization";
 import {min, max, round} from "std/math";
 import {clone} from "std/memory";
-import {Canvas, Custom, Node, Slider, UiRect, line, rect, strokeRect} from "std/ui";
-import {accent, amber, fault, ink, muted, outline, paper, field} from "./appearance";
+import {Canvas, Custom, Node, Slider, Text, UiRect, line, rect, strokeRect} from "std/ui";
+import {accent, amber, fault, muted, secondary, outline, paper, field} from "./appearance";
 import {action, bar, caption, checkOption} from "./widgets";
 import {GhsSettings, ghsMap, ghsValue} from "./ghs";
 import {ToneEditor, currentGhs, setGhs, ghsValues} from "./tone-state";
 import {sampleTransfer, drawSamples} from "../plot_samples";
-import {numbers, distribution} from "./tone-panel";
+import {numberInput, distribution, segment, segments} from "./tone-panel";
 
 fn transferPlot(canvas: &Canvas, settings: &GhsSettings, bins: &int[], samples: &float[]) {
     if samples.length == 0 { return; }
@@ -41,7 +41,7 @@ fn change(editor: &ToneEditor, index: int, number: float) {
     setGhs(editor, s);
 }
 
-export fn ghsPanel(slider: &Shared<SliderSample | null>, editor: &ToneEditor, width: float, bins: int[]): Node[] {
+export fn ghsPanel(slider: &Shared<SliderSample | null>, editor: &ToneEditor, width: float, bins: int[], available: float = 680.0): Node[] {
     const target = clone(editor);
     const s = currentGhs(editor);
     const steps = max(32, min(300, int(width - 18.0)));
@@ -54,14 +54,19 @@ export fn ghsPanel(slider: &Shared<SliderSample | null>, editor: &ToneEditor, wi
     let buttons: Node[] = [];
     for (let i = 0; i < channels.length; i += 1) {
         const key = channels[i];
-        buttons.pushMove(action(u64(695000 + i), labels[i], (width - 24.0) / 5.0, () => {
+        buttons.pushMove(segment(u64(695000 + i), labels[i], (width - 14.0) / 5.0, key == s.channel, () => {
             let current = currentGhs(target);
             current.channel = key;
             setGhs(target, current);
-        }, false, key == s.channel));
+        }));
     }
-    let rows = [bar([caption("GHS", 15.0, ink, true), action(695005, tr("Сбросить"), 92.0,
-        () => setGhs(target, new GhsSettings {strength: 0.0}))]), bar(buttons),
+    const inverse = checkOption(695020, tr("Обратное преобразование"), width - 98.0, s.inverse, () => {
+        let current = currentGhs(target);
+        current.inverse = !current.inverse;
+        setGhs(target, current);
+    });
+    let rows = [bar([inverse, action(695005, tr("Сбросить"), 92.0,
+        () => setGhs(target, new GhsSettings {strength: 0.0}))]), segments(width, buttons),
         (new Custom {key: 695006, label: tr("Кривая GHS"), width: width, height: min(185.0, width * 0.57),
             draw: canvas => transferPlot(canvas, s, bins, samples)}).render()];
     const values = ghsValues(s);
@@ -70,16 +75,13 @@ export fn ghsPanel(slider: &Shared<SliderSample | null>, editor: &ToneEditor, wi
     const names = [tr("Сила ln(D+1)"), tr("Локальная сила b"), tr("Симметрия SP"), tr("Тени LP"), tr("Света HP")];
     for (let i = 0; i < values.length; i += 1) {
         const index = i;
-        const edit = numbers(editor, 122.0, [names[i]], i);
-        rows.pushMove(bar([edit, frameSlider(slider, new Slider {key: u64(695010 + i), label: names[i], min: lows[i], max: highs[i],
-            step: i < 2 ? 0.01 : 0.0001, value: values[i], width: width - 128.0, accent: accent, track: field,
-            onChange: value => change(target, index, value)})]));
+        const label = (new Text {value: names[i], width: 116.0, size: 12.0, color: secondary, maxLines: 1}).render();
+        const number = width < 330.0 ? 70.0 : 84.0;
+        const height = available < 380.0 ? 26.0 : 30.0;
+        rows.pushMove(bar([label, frameSlider(slider, new Slider {key: u64(695010 + i), label: names[i], min: lows[i], max: highs[i],
+            step: i < 2 ? 0.01 : 0.0001, value: values[i], width: width - 128.0 - number, height: height, accent: accent, track: field,
+            onChange: value => change(target, index, value)}), numberInput(editor, i, number, names[i], height)]));
     }
-    rows.pushMove(checkOption(695020, tr("Обратное преобразование"), width, s.inverse, () => {
-        let current = currentGhs(target);
-        current.inverse = !current.inverse;
-        setGhs(target, current);
-    }));
     if editor.issue.value != "" { rows.pushMove(caption(editor.issue.value, 12.0, fault, false, 3)); }
     return rows;
 }

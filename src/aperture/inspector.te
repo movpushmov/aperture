@@ -227,9 +227,9 @@ fn previewAction(key: u64, label: &string, width: float, press: fn(): void, chos
 
 // Use the original dimensions, which do not change between the quick and
 // full preview. Extra height belongs to the photo, never to empty spacers.
-fn photoHeight(width: float, height: float, image: &GraphThumbnail): float {
+fn photoHeight(width: float, height: float, image: &GraphThumbnail, extra: float = 0.0): float {
     const natural = width * float(image.info.sourceHeight) / max(1.0, float(image.info.sourceWidth));
-    const limit = max(144.0, height - 272.0);
+    const limit = max(extra > 0.0 ? 110.0 : 144.0, height - 272.0 - extra);
     return round(min(limit, max(width * 0.5, natural)));
 }
 
@@ -263,7 +263,10 @@ fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, 
         rows.pushMove(metadataRow(sourceLabel(session, id), "Float32", width, muted));
     } else {
         rows.pushMove(previewControls(session, width));
-        rows.pushMove(interactivePreview(session, output, 610219, width, photoHeight(width, height, output), nodeLabel(node)));
+        const showHistogram = editing && node.kind == "stretch";
+        const compactPlot = height < 510.0;
+        const extra = showHistogram ? (compactPlot ? 52.0 : 90.0) : 0.0;
+        rows.pushMove(interactivePreview(session, output, 610219, width, photoHeight(width, height, output, extra), nodeLabel(node)));
         const imageType = producesMask(node) ? tr("Маска") : output.info.channels == 3 ? "RGB" : tr("Моно");
         const size = toString(output.info.sourceWidth) + " × " + toString(output.info.sourceHeight);
         const state = updating ? tr("Обновление…") : hasDraft ? tr("Быстрое превью") : "";
@@ -271,9 +274,9 @@ fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, 
             metadataRow(sourceLabel(session, id), imageType + " · Float32", width, muted),
             metadataRow(size, state, width, accent),
         ]}).render());
-        if editing && node.kind == "stretch" {
+        if showHistogram {
             const bins = histogram(output, toneControls(session).channel.value);
-            if bins.length > 0 { rows.pushMove(previewDistribution(width, bins)); }
+            if bins.length > 0 { rows.pushMove(previewDistribution(width, bins, compactPlot)); }
         }
         if output.info.snr != "" { rows.pushMove(stackReport(output.info.snr, width, 696012)); }
     }
@@ -359,7 +362,7 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float,
     if node.kind == "ghs" {
         const id = fromGraph<int>(session, graph => graphInput(graph, node.id, "image"));
         const editor = toneControls(session);
-        rows = ghsPanel(session.studio.slider, editor, width, histogram(nodePreview(session, id), currentGhs(editor).channel));
+        rows = ghsPanel(session.studio.slider, editor, width, histogram(nodePreview(session, id), currentGhs(editor).channel), available);
         return rows;
     }
     if toneTool(node.kind) {
@@ -640,15 +643,15 @@ export fn parameterWindow(session: &GraphWorkspace, width: float, height: float,
     const small = height < 510.0;
     const inset = small ? 12.0 : 16.0;
     const gapSize = small ? 6.0 : 8.0;
-    // Both the title (including the close button) and the footer are 34 pt.
-    const chrome = 2.0 * inset + 4.0 * gapSize + 2.0 * 34.0 + 2.0;
+    // Title and close icon, action buttons and the two dividing rules.
+    const chrome = 2.0 * inset + 4.0 * gapSize + 32.0 + 34.0 + 2.0;
     const content = parameterWidth(width) - 2.0 * inset;
     const formWidth = max(280.0, content);
     const gutter = 2.0;
     const rowWidth = formWidth - 2.0 * gutter;
     const available = parameterLimit(width, height) - chrome - 2.0 * gutter;
     const tone = toneTool(node.kind) || node.kind == "ghs";
-    const rowGap = tone ? (available < 330.0 ? 4.0 : available < 585.0 ? 6.0 : 8.0) : 10.0;
+    const rowGap = tone ? (available < 350.0 ? 4.0 : available < 585.0 ? 6.0 : 8.0) : 10.0;
     const compact = tone && available < (node.kind == "curves" ? 470.0 : 580.0);
     let rows = parameterPane(session, node, rowWidth, compact, available);
     const viewport = fitParameterRows(rows, rowWidth, rowGap, available);

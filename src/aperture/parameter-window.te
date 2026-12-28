@@ -74,7 +74,8 @@ export fn fitParameterRows(rows: &mut Node[], width: float, gap: float, limit: f
         match &mut rows[i] {
             Node.Custom(plot) => {
                 if plot.key == 685030 || plot.key == 695006 {
-                    const minimum = limit < 380.0 ? 108.0 : 132.0;
+                    // The GHS chart has no interactive handles or axis labels.
+                    const minimum = plot.key == 695006 ? 66.0 : limit < 380.0 ? 108.0 : 132.0;
                     const shrink = min(total - limit, max(0.0, plot.height - minimum));
                     plot.height -= shrink;
                     total -= shrink;

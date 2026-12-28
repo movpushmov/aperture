@@ -60,7 +60,8 @@ fn close(session: &GraphWorkspace) {
     session.channels.value = [];
 }
 
-fn dialogPadding(kind: &string): float {
+fn dialogPadding(kind: &string, height: float): float {
+    if height < 620.0 { return 16.0; }
     if kind == "export-image" || kind == "export-project" || kind == "save-project" || kind == "save-template" ||
         kind == "import-graph" || kind == "export-graph" || kind == "export-node" || kind == "apply-graph" ||
         kind == "install" || kind == "transfer" { return 24.0; }
@@ -69,10 +70,15 @@ fn dialogPadding(kind: &string): float {
 
 import {diagramSheet, nameSheet, releaseLayer} from "./sheet-backdrop";
 
-fn withDialog(session: &GraphWorkspace, modal: &string, width: float, children: Node[]): Node {
-    const target = clone(session);
+fn dialogGap(modal: &string, height: float): float {
     const flow = modal == "export-image" || modal == "save-project" || modal == "export-project" || modal == "export-graph" || modal == "apply-graph" || modal == "import-graph" || modal == "export-node";
-    const card = (new Column {width: width, gap: modal == "install" ? 19.0 : flow ? 16.0 : 14.0, radius: 22.0, padding: dialogPadding(modal),
+    if height < 620.0 && nameSheet(modal) { return 10.0; }
+    return modal == "install" ? 19.0 : flow ? 16.0 : 14.0;
+}
+
+fn withDialog(session: &GraphWorkspace, modal: &string, width: float, height: float, children: Node[]): Node {
+    const target = clone(session);
+    const card = (new Column {width: width, gap: dialogGap(modal, height), radius: 22.0, padding: dialogPadding(modal, height),
         background: u32(0), drawBackground: c => panelShadow(c, 22.0, sheet, true), children: children}).render();
     // Keeping a bitmap for an exit animation re-rasterizes a text field
     // on every edit. Preserve the entrance and stop capturing once focused.
@@ -892,7 +898,13 @@ fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string, 
         _ => 472.0,
     };
     const width = min(max(235.0, size.width - 40.0), ideal);
-    const inside = width - 2.0 * dialogPadding(modal);
+    const padding = dialogPadding(modal, size.height);
+    const inside = width - 2.0 * padding;
+    const spacing = dialogGap(modal, size.height);
+    const notice = session.notice.value;
+    // Keep margin, header, footer and any inline error outside the scroll area.
+    const formHeight = max(60.0, size.height - 28.0 - 2.0 * padding - 32.5 - 40.0 - 2.0 * spacing -
+        (notice == "" ? 0.0 : spacing + 51.0));
     let body: Node[] = match modal {
         "new-project" => newProjectDialog(session, inside),
         "graphs" => graphList(session, size, inside),
@@ -912,11 +924,10 @@ fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string, 
         },
         "channels" => channelsDialog(session, size, inside),
         "frames" => framesDialog(session, size, inside),
-        _ => fileDialog(session, modal, inside, size.scale),
+        _ => fileDialog(session, modal, inside, size.scale, formHeight, spacing),
     };
-    const notice = session.notice.value;
     if notice != "" { body.pushMove(caption(notice, 12.0, accent, false, 3)); }
-    return withDialog(session, modal, width, body);
+    return withDialog(session, modal, width, size.height, body);
 }
 
 export fn graphWorkspaceView(session: &GraphWorkspace, host: &GraphHost, size: &WindowSize, allowDialog: bool): Node {

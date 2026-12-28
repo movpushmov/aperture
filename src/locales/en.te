@@ -1128,6 +1128,8 @@ fn addTonePanel(messages: &mut Map<string, string>) {
     messages.set("Света", "Highlights");
     messages.set("Автодиапазон исходника", "Auto input range");
     messages.set("Автодиапазон", "Auto range");
+    messages.set("Мин.", "Min");
+    messages.set("Макс.", "Max");
     messages.set("Авто тени", "Auto shadows");
     messages.set("Авто света", "Auto highlights");
     messages.set("Нижняя граница", "Lower bound");
