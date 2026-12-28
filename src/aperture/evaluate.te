@@ -220,7 +220,9 @@ fn processArtifact(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtif
     let output = node.kind == "plugin" ? pluginOutput(node, input, parameter)? : runOperation(node, image, views)?;
     if views.length > 0 { blendWithMask(image, output, views[0].image, false)?; }
     const actual = filterRecipe(cache.backend, node.kind, mask != null);
-    const storageKey = actual == recipe ? key : operationKey(actual, node, input, mask)?;
+    // If a device failed between channels, the result may contain both
+    // arithmetic paths. A negative ID is never considered by the planner.
+    const storageKey = actual == recipe ? key : operationKey(-recipe, node, input, mask)?;
     return storeResult(cache, storageKey, output, producesMask(node));
 }
 
@@ -261,8 +263,8 @@ fn compositeArtifact(cache: &EvaluationCache, node: &GraphNode, job: &CompositeJ
     for (let i = 0; i < sources.length; i += 1) { frames.pushMove(loadBatchArtifact(sources[i])?); }
     const result = combineImages(node.kind, frames, node.settings.value, job.connected, node.settings.mode)?;
     const actual = filterRecipe(cache.backend, node.kind);
-    const storageKey = actual == job.recipe ? clone(key) : batchRecipeKey(actual == 0 ?
-        "aperture-composite-v1" : "aperture-composite-gpu-" + toString(actual), job.parts)?;
+    const storageKey = actual == job.recipe ? clone(key) :
+        batchRecipeKey("aperture-composite-mixed-" + toString(job.recipe), job.parts)?;
     return storeResult(cache, storageKey, result, false);
 }
 
@@ -560,7 +562,9 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
                         if report.results[i].artifact == null { report.results[i].state = "running"; }
                     }
                     pending.pushMove(new PendingJob {row: begin, work: work});
-                    if !unary { break; }
+                    // GPU operations share the live worker and its resident buffers.
+                    // Independent CPU branches can still use the bounded pool.
+                    if !unary || filterRecipe(layers.backend, node.kind, upstream(graph, node.id, "mask", artifacts) != null) >= 100 { break; }
                 },
                 Err(error) => { finishRows(report, artifacts, begin, Err(error)); },
             }

@@ -4,7 +4,7 @@ import {clone} from "std/memory";
 import {cardKey} from "../fits";
 import {FrameAnalysisOptions, analyzeFrame} from "../frame_analysis";
 import {Image, rowsTopDown, validateImage} from "../image";
-import {acceleratedBlur} from "./compute";
+import {PixelPass, pixelPass, pixelPair, pointRecipe} from "./pixels";
 import {NodeSettings} from "./graph";
 
 @cfg(os == "windows") {
@@ -17,6 +17,10 @@ fn exp(value: float): float => unsafe exponential(value);
 
 export fn apertureMix(before: &Image, after: Image, amount: float): Result<Image, string> {
     let result = after;
+    if pointRecipe() == 4 && before.samples.length == result.samples.length {
+        let original = clone(before.samples);
+        if pixelPair(PixelPass.Blend, result.samples, original, [amount]) { return Ok(result); }
+    }
     for (let i = 0; i < result.samples.length; i += 1) {
         const original = float(before.samples[i]);
         const edited = float(result.samples[i]);
@@ -63,9 +67,15 @@ fn pass(source: &f32[], width: int, height: int, weights: &float[], horizontal: 
     return output;
 }
 
+fn nativeBlur(values: &mut f32[], width: int, height: int, weights: &float[]): bool {
+    let params = [float(width), float(height)];
+    params.pushAll(weights);
+    return pixelPass(PixelPass.Blur, values, params);
+}
+
 fn blur(source: &f32[], width: int, height: int, weights: &float[]): f32[] {
-    const accelerated = acceleratedBlur(source, width, height, weights);
-    if accelerated != null { return accelerated; }
+    let filtered = clone(source);
+    if nativeBlur(filtered, width, height, weights) { return filtered; }
     return pass(pass(source, width, height, weights, true), width, height, weights, false);
 }
 
@@ -75,14 +85,15 @@ export fn smoothImage(image: &Image, sigma: float): Result<Image, string> {
     if sigma == 0.0 { return Ok(clone(image)); }
     const weights = kernel(sigma);
     const area = image.width * image.height;
-    let output = new Image {width: image.width, height: image.height, channels: image.channels,
-        cards: clone(image.cards), samples: []};
+    let output = clone(image);
+    if nativeBlur(output.samples, image.width, image.height, weights) { return Ok(output); }
+    output.samples = [];
     output.samples.reserve(image.samples.length);
     for (let c = 0; c < image.channels; c += 1) {
         let plane: f32[] = [];
         plane.reserve(area);
         for (let i = 0; i < area; i += 1) { plane.push(image.samples[c * area + i]); }
-        output.samples.pushAll(blur(plane, image.width, image.height, weights));
+        output.samples.pushAll(pass(pass(plane, image.width, image.height, weights, true), image.width, image.height, weights, false));
     }
     return Ok(output);
 }
@@ -194,14 +205,15 @@ fn restoredPlane(image: &Image, c: int, weights: &float[], settings: &NodeSettin
     }
     let estimate = clone(signal);
     for (let iteration = 0; iteration < settings.iterations; iteration += 1) {
-        const blurred = blur(estimate, image.width, image.height, weights);
-        let ratios: f32[] = [];
-        ratios.reserve(area);
-        for (let i = 0; i < area; i += 1) {
-            const value = float(signal[i]);
-            ratios.push(isFinite(value) ? f32(value / max(epsilon, float(blurred[i]))) : estimate[i]);
+        let ratios = blur(estimate, image.width, image.height, weights);
+        if pointRecipe() != 4 || !pixelPair(PixelPass.Ratio, ratios, signal, [epsilon]) {
+            for (let i = 0; i < area; i += 1) {
+                const value = float(signal[i]);
+                ratios[i] = isFinite(value) ? f32(value / max(epsilon, float(ratios[i]))) : estimate[i];
+            }
         }
-        const correction = blur(ratios, image.width, image.height, weights);
+        let correction = blur(ratios, image.width, image.height, weights);
+        if pointRecipe() == 4 && pixelPair(PixelPass.Correction, estimate, correction, [settings.regularization, epsilon]) { continue; }
         for (let i = 0; i < area; i += 1) {
             const delta = float(correction[i]) - 1.0;
             if !isFinite(delta) || !isFinite(float(estimate[i])) { continue; }

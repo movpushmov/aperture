@@ -1,0 +1,110 @@
+// Build beside the packaged device library and run with an actual GPU.
+// This is a strict integration probe: a fallback must not pass as GPU work.
+import {eprint} from "std/io";
+import {isFinite, max, absFloat} from "std/math";
+import {toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {Image, missingSample} from "../src/image";
+import {CurvePoint} from "../src/intensity";
+import {configureWorker, filterRecipe, finishWorker} from "../src/aperture/compute";
+import {pointRecipe} from "../src/aperture/pixels";
+import {GraphNode, NodeSettings} from "../src/aperture/graph";
+import {signalTools} from "../src/aperture/signal_tools";
+import {ToneLayer, flatChannel} from "../src/aperture/tone-map";
+import {runOperation} from "../src/aperture/operations";
+
+fn field(width: int, height: int, channels: int): Image {
+    let frame = new Image {width: width, height: height, channels: channels, samples: [], cards: []};
+    const count = width*height*channels;
+    frame.samples.reserve(count);
+    for (let i = 0; i < count; i += 1) {
+        frame.samples.push(i % 257 == 19 ? missingSample() : f32(float((i%4099)*173%4099 - 132)/3800.0));
+    }
+    return frame;
+}
+
+fn compare(source: &Image, kind: &string, settings: NodeSettings): Result<float, string> {
+    const node = new GraphNode {id: 2, kind: kind, title: kind, settings: settings};
+    const cpu = configureWorker(1, 2, 0)?;
+    if pointRecipe() != 0 { return Err("CPU override ignored"); }
+    const expected = runOperation(node, source, [])?;
+    const auto = configureWorker(0, 2, 0)?;
+    if pointRecipe() != 4 || filterRecipe(cpu, kind) == filterRecipe(auto, kind) {
+        return Err("Missing device or aliased recipe for " + kind);
+    }
+    const actual = runOperation(node, source, [])?;
+    if pointRecipe() != 4 { return Err("Device fallback in " + kind); }
+    if actual.width != expected.width || actual.height != expected.height ||
+        actual.channels != expected.channels || actual.samples.length != expected.samples.length {
+        return Err("Shape mismatch in " + kind);
+    }
+    let error = 0.0;
+    for (let i = 0; i < actual.samples.length; i += 1) {
+        const a = float(actual.samples[i]);
+        const b = float(expected.samples[i]);
+        if !isFinite(a) && !isFinite(b) && a != a && b != b { continue; }
+        const diff = absFloat(a-b)/max(1.0,absFloat(b));
+        if !isFinite(diff) || diff > 0.00002 {
+            return Err(kind + " sample " + toString(i) + " got " + toString(a) + " expected " + toString(b));
+        }
+        error = max(error, diff);
+    }
+    return Ok(error);
+}
+
+fn timings(): Result<null, string> {
+    const frame = field(2048, 2048, 1);
+    let tone = flatChannel("stretch", "rgb");
+    tone.midtones = 0.33;
+    const node = new GraphNode {id: 2, kind: "stretch", title: "Levels", settings: new NodeSettings {tones: [tone]}};
+    for (let mode = 1; mode >= 0; mode -= 1) {
+        configureWorker(mode, 2, 0)?;
+        let total = 0.0;
+        let sum = 0.0;
+        for (let i = 0; i < 12; i += 1) {
+            const start = monotonicNanos();
+            const result = runOperation(node, frame, [])?;
+            const duration = float(monotonicNanos() - start) / 1000000.0;
+            if i >= 2 { total += duration; }
+            sum += float(result.samples[123]);
+        }
+        eprint((mode == 1 ? "CPU" : "GPU") + " graph midtones 2048x2048 mean ms " +
+            toString(total/10.0) + " check " + toString(sum));
+    }
+    return Ok(null);
+}
+
+fn check(): Result<null, string> {
+    const source = field(157, 123, 3);
+    let peak = 0.0;
+    let passes = 0;
+    for (let i = 0; i < signalTools.length; i += 1) {
+        peak = max(peak, compare(source, signalTools[i].kind, new NodeSettings {value: 0.361, radius: 1.3})?);
+        passes += 1;
+    }
+    const more = ["stretch", "curves", "denoise", "detail", "deconvolution", "soften-mask"];
+    for (let i = 0; i < more.length; i += 1) {
+        peak = max(peak, compare(source, more[i], new NodeSettings {value: 0.617, radius: 1.3, iterations: 3})?);
+        passes += 1;
+    }
+    const channels = ["rgb", "r", "g", "b"];
+    for (let i = 0; i < channels.length; i += 1) {
+        let tone = flatChannel("stretch", channels[i]);
+        tone.midtones = 0.34;
+        tone.shadows = 0.03;
+        tone.highlights = 0.77;
+        peak = max(peak, compare(source, "stretch", new NodeSettings {tones: [tone]})?);
+        const line = new ToneLayer {channel: channels[i], points: [
+            new CurvePoint {x: 0.0, y: 0.0}, new CurvePoint {x: 0.123, y: 0.42},
+            new CurvePoint {x: 0.59, y: 0.51}, new CurvePoint {x: 1.0, y: 1.0}]};
+        peak = max(peak, compare(source, "curves", new NodeSettings {tones: [line]})?);
+        passes += 2;
+    }
+    eprint(toString(passes) + " operations matched, max scaled error " + toString(peak));
+    return timings();
+}
+
+fn main(): int {
+    defer { finishWorker(); }
+    return match check() { Ok(_) => 0, Err(error) => { eprint(error); 1 } };
+}

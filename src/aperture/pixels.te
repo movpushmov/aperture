@@ -1,24 +1,55 @@
-// Point operations use the checked native device only in explicit GPU mode.
-// Automatic mode retains the reference arithmetic and cache identity.
-export enum PixelPass {Stretch=1, Curve=2, Linear=3, Green=4, RedBlue=5, Saturation=6, Mask=7, Luminance=8, Mix=9}
+// PixelPass is shared with src/native/gpu-tiles.h and pixels.hlsl.
+// Calls are synchronous inside a worker. No borrowed address escapes a pass.
+import {Pointer, fromAddress} from "std/ffi";
+import {addressOf, sizeOf} from "std/raw";
+
+export enum PixelPass {
+    Stretch=1, Curve=2, Linear=3, Green=4, RedBlue=5, Saturation=6, Mask=7, Luminance=8, Mix=9,
+    Histogram=10, Spline=11, Blend=12, HighPass=13, Chroma=14, Asinh=15, Compress=16,
+    Ratio=17, Correction=18, MonoMask=19, ColorMask=20, Extract=21, Neighbours=22, Blur=23
+}
 
 @cfg(os == "windows") {
-    import {Pointer, fromAddress} from "std/ffi";
-    import {addressOf, sizeOf} from "std/raw";
-    import native fn run(op: int, values: Pointer, count: int, parameters: Pointer, size: int): int
-        from "aperture_compute.dll" as "ap_points";
-    import native fn device(): int from "aperture_compute.dll" as "ap_point_mode";
-    export fn pointRecipe(): int => unsafe device();
-
-    export fn pixelPass(op: int, values: &mut f32[], params: float[]): bool {
-        if values.length == 0 || params.length == 0 || unsafe sizeOf<f32>() != 8 || unsafe sizeOf<float>() != 8 { return false; }
-        const data = (unsafe addressOf(values[0])).address();
-        const table = (unsafe addressOf(params[0])).address();
-        if (unsafe addressOf(values[values.length - 1])).address() != data + u64(values.length - 1) * 8 ||
-            (unsafe addressOf(params[params.length - 1])).address() != table + u64(params.length - 1) * 8 { return false; }
-        return unsafe run(op, unsafe fromAddress(data), values.length, unsafe fromAddress(table), params.length) != 0;
-    }
+    import native fn run(op: int, values: Pointer, count: int, source: Pointer, length: int, params: Pointer, size: int): int
+        from "aperture_compute.dll" as "ap_apply";
+    import native fn mode(): int from "aperture_compute.dll" as "ap_point_mode";
+    export fn pointRecipe(): int => unsafe mode();
 } else {
-    export fn pointRecipe(): int => 0;
-    export fn pixelPass(op: int, values: &mut f32[], params: float[]): bool => false;
+    import {pointRecipe as mode, dispatchPixels as run} from "./posix-gpu";
+    export fn pointRecipe(): int => mode();
+}
+
+fn cells(values: &mut f32[], offset: int, end: int): u64 {
+    if offset < 0 || end <= offset || end > values.length || unsafe sizeOf<f32>() != 8 { return u64(0); }
+    const start = (unsafe addressOf(values[offset])).address();
+    const last = (unsafe addressOf(values[end-1])).address();
+    return last == start + u64(end - offset - 1)*8 ? start : u64(0);
+}
+
+fn dispatch(op: int, data: u64, count: int, input: u64, length: int, params: float[]): bool {
+    if data == 0 || params.length == 0 || unsafe sizeOf<float>() != 8 { return false; }
+    const table = (unsafe addressOf(params[0])).address();
+    if (unsafe addressOf(params[params.length - 1])).address() != table + u64(params.length - 1)*8 { return false; }
+    return unsafe run(op, unsafe fromAddress(data), count, unsafe fromAddress(input), length,
+        unsafe fromAddress(table), params.length) != 0;
+}
+
+export fn pixelRange(op: int, values: &mut f32[], first: int, end: int, params: float[]): bool {
+    const data = cells(values, first, end);
+    if data == 0 { return false; }
+    return dispatch(op, data, end-first, u64(0), end-first, params);
+}
+
+export fn pixelPass(op: int, values: &mut f32[], params: float[]): bool {
+    const count = values.length;
+    return pixelRange(op, values, 0, count, params);
+}
+
+export fn pixelPair(op: int, values: &mut f32[], reference: &mut f32[], params: float[]): bool {
+    const count = values.length;
+    const n = reference.length;
+    const data = cells(values, 0, count);
+    const input = cells(reference, 0, n);
+    if input == 0 { return false; }
+    return dispatch(op, data, count, input, n, params);
 }

@@ -194,9 +194,20 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
             for (int i = 0; i < length; ++i) {
                 // Float32 overflow and invalid intermediates must use the
                 // reference path, which checks the scientific range.
-                if (isinf(src[i]) || (isnan(src[i]) && op != 1 && op != 7 && op != 8 &&
-                    op != 9 && op != 21 && ((uint32_t)(source ? source : dest)[c*n+at+i]
-                    & 0x7f800000u) != 0x7f800000u)) { ok = 0; break; }
+                if (isfinite(src[i])) continue;
+                // A missing estimate stays missing even when its smoothed
+                // correction is finite. Other pair passes retain the reference.
+                const uint64_t *base = source && op != 18 ? source : dest;
+                uint32_t bits = (uint32_t)base[c*n+at+i];
+                if ((bits & 0x7f800000u) == 0x7f800000u) continue;
+                if (isnan(src[i]) && (op == 7 || op == 8 || op == 9 || op == 21)) {
+                    int missing = 0;
+                    for (int j = 0; j < planes; ++j)
+                        missing |= ((uint32_t)base[j*n+at+i] & 0x7f800000u) == 0x7f800000u;
+                    if (missing) continue;
+                }
+                ok = 0;
+                break;
             }
             if (save != stage) memcpy(save+c*n+at, src, (size_t)length*sizeof(float));
         }

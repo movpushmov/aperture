@@ -1,8 +1,8 @@
 import {tr, isEnglish} from "../localization";
 import {pointRecipe} from "./pixels";
+import {signalIndex} from "./signal_tools";
 import {Pointer, free, fromAddress, readUtf8, utf8} from "std/ffi";
 import {join} from "std/path";
-import {loadF32, storeF32, storeF64} from "std/raw";
 import {appContents} from "./resources";
 
 export struct ComputeDevice {
@@ -16,7 +16,6 @@ export struct ComputeDevice {
     import native fn findSymbol(handle: Pointer, name: Pointer): Pointer from "c" as "dlsym";
     import native fn folder(fnAddress: Pointer, initial: Pointer): Pointer from "pointer";
     import native fn control(fnAddress: Pointer, command: int, value: int, threads: int, memory: int): int from "pointer";
-    import native fn blur(fnAddress: Pointer, data: Pointer, w: int, h: int, weights: Pointer, count: int): int from "pointer";
 
     fn library(): Result<u64, string> {
         const path = utf8(join(appContents()?, "MacOS/libaperture_native.dylib")?)?.address();
@@ -58,13 +57,6 @@ export struct ComputeDevice {
         return Ok(unsafe control(unsafe fromAddress(fnAddress), command, value, threads, memory));
     }
 
-    fn runBlur(data: u64, width: int, height: int, table: u64, count: int): Result<int, string> {
-        const handle = library()?;
-        defer { const ignored = unsafe closeLibrary(unsafe fromAddress(handle)); }
-        const fnAddress = symbol(handle, "aperture_blur")?;
-        return Ok(unsafe blur(unsafe fromAddress(fnAddress), unsafe fromAddress(data), width, height,
-            unsafe fromAddress(table), count));
-    }
 } else {
     @cfg(os == "windows") {
         import {pickFolder} from "../file_panels";
@@ -76,10 +68,6 @@ export struct ComputeDevice {
         import native fn setup(backend: int, threads: int): int from "aperture_compute.dll" as "ap_configure";
         import native fn shutdownCompute(): void from "aperture_compute.dll" as "ap_finish";
         import native fn frameLimit(gb: int): void from "aperture_compute.dll" as "ap_limit_frames";
-        import native fn workerMode(): int from "aperture_compute.dll" as "ap_compute_mode";
-        import native fn nativeBlur(data: Pointer, w: int, h: int, weights: Pointer, count: int): int
-            from "aperture_compute.dll" as "ap_blur";
-
         fn configure(command: int, value: int, threads: int, memory: int): Result<int, string> {
             if command == 3 { return Ok(unsafe updateApp(value)); }
             if command == 4 { return Ok(unsafe setWindowLanguage(value)); }
@@ -87,18 +75,17 @@ export struct ComputeDevice {
             return Ok(command == 2 && unsafe scale(value) == value ? 1 : 0);
         }
 
-        fn runBlur(data: u64, width: int, height: int, table: u64, count: int): Result<int, string> =>
-            Ok(unsafe nativeBlur(unsafe fromAddress(data), width, height, unsafe fromAddress(table), count));
-
         export fn chooseDirectory(initial: &string): Result<string, string> => pickFolder(initial);
     } else {
         @cfg(os == "linux") {
+            import {setupDevice} from "./posix-gpu";
             import native fn updateApp(english: int): int from "libaperture_desktop.so" as "ap_update";
             import native fn setWindowLanguage(english: int): int from "libaperture_desktop.so" as "ap_language";
             import native fn scale(percent: int): int from "libaperture_desktop.so" as "ap_scale";
             import {pickFolder} from "../file_panels";
             export fn chooseDirectory(initial: &string): Result<string, string> => pickFolder(initial);
             fn configure(command: int, value: int, threads: int, memory: int): Result<int, string> {
+                if command == 1 { return Ok(setupDevice(value, threads)); }
                 if command == 3 { return Ok(unsafe updateApp(value)); }
                 if command == 4 { return Ok(unsafe setWindowLanguage(value)); }
                 return Ok(command == 2 && unsafe scale(value) == value ? 1 : 0);
@@ -108,34 +95,6 @@ export struct ComputeDevice {
             fn configure(command: int, value: int, threads: int, memory: int): Result<int, string> => Ok(0);
         }
     }
-}
-
-@cfg(os == "macos" || os == "windows") {
-    import {allocate} from "std/raw";
-    fn accelerate(source: &f32[], width: int, height: int, weights: &float[]): Result<f32[], string> {
-        const bytes = u64(source.length) * 4;
-        const tableBytes = u64(weights.length) * 8;
-        const table = (unsafe allocate(tableBytes + bytes)).address();
-        if table == 0 { return Err(tr("Недостаточно памяти для фильтра")); }
-        defer { unsafe free(unsafe fromAddress(table)); }
-        const data = table + tableBytes;
-        for (let i = 0; i < weights.length; i += 1) {
-            unsafe storeF64(unsafe fromAddress(table + u64(i) * 8), weights[i]);
-        }
-        for (let i = 0; i < source.length; i += 1) {
-            unsafe storeF32(unsafe fromAddress(data + u64(i) * 4), source[i]);
-        }
-        const mode = runBlur(data, width, height, table, weights.length)?;
-        if mode == 0 { return Err(tr("Не удалось выполнить фильтр")); }
-        let result: f32[] = [];
-        result.reserve(source.length);
-        for (let i = 0; i < source.length; i += 1) {
-            result.push(unsafe loadF32(unsafe fromAddress(data + u64(i) * 4)));
-        }
-        return Ok(result);
-    }
-} else {
-    fn accelerate(source: &f32[], width: int, height: int, weights: &float[]): Result<f32[], string> => Err("CPU");
 }
 
 @cfg(os == "windows") {
@@ -156,27 +115,32 @@ export struct ComputeDevice {
 
     export fn finishWorker() { unsafe shutdownCompute(); }
 
-    // A driver failure can occur after a successful channel or iteration.
-    // Keep this mixed result out of both the CPU and GPU caches.
-    export fn filterRecipe(mode: int, kind: &string, masked: bool = false): int {
-        if mode != 3 { return mode; }
-        const point = masked || kind == "stretch" || kind == "curves" || kind == "green-cast" ||
-            kind == "red-blue" || kind == "saturation" || kind == "exposure" || kind == "negative" ||
-            kind == "pedestal" || kind == "mix" || kind == "lrgb-combine" || kind == "custom" ? pointRecipe() : 0;
-        if kind == "denoise" || kind == "chroma-denoise" || kind == "detail" || kind == "deconvolution"
-            || kind == "soften-mask" || kind == "high-pass" || kind == "custom" {
-            return unsafe workerMode() + point * 8;
-        }
-        return point * 8;
-    }
+    fn deviceRecipe(): int => 101;
 } else {
-    export fn computeDevice(): ComputeDevice {
-        const available = match configure(0, 0, 0, 0) { Ok(mode) => mode != 0, Err(_) => false };
-        return new ComputeDevice {label: available ? "Metal" : ""};
+    import {shutdownDevice, gpuStatus} from "./posix-gpu";
+    export fn finishWorker() { shutdownDevice(); }
+    @cfg(os == "macos") {
+        fn deviceRecipe(): int => 102;
+        export fn computeDevice(): ComputeDevice {
+            const available = match configure(0, 0, 0, 0) { Ok(mode) => mode != 0, Err(_) => false };
+            return new ComputeDevice {label: available ? "Metal" : ""};
+        }
+    } else {
+        fn deviceRecipe(): int => 103;
+        export fn computeDevice(): ComputeDevice => new ComputeDevice {label: gpuStatus() > 0 ? "Vulkan" : ""};
     }
+}
 
-    export fn finishWorker() {}
-    export fn filterRecipe(mode: int, kind: &string, masked: bool = false): int => mode;
+// Device arithmetic, including an automatic selection, gets its own recipe.
+// CPU IDs stay compatible with existing projects on each platform.
+export fn filterRecipe(mode: int, kind: &string, masked: bool = false): int {
+    if mode != 2 && mode != 3 { return mode; }
+    const cpu = mode == 2 ? 1 : 0;
+    if !masked && kind != "stretch" && kind != "curves" && kind != "background" &&
+        kind != "mix" && kind != "lrgb-combine" && kind != "custom" && kind != "builtin" &&
+        kind != "denoise" && kind != "detail" && kind != "deconvolution" && kind != "soften-mask" &&
+        signalIndex(kind) < 0 { return cpu; }
+    return pointRecipe() == 4 ? deviceRecipe() : cpu;
 }
 
 export fn checkForUpdates(): Result<null, string> {
@@ -192,8 +156,3 @@ export fn localizeWindow(english: bool) {
 export fn scaleWindow(percent: int): bool => match configure(2, percent, 0, 0) { Ok(code) => code == 1, Err(_) => false };
 export fn configureWorker(backend: int, threads: int, memory: int): Result<int, string> =>
     configure(1, backend, threads, memory);
-
-export fn acceleratedBlur(source: &f32[], width: int, height: int, weights: &float[]): f32[] | null {
-    if width < 1 || height < 1 || i64(width) * i64(height) != i64(source.length) { return null; }
-    return match accelerate(source, width, height, weights) { Ok(pixels) => pixels, Err(_) => null };
-}

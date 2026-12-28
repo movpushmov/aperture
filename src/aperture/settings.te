@@ -186,7 +186,7 @@ fn options(s: &GraphWorkspace, w: float, section: int): Node[] {
         const available = device.label != "";
         const selectedMode = p.backend == 2 && !available ? 0 : p.backend;
         const backend = optionLabel(650050, selectedMode, device.label);
-        const note = tr("Пространственные фильтры") + (device.detail == "" ? "" : " · " + device.detail);
+        const note = tr("Тон, цвет, маски и фильтры") + (device.detail == "" ? "" : " · " + device.detail);
         rows.pushAll([caption(tr("Обработка")), entry(w, tr("Рабочая точность"), tr("Для всех этапов графа"), (new Text {value: "Float32", width: 170.0, size: 15.0, align: Align.End, color: accent}).render()),
             entry(w, tr("Ускорение"), note, choice(s, 650050, backend, selectedMode, available ? [0, 1, 2] : [0, 1], device.label)),
             entry(w, tr("Потоки процессора"), "", choice(s, 650051, p.threads == 0 ? tr("Автоматически") : toString(p.threads),

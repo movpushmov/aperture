@@ -1,0 +1,85 @@
+// Keep a single handle for one worker. Tests and command-line installs
+// without the optional native module retain the portable Float32 path.
+import {Pointer, fromAddress} from "std/ffi";
+import {clone} from "std/memory";
+import {join} from "std/path";
+import {codecHandle, closeLibrary} from "../native_codec";
+import {resolve} from "../native_symbols";
+import {appContents} from "./resources";
+
+@cfg(os == "macos") {
+    fn modulePath(): string => "MacOS/libaperture_native.dylib";
+} else {
+    fn modulePath(): string => "Resources/Runtime/libaperture_compute.so";
+}
+
+struct DeviceApi {
+    mode: u64 = 0;
+    run: u64 = 0;
+    finish: u64 = 0;
+    setup: u64 = 0;
+    status: u64 = 0;
+}
+
+let current: DeviceApi | null = null;
+
+fn functions(handle: u64): Result<DeviceApi, string> => Ok(new DeviceApi {
+    mode: resolve(handle, "ap_point_mode")?, run: resolve(handle, "ap_apply")?,
+    finish: resolve(handle, "ap_finish")?, setup: resolve(handle, "ap_configure")?,
+    status: resolve(handle, "ap_gpu_status")?,
+});
+
+fn loadDevice(): Result<DeviceApi, string> {
+    const handle = codecHandle(join(appContents()?, modulePath())?)?;
+    if handle == 0 { return Ok(new DeviceApi {}); }
+    return match functions(handle) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            const ignored = unsafe closeLibrary(unsafe fromAddress(handle));
+            Err(error)
+        },
+    };
+}
+
+fn device(): DeviceApi {
+    match current {
+        loaded: DeviceApi => { return clone(loaded); },
+        null => {},
+    }
+    const loaded = match loadDevice() { Ok(value) => value, Err(_) => new DeviceApi {} };
+    current = clone(loaded);
+    return loaded;
+}
+
+import native fn callInt(address: Pointer): int from "pointer";
+import native fn callVoid(address: Pointer): void from "pointer";
+import native fn setup(address: Pointer, backend: int, threads: int): int from "pointer";
+import native fn run(address: Pointer, op: int, values: Pointer, count: int, source: Pointer, length: int,
+    params: Pointer, size: int): int from "pointer";
+
+export fn pointRecipe(): int {
+    const addr = device().mode;
+    return addr == 0 ? 0 : unsafe callInt(unsafe fromAddress(addr));
+}
+
+export fn gpuStatus(): int {
+    const addr = device().status;
+    return addr == 0 ? 0 : unsafe callInt(unsafe fromAddress(addr));
+}
+
+export fn setupDevice(backend: int, threads: int): int {
+    const addr = device().setup;
+    return addr == 0 ? 0 : unsafe setup(unsafe fromAddress(addr), backend, threads);
+}
+
+export fn shutdownDevice() {
+    const addr = device().finish;
+    if addr != 0 { unsafe callVoid(unsafe fromAddress(addr)); }
+}
+
+export unsafe fn dispatchPixels(op: int, values: Pointer, count: int, source: Pointer, length: int,
+    params: Pointer, size: int): int {
+    const addr = device().run;
+    if addr == 0 { return 0; }
+    return run(fromAddress(addr), op, values, count, source, length, params, size);
+}

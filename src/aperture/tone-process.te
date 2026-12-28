@@ -148,7 +148,7 @@ export fn applyTone(source: &Image, kind: &string, layers: &ToneLayer[]): Result
             result = applyCurve(result, compileCurve(layer)?, true)?;
         } else {
             if layer.autoLevels { result = applyStretch(result, autoRange(result)?, 0.5, true)?; }
-            result = applyHistogram(result, levelSettings(layer))?;
+            result = applyHistogram(result, levelSettings(layer), true)?;
         }
     }
     if kind != "stretch" { mapColor(result, compileColors(layers)?)?; }

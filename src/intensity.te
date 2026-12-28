@@ -1,4 +1,4 @@
-import {PixelPass, pixelPass, pointRecipe} from "./aperture/pixels";
+import {PixelPass, pixelRange, pointRecipe} from "./aperture/pixels";
 import {absFloat, isFinite} from "std/math";
 import {clone} from "std/memory";
 import {parse} from "std/schema";
@@ -163,14 +163,17 @@ export fn histogramValue(settings: &HistogramSettings, value: float): float {
     return result;
 }
 
-export fn applyHistogram(image: &Image, settings: &HistogramSettings): Result<Image, string> {
+export fn applyHistogram(image: &Image, settings: &HistogramSettings, fast: bool = false): Result<Image, string> {
     checkHistogram(settings)?;
     const region = selection(image, settings.channel)?;
     let output = clone<Image>(image);
     if isIdentityHistogram(settings) { return Ok(output); }
-    for (let i = region.first; i < region.end; i += 1) {
-        const value = float(image.samples[i]);
-        if isFinite(value) { output.samples[i] = f32(histogramValue(settings, value)); }
+    if !fast || pointRecipe() != 4 || !pixelRange(PixelPass.Histogram, output.samples, region.first, region.end,
+        [settings.shadows, settings.highlights, settings.midtones, settings.low, settings.high]) {
+        for (let i = region.first; i < region.end; i += 1) {
+            const value = float(image.samples[i]);
+            if isFinite(value) { output.samples[i] = f32(histogramValue(settings, value)); }
+        }
     }
     output.cards.push("HISTORY YASIP HistogramTransformation " + channelName(settings.channel));
     output.cards.push("HISTORY Clipping " + toString(settings.shadows) + " " + toString(settings.highlights));
@@ -375,16 +378,16 @@ export fn applyCurve(image: &Image, settings: &CurveSettings, fast: bool = false
     let output = clone<Image>(image);
     if settings.identity { return Ok(output); }
     let applied = false;
-    if fast && settings.channel == IntensityChannel.RGBK && settings.points.length == 5 && pointRecipe() == 4 {
+    const last = settings.points.length - 1;
+    if fast && last <= 64 && pointRecipe() == 4 {
         let coefficients: float[] = [];
-        for (let i = 0; i < 4; i += 1) {
-            if settings.points[i].x != float(i) * 0.25 { break; }
+        coefficients.reserve(last*5 + 2);
+        for (let i = 0; i < last; i += 1) {
             const segment = &settings.segments[i];
-            coefficients.pushAll([settings.points[i].y, segment.linear, segment.quadratic, segment.cubic]);
+            coefficients.pushAll([settings.points[i].x, settings.points[i].y, segment.linear, segment.quadratic, segment.cubic]);
         }
-        if coefficients.length == 16 && settings.points[4].x == 1.0 {
-            applied = pixelPass(PixelPass.Curve, output.samples, coefficients);
-        }
+        coefficients.pushAll([settings.points[last].x, settings.points[last].y]);
+        applied = pixelRange(PixelPass.Spline, output.samples, region.first, region.end, coefficients);
     }
     if !applied {
         for (let i = region.first; i < region.end; i += 1) {

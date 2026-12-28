@@ -1,5 +1,5 @@
 import {tr} from "../localization";
-import {PixelPass, pixelPass, pointRecipe} from "./pixels";
+import {PixelPass, pixelPass, pixelPair, pointRecipe} from "./pixels";
 import {FLOAT32_MAX, absFloat, isFinite, max, min} from "std/math";
 import {clone} from "std/memory";
 import {cardKey} from "../fits";
@@ -31,6 +31,10 @@ fn color(source: &Image, kind: &string, amount: float, radius: float): Result<Im
     const green = kind == "green-cast";
     const split = kind == "red-blue";
     let output = chroma ? smoothImage(source, radius)? : clone(source);
+    if chroma && pointRecipe() == 4 {
+        let original = clone(source.samples);
+        if pixelPair(PixelPass.Chroma, output.samples, original, [amount]) { return Ok(output); }
+    }
     if !chroma && pointRecipe() == 4 {
         const op = green ? PixelPass.Green : split ? PixelPass.RedBlue : PixelPass.Saturation;
         if pixelPass(op, output.samples, [green ? amount : split ? factor : 2.0 * amount - 1.0]) { return Ok(output); }
@@ -71,6 +75,8 @@ fn neighbourhood(source: &Image, median: bool, grow: bool, amount: float, impuls
     let output = clone(source);
     const w = source.width;
     const h = source.height;
+    if pointRecipe() == 4 && pixelPass(PixelPass.Neighbours, output.samples,
+        [float(w), float(h), median ? 0.0 : impulses ? 3.0 : grow ? 2.0 : 1.0, amount]) { return Ok(output); }
     let values = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     for (let c = 0; c < source.channels; c += 1) {
         const base = c * w * h;
@@ -122,6 +128,17 @@ fn monoFrame(source: &Image, kind: &string): Image {
     return out;
 }
 
+fn singlePlane(source: &Image, out: &mut Image, op: int, params: float[]): bool {
+    let planes = clone(source.samples);
+    if !pixelPass(op, planes, params) { return false; }
+    if source.channels == 1 { out.samples = planes; }
+    else {
+        const n = source.width * source.height;
+        for (let i = 0; i < n; i += 1) { out.samples.push(planes[i]); }
+    }
+    return true;
+}
+
 fn extractPlane(source: &Image, kind: &string, amount: float): Result<Image, string> {
     if source.channels != 3 && kind != "luminance" { return Err(tr("Для извлечения канала нужен кадр RGB")); }
     let out = monoFrame(source, kind);
@@ -130,6 +147,8 @@ fn extractPlane(source: &Image, kind: &string, amount: float): Result<Image, str
     const excess = kind == "red-excess";
     const offset = kind == "blue-plane" ? 2 * n : kind == "green-plane" ? n : 0;
     const gain = excess ? 1.0 : unsafe powerOfTwo((amount - 0.5) * 8.0);
+    if pointRecipe() == 4 && source.channels == 3 && singlePlane(source, out, PixelPass.Extract,
+        [gain, light ? 0.0 : excess ? 4.0 : 1.0 + float(offset / n), amount]) { return Ok(out); }
     for (let i = 0; i < n; i += 1) {
         let sample = float(source.samples[offset + i]);
         if light || (excess && amount != 0.0) {
@@ -152,6 +171,11 @@ fn mask(source: &Image, kind: &string, amount: float): Result<Image, string> {
     const lights = kind == "lights-mask";
     const darks = kind == "darks-mask";
     const invert = kind == "invert-mask";
+    if pointRecipe() == 4 && singlePlane(source, out, source.channels == 1 ? PixelPass.MonoMask : PixelPass.ColorMask,
+        [amount, invert ? 1.0 : lights ? 2.0 : darks ? 3.0 : middle ? 4.0 : chroma ? 5.0 : 0.0]) {
+        if lights || darks || invert || middle || chroma { return Ok(out); }
+        return neighbourhood(out, false, kind == "dilate-mask", amount);
+    }
     for (let i = 0; i < n; i += 1) {
         const first = float(source.samples[i]);
         const light = source.channels == 1 ? first : luminance(first, float(source.samples[i+n]), float(source.samples[i+n*2]));
@@ -202,6 +226,14 @@ export fn applySignalTool(source: &Image, kind: &string, settings: &NodeSettings
     const k = amount * 64.0;
     const scale = unsafe arcSinh(k);
     let result = high ? smoothImage(source, settings.radius)? : clone(source);
+    if pointRecipe() == 4 {
+        if high {
+            let original = clone(source.samples);
+            if pixelPair(PixelPass.HighPass, result.samples, original, [amount]) { return Ok(result); }
+        }
+        if stretch && (k == 0.0 || pixelPass(PixelPass.Asinh, result.samples, [k, scale])) { return Ok(result); }
+        if compress && pixelPass(PixelPass.Compress, result.samples, [9.0 * amount]) { return Ok(result); }
+    }
     if (negative || kind == "exposure" || kind == "pedestal") && pointRecipe() == 4 &&
         pixelPass(PixelPass.Linear, result.samples, [negative ? 1.0 - 2.0 * amount : gain, negative ? amount : offset]) {
         return Ok(result);
