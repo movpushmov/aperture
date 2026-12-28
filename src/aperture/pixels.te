@@ -7,7 +7,7 @@ export enum PixelPass {
     Stretch=1, Curve=2, Linear=3, Green=4, RedBlue=5, Saturation=6, Mask=7, Luminance=8, Mix=9,
     Histogram=10, Spline=11, Blend=12, HighPass=13, Chroma=14, Asinh=15, Compress=16,
     Ratio=17, Correction=18, MonoMask=19, ColorMask=20, Extract=21, Neighbours=22, Blur=23,
-    Ghs=24, GhsLum=25
+    Ghs=24, GhsLum=25, Range=26, RangeRGB=27, MirrorBlur=28
 }
 
 @cfg(os == "windows") {

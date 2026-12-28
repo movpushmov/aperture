@@ -1,3 +1,5 @@
+import {PixelPass, pixelPass, pointRecipe} from "./aperture/pixels";
+import {clone} from "std/memory";
 import {ceil, isFinite, max, min} from "std/math";
 import {parse} from "std/schema";
 import {toString, trim} from "std/text";
@@ -121,12 +123,24 @@ fn blurAxis(image: &Image, kernel: &float[], horizontal: bool): f32[] {
     return next;
 }
 
-export fn applyRangeMask(image: &Image, settings: &RangeMaskSettings): Result<Image, string> {
-    validateImage(image)?;
-    check(settings)?;
-    if image.channels == 1 && (settings.source == RangeSource.Green || settings.source == RangeSource.Blue) { return Err("The selected channel needs an RGB image"); }
+fn maskedPixels(image: &Image, settings: &RangeMaskSettings, channels: int): f32[] {
+    const rgb = image.channels == 3 && channels == 1;
+    const channel = match settings.source {
+        RangeSource.Lightness => 1, RangeSource.Red => 2, RangeSource.Green => 3, RangeSource.Blue => 4, _ => 0,
+    };
+    // A hard threshold on a derived brightness can flip at a one-ulp
+    // luminance difference. Compute that comparison in double precision.
+    const derived = rgb && channel <= 1;
+    if pointRecipe() == 4 && (!derived || settings.feather >= 0.02) {
+        let data = clone(image.samples);
+        if pixelPass(rgb ? PixelPass.RangeRGB : PixelPass.Range, data, [
+            settings.lower, settings.upper, settings.feather, settings.screening ? 1.0 : 0.0,
+            settings.inverted ? 1.0 : 0.0, float(channel)]) {
+            if rgb { return data.slice(0, image.width * image.height); }
+            return data;
+        }
+    }
     const area = image.width * image.height;
-    const channels = settings.source == RangeSource.Channels ? image.channels : 1;
     let samples: f32[] = [];
     samples.reserve(area * channels);
     for (let c = 0; c < channels; c += 1) {
@@ -142,6 +156,15 @@ export fn applyRangeMask(image: &Image, settings: &RangeMaskSettings): Result<Im
             samples.push(rangeValue(value, settings));
         }
     }
+    return samples;
+}
+
+export fn applyRangeMask(image: &Image, settings: &RangeMaskSettings): Result<Image, string> {
+    validateImage(image)?;
+    check(settings)?;
+    if image.channels == 1 && (settings.source == RangeSource.Green || settings.source == RangeSource.Blue) { return Err("The selected channel needs an RGB image"); }
+    const channels = settings.source == RangeSource.Channels ? image.channels : 1;
+    const samples = maskedPixels(image, settings, channels);
     let cards: string[] = [];
     for (let i = 0; i < image.cards.length; i += 1) {
         const k = cardKey(image.cards[i]);
@@ -153,8 +176,12 @@ export fn applyRangeMask(image: &Image, settings: &RangeMaskSettings): Result<Im
     let mask = new Image {width: image.width, height: image.height, channels: channels, samples: samples, cards: cards};
     if settings.sigma > 0.0 {
         const kernel = gaussianKernel(settings.sigma);
-        mask.samples = blurAxis(mask, kernel, true);
-        mask.samples = blurAxis(mask, kernel, false);
+        let args = [float(image.width), float(image.height)];
+        args.pushAll(kernel);
+        if pointRecipe() != 4 || !pixelPass(PixelPass.MirrorBlur, mask.samples, args) {
+            mask.samples = blurAxis(mask, kernel, true);
+            mask.samples = blurAxis(mask, kernel, false);
+        }
     }
     return Ok(mask);
 }

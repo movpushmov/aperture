@@ -26,10 +26,12 @@ static int probe_filter(void *ctx, Submit submit) {
            isnan(result[3]) && result[4] == 1 && result[5] == 1;
 }
 
-static int blur_tiles(void *ctx, Submit submit, float *data, int w, int h, const double *weights, int length) {
+static int separable_tiles(void *ctx, Submit submit, float *data, int w, int h,
+                           const double *weights, int length, int mirror) {
     if (!data || !weights || w < 1 || h < 1 || w > 65535*16 || (int64_t)w*h > INT_MAX ||
-        length < 1 || length > 327 || !(length & 1)) return 0;
+        length < 1 || length > 801 || !(length & 1)) return 0;
     Filter f = {.width = w, .radius = length / 2};
+    f.weights[807] = (float)mirror;
     int rows = TILE_PIXELS / w;
     if (rows > 65535 * 8) rows = 65535 * 8;
     rows -= 2 * f.radius;
@@ -55,6 +57,10 @@ static int blur_tiles(void *ctx, Submit submit, float *data, int w, int h, const
         free(output);
     }
     return ok;
+}
+
+static int blur_tiles(void *ctx, Submit submit, float *data, int w, int h, const double *weights, int length) {
+    return separable_tiles(ctx, submit, data, w, h, weights, length, 0);
 }
 
 static int build_params(Filter *f, int op, const double *a, int size) {
@@ -107,6 +113,11 @@ static int build_params(Filter *f, int op, const double *a, int size) {
         w[2] = (float)log(2*a[0]);
     }
     if (op == 20) w[2] = 1;
+    if (op == 26 || op == 27) {
+        if (a[0] > a[1] || a[2] < 0) return 0;
+        w[6] = (float)(a[0] - w[0]);
+        w[7] = (float)(a[1] - w[1]);
+    }
     if (op == 24 || op == 25) {
         if (w[0] <= 0 || w[3] <= 0 || (w[12] != 0 && (w[6] <= 0 || w[10] <= 0))) return 0;
         w[13] = (float)(a[2] - w[2]);
@@ -161,13 +172,34 @@ static int neighbour_tiles(void *ctx, Submit submit, uint64_t *cells, int count,
 
 // Cases with a second input read the destination (e.g. a smoothed plane)
 // and an immutable reference. Reduction passes can write a single plane.
+// Range masks use reflected edges and preserve missing samples at every pass.
+// Keep all planes private until both axes have succeeded on every tile.
+static int mirror_tiles(void *ctx, Submit submit, uint64_t *dest, int count, const double *p, int size) {
+    if (!p || size < 3 || size > 803 || !(size & 1) ||
+        !(p[0] >= 1 && p[0] <= count && p[1] >= 1 && p[1] <= count)) return 0;
+    int w = (int)p[0], h = (int)p[1];
+    if ((int64_t)w*h > count || count % (w*h)) return 0;
+    for (int j = 2; j < size; ++j) if (!(p[j] >= 0 && p[j] <= 1)) return 0;
+    float *data = malloc((size_t)count*sizeof(float));
+    if (!data) return 0;
+    pack_cells(data, dest, count);
+    int ok = 1;
+    for (int offset = 0; ok && offset < count; offset += w*h)
+        ok = separable_tiles(ctx, submit, data+offset, w, h, p+2, size-2, 1);
+    if (ok) commit_cells(dest, data, count);
+    free(data);
+    return ok;
+}
+
 static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int capacity,
                        const uint64_t *source, int count, const double *p, int length) {
-    //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25
-    static const int in[]  = {0,1,1,1,3,3,3,3,4,2, 1, 1, 2, 2, 6, 1, 1, 2, 2, 1, 3, 3, 1, 0, 1, 3};
-    static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 3};
-    static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4, 0,16,16};
-    if (!dest || count <= 0 || count > 100000000 || op < 1 || op > 25 || op == 23 ||
+    //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27
+    static const int in[]  = {0,1,1,1,3,3,3,3,4,2, 1, 1, 2, 2, 6, 1, 1, 2, 2, 1, 3, 3, 1, 0, 1, 3, 1, 3};
+    static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 3, 1, 1};
+    static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4, 0,16,16, 6, 6};
+    if (!dest || count <= 0 || count > 100000000) return 0;
+    if (op == 28) return !source && capacity >= count && mirror_tiles(ctx, submit, dest, count, p, length);
+    if (op < 1 || op > 27 || op == 23 ||
         (length != arg[op] && op != 11)) return 0;
     Filter f = {.radius = -op, .width = 1024};
     if (!build_params(&f, op, p, length)) return 0;
@@ -207,7 +239,7 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
                 const uint64_t *base = source && op != 18 ? source : dest;
                 uint32_t bits = (uint32_t)base[c*n+at+i];
                 if ((bits & 0x7f800000u) == 0x7f800000u) continue;
-                if (isnan(src[i]) && (op == 7 || op == 8 || op == 9 || op == 21)) {
+                if (isnan(src[i]) && (op == 7 || op == 8 || op == 9 || op == 21 || op == 27)) {
                     int missing = 0;
                     for (int j = 0; j < planes; ++j)
                         missing |= ((uint32_t)base[j*n+at+i] & 0x7f800000u) == 0x7f800000u;

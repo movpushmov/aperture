@@ -17,7 +17,7 @@ RWStructuredBuffer<float> result : register(u0, space1);
 cbuffer Filter : register(b0, space2) {
 #endif
     int width, height, radius, vertical;
-    float4 weights[194];
+    float4 weights[202];
 };
 
 bool validSample(float v) {
@@ -45,6 +45,27 @@ float transferLevels(float v, float4 p, float4 q) {
     }
     if (q.z > 0.0f) v = midtones(v, p.w, q.w);
     return (v - q.x) / q.y;
+}
+
+float intervalMask(float v, float4 p, float4 q) {
+    if (!validSample(v)) return asfloat(0x7fc00000u);
+    precise float below = (p.x-v)+q.z;
+    precise float above = (v-p.y)-q.w;
+    float dist = max(below,above);
+    float a = 1.0f;
+    if (dist > 0.0f) {
+        float t = dist >= p.z ? 0.0f : 1.0f-dist/p.z;
+        a = t*t*(3.0f-2.0f*t);
+    }
+    if (p.w > 0.0f) a *= saturate(v);
+    return q.x > 0.0f ? 1.0f-a : a;
+}
+
+int reflectEdge(int at, int count) {
+    if (count <= 1) return 0;
+    int period = 2*(count-1);
+    int k = abs(at)%period;
+    return k < count ? k : period-k;
 }
 
 float maskValue(float v, float g, float b, float4 p) {
@@ -189,6 +210,8 @@ void pointPass(int i) {
         float delta = samples[n+i] - 1.0f;
         float damp = abs(delta) / (abs(delta) + p.x + p.y);
         result[i] = !ok || !validSample(delta) ? v : max(p.y, v * (1.0f + damp*delta));
+    } else if (radius == -26) {
+        result[i] = intervalMask(v, p, weights[1]);
     } else if (radius == -24) {
         result[i] = ok ? applyGhs(v, p, weights[1], weights[2], weights[3]) : v;
     } else if (radius == -19) {
@@ -199,6 +222,14 @@ void pointPass(int i) {
         bool valid = ok && validSample(g) && validSample(b);
         if (radius == -20) {
             result[i] = maskValue(v, g, b, p);
+            return;
+        }
+        if (radius == -27) {
+            int channel = int(weights[1].y);
+            float a = channel == 2 ? v : channel == 3 ? g : channel == 4 ? b : l;
+            if (channel == 1 && validSample(a))
+                a = a <= 216.0f/24389.0f ? (24389.0f/2700.0f)*a : 1.16f*pow(a,1.0f/3.0f)-0.16f;
+            result[i] = intervalMask(a, p, weights[1]);
             return;
         }
         if (radius == -21) {
@@ -280,10 +311,13 @@ void main(uint3 pos : SV_DispatchThreadID) {
 #endif
         return;
     }
+    bool reflect = weights[201].w != 0.0f;
+    if (reflect && !validSample(samples[at])) { result[at] = samples[at]; return; }
     float sum = 0.0f, support = 0.0f;
     for (int i = 0; i <= radius * 2; ++i) {
-        int sx = vertical ? x : clamp(x + i - radius, 0, width - 1);
-        int sy = vertical ? clamp(y + i - radius, 0, height - 1) : y;
+        int dx = x + i - radius, dy = y + i - radius;
+        int sx = vertical ? x : reflect ? reflectEdge(dx,width) : clamp(dx,0,width-1);
+        int sy = !vertical ? y : reflect ? reflectEdge(dy,height) : clamp(dy,0,height-1);
         float v = samples[sy * width + sx];
         if (validSample(v)) {
             float w = weights[i / 4][i % 4];

@@ -132,10 +132,7 @@ fn singlePlane(source: &Image, out: &mut Image, op: int, params: float[]): bool 
     let planes = clone(source.samples);
     if !pixelPass(op, planes, params) { return false; }
     if source.channels == 1 { out.samples = planes; }
-    else {
-        const n = source.width * source.height;
-        for (let i = 0; i < n; i += 1) { out.samples.push(planes[i]); }
-    }
+    else { out.samples = planes.slice(0, source.width * source.height); }
     return true;
 }
 

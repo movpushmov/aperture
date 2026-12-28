@@ -137,7 +137,7 @@ export fn filterRecipe(mode: int, kind: &string, masked: bool = false): int {
     const cpu = mode == 2 ? 1 : 0;
     if !masked && kind != "stretch" && kind != "curves" && kind != "ghs" && kind != "background" &&
         kind != "mix" && kind != "lrgb-combine" && kind != "custom" && kind != "builtin" &&
-        kind != "denoise" && kind != "detail" && kind != "deconvolution" && kind != "soften-mask" &&
+        kind != "range-mask" && kind != "denoise" && kind != "detail" && kind != "deconvolution" && kind != "soften-mask" &&
         signalIndex(kind) < 0 { return cpu; }
     return pointRecipe() == 4 ? deviceRecipe() : cpu;
 }

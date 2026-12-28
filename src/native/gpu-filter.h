@@ -6,9 +6,9 @@
 // metadata fit within the 4 KiB inline argument limit on Metal.
 typedef struct {
     int32_t width, height, radius, vertical;
-    float weights[776];
+    float weights[808];
 } Filter;
-_Static_assert(sizeof(Filter) == 3120, "Filter must match the compute constant buffer");
+_Static_assert(sizeof(Filter) == 3248, "Filter must match the compute constant buffer");
 
 static inline int dispatch_rows(const Filter *f) {
     // Point kernels write all output planes from the same invocation.
