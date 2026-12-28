@@ -1,5 +1,5 @@
 import {beginPanelResize, queuePanelResize, finishPanelResize} from "./studio_state";
-import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../window_frame";
+import {FrameLayout, fitRow, framedToolbar, toolbarHeightFor} from "../window_frame";
 import {extensionLabel, tr} from "../localization";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {resetEditor} from "std/ui/forms";
@@ -84,7 +84,7 @@ fn withDialog(session: &GraphWorkspace, modal: &string, width: float, children: 
         onDismiss: () => close(target), children: [content]}).render();
 }
 
-fn navigation(session: &GraphWorkspace, width: float, height: float): Node {
+fn navigation(session: &GraphWorkspace, width: float, height: float, toolbarHeight: float): Node {
     const target = clone(session);
     const buttons = [
         iconButton(610123, tr("Уменьшить"), "minus", 34.0, () => changeGraphZoom(target, width, height, 0.8)),
@@ -179,7 +179,7 @@ fn commandList(session: &GraphWorkspace, host: &GraphHost, width: float, height:
     const openPath = path;
     const editor = clone(host.editor);
     const more = session.menu.value == GraphMenu.More;
-    const menuHeight: float = min(more ? 366.0 : 340.0, max(40.0, height - toolbarHeight - 24.0));
+    const menuHeight: float = min(more ? 366.0 : 340.0, max(40.0, height - 24.0));
     return (new Scroll {key: more ? u64(610021) : u64(610013), width: width, height: menuHeight,
         gap: 5.0, padding: 0.0, children: more ? [
             menuItem(610019, tr("‹    Файл"), width, () => { target.menu.value = GraphMenu.Commands; }), rule(width),
@@ -264,7 +264,7 @@ fn projectOptions(session: &GraphWorkspace, width: float, height: float): Node[]
                 else { switchProject(target, index); }
             }));
     }
-    const listHeight: float = min(min(224.0, max(projectRowHeight, height - toolbarHeight - 112.0)),
+    const listHeight: float = min(min(224.0, max(projectRowHeight, height - 112.0)),
         float(items.length) * (projectRowHeight + 2.0) - 2.0);
     return [
         (new Scroll {key: 610419, width: width, height: listHeight, gap: 2.0, padding: 0.0, children: items}).render(),
@@ -311,6 +311,7 @@ fn workspaceHeading(session: &GraphWorkspace): WorkspaceHeading {
 
 fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading, windowWidth: float, height: float, allowMenu: bool): Node {
     const width = host.frame.available(windowWidth);
+    const toolbarHeight = host.frame.height;
     const target = clone(session);
     const open = allowMenu && (session.menu.value == GraphMenu.Commands || session.menu.value == GraphMenu.More);
     const menu = (new Popup {key: 610012, open: open, width: 59.0, popupWidth: 286.0,
@@ -345,7 +346,7 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
     }, 21.0));
     if branded { content.pushMove((new Row {width: 1.0}).render()); }
     const toolbarWidth = max(width, host.extension ? 1050.0 : 270.0);
-    const row = (new Row {padding: 8.0, height: toolbarHeight, width: toolbarWidth, gap: 11.0,
+    const row = (new Row {padding: host.frame.padding(), height: toolbarHeight, width: toolbarWidth, gap: 11.0,
         align: Align.Center, background: header, children: host.decorate("toolbar", content, width, toolbarHeight)}).render();
     return framedToolbar(host.frame, fitRow(610009, row, width, toolbarWidth, toolbarHeight), windowWidth, toolbarHeight, header);
 }
@@ -389,7 +390,8 @@ export fn trackGraphToolHover(session: &GraphWorkspace, renderer: &UiRenderer, e
             if box != null && event.x >= box.x && event.x < box.x + box.width &&
                 event.y >= box.y && event.y < box.y + box.height {
                 showToolHint(session, new GraphToolHover {kind: railTools[i],
-                    anchor: new UiPoint {x: box.x + box.width + 19.0, y: max(toolbarHeight, box.y - 31.0)}});
+                    anchor: new UiPoint {x: box.x + box.width + 19.0,
+                        y: max(toolbarHeightFor(session.studio.prefs.peek().uiScale), box.y - 31.0)}});
                 return;
             }
         }
@@ -400,7 +402,7 @@ export fn trackGraphToolHover(session: &GraphWorkspace, renderer: &UiRenderer, e
     }
 }
 
-fn rail(session: &GraphWorkspace, height: float, current: &string): Node {
+fn rail(session: &GraphWorkspace, height: float, current: &string, toolbarHeight: float): Node {
     const target = clone(session);
     let buttons: Node[] = [];
     const hovered = session.hoveredTool.value?.kind ?? "";
@@ -429,7 +431,7 @@ fn emptyCanvas(session: &GraphWorkspace, width: float, height: float): Node {
         })}).render();
 }
 
-fn sourceButton(session: &GraphWorkspace, width: float, height: float): Node {
+fn sourceButton(session: &GraphWorkspace, width: float, height: float, toolbarHeight: float): Node {
     const target = clone(session);
     const w = min(240.0, width - 32.0);
     return (new Dialog {key: 610139, open: true, modal: false, width: w, padding: 0.0,
@@ -449,9 +451,9 @@ fn graphBody(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeadin
     let rows = [(new Column {width: width, height: h, gap: 0.0, overflow: Overflow.Hidden,
         children: host.decorate("preview", [area], width, h)}).render()];
     if status.length > 0 { rows.pushMove((new Row {width: width, height: 44.0, background: header, children: status}).render()); }
-    rows.pushMove(rail(session, h, graph.kind));
-    rows.pushMove(empty ? sourceButton(session, width, h) : navigation(session, width, h));
-    if !empty && session.panel.node.value != 0 { rows.pushMove(parameterWindow(session, width, h, toolbarHeight)); }
+    rows.pushMove(rail(session, h, graph.kind, host.frame.height));
+    rows.pushMove(empty ? sourceButton(session, width, h, host.frame.height) : navigation(session, width, h, host.frame.height));
+    if !empty && session.panel.node.value != 0 { rows.pushMove(parameterWindow(session, width, h, host.frame.height)); }
     return (new Column {width: width, height: height, gap: 0.0, background: paper, children: rows}).render();
 }
 
@@ -849,7 +851,7 @@ fn toolTooltip(session: &GraphWorkspace, hover: &GraphToolHover, width: float): 
         children: [panelMotion("graph-tool-hint", hover.kind, card)]}).render();
 }
 
-fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string): Node {
+fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string, toolbarHeight: float): Node {
     const library = modal == "library";
     if library || modal == "selection" || modal == "result" {
         const target = clone(session);
@@ -921,10 +923,10 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
     if session.studio.page.value == "settings" || session.studio.page.value == "shelf" {
         let panels = [session.studio.page.value == "shelf" ? shelfView(session, size.width, height, clone(host.frame)) :
             settingsView(session, size.width, height, clone(host.plugins), host.frame)];
-        if allowDialog && session.modal.value != "" { panels.pushMove(workspaceDialog(session, size, session.modal.value)); }
+        if allowDialog && session.modal.value != "" { panels.pushMove(workspaceDialog(session, size, session.modal.value, host.frame.height)); }
         return (new Column {width: width, height: height, gap: 0.0, children: panels}).render();
     }
-    const pageHeight = height - toolbarHeight;
+    const pageHeight = height - host.frame.height;
     const modal = session.modal.value;
     const allowMenu = allowDialog && modal == "";
     const graph = workspaceHeading(session);
@@ -938,12 +940,12 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
             children: side}).render());
     }
     let rows: Node[] = [
-        toolbar(session, host, graph, size.width, size.height, allowMenu),
+        toolbar(session, host, graph, size.width, pageHeight, allowMenu),
         (new Row {width: width, height: pageHeight, gap: 0.0, background: paper, children: page}).render(),
     ];
     if allowDialog {
         const hover = session.hoveredTool.value;
-        if modal != "" { rows.pushMove(workspaceDialog(session, size, modal)); }
+        if modal != "" { rows.pushMove(workspaceDialog(session, size, modal, host.frame.height)); }
         else if hover != null && prefs.hints && session.menu.value == GraphMenu.Closed { rows.pushMove(toolTooltip(session, hover, 272.0)); }
     }
     return (new Column {width: width, height: height, gap: 0.0, background: paper, children: rows}).render();

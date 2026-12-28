@@ -1,4 +1,4 @@
-import {max} from "std/math";
+import {max, min} from "std/math";
 import {Align, Button, Column, Node, Row, Scroll, ScrollAxis, line, strokeRect} from "std/ui";
 import {configureCompactTitleBar, invokeWindowCommand} from "std/ui/internal/effects";
 import {secondary} from "./aperture/appearance";
@@ -14,11 +14,14 @@ const commandWidth = 3.0 * buttonWidth + edge;
 export struct FrameLayout {
     leading: float = 0.0;
     trailing: float = 0.0;
+    height: float = toolbarHeight;
     resizable: bool = true;
 }
 
 export fn FrameLayout.available(self: &Self, width: float): float =>
     max(1.0, width - self.leading - self.trailing);
+
+export fn FrameLayout.padding(self: &Self): float => min(8.0, max(0.0, (self.height - 32.0) * 0.5));
 
 export struct WindowFrame {
     compact: bool = false;
@@ -57,11 +60,15 @@ export fn startWindowFrame(): WindowFrame {
     return new WindowFrame {compact: integrated};
 }
 
+export fn toolbarHeightFor(scale: int): float =>
+    useNativeButtons() ? max(36.0, toolbarHeight * 100.0 / max(1.0, float(scale))) : toolbarHeight;
+
 export fn WindowFrame.layout(self: &Self, scale: int, padding: float): FrameLayout {
     if !self.compact || self.system || !self.controls { return new FrameLayout {}; }
     // AppKit measures the traffic lights in points, independently of UI zoom.
     if useNativeButtons() {
-        return new FrameLayout {leading: max(0.0, 84.0 * 100.0 / max(1.0, float(scale)) - padding)};
+        return new FrameLayout {leading: max(0.0, 84.0 * 100.0 / max(1.0, float(scale)) - padding),
+            height: toolbarHeightFor(scale)};
     }
     return new FrameLayout {trailing: commandWidth, resizable: self.resizable};
 }
@@ -84,8 +91,11 @@ fn windowButton(command: int, label: string, enabled: bool): Node =>
 
 export fn fitRow(key: u64, content: Node, viewport: float, width: float, height: float): Node {
     if width <= viewport { return content; }
+    // A scroll child must have a fixed width even when it contains a flexible
+    // panel, a transition, or a dynamically supplied plugin row.
+    const page = (new Column {width: width, height: height, gap: 0.0, padding: 0.0, children: [content]}).render();
     return (new Scroll {key: key, width: viewport, height: height, axis: ScrollAxis.Horizontal,
-        padding: 0.0, children: [content]}).render();
+        padding: 0.0, children: [page]}).render();
 }
 
 export fn framedToolbar(frame: &FrameLayout, content: Node, width: float, height: float, background: u32): Node {

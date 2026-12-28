@@ -42,6 +42,9 @@ test "Plugin patches keep compact controls unless the plugin replaces them or re
             expect(layout.trailing).toBe(0.0);
             const points = (layout.leading + 14.0) * float(percent) / 100.0;
             expect(points > 83.99 && points < 84.01).toBe(true);
+            const center = 0.5 * layout.height * float(percent) / 100.0;
+            expect(center > 25.99 && center <= 27.0).toBe(true);
+            expect(layout.height - layout.padding() * 2.0 >= 32.0).toBe(true);
         }
     }
 }

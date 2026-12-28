@@ -315,7 +315,7 @@ test "Draft tracking ignores unrelated draws and cancels pending work on closing
 }
 
 import {Node, UiRenderBackend, UiRenderDrawing, withUiRenderDrawing, prepareUiRenderer, WindowSize} from "std/ui";
-import {windowedRows, action} from "../src/aperture/widgets";
+import {windowedRows, action, bar} from "../src/aperture/widgets";
 import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../src/window_frame";
 import {GraphReport, GraphResult} from "../src/aperture/evaluate";
 
@@ -336,7 +336,8 @@ fn canvasDrawing(): Shared<UiRenderDrawing> {
 test "Window buttons stay at the right edge when a plugin toolbar scrolls" {
     const renderer = prepareUiRenderer(new WindowSize {width: 900.0, height: 700.0}, size => {
         const frame = new FrameLayout {trailing: 126.0};
-        const tools = fitRow(30, action(31, "Plugin", 1200.0, () => {}), frame.available(size.width), 1200.0, toolbarHeight);
+        const panel = bar([action(31, "Plugin", 1200.0, () => {})], 0.0);
+        const tools = fitRow(30, panel, frame.available(size.width), 1200.0, toolbarHeight);
         return framedToolbar(frame, tools, size.width, toolbarHeight, u32(0));
     }, () => true)?;
     defer { const _ = renderer.close(); }

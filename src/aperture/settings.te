@@ -1,5 +1,5 @@
 import {frameSlider} from "./slider";
-import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../window_frame";
+import {FrameLayout, fitRow, framedToolbar} from "../window_frame";
 import {extensionLabel, extensionParameter, tr, languageOption, languageSetting, languageLabel} from "../localization";
 import {applyLanguage} from "../system_language";
 import {LibraryNode} from "./library";
@@ -546,15 +546,15 @@ fn settingsSidebar(s: &GraphWorkspace, sidebar: float, section: int, installed: 
     return (new Column {width: sidebar, gap: 4.0, children: nav}).render();
 }
 
-fn settingsHeader(s: &GraphWorkspace, width: float): Node {
+fn settingsHeader(s: &GraphWorkspace, width: float, frame: &FrameLayout): Node {
     const target = clone(s);
     if width < 380.0 {
-        return (new Row {width: width, height: toolbarHeight, align: Align.Center, padding: 8.0,
+        return (new Row {width: width, height: frame.height, align: Align.Center, padding: frame.padding(),
             background: header, children: [caption(tr("Настройки"), 15.0, ink), spacer(),
                 iconButton(650001, tr("Закрыть настройки"), "close", 34.0, () => leavePage(target))]}).render();
     }
     return (
-        <Row align={Align.Center} background={header} gap={12.0} height={toolbarHeight} padding={8.0} width={width}>
+        <Row align={Align.Center} background={header} gap={12.0} height={frame.height} padding={frame.padding()} width={width}>
             <Row width={1.0} />
             {glyph("aperture", 24.0)}
             <Text color={ink} size={16.0} value={tr("Апертура")} width={78.0} />
@@ -568,7 +568,7 @@ fn settingsHeader(s: &GraphWorkspace, width: float): Node {
 export fn settingsView(s: &GraphWorkspace, width: float, height: float, manage: fn(): void, frame: &FrameLayout): Node {
     const section = s.studio.section.value;
     const w = max(802.0, width);
-    const h = height - toolbarHeight;
+    const h = height - frame.height;
     const compact = w > 900.0 && height <= 825.0 && section == 4 && s.studio.catalog.value;
     const top = compact ? 24.0 : min(68.0, max(36.0, height * 0.06));
     const sidebar = w <= 1050.0 ? 196.0 : 244.0;
@@ -598,7 +598,7 @@ export fn settingsView(s: &GraphWorkspace, width: float, height: float, manage: 
             panelMotion("settings", rev, panel),
         ]}).render()]}).render();
     return (new Column {width: width, height: height, gap: 0.0, background: paper, children: [
-        framedToolbar(frame, settingsHeader(s, frame.available(width)), width, toolbarHeight, header),
+        framedToolbar(frame, settingsHeader(s, frame.available(width), frame), width, frame.height, header),
         fitRow(650009, content, width, w, h),
     ]}).render();
 }

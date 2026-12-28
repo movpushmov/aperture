@@ -2572,14 +2572,15 @@ fn standardWorkspace(viewer: &Viewer, size: &WorkspaceLayout, session: &Workspac
     };
     const toolbarChange = regionChange(extension, WorkspaceRegion.Toolbar);
     const available = size.frame.available(size.width);
+    const toolsHeight = size.frame.leading > 0.0 ? 36.0 : 42.0;
     const toolbarMinimum = document == null ? 847.0 : 1155.0;
     const rowWidth = toolbarWidth(toolbar, toolbarChange, available) ?? max(available, toolbarMinimum);
-    const toolbarRow = (new Row {gap: 8.0, align: Align.Center, height: 42.0, width: rowWidth,
-        children: regionNodes(toolbarChange, toolbar, host, available, 42.0)}).render();
-    let children: Node[] = [framedToolbar(size.frame, fitRow(30, toolbarRow, available, rowWidth, 42.0),
-        size.width, 42.0, size.surface.background ?? background)];
+    const toolbarRow = (new Row {gap: 8.0, align: Align.Center, height: toolsHeight, width: rowWidth,
+        children: regionNodes(toolbarChange, toolbar, host, available, toolsHeight)}).render();
+    let children: Node[] = [framedToolbar(size.frame, fitRow(30, toolbarRow, available, rowWidth, toolsHeight),
+        size.width, toolsHeight, size.surface.background ?? background)];
     const gap = size.surface.gap ?? 12.0;
-    let height = size.height - 75.0 - 2.0 * gap;
+    let height = size.height - toolsHeight - 33.0 - 2.0 * gap;
     const book = viewer.documents.value;
     if book.items.length > 1 { children.pushMove(documentTabs(viewer, book, size.width)); height -= 36.0 + gap; }
     if size.surface.recoveryBar {
@@ -2771,7 +2772,7 @@ fn appendWorkspacePanels(viewer: &Viewer, reply: &WorkspaceReply, size: &WindowS
     }
 }
 
-fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>): Node {
+fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>, uiScale: int): Node {
     const target = clone(viewer);
     const plugins = pluginsVisible(viewer);
     const processes = processesVisible(viewer);
@@ -2789,8 +2790,9 @@ fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>): Node 
         null => new WorkspaceSurface {},
     };
     const graphOn = viewer.graphVisible.value && (session?.reply?.mode ?? LayoutMode.Append) == LayoutMode.Append;
-    const padding = surface.padding ?? (graphOn ? 0.0 : 14.0);
-    const layout = new WorkspaceLayout {frame: viewer.windowFrame.value.layout(viewer.graph.studio.prefs.value.uiScale, padding),
+    const frame = viewer.windowFrame.value.layout(uiScale, surface.padding ?? 0.0);
+    const padding = surface.padding ?? (graphOn ? 0.0 : frame.leading > 0.0 ? (frame.height - 36.0) * 0.5 : 14.0);
+    const layout = new WorkspaceLayout {frame: frame,
         width: max(1.0, size.width - 2.0 * padding),
         height: max(1.0, size.height - 2.0 * padding), surface: surface};
     const free = framePicker == null && !batchVisible && stacking == null && !documentsVisible &&
@@ -2869,11 +2871,11 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     // 0 means idle, 1 requests the next frame, larger values pace idle effects.
     const graphFrames = share(u64(0));
     const stfHeld = share(false);
+    const appliedScale = store(100);
     const renderer = prepareUiRenderer(new WindowSize {width: float(width), height: float(height)},
-        (size: &WindowSize) => view(target, size, presented), () => requestRedraw())?;
+        (size: &WindowSize) => view(target, size, presented, appliedScale.value), () => requestRedraw())?;
     const native = share(new WindowRestore {});
     const failure = store<string | null>(null);
-    const appliedScale = store(100);
     const appliedLanguage = store(-1);
     const pointerPressed = share(false);
     const result = window(tr(apertureName), width, height, event => {

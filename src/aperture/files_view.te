@@ -1,5 +1,5 @@
 import {tr} from "../localization";
-import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../window_frame";
+import {FrameLayout, fitRow, framedToolbar} from "../window_frame";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {resetEditor} from "std/ui/forms";
 import {reportFailure} from "../diagnostics";
@@ -836,7 +836,7 @@ export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: Fram
     const top = small ? 16.0 : 24.0;
     const side = w <= 1100.0 ? 20.0 : 32.0;
     const sidebar = w <= 1100.0 ? 288.0 : min(408.0, max(320.0, w * 0.26));
-    const h = max(260.0, height - toolbarHeight);
+    const h = max(260.0, height - frame.height);
     const body = w - sidebar;
     const entryHeight = small ? 72.0 : 80.0;
     const thumb = min(100.0, max(64.0, w * 0.062));
@@ -901,12 +901,12 @@ export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: Fram
     if available >= 520.0 { items.pushMove(caption(tr("Библиотека графов"), 16.0, ink)); }
     items.pushMove(spacer());
     items.pushMove(shelfProject(s, max(100.0, min(254.0, available - 76.0))));
-    const topBar = (new Row {width: available, height: toolbarHeight, background: header, padding: 8.0,
+    const topBar = (new Row {width: available, height: frame.height, background: header, padding: frame.padding(),
         align: Align.Center, gap: 12.0, children: items}).render();
     const content = bar([left, (new Column {width: body, height: h, gap: 0.0, padding: 0.0,
         align: Align.Center, children: right}).render()], 0.0);
     return (new Column {width: width, height: height, gap: 0.0, background: paper, children: [
-        framedToolbar(frame, topBar, width, toolbarHeight, header),
+        framedToolbar(frame, topBar, width, frame.height, header),
         fitRow(660025, content, width, w, h),
     ]}).render();
 }
