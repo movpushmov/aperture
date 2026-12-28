@@ -1,0 +1,9 @@
+{
+    "name": "aperture-nodes",
+    "type": "library",
+    "entry": "teyra-gain/gain.te",
+    "targets": {
+        "wasm": "wasm32-unknown-unknown"
+    },
+    "defaultTarget": "wasm"
+}
