@@ -123,6 +123,27 @@ fn currentTitle(window: u64): Result<string, string> {
     return unsafe readUtf8(data, 4096);
 }
 
+// An empty unified toolbar lets AppKit position the real window buttons in the
+// same row as our controls, including when entering or leaving full screen.
+fn setUnifiedToolbar(window: u64, enabled: bool): Result<null, string> {
+    const toolbar = unsafe object(unsafe fromAddress(window), selector("toolbar")?);
+    if enabled == !toolbar.isNull() { return Ok(null); }
+    if enabled {
+        const bar = unsafe object(cocoaClass("NSToolbar")?, selector("new")?).address();
+        const retained = unsafe object(unsafe fromAddress(bar), selector("autorelease")?);
+        unsafe setInteger(unsafe fromAddress(bar), selector("setDisplayMode:")?, u64(2)); // IconOnly
+        unsafe setInteger(unsafe fromAddress(window), selector("setToolbarStyle:")?, u64(3)); // Unified
+        unsafe setObject(unsafe fromAddress(window), selector("setToolbar:")?, retained);
+    } else {
+        unsafe setObject(unsafe fromAddress(window), selector("setToolbar:")?, nullPointer());
+        unsafe setInteger(unsafe fromAddress(window), selector("setToolbarStyle:")?, u64(0));
+    }
+    unsafe setInteger(unsafe fromAddress(window), selector("setTitlebarSeparatorStyle:")?, enabled ? u64(1) : u64(0));
+    return Ok(null);
+}
+
+export fn alignWindowButtons(): Result<null, string> => setUnifiedToolbar(appWindow()?, true);
+
 fn changeTitle(window: u64, title: &string): Result<null, string> {
     const encoded = utf8(title)?;
     const address = encoded.address();
@@ -218,6 +239,7 @@ fn changeAppearance(window: u64, patch: &WindowPatch, restore: &mut WindowRestor
         const original = changeStyle(window, fullSizeContentMask, unified)?;
         if restore.fullSizeContent == null { restore.fullSizeContent = original; }
         changeFlag(window, "setTitlebarAppearsTransparent:", unified)?;
+        setUnifiedToolbar(window, unified)?;
     }
     const resizable = patch.resizable;
     if resizable != null {
@@ -285,7 +307,11 @@ export fn restoreWindow(restore: &mut WindowRestore): Result<null, string> {
         null => {},
     };
     match restore.fullSizeContent {
-        enabled: bool => { changeStyle(window, fullSizeContentMask, enabled)?; restore.fullSizeContent = null; },
+        enabled: bool => {
+            changeStyle(window, fullSizeContentMask, enabled)?;
+            setUnifiedToolbar(window, enabled)?;
+            restore.fullSizeContent = null;
+        },
         null => {},
     };
     match restore.titlebarTransparent {

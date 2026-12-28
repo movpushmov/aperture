@@ -316,6 +316,7 @@ test "Draft tracking ignores unrelated draws and cancels pending work on closing
 
 import {Node, UiRenderBackend, UiRenderDrawing, withUiRenderDrawing, prepareUiRenderer, WindowSize} from "std/ui";
 import {windowedRows, action} from "../src/aperture/widgets";
+import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../src/window_frame";
 import {GraphReport, GraphResult} from "../src/aperture/evaluate";
 
 fn canvasBackend(): Shared<UiRenderBackend> {
@@ -330,6 +331,38 @@ fn canvasDrawing(): Shared<UiRenderDrawing> {
         styledText: (_v, _x, _y, _w, _s, _c, _style, _limit) => true,
         measureStyled: (_v, _w, _s, _style, _n) => 12.0,
         pushClip: (_x, _y, _w, _h) => true, popClip: () => true});
+}
+
+test "Window buttons stay at the right edge when a plugin toolbar scrolls" {
+    const renderer = prepareUiRenderer(new WindowSize {width: 900.0, height: 700.0}, size => {
+        const frame = new FrameLayout {trailing: 126.0};
+        const tools = fitRow(30, action(31, "Plugin", 1200.0, () => {}), frame.available(size.width), 1200.0, toolbarHeight);
+        return framedToolbar(frame, tools, size.width, toolbarHeight, u32(0));
+    }, () => true)?;
+    defer { const _ = renderer.close(); }
+    const basic = canvasBackend();
+    const drawing = canvasDrawing();
+    const draw = (): Result<int,string> => withUiRenderDrawing(basic, drawing, () =>
+        renderer.dispatch(input(EventKind.Draw, 0.0, 0.0)));
+    draw()?;
+    const initial = renderer.visibleButtonBounds(699982);
+    if initial == null { return Err("Missing close button"); }
+    expect(initial.x + initial.width).toBe(894.0);
+    let move = input(EventKind.PointerMove, 100.0, 26.0);
+    move.key = 0;
+    renderer.dispatch(move)?;
+    move.kind = EventKind.Scroll;
+    move.x = -180.0;
+    move.y = 0.0;
+    renderer.dispatch(move)?;
+    draw()?;
+    const close = renderer.visibleButtonBounds(699982);
+    const maximize = renderer.visibleButtonBounds(699981);
+    const minimize = renderer.visibleButtonBounds(699980);
+    if close == null || maximize == null || minimize == null { return Err("Missing window command after scroll"); }
+    expect(close.x).toBe(initial.x);
+    expect(minimize.x).toBe(774.0);
+    expect(maximize.x).toBe(814.0);
 }
 
 fn paint(node: &Node, canvas: &Canvas): Result<null, string> {

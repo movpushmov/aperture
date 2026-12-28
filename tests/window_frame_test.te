@@ -1,0 +1,75 @@
+import {expect} from "std/testing";
+import {Node, Row} from "std/ui";
+import {WindowChrome, WindowPatch} from "../src/plugins/workspace";
+import {FrameLayout, WindowFrame, fitRow, framedToolbar, toolbarHeight} from "../src/window_frame";
+
+test "Unsupported window hosts keep their native controls and all the toolbar space" {
+    const frame = new WindowFrame {};
+    const layout = frame.layout(100, 0.0);
+    expect(layout.available(400.0)).toBe(400.0);
+    const row = (new Row {width: 400.0}).render();
+    const top = framedToolbar(layout, row, 400.0, toolbarHeight, 0);
+    match &top {
+        Node.Row(r) => { expect(r.children.length).toBe(0); },
+        _ => { return Err("Unexpected window controls on a system-decorated window"); },
+    };
+}
+
+test "Plugin patches keep compact controls unless the plugin replaces them or requests a system frame" {
+    const frame = new WindowFrame {compact: true};
+    const width = frame.layout(100, 0.0).available(900.0);
+    expect(width < 900.0).toBe(true);
+    const hidden = frame.changed(new WindowPatch {controlsVisible: false}, false);
+    const renamed = hidden.changed(new WindowPatch {title: "Plugin"}, false);
+    expect(renamed.layout(100, 0.0).available(900.0)).toBe(900.0);
+    const restored = renamed.changed(new WindowPatch {reset: true, resizable: false}, false);
+    expect(restored.layout(100, 0.0).available(900.0)).toBe(width);
+    expect(restored.resizable).toBe(false);
+    const system = restored.changed(new WindowPatch {chrome: WindowChrome.System}, false);
+    expect(system.layout(100, 0.0).available(900.0)).toBe(900.0);
+    const unified = system.changed(new WindowPatch {chrome: WindowChrome.Unified}, false);
+    expect(unified.layout(100, 0.0).available(900.0)).toBe(width);
+    const detached = system.changed(new WindowPatch {}, true);
+    expect(detached.resizable).toBe(true);
+    expect(detached.layout(100, 0.0).available(900.0)).toBe(width);
+}
+
+@cfg(os == "macos") {
+    test "The native traffic lights keep their physical clearance at every interface scale" {
+        const frame = new WindowFrame {compact: true};
+        for (let percent = 80; percent <= 150; percent += 5) {
+            const layout = frame.layout(percent, 14.0);
+            expect(layout.trailing).toBe(0.0);
+            const points = (layout.leading + 14.0) * float(percent) / 100.0;
+            expect(points > 83.99 && points < 84.01).toBe(true);
+        }
+    }
+}
+
+test "A narrow toolbar scrolls without moving the three desktop window commands" {
+    const frame = new FrameLayout {trailing: 126.0, resizable: false};
+    const viewport = frame.available(400.0);
+    expect(viewport).toBe(274.0);
+    const tools = fitRow(30, (new Row {width: 862.0}).render(), viewport, 862.0, toolbarHeight);
+    const top = framedToolbar(frame, tools, 400.0, toolbarHeight, 0);
+    match &top {
+        Node.Row(row) => {
+            expect(row.children.length).toBe(5);
+            match &row.children[0] {
+                Node.Scroll(scroll) => { expect(scroll.width ?? 0.0).toBe(viewport); },
+                _ => { return Err("Missing toolbar scroll viewport"); },
+            };
+            for (let i = 1; i <= 3; i += 1) {
+                match &row.children[i] {
+                    Node.Button(button) => {
+                        expect(button.key).toBe(u64(699979 + i));
+                        expect(button.disabled).toBe(i == 2);
+                        expect(button.value != "").toBe(true);
+                    },
+                    _ => { return Err("Window command is inside the scrollable toolbar"); },
+                };
+            }
+        },
+        _ => { return Err("Missing window row"); },
+    };
+}

@@ -34,7 +34,7 @@ int ap_reduced(void) {
 static struct {
     SDL_Window *window;
     char *title;
-    int width,height,x,y;
+    int width,height,x,y,unified,buttons,visible;
     SDL_WindowFlags flags;
 } initial;
 
@@ -75,13 +75,18 @@ int ap_patch(const char *title,int changed,int visible,int resize,int chrome,int
         if (!initial.title) return 0;
         initial.window=window;
         initial.flags=SDL_GetWindowFlags(window);
+        initial.unified=(initial.flags&SDL_WINDOW_BORDERLESS)!=0;
+        initial.visible=initial.buttons=1;
         SDL_GetWindowSize(window,&initial.width,&initial.height);
         SDL_GetWindowPosition(window,&initial.x,&initial.y);
     }
     if (changed) SDL_SetWindowTitle(window,title);
     if (resize>=0) SDL_SetWindowResizable(window,resize!=0);
+    if (visible>=0) initial.visible=visible;
+    if (buttons>=0) initial.buttons=buttons;
+    if (chrome>=0) initial.unified=chrome;
     if (visible>=0 || buttons>=0 || chrome>=0)
-        SDL_SetWindowBordered(window,visible!=0 && buttons!=0 && chrome!=1);
+        SDL_SetWindowBordered(window,initial.visible && initial.buttons && !initial.unified);
     if (width>0 && height>0) SDL_SetWindowSize(window,width,height);
     if (x>=0 && y>=0) SDL_SetWindowPosition(window,(int)x,(int)y);
     return 1;

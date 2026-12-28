@@ -27,6 +27,7 @@ import {monotonicNanos} from "std/time";
 import {Align, Button, Column, Dialog, EventKind, Justify, Modifier, Node, Overflow, Row, Scroll, ScrollAxis, Slider, Text,
     WindowControl, WindowSize, prepareUiRenderer, requestRedraw, window} from "std/ui";
 import {WindowRestore, applyWindowPatch, reducedWindowMotion, restoreWindow} from "./desktop_window";
+import {FrameLayout, WindowFrame, fitRow, framedToolbar, startWindowFrame} from "./window_frame";
 import {apertureName, projectExtension} from "./aperture/graph";
 import {cancelLink} from "./aperture/canvas";
 import {flushWindowDrag, stopWindowDrag} from "./aperture/parameter-window";
@@ -143,6 +144,7 @@ struct Viewer {
     workspaceDismissed: Store<int[]>;
     windowViewport: Store<WorkspaceViewport | null>;
     windowChange: Store<WindowChange | null>;
+    windowFrame: Store<WindowFrame>;
 }
 
 struct FramePicker {
@@ -174,6 +176,7 @@ struct WindowChange {
 }
 
 struct WorkspaceLayout {
+    frame: FrameLayout;
     width: float;
     height: float;
     surface: WorkspaceSurface;
@@ -2568,13 +2571,13 @@ fn standardWorkspace(viewer: &Viewer, size: &WorkspaceLayout, session: &Workspac
         null => {},
     };
     const toolbarChange = regionChange(extension, WorkspaceRegion.Toolbar);
-    const rowWidth = toolbarWidth(toolbar, toolbarChange, size.width);
-    const toolbarMinimum = document == null ? 750.0 : 1060.0;
-    const scrollToolbar = toolbarChange != null || size.width < toolbarMinimum;
+    const available = size.frame.available(size.width);
+    const toolbarMinimum = document == null ? 847.0 : 1155.0;
+    const rowWidth = toolbarWidth(toolbar, toolbarChange, available) ?? max(available, toolbarMinimum);
     const toolbarRow = (new Row {gap: 8.0, align: Align.Center, height: 42.0, width: rowWidth,
-        children: regionNodes(toolbarChange, toolbar, host, size.width, 42.0)}).render();
-    let children: Node[] = [!scrollToolbar ? toolbarRow :
-        (new Scroll {key: 30, height: 42.0, axis: ScrollAxis.Horizontal, children: [toolbarRow]}).render()];
+        children: regionNodes(toolbarChange, toolbar, host, available, 42.0)}).render();
+    let children: Node[] = [framedToolbar(size.frame, fitRow(30, toolbarRow, available, rowWidth, 42.0),
+        size.width, 42.0, size.surface.background ?? background)];
     const gap = size.surface.gap ?? 12.0;
     let height = size.height - 75.0 - 2.0 * gap;
     const book = viewer.documents.value;
@@ -2677,8 +2680,12 @@ fn workspaceNodes(viewer: &Viewer, size: &WorkspaceLayout, session: &WorkspaceSe
                     if reply.mode == LayoutMode.Replace && layout != null {
                         let children: Node[] = [];
                         let height = size.height;
-                        if size.surface.recoveryBar {
-                            children.pushMove(workspaceBar(viewer, mounted, true));
+                        if size.surface.recoveryBar || size.frame.leading > 0.0 || size.frame.trailing > 0.0 {
+                            const available = size.frame.available(size.width);
+                            const tools = size.surface.recoveryBar ?
+                                fitRow(30, workspaceBar(viewer, mounted, true), available, 600.0, 38.0) :
+                                (new Row {width: available, height: 38.0}).render();
+                            children.pushMove(framedToolbar(size.frame, tools, size.width, 38.0, size.surface.background ?? background));
                             height -= 38.0 + (size.surface.gap ?? 12.0);
                         }
                         children.pushMove((new Column {flex: 1.0, overflow: Overflow.Hidden,
@@ -2783,7 +2790,8 @@ fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>): Node 
     };
     const graphOn = viewer.graphVisible.value && (session?.reply?.mode ?? LayoutMode.Append) == LayoutMode.Append;
     const padding = surface.padding ?? (graphOn ? 0.0 : 14.0);
-    const layout = new WorkspaceLayout {width: max(1.0, size.width - 2.0 * padding),
+    const layout = new WorkspaceLayout {frame: viewer.windowFrame.value.layout(viewer.graph.studio.prefs.value.uiScale, padding),
+        width: max(1.0, size.width - 2.0 * padding),
         height: max(1.0, size.height - 2.0 * padding), surface: surface};
     const free = framePicker == null && !batchVisible && stacking == null && !documentsVisible &&
         !plugins && !processes && !historyVisible;
@@ -2791,7 +2799,7 @@ fn view(viewer: &Viewer, size: &WindowSize, animatedGraph: &Shared<bool>): Node 
     let children: Node[] = [];
     if graphOn {
         const extension: WorkspaceReply | null = session == null ? null : clone(session.reply);
-        const host = new GraphHost {pointer: clone(viewer.pointer), plugins: () => graphPlugins(target), editor: path => graphEditor(target, path),
+        const host = new GraphHost {frame: clone(layout.frame), pointer: clone(viewer.pointer), plugins: () => graphPlugins(target), editor: path => graphEditor(target, path),
             batch: () => openBatchPanel(target), extension: extension != null,
             decorate: (name, nodes, w, h) => graphDecoration(target, extension, name, nodes, w, h)};
         children.pushMove(graphWorkspaceView(viewer.graph, host, new WindowSize {width: layout.width, height: layout.height,
@@ -2838,7 +2846,7 @@ fn flushWindowChange(viewer: &Viewer, state: &Shared<WindowRestore>) {
             const result = applyWindowChange(change, next);
             write(state, current => { current = clone(next); });
             match result {
-                Ok(_) => {},
+                Ok(_) => { viewer.windowFrame.value = viewer.windowFrame.value.changed(change.patch, change.restore); },
                 Err(error) => { viewer.status.value = error; },
             };
         },
@@ -2869,6 +2877,7 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     const appliedLanguage = store(-1);
     const pointerPressed = share(false);
     const result = window(tr(apertureName), width, height, event => {
+        if event.kind == EventKind.Started { viewer.windowFrame.value = startWindowFrame(); }
         if event.kind == EventKind.PointerDown { write(pointerPressed, down => { down = true; }); }
         if event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel ||
             (event.kind == EventKind.Focus && event.key == 0 && event.code == 0) {
@@ -3034,7 +3043,7 @@ fn newViewer(): Viewer {
         workspace: store<WorkspaceSession | null>(null), workspaceTask: store<Future<null> | null>(null), workspaceQueue: store<WorkspaceInteraction[]>([]),
         inputCache: workspaceInputs(),
         workspaceDismissed: store<int[]>([]), windowViewport: store<WorkspaceViewport | null>(null),
-        workspaceRevision: store(0), windowChange: store<WindowChange | null>(null)};
+        workspaceRevision: store(0), windowChange: store<WindowChange | null>(null), windowFrame: store(new WindowFrame {})};
 }
 
 export fn runViewerPaths(paths: &string[], classic: bool): int {

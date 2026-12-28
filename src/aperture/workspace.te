@@ -1,4 +1,5 @@
 import {beginPanelResize, queuePanelResize, finishPanelResize} from "./studio_state";
+import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../window_frame";
 import {extensionLabel, tr} from "../localization";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {resetEditor} from "std/ui/forms";
@@ -12,7 +13,7 @@ import {max, min} from "std/math";
 import {clone, read, share} from "std/memory";
 import {fileName} from "std/path";
 import {indexOf, toLowerCase, toString, trim} from "std/text";
-import {Align, Button, Column, Custom, Dialog, Event, EventKind, Font, Node, Overflow, Popup, Row, Scroll, ScrollAxis, Text, TextInput,
+import {Align, Button, Column, Custom, Dialog, Event, EventKind, Font, Node, Overflow, Popup, Row, Scroll, Text, TextInput,
     UiPoint, UiRenderer, WindowSize, path, rect, requestRedraw, styledText, withClip} from "std/ui";
 import {documentDialogs} from "../file_panels";
 import {currentTheme, withTheme} from "std/ui/theme";
@@ -35,10 +36,10 @@ import {fromBook, firstProjectSource, projectLabels, fromGraph, rewireGraph, Gra
     savePreferences, showCodeEditor, showToolHint, showLibrary, switchGraph, switchProject, toggleGraphMenu, toolDemoFor} from "./session";
 import {windowedRows, panelShadow, iconButton, rule, action, bar, caption, fieldEditor, gap, glyph, iconAction, iconPath, menuItem, spacer} from "./widgets";
 
-const toolbarHeight = 60.0;
 const projectRowHeight = 36.0;
 
 export struct GraphHost {
+    frame: FrameLayout = new FrameLayout {};
     pointer: ViewportPointer;
     plugins: fn(): void;
     editor: fn(string): void;
@@ -280,13 +281,13 @@ fn projectOptions(session: &GraphWorkspace, width: float, height: float): Node[]
     ];
 }
 
-fn projectPicker(session: &GraphWorkspace, width: float, height: float, allowed: bool): Node {
+fn projectPicker(session: &GraphWorkspace, available: float, height: float, allowed: bool): Node {
     const target = clone(session);
     const label = fromBook<string>(session, book => {
         const owner = &book.projects[book.active];
         return projectLabel(owner.project.title) + (owner.dirty ? " •" : "");
     });
-    const triggerWidth: float = min(min(236.0, max(126.0, float(label.length) * 8.2 + 28.0)), max(126.0, width - 244.0));
+    const triggerWidth: float = max(126.0, min(min(236.0, float(label.length) * 8.2 + 28.0), available));
     const open = allowed && session.menu.value == GraphMenu.Projects;
     return (new Popup {key: 610015, open: open, width: triggerWidth, popupWidth: 248.0,
         padding: 8.0, gap: 4.0, radius: 14.0, offset: 8.0, background: u32(0xff26282d), border: outline, borderWidth: 1.0,
@@ -308,7 +309,8 @@ fn workspaceHeading(session: &GraphWorkspace): WorkspaceHeading {
     });
 }
 
-fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading, width: float, height: float, allowMenu: bool): Node {
+fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading, windowWidth: float, height: float, allowMenu: bool): Node {
+    const width = host.frame.available(windowWidth);
     const target = clone(session);
     const open = allowMenu && (session.menu.value == GraphMenu.Commands || session.menu.value == GraphMenu.More);
     const menu = (new Popup {key: 610012, open: open, width: 59.0, popupWidth: 286.0,
@@ -320,12 +322,16 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
             onClick: () => { if open { target.menu.value = GraphMenu.Closed; } else { toggleGraphMenu(target, GraphMenu.Commands); } }}).render()],
         content: open ? [commandList(session, host, 272.0, height)] : [],
     }).render();
-    let content = [
-        (new Row {width: 1.0}).render(), glyph("aperture", 24.0),
-        (new Text {value: tr(apertureName), size: 16.0, color: ink, width: 78.0, maxLines: 1}).render(),
-        (new Column {width: 1.0, height: 20.0, background: outline}).render(), menu,
-        projectPicker(session, width, height, allowMenu),
-    ];
+    let content: Node[] = [];
+    const branded = width >= 432.0;
+    if branded {
+        content.pushMove((new Row {width: 1.0}).render());
+        content.pushMove(glyph("aperture", 24.0));
+        content.pushMove((new Text {value: tr(apertureName), size: 16.0, color: ink, width: 78.0, maxLines: 1}).render());
+        content.pushMove((new Column {width: 1.0, height: 20.0, background: outline}).render());
+    }
+    content.pushMove(menu);
+    content.pushMove(projectPicker(session, width - (branded ? 304.0 : 144.0), height, allowMenu));
     if !graph.empty && width > 790.0 {
         content.pushMove((new Text {value: "/", width: 8.0, size: 16.0, color: muted}).render());
         content.pushMove((new Column {width: min(220.0, width * 0.17), children: [(new Button {key: 610016, value: graphLabel(graph.title), width: min(220.0, width * 0.17), height: 32.0,
@@ -337,12 +343,11 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
     content.pushMove(iconButton(610017, tr("Настройки"), "settings", 36.0, () => {
         preferences(target, 0);
     }, 21.0));
-    content.pushMove((new Row {width: 1.0}).render());
-    const toolbarWidth = max(width, host.extension ? 1050.0 : 525.0);
-    const row = (new Row {padding: 12.0, height: toolbarHeight, width: toolbarWidth, gap: 11.0,
+    if branded { content.pushMove((new Row {width: 1.0}).render()); }
+    const toolbarWidth = max(width, host.extension ? 1050.0 : 270.0);
+    const row = (new Row {padding: 8.0, height: toolbarHeight, width: toolbarWidth, gap: 11.0,
         align: Align.Center, background: header, children: host.decorate("toolbar", content, width, toolbarHeight)}).render();
-    return width >= toolbarWidth ? row : (new Scroll {key: 610009, axis: ScrollAxis.Horizontal,
-        width: width, height: toolbarHeight, background: header, children: [row]}).render();
+    return framedToolbar(host.frame, fitRow(610009, row, width, toolbarWidth, toolbarHeight), windowWidth, toolbarHeight, header);
 }
 
 const railTools = ["background", "stretch", "curves", "remove-stars", "detail", "library"];
@@ -912,9 +917,10 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
     const standard = compare ? max(400.0, min(680.0, width * 0.4)) : max(320.0, min(520.0, width * 0.294));
     const panel = session.studio.liveWidth.value ?? prefs.width;
     const right = max(232.0, min(width - 352.0, panel > 0.0 ? panel : standard));
-    if session.studio.page.value == "author" { return authorView(session, width, height); }
+    if session.studio.page.value == "author" { return authorView(session, size.width, height, host.frame); }
     if session.studio.page.value == "settings" || session.studio.page.value == "shelf" {
-        let panels = [session.studio.page.value == "shelf" ? shelfView(session, width, height) : settingsView(session, width, height, clone(host.plugins))];
+        let panels = [session.studio.page.value == "shelf" ? shelfView(session, size.width, height, clone(host.frame)) :
+            settingsView(session, size.width, height, clone(host.plugins), host.frame)];
         if allowDialog && session.modal.value != "" { panels.pushMove(workspaceDialog(session, size, session.modal.value)); }
         return (new Column {width: width, height: height, gap: 0.0, children: panels}).render();
     }
@@ -932,7 +938,7 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
             children: side}).render());
     }
     let rows: Node[] = [
-        toolbar(session, host, graph, width, size.height, allowMenu),
+        toolbar(session, host, graph, size.width, size.height, allowMenu),
         (new Row {width: width, height: pageHeight, gap: 0.0, background: paper, children: page}).render(),
     ];
     if allowDialog {

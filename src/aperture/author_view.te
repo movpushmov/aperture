@@ -1,4 +1,5 @@
 import {frameSlider} from "./slider";
+import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../window_frame";
 import {extensionLabel, tr} from "../localization";
 import {graphLabel} from "./graph";
 import {reportFailure} from "../diagnostics";
@@ -263,7 +264,7 @@ fn innerGraph(s: &GraphWorkspace, w: float, h: float): Node {
 
 fn graphNavigation(s: &GraphWorkspace, x: float, w: float, height: float): Node {
     const owner = clone(s.studio.chainZoom);
-    const g = chainLayout(w, height - 66.0, s.studio.steps.value.length, owner.value);
+    const g = chainLayout(w, height - toolbarHeight, s.studio.steps.value.length, owner.value);
     const zoom = g.zoom;
     return (new Dialog {key: 640061, modal: false, open: true, anchorPoint: new UiPoint {x: x + 22.0, y: height - 66.0},
         width: 158.0, padding: 5.0, radius: 14.0, background: raised, border: outline, borderWidth: 1.0,
@@ -551,15 +552,17 @@ fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
     return (new Scroll {key: 640049, width: width, height: h, background: surface, gap: 15.0, padding: 20.0, children: rows}).render();
 }
 
-export fn authorView(s: &GraphWorkspace, width: float, height: float): Node {
+export fn authorView(s: &GraphWorkspace, width: float, height: float, frame: &FrameLayout): Node {
     const target = clone(s);
     const mode = s.studio.mode.value;
     const group = mode == 0;
     const edit = s.currentCode.value != 0;
     const busy = s.importTask.value != null;
     const w = max(862.0, width);
-    const h = height - 66.0;
-    const titleWidth: float = min(470.0, w - 420.0);
+    const h = height - toolbarHeight;
+    const available = frame.available(width);
+    const headerWidth = max(edit ? 540.0 : 780.0, available);
+    const titleWidth: float = min(470.0, headerWidth - 420.0);
     const prefix = edit ? fromGraph<string>(s, graph => graphLabel(graph.title)) + "   /   " : "";
     const name = clone(s.nodeName);
     let headerItems = [iconButton(640001, tr("Отмена"), "back", 36.0, () => leavePage(target)),
@@ -590,14 +593,15 @@ export fn authorView(s: &GraphWorkspace, width: float, height: float): Node {
     }
     else { columns.pushMove(codePanel(s, center, h)); }
     columns.pushMove(properties(s, right, h, group));
+    const topBar = (new Row {width: headerWidth, height: toolbarHeight, padding: 6.0, gap: 8.0,
+        background: header, align: Align.Center, children: headerItems}).render();
+    const content = panelMotion("author-mode", toString(mode), bar(columns, 0.0));
     let layers = [
-        (new Row {width: w, height: 66.0, padding: 14.0, gap: 8.0, background: header, align: Align.Center, children: headerItems}).render(),
-        panelMotion("author-mode", toString(mode), bar(columns, 0.0))];
+        framedToolbar(frame, fitRow(640051, topBar, available, headerWidth, toolbarHeight), width, toolbarHeight, header),
+        fitRow(640006, content, width, w, h)];
     if group {
         layers.pushMove(graphNavigation(s, left, center, height));
         if s.studio.insertMenu.value >= 0 { layers.pushMove(insertPopup(s, width, height)); }
     }
-    const page = (new Column {width: w, height: height, gap: 0.0, background: paper, children: layers}).render();
-    if w <= width { return page; }
-    return (new Scroll {key: 640006, width: width, height: height, padding: 0.0, axis: ScrollAxis.Horizontal, children: [page]}).render();
+    return (new Column {width: width, height: height, gap: 0.0, background: paper, children: layers}).render();
 }

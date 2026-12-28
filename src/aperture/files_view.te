@@ -1,4 +1,5 @@
 import {tr} from "../localization";
+import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../window_frame";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {resetEditor} from "std/ui/forms";
 import {reportFailure} from "../diagnostics";
@@ -12,7 +13,7 @@ import {chooseDirectory} from "./compute";
 import {fileName, join} from "std/path";
 import {documentDialogs} from "../file_panels";
 import {indexOf, toString, trim} from "std/text";
-import {jsxNode, Align, Canvas, Button, Column, Node, Popup, Row, Scroll, ScrollAxis, Text, TextInput, UiPoint, path, rect, strokeRect, styledText, withClip} from "std/ui";
+import {jsxNode, Align, Canvas, Button, Column, Node, Popup, Row, Scroll, Text, TextInput, UiPoint, path, rect, strokeRect, styledText, withClip} from "std/ui";
 import {TextEditor} from "std/ui/input";
 import {canonicalize} from "std/fs";
 import {createDirectory, TempOptions} from "std/fs/temp";
@@ -704,7 +705,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     return rows;
 }
 
-fn shelfProject(s: &GraphWorkspace): Node {
+fn shelfProject(s: &GraphWorkspace, width: float): Node {
     const target = clone(s);
     const book = projectLabels(s);
     const selected = s.studio.templateTarget.value;
@@ -719,7 +720,7 @@ fn shelfProject(s: &GraphWorkspace): Node {
                 () => selectTarget(target, at), i == index));
         }
     }
-    const trigger = (new Button {key: 660060, value: label, width: 254.0, height: 32.0, padding: 0.0,
+    const trigger = (new Button {key: 660060, value: label, width: width, height: 32.0, padding: 0.0,
         color: secondary, background: u32(0), onClick: () => { target.studio.dropdown.value = open ? u64(0) : u64(660060); },
         drawContent: c => {
             path(iconPath("folder"), c.x + 14.0, c.y + 7.0, 0.75, u32(0), muted, 1.5);
@@ -727,7 +728,7 @@ fn shelfProject(s: &GraphWorkspace): Node {
             path("M5 9L12 16L19 9", c.x + c.width - 16.0, c.y + 8.0, 0.66, u32(0), muted, 1.6);
             return Ok(null);
         }}).render();
-    return (new Popup {key: 660061, open: open, width: 254.0, popupWidth: 254.0, padding: 7.0,
+    return (new Popup {key: 660061, open: open, width: width, popupWidth: 254.0, padding: 7.0,
         gap: 2.0, radius: 11.0, offset: 5.0, background: raised, border: outline, borderWidth: 1.0,
         dismissLabel: tr("Закрыть список"), captureWheel: true, onDismiss: () => { target.studio.dropdown.value = u64(0); },
         children: [trigger], content: options}).render();
@@ -828,14 +829,14 @@ fn shelfRow(s: &GraphWorkspace, index: int, key: u64, on: bool, width: float, en
         }}).render();
 }
 
-export fn shelfView(s: &GraphWorkspace, width: float, height: float): Node {
+export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: FrameLayout = new FrameLayout {}): Node {
     const target = clone(s);
     const w = max(780.0, width);
     const small = height <= 825.0;
     const top = small ? 16.0 : 24.0;
     const side = w <= 1100.0 ? 20.0 : 32.0;
     const sidebar = w <= 1100.0 ? 288.0 : min(408.0, max(320.0, w * 0.26));
-    const h = max(260.0, height - 64.0);
+    const h = max(260.0, height - toolbarHeight);
     const body = w - sidebar;
     const entryHeight = small ? 72.0 : 80.0;
     const thumb = min(100.0, max(64.0, w * 0.062));
@@ -895,12 +896,17 @@ export fn shelfView(s: &GraphWorkspace, width: float, height: float): Node {
             }, onClick: () => importGraph(target)}).render(),
     ]}).render();
     const right = shelfDetails(s, chosen, query, small, body, side, top, h);
-    const page = (new Column {width: w, height: height, gap: 0.0, background: paper, children: [
-        (new Row {width: w, height: 64.0, background: header, padding: 16.0, align: Align.Center, gap: 12.0,
-            children: [iconButton(660024, tr("Закрыть библиотеку"), "back", 36.0, () => leavePage(target)), caption(tr("Библиотека графов"), 16.0, ink),
-                spacer(), shelfProject(s)]}).render(),
-        bar([left, (new Column {width: body, height: h, gap: 0.0, padding: 0.0, align: Align.Center, children: right}).render()], 0.0),
+    const available = frame.available(width);
+    let items = [iconButton(660024, tr("Закрыть библиотеку"), "back", 36.0, () => leavePage(target))];
+    if available >= 520.0 { items.pushMove(caption(tr("Библиотека графов"), 16.0, ink)); }
+    items.pushMove(spacer());
+    items.pushMove(shelfProject(s, max(100.0, min(254.0, available - 76.0))));
+    const topBar = (new Row {width: available, height: toolbarHeight, background: header, padding: 8.0,
+        align: Align.Center, gap: 12.0, children: items}).render();
+    const content = bar([left, (new Column {width: body, height: h, gap: 0.0, padding: 0.0,
+        align: Align.Center, children: right}).render()], 0.0);
+    return (new Column {width: width, height: height, gap: 0.0, background: paper, children: [
+        framedToolbar(frame, topBar, width, toolbarHeight, header),
+        fitRow(660025, content, width, w, h),
     ]}).render();
-    if w <= width { return page; }
-    return (new Scroll {key: 660025, width: width, height: height, axis: ScrollAxis.Horizontal, padding: 0.0, children: [page]}).render();
 }

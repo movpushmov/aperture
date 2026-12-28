@@ -4,7 +4,7 @@ import {Map} from "std/maps";
 // Each key has one translation, shared across screens.
 export fn englishCatalog(): Map<string, string> {
     let messages = Map<string, string>.make();
-    messages.reserve(1576);
+    messages.reserve(1579);
     addArchives(messages);
     addAuthor(messages);
     addAuthorView(messages);
@@ -1432,6 +1432,9 @@ fn addDesktopWindowLinux(messages: &mut Map<string, string>) {
 
 fn addDesktopWindowMacos(messages: &mut Map<string, string>) {
     messages.set("Окно «Апертуры» недоступно", "Aperture window unavailable");
+    messages.set("Свернуть окно", "Minimize window");
+    messages.set("Развернуть или восстановить окно", "Maximize or restore window");
+    messages.set("Закрыть окно", "Close window");
     messages.set("Не удалось подготовить заголовок окна", "Could not prepare window title");
     messages.set("Рабочая область «Апертуры» недоступна", "Aperture workspace unavailable");
     messages.set("Видимая область экрана недоступна", "Visible screen area unavailable");

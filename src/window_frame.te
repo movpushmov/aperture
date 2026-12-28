@@ -1,0 +1,104 @@
+import {max} from "std/math";
+import {Align, Button, Column, Node, Row, Scroll, ScrollAxis, line, strokeRect} from "std/ui";
+import {configureCompactTitleBar, invokeWindowCommand} from "std/ui/internal/effects";
+import {secondary} from "./aperture/appearance";
+import {tr} from "./localization";
+import {WindowChrome, WindowPatch} from "./plugins/workspace";
+
+export const toolbarHeight = 52.0;
+const buttonWidth = 40.0;
+const edge = 6.0;
+const commandWidth = 3.0 * buttonWidth + edge;
+
+// Keep the window commands outside scrollable and plugin-replaceable toolbars.
+export struct FrameLayout {
+    leading: float = 0.0;
+    trailing: float = 0.0;
+    resizable: bool = true;
+}
+
+export fn FrameLayout.available(self: &Self, width: float): float =>
+    max(1.0, width - self.leading - self.trailing);
+
+export struct WindowFrame {
+    compact: bool = false;
+    system: bool = false;
+    controls: bool = true;
+    resizable: bool = true;
+}
+
+export fn WindowFrame.changed(self: &Self, patch: &WindowPatch, restore: bool): WindowFrame {
+    const reset = restore || patch.reset;
+    const chrome = patch.chrome;
+    return new WindowFrame {compact: self.compact,
+        system: chrome == null ? !reset && self.system : chrome == WindowChrome.System,
+        controls: patch.controlsVisible ?? (reset || self.controls),
+        resizable: patch.resizable ?? (reset || self.resizable)};
+}
+
+@cfg(os == "macos") {
+    import {alignWindowButtons} from "./desktop_window";
+    fn useNativeButtons(): bool => true;
+    fn prepareButtons() {
+        match alignWindowButtons() { Ok(_) => {}, Err(_) => {} };
+    }
+} else {
+    fn useNativeButtons(): bool => false;
+    fn prepareButtons() {}
+}
+
+// Aperture runs its own event loop. Configure the same native hit testing
+// as UIApplication on the first Started event, while the host window exists.
+export fn startWindowFrame(): WindowFrame {
+    const integrated = match configureCompactTitleBar(int(commandWidth)) {
+        Ok(height) => height > 0, Err(_) => false,
+    };
+    if integrated { prepareButtons(); }
+    return new WindowFrame {compact: integrated};
+}
+
+export fn WindowFrame.layout(self: &Self, scale: int, padding: float): FrameLayout {
+    if !self.compact || self.system || !self.controls { return new FrameLayout {}; }
+    // AppKit measures the traffic lights in points, independently of UI zoom.
+    if useNativeButtons() {
+        return new FrameLayout {leading: max(0.0, 84.0 * 100.0 / max(1.0, float(scale)) - padding)};
+    }
+    return new FrameLayout {trailing: commandWidth, resizable: self.resizable};
+}
+
+fn windowButton(command: int, label: string, enabled: bool): Node =>
+    (new Button {key: u64(699980) + u64(command), value: label, width: buttonWidth, height: 32.0,
+        radius: 6.0, background: u32(0), padding: 0.0, disabled: !enabled,
+        drawContent: c => {
+            const x = c.x + c.width * 0.5;
+            const y = c.y + c.height * 0.5;
+            if command == 0 { line(x - 5.0, y + 3.5, x + 5.0, y + 3.5, 1.2, secondary); }
+            else if command == 1 { strokeRect(x - 4.5, y - 4.5, 9.0, 9.0, 1.0, 1.2, secondary); }
+            else {
+                line(x - 4.5, y - 4.5, x + 4.5, y + 4.5, 1.2, secondary);
+                line(x - 4.5, y + 4.5, x + 4.5, y - 4.5, 1.2, secondary);
+            }
+            return Ok(null);
+        },
+        onClick: () => { if enabled { const handled = invokeWindowCommand(command); } }}).render();
+
+export fn fitRow(key: u64, content: Node, viewport: float, width: float, height: float): Node {
+    if width <= viewport { return content; }
+    return (new Scroll {key: key, width: viewport, height: height, axis: ScrollAxis.Horizontal,
+        padding: 0.0, children: [content]}).render();
+}
+
+export fn framedToolbar(frame: &FrameLayout, content: Node, width: float, height: float, background: u32): Node {
+    if frame.leading == 0.0 && frame.trailing == 0.0 { return content; }
+    let items: Node[] = [];
+    if frame.leading > 0.0 { items.pushMove((new Column {width: frame.leading}).render()); }
+    items.pushMove(content);
+    if frame.trailing > 0.0 {
+        items.pushMove(windowButton(0, tr("Свернуть окно"), true));
+        items.pushMove(windowButton(1, tr("Развернуть или восстановить окно"), frame.resizable));
+        items.pushMove(windowButton(2, tr("Закрыть окно"), true));
+        items.pushMove((new Column {width: edge}).render());
+    }
+    return (new Row {width: width, height: height, gap: 0.0, padding: 0.0, align: Align.Center,
+        background: background, children: items}).render();
+}

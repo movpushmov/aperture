@@ -94,8 +94,9 @@ API int ap_patch(const wchar_t *title,int changeTitle,int visible,int resize,int
         original.style=GetWindowLongPtrW(hwnd,GWL_STYLE);
         GetWindowTextW(hwnd,original.title,4096);
         lstrcpynW(original.current,original.title,4096);
-        original.visible=1;original.unified=0;original.movable=0;
-        original.buttons=!!(original.style&WS_SYSMENU);
+        // A plugin that only changes the document must keep SDL's compact frame.
+        original.visible=1;original.unified=(original.style&WS_CAPTION)!=WS_CAPTION;original.movable=0;
+        original.buttons=original.unified || (original.style&WS_SYSMENU)!=0;
         original.resize=!!(original.style&WS_THICKFRAME);
         if (!SetWindowSubclass(hwnd,drag,1,0)) return 0;
         original.hwnd=hwnd;
@@ -108,10 +109,12 @@ API int ap_patch(const wchar_t *title,int changeTitle,int visible,int resize,int
     if (unified>=0) original.unified=unified;
     if (movable>=0) original.movable=movable;
     LONG_PTR style=GetWindowLongPtrW(hwnd,GWL_STYLE);
-    style&=~(WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_THICKFRAME);
-    if (!original.unified || original.buttons) style|=WS_CAPTION;
-    if (original.resize) style|=WS_THICKFRAME;
-    if (original.buttons) style|=WS_SYSMENU|WS_MINIMIZEBOX|(original.resize?WS_MAXIMIZEBOX:0);
+    if (unified>=0 || buttons>=0 || resize>=0) {
+        style&=~(WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_THICKFRAME);
+        if (!original.unified) style|=WS_CAPTION;
+        if (original.resize) style|=WS_THICKFRAME;
+        if (original.buttons) style|=WS_SYSMENU|WS_MINIMIZEBOX|(original.resize?WS_MAXIMIZEBOX:0);
+    }
     RECT r;
     MONITORINFO m={.cbSize=sizeof(m)};
     if (!GetWindowRect(hwnd,&r) || !GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&m)) return 0;

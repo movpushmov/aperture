@@ -1,4 +1,5 @@
 import {frameSlider} from "./slider";
+import {FrameLayout, fitRow, framedToolbar, toolbarHeight} from "../window_frame";
 import {extensionLabel, extensionParameter, tr, languageOption, languageSetting, languageLabel} from "../localization";
 import {applyLanguage} from "../system_language";
 import {LibraryNode} from "./library";
@@ -11,7 +12,7 @@ import {fileName} from "std/path";
 import {min, max} from "std/math";
 import {clone} from "std/memory";
 import {indexOf, toLowerCase, toString, trim} from "std/text";
-import {Align, Button, Column, Node, Popup, Row, Scroll, ScrollAxis, Slider, Text, TextInput, RichText, TextSpan, rect} from "std/ui";
+import {Align, Button, Column, Node, Popup, Row, Scroll, Slider, Text, TextInput, RichText, TextSpan, rect} from "std/ui";
 import {supportsImage, supportsWorkspace} from "../plugins/admission";
 import {PluginInfo, pluginUpgrade} from "../plugins/catalog";
 import {BundledExample} from "../plugins/examples";
@@ -547,8 +548,13 @@ fn settingsSidebar(s: &GraphWorkspace, sidebar: float, section: int, installed: 
 
 fn settingsHeader(s: &GraphWorkspace, width: float): Node {
     const target = clone(s);
+    if width < 380.0 {
+        return (new Row {width: width, height: toolbarHeight, align: Align.Center, padding: 8.0,
+            background: header, children: [caption(tr("Настройки"), 15.0, ink), spacer(),
+                iconButton(650001, tr("Закрыть настройки"), "close", 34.0, () => leavePage(target))]}).render();
+    }
     return (
-        <Row align={Align.Center} background={header} gap={12.0} height={60.0} padding={14.0} width={width}>
+        <Row align={Align.Center} background={header} gap={12.0} height={toolbarHeight} padding={8.0} width={width}>
             <Row width={1.0} />
             {glyph("aperture", 24.0)}
             <Text color={ink} size={16.0} value={tr("Апертура")} width={78.0} />
@@ -559,10 +565,10 @@ fn settingsHeader(s: &GraphWorkspace, width: float): Node {
     );
 }
 
-export fn settingsView(s: &GraphWorkspace, width: float, height: float, manage: fn(): void): Node {
+export fn settingsView(s: &GraphWorkspace, width: float, height: float, manage: fn(): void, frame: &FrameLayout): Node {
     const section = s.studio.section.value;
     const w = max(802.0, width);
-    const h = height - 60.0;
+    const h = height - toolbarHeight;
     const compact = w > 900.0 && height <= 825.0 && section == 4 && s.studio.catalog.value;
     const top = compact ? 24.0 : min(68.0, max(36.0, height * 0.06));
     const sidebar = w <= 1050.0 ? 196.0 : 244.0;
@@ -586,16 +592,15 @@ export fn settingsView(s: &GraphWorkspace, width: float, height: float, manage: 
     rows.pushMove(gap(28.0));
     const panel = (new Column {width: body, gap: section == 4 ? 8.0 : 1.5, children: rows}).render();
     const rev = toString(section) + "/" + toString(s.studio.detail.value) + (s.studio.catalog.value ? "c" : "");
-    const page = (new Column {width: w, height: height, gap: 0.0, background: paper, children: [
-        settingsHeader(s, w),
-        (new Scroll {key: u64(650002) + u64(section), width: w, height: h, padding: 0.0, gap: 0.0, children: [
-            gap(top), (new Row {width: w, gap: 0.0, align: Align.Start, children: [
-                (new Row {width: inset}).render(), menu, (new Row {width: distance}).render(),
-                panelMotion("settings", rev, panel),
-            ]}).render()]}).render(),
+    const content = (new Scroll {key: u64(650002) + u64(section), width: w, height: h, padding: 0.0, gap: 0.0, children: [
+        gap(top), (new Row {width: w, gap: 0.0, align: Align.Start, children: [
+            (new Row {width: inset}).render(), menu, (new Row {width: distance}).render(),
+            panelMotion("settings", rev, panel),
+        ]}).render()]}).render();
+    return (new Column {width: width, height: height, gap: 0.0, background: paper, children: [
+        framedToolbar(frame, settingsHeader(s, frame.available(width)), width, toolbarHeight, header),
+        fitRow(650009, content, width, w, h),
     ]}).render();
-    if w <= width { return page; }
-    return (new Scroll {key: 650009, width: width, height: height, axis: ScrollAxis.Horizontal, padding: 0.0, children: [page]}).render();
 }
 
 fn fileToggle(s: &GraphWorkspace, name: &string, title: &string, w: float, key: u64): Node {
