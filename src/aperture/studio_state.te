@@ -47,7 +47,7 @@ export struct Preferences {
     last: string = "";
     projectFolder: string = "";
     format: string = "TIFF";
-    depth: int = 16;
+    depth: int = 16; // PNG only. Keep the existing preferences key.
 }
 
 export fn dataRoot(): Result<string, string> {

@@ -143,13 +143,14 @@ export fn flushEncoded(path: &string): Result<null, string> {
 export unsafe fn writeRaster(path: &string, image: &Image, header: &u8[], count: int, stride: int,
     padding: int, render: &fn(&Image, u64, int, int): void): Result<null, string> {
     const samples = validateImage(image)?;
-    if count < 1 || count > samples || stride < 1 || stride > 6 || padding < 0 || padding >= 2880 {
+    if count < 1 || count > samples || stride < 1 || stride > 12 || padding < 0 || padding >= 2880 {
         return Err(tr("Не удалось подготовить файл"));
     }
     const size = header.length;
     const prefix = bytes(header).address();
     defer { free(fromAddress(prefix)); }
-    const block = min(count, 262144);
+    // Up to 1.5 MiB, including interleaved RGB Float32 (12 bytes per pixel).
+    const block = min(count, stride > 6 ? 131072 : 262144);
     const buffer = allocateBlock(u64(max(padding, block * stride))).address();
     if buffer == 0 { return Err(tr("Недостаточно памяти для экспорта")); }
     defer { free(fromAddress(buffer)); }

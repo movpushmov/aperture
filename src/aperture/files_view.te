@@ -29,7 +29,7 @@ import {addTemplate, readShelf, readTemplate, saveTemplate, templateGraph} from 
 import {cancelTask, fromBook, fromGraph, firstProjectSource, projectLabels, shownResult, writeProjectRequest} from "./session";
 import {nodeBytes} from "./packages";
 import {isImage, appendOperation, GraphStep, maskResult, stepLabel, NodeSettings, GraphNode, GraphEdge, blankGraph, NodeDefinition, toolName, ProcessingGraph, nodeIndex, projectExtension, maximumProjectBytes, validNodeTitle} from "./graph";
-import {imageSuffix, withFileSuffix} from "./image_export";
+import {exportBits, imageSuffix, withFileSuffix} from "./image_export";
 import {framePreview} from "./inspector";
 import {panelMotion} from "./motion";
 import {GraphThumbnail, GraphWorkspace, activeGraph, markProjectSaved, assignCompare, chooseGraphSource, dialogStatus,
@@ -184,8 +184,9 @@ fn imagePayload(s: &GraphWorkspace): Result<string, string> {
     const result = shownResult(s, fromGraph<int>(s, graph => graph.selected));
     const item = result?.artifact;
     if item == null { return Err(tr("Сначала пересчитайте результат")); }
-    return batchJson(new ImageExport {item: item, format: s.studio.exportFormat.peek(),
-        depth: s.studio.exportDepth.peek(), space: s.studio.exportProfile.peek()});
+    const format = s.studio.exportFormat.peek();
+    return batchJson(new ImageExport {item: item, format: format,
+        depth: exportBits(format, s.studio.exportDepth.peek()), space: s.studio.exportProfile.peek()});
 }
 
 fn completeExport(s: &GraphWorkspace, file: &string, path: &string, projectName: &string, revision: u64): Result<null, string> {
@@ -511,7 +512,7 @@ fn nodeExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, ops: &Graph
         w, checked, () => { target.studio.savePreview.value = !checked; }));
 }
 
-fn imageExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, format: &string) {
+fn imageExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, format: &string, mono: bool) {
     const target = clone(s);
     const formats = ["FITS", "XISF", "TIFF", "PNG", "JPEG"];
     let choices: Node[] = [];
@@ -520,14 +521,14 @@ fn imageExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, format: &s
         const picked = option == format;
         choices.pushMove((new Button {key: u64(660010) + u64(i), value: option, disabled: s.exportTask.value != null, width: (w - 16.0) / 5.0, height: 31.0,
             padding: 2.0, size: 13.0, radius: 7.0, align: Align.Center, color: picked ? ink : secondary,
-            background: picked ? u32(0xff31343b) : u32(0), onClick: () => { target.studio.exportFormat.value = option; }}).render());
+            background: picked ? u32(0xff31343b) : u32(0), onClick: () => { target.studio.dropdown.value = u64(0); target.studio.exportFormat.value = option; }}).render());
     }
     rows.pushMove(labeledControl(tr("Формат"), w, (new Row {width: w, height: 39.0, padding: 4.0, gap: 2.0,
         radius: 10.0, align: Align.Center, background: paper, children: choices}).render()));
     const scientific = format == "FITS" || format == "XISF";
-    if format == "TIFF" || format == "PNG" { rows.pushMove(exportChoice(s, true, w)); }
-    else { rows.pushMove(fixedValue(tr("Разрядность"), scientific ? "Float32" : tr("8 бит на канал"), w)); }
-    rows.pushMove(scientific ? fixedValue(tr("Цветовой профиль"), tr("Без преобразования"), w) : exportChoice(s, false, w));
+    if format == "PNG" { rows.pushMove(exportChoice(s, true, w)); }
+    else { rows.pushMove(fixedValue(tr("Разрядность"), format == "JPEG" ? tr("8 бит на канал") : "Float32", w)); }
+    rows.pushMove(scientific || (format == "TIFF" && mono) ? fixedValue(tr("Цветовой профиль"), tr("Без преобразования"), w) : exportChoice(s, false, w));
 }
 
 struct FileSelection {id: int; title: string; label: string | null = null; source: string | null = null;}
@@ -611,7 +612,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     const ext = kind == "export-node" ? ".anode" : kind == "save-project" ? projectExtension : kind == "export-project" ? (format == "ZIP" ? ".zip" : ".aproj") :
         kind == "export-image" ? imageSuffix(format) : ".agraph";
     const compactPreview = !wide && (kind == "export-image" || kind == "save-project") && s.filePreviewRow.value;
-    const thumb: GraphThumbnail | null = wide || compactPreview ? nodePreview(s, graph.id) : null;
+    const thumb: GraphThumbnail | null = kind == "export-image" || compactPreview ? nodePreview(s, graph.id) : null;
     const closeButton = (new Button {key: 660041, value: tr("Закрыть"), width: 26.0, height: 26.0, padding: 0.0,
         focusColor: outline, focusWidth: 1.0, background: u32(0), onClick: clone(dismiss), drawContent: c => {
             path(iconPath("close"), c.x + 4.0, c.y + 4.0, 0.75, u32(0), muted, 1.55);
@@ -636,7 +637,7 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
         if selected < 0 || selected >= ops.length { return [caption(tr("Выберите операцию")), cancel]; }
         nodeExportFields(rows, s, w, ops, selected);
     } else if kind == "export-image" {
-        imageExportFields(rows, s, w, format);
+        imageExportFields(rows, s, w, format, thumb != null && thumb.info.channels == 1);
     } else if kind != "save-project" {
         graphExportFields(rows, s, w, graph, format, kind == "export-project", scale);
     }

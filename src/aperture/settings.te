@@ -179,7 +179,7 @@ fn options(s: &GraphWorkspace, w: float, section: int): Node[] {
             gap(29.0), caption(tr("Экспорт изображения")),
             entry(w, tr("Формат по умолчанию"), "", choice(s, 650013, p.format, p.format == "FITS" ? 0 : p.format == "XISF" ? 1 :
                 p.format == "TIFF" ? 2 : p.format == "PNG" ? 3 : 4, [0, 1, 2, 3, 4])),
-            entry(w, tr("Разрядность TIFF"), "", choice(s, 650020, toString(p.depth) + tr(" бит на канал"), p.depth, [8, 16])),
+            entry(w, tr("Разрядность PNG"), "", choice(s, 650020, toString(p.depth) + tr(" бит на канал"), p.depth, [8, 16])),
             entry(w, tr("Цветовой профиль"), "", (new Text {value: "sRGB", width: 170.0, size: 14.0, align: Align.End, color: ink}).render())]);
     } else if section == 1 {
         const device = computeDevice();

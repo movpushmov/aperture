@@ -6,7 +6,10 @@ import {eprint, print} from "std/io";
 fn verify(): Result<null, string> {
     configureRuntime()?;
     const source = loadFits("field.fit")?;
-    exportFrame("image-p3.tif", source, "TIFF", 16, "Display P3")?;
+    exportFrame("image.tif", source, "TIFF", 32)?;
+    exportFrame("image-p3.tif", source, "TIFF", 32, "Display P3")?;
+    exportFrame("image.fits", source, "FITS", 32)?;
+    exportFrame("image.xisf", source, "XISF", 32)?;
     exportFrame("image-16.png", source, "PNG", 16, "sRGB")?;
     exportFrame("image-8.png", source, "PNG", 8, "Display P3")?;
     exportFrame("image.jpg", source, "JPEG", 8, "Adobe RGB (1998)")?;

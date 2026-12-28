@@ -810,7 +810,8 @@ fn addSettings(messages: &mut Map<string, string>) {
     messages.set("Сохранять правки в текущем проекте", "Save changes to the current project");
     messages.set("Интервал", "Interval");
     messages.set("Формат по умолчанию", "Default format");
-    messages.set("Разрядность TIFF", "TIFF bit depth");
+    messages.set("Разрядность PNG", "PNG bit depth");
+    messages.set("TIFF сохраняется только в Float32", "TIFF export requires Float32");
     messages.set("Пространственные фильтры", "Spatial filters");
     messages.set("Обработка", "Processing");
     messages.set("Рабочая точность", "Working precision");

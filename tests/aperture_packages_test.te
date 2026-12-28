@@ -5,7 +5,7 @@ import {clone} from "std/memory";
 import {join} from "std/path";
 import {expect} from "std/testing";
 import {indexOf} from "std/text";
-import {Image} from "../src/image";
+import {Image, float32FromBits} from "../src/image";
 import {loadBundle} from "../src/plugins/bundle";
 import {saveFits} from "../src/fits";
 import {Member} from "../src/aperture/archives";
@@ -79,7 +79,12 @@ test "A graph template forgets input paths and a project archive embeds the sele
     expect(readFileBounded(archive, 64000)?.length > 5760).toBe(true);
 }
 
-test "Presentation exports are genuine TIFF, PNG and JPEG files" {
+fn tiffSample(bytes: &u8[], i: int): float {
+    const bits = u32(bytes[i]) | (u32(bytes[i + 1]) << 8) | (u32(bytes[i + 2]) << 16) | (u32(bytes[i + 3]) << 24);
+    return float(float32FromBits(bits));
+}
+
+test "Export keeps TIFF in Float32 and preserves PNG and JPEG encoding" {
     const temp = createDirectory(new TempOptions {prefix: "aperture-export-test-"})?;
     defer { const _ = temp.cleanup(); }
     const root = canonicalize(temp.path())?;
@@ -91,8 +96,9 @@ test "Presentation exports are genuine TIFF, PNG and JPEG files" {
         expect(int(bytes[0])).toBe(i == 0 ? 73 : i == 1 ? 137 : 255);
         if i == 1 { expect(int(bytes[24])).toBe(16); }
         if i == 0 {
-            expect(int(bytes[bytes.length - 11])).toBe(64);
-            expect(int(bytes[bytes.length - 1])).toBe(255);
+            expect(tiffSample(bytes, bytes.length - 12)).toBe(-0.125);
+            expect(tiffSample(bytes, bytes.length - 8)).toBe(0.25);
+            expect(tiffSample(bytes, bytes.length - 4)).toBe(1.5);
         }
     }
 }
@@ -164,20 +170,23 @@ test "Export embeds ColorSync profiles and preserves both channel depths with th
             expect(int(bytes[24])).toBe(bits);
         }
     }
-    expect(exportFrame(join(root, "bad.tif")?, input(), "TIFF", 16, "Unknown")).toBeErr();
+    expect(exportFrame(join(root, "bad.tif")?, input(), "TIFF", 32, "Unknown")).toBeErr();
 }
 
-test "Wide gamut copies transform red before quantizing and keep the Float32 master" {
+test "Wide gamut TIFF converts red at Float32 precision and keeps the master unchanged" {
     const temp = createDirectory(new TempOptions {prefix: "aperture-color-test-"})?;
     defer { const _ = temp.cleanup(); }
     const root = canonicalize(temp.path())?;
     const source = new Image {width: 1, height: 1, channels: 3, samples: [f32(1.0), f32(0.0), f32(0.0)]};
     const path = join(root, "red.tiff")?;
-    exportFrame(path, source, "TIFF", 16, "Display P3")?;
+    exportFrame(path, source, "TIFF", 32, "Display P3")?;
     const tiff = readFileBounded(path, 65536)?;
     const n = tiff.length;
-    expect(int(tiff[n-5]) >= 234 && int(tiff[n-5]) <= 235).toBe(true);
-    expect(int(tiff[n-3]) >= 50 && int(tiff[n-3]) <= 52).toBe(true);
-    expect(int(tiff[n-1]) >= 34 && int(tiff[n-1]) <= 36).toBe(true);
+    const red = tiffSample(tiff, n - 12);
+    const green = tiffSample(tiff, n - 8);
+    const blue = tiffSample(tiff, n - 4);
+    expect(red > 0.917 && red < 0.919).toBe(true);
+    expect(green > 0.199 && green < 0.201).toBe(true);
+    expect(blue > 0.138 && blue < 0.14).toBe(true);
     expect(source.samples[1]).toBe(f32(0.0));
 }

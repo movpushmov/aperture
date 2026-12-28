@@ -2,13 +2,13 @@ import {tr} from "../localization";
 import {reportFailure} from "../diagnostics";
 import {canonicalize, FileKind, metadata, readFileBounded, readFileRange} from "std/fs";
 import {Pointer, free, fromAddress, readBytes} from "std/ffi";
-import {storeU8} from "std/raw";
+import {storeF32, storeU8} from "std/raw";
 import {publishPrepared} from "../atomic_publish";
 import {flushEncoded, writeRaster} from "../packed_file";
 import native fn allocateStrip(bytes: u64): Pointer from "c" as "malloc";
 import {AtomicWriteMode} from "std/fs/atomic";
 import {TempOptions, createDirectory} from "std/fs/temp";
-import {isFinite, max, min} from "std/math";
+import {absFloat, isFinite, max, min} from "std/math";
 import {extension, fileName, join} from "std/path";
 import {colorProfile} from "./image_codec";
 import {endsWith, replaceAll, slice, toLowerCase, trim} from "std/text";
@@ -16,8 +16,12 @@ import {Image, maximumSamples, rowsTopDown, validateImage} from "../image";
 import {AstroFormat, saveAstroImage} from "../formats";
 
 const maxProfileBytes = 1048576;
-const tiffDirectorySize = 8 + 2 + 11 * 12 + 4;
-const maximumTiff = tiffDirectorySize + 6 + maxProfileBytes + 6 * maximumSamples;
+const maximumTiff = 172 + maxProfileBytes + 4 * maximumSamples;
+
+// Old saved preferences and in-flight worker requests may still carry
+// 8 or 16 here. Only PNG accepts a user-selected integer depth.
+export fn exportBits(format: &string, pngBits: int): int =>
+    format == "PNG" ? pngBits : format == "JPEG" ? 8 : 32;
 
 fn shortLE(data: &mut u8[], value: int) {
     data.push(u8(value & 255)); data.push(u8((value >> 8) & 255));
@@ -40,13 +44,19 @@ fn normalized(sample: f32): float {
     return isFinite(value) ? max(0.0, min(1.0, value)) : 0.0;
 }
 
-fn linearLight(x: float): float =>
-    x <= 0.04045 ? x / 12.92 : unsafe power((x + 0.055) / 1.055, 2.4);
+// Extend transfer functions symmetrically for out-of-gamut Float32
+// samples. Integer presentation encoders still normalize their input.
+fn linearLight(value: float): float {
+    const x = absFloat(value);
+    const result = x <= 0.04045 ? x / 12.92 : unsafe power((x + 0.055) / 1.055, 2.4);
+    return value < 0.0 ? -result : result;
+}
 
 fn encodeLight(value: float, p3: bool): float {
-    const x = max(0.0, min(1.0, value));
-    if !p3 { return unsafe power(x, 256.0 / 563.0); }
-    return x <= 0.0031308 ? x * 12.92 : 1.055 * (unsafe power(x, 1.0 / 2.4)) - 0.055;
+    const x = absFloat(value);
+    const result = !p3 ? unsafe power(x, 256.0 / 563.0) :
+        x <= 0.0031308 ? x * 12.92 : 1.055 * (unsafe power(x, 1.0 / 2.4)) - 0.055;
+    return value < 0.0 ? -result : result;
 }
 
 // Linear transforms computed from the three ColorSync profiles' XYZ
@@ -66,44 +76,57 @@ fn convertRGB(rgb: &mut float[], p3: bool, mono: bool) {
     }
 }
 
-// One interleaved, unsigned RGB strip. Conversion is confined to the exported
-// file. Use the original samples, including low bits, even for a 16-bit TIFF.
+// The public TIFF has one IEEE Float32 per input sample. PNG/JPEG use
+// a private integer RGB buffer with a 152-byte prefix (windows/export.c).
+fn rasterChannels(image: &Image, depth: int): int => depth == 32 ? image.channels : 3;
+
 fn header(image: &Image, depth: int, profile: &u8[], space: &string): Result<u8[], string> {
     validateImage(image)?;
-    if depth != 8 && depth != 16 { return Err(tr("Выберите 8 или 16 бит")); }
-    if profile.length > maxProfileBytes { return Err(tr("Неизвестный цветовой профиль")); }
-    const p3 = space == "Display P3";
-    const convert = space != "sRGB";
-    if convert && !p3 && space != "Adobe RGB (1998)" { return Err(tr("Неизвестный цветовой профиль")); }
-    const plane = image.width * image.height;
-    const byteCount = plane * 3 * (depth / 8);
-    const size = tiffDirectorySize;
-    const offset = size + 6 + profile.length + profile.length % 2;
+    const floating = depth == 32;
+    if !floating && depth != 8 && depth != 16 { return Err(tr("Выберите 8 или 16 бит")); }
+    if profile.length > maxProfileBytes || (space != "sRGB" && space != "Display P3" && space != "Adobe RGB (1998)") {
+        return Err(tr("Неизвестный цветовой профиль"));
+    }
+    const channels = rasterChannels(image, depth);
+    const rgb = channels == 3;
+    // An RGB ICC profile is not valid for a single grayscale sample.
+    const icc = rgb && profile.length > 0;
+    if icc && profile.length <= 4 { return Err(tr("Неизвестный цветовой профиль")); }
+    const entries = 10 + (floating ? 1 : 0) + (icc ? 1 : 0);
+    const size = 8 + 2 + entries * 12 + 4;
+    const profileOffset = size + (rgb ? (floating ? 12 : 6) : 0);
+    const end = profileOffset + (icc ? profile.length : 0);
+    const offset = floating ? (end + 3) / 4 * 4 : end + end % 2;
+    const byteCount = image.width * image.height * channels * (depth / 8);
     let data: u8[] = [73, 73, 42, 0, 8, 0, 0, 0];
     data.reserve(offset);
-    shortLE(data, 11);
+    shortLE(data, entries);
     tag(data, 256, 4, 1, image.width);
     tag(data, 257, 4, 1, image.height);
-    tag(data, 258, 3, 3, size);
+    tag(data, 258, 3, channels, rgb ? size : depth);
     tag(data, 259, 3, 1, 1);
-    tag(data, 262, 3, 1, 2);
+    tag(data, 262, 3, 1, rgb ? 2 : 1);
     tag(data, 273, 4, 1, offset);
-    tag(data, 277, 3, 1, 3);
+    tag(data, 277, 3, 1, channels);
     tag(data, 278, 4, 1, image.height);
     tag(data, 279, 4, 1, byteCount);
     tag(data, 284, 3, 1, 1);
-    tag(data, 34675, 7, profile.length, size + 6);
+    if floating { tag(data, 339, 3, channels, rgb ? size + 6 : 3); }
+    if icc { tag(data, 34675, 7, profile.length, profileOffset); }
     longLE(data, 0);
-    for (let i = 0; i < 3; i += 1) { shortLE(data, depth); }
-    data.pushAll(profile);
-    if profile.length % 2 != 0 { data.push(u8(0)); }
+    if rgb {
+        for (let i = 0; i < 3; i += 1) { shortLE(data, depth); }
+        if floating { for (let i = 0; i < 3; i += 1) { shortLE(data, 3); } }
+    }
+    if icc { data.pushAll(profile); }
+    while data.length < offset { data.push(u8(0)); }
     if data.length != offset { return Err(tr("Не удалось подготовить файл")); }
     return Ok(data);
 }
 
 // A chunk may start and end mid-scanline, including on very wide images.
 // The checked header guarantees one or three complete planes. The caller
-// provides exactly (end - first) * 3 * (depth / 8) writable bytes.
+// provides (end - first) * rasterChannels(image, depth) * (depth / 8) bytes.
 unsafe fn interleave(address: u64, image: &Image, first: int, end: int, top: bool, depth: int, space: &string) {
     const mono = image.channels == 1;
     const plane = image.width * image.height;
@@ -118,6 +141,35 @@ unsafe fn interleave(address: u64, image: &Image, first: int, end: int, top: boo
         const col = pixel % image.width;
         const count = min(end - pixel, image.width - col);
         const start = (top ? y : image.height - 1 - y) * image.width + col;
+        if depth == 32 {
+            // All supported desktop targets are little-endian. Float strips
+            // start at a four-byte boundary, including after an odd ICC.
+            // The default path never normalizes, clips or quantizes samples.
+            for (let x = 0; x < count; x += 1) {
+                const pos = start + x;
+                if mono {
+                    storeF32(fromAddress(dest), image.samples[pos]);
+                    dest += 4;
+                    continue;
+                }
+                if convert {
+                    rgb[0] = float(image.samples[pos]);
+                    rgb[1] = float(image.samples[pos + plane]);
+                    rgb[2] = float(image.samples[pos + 2 * plane]);
+                    convertRGB(rgb, p3, false);
+                    storeF32(fromAddress(dest), f32(rgb[0]));
+                    storeF32(fromAddress(dest + 4), f32(rgb[1]));
+                    storeF32(fromAddress(dest + 8), f32(rgb[2]));
+                } else {
+                    storeF32(fromAddress(dest), image.samples[pos]);
+                    storeF32(fromAddress(dest + 4), image.samples[pos + plane]);
+                    storeF32(fromAddress(dest + 8), image.samples[pos + 2 * plane]);
+                }
+                dest += 12;
+            }
+            pixel += count;
+            continue;
+        }
         for (let x = 0; x < count; x += 1) {
             const pos = start + x;
             const red = normalized(image.samples[pos]);
@@ -159,7 +211,7 @@ fn withTiff<T>(image: &Image, depth: int, profile: &u8[], space: &string,
     consume: &fn(u64, int): Result<T, string>): Result<T, string> {
     const data = header(image, depth, profile, space)?;
     const plane = image.width * image.height;
-    const total = data.length + plane * 3 * (depth / 8);
+    const total = data.length + plane * rasterChannels(image, depth) * (depth / 8);
     const address = (unsafe allocateStrip(u64(total))).address();
     if address == 0 { return Err(tr("Недостаточно памяти для экспорта")); }
     defer { unsafe free(unsafe fromAddress(address)); }
@@ -175,7 +227,7 @@ fn withTiff<T>(image: &Image, depth: int, profile: &u8[], space: &string,
 fn streamTiff(path: &string, image: &Image, depth: int, profile: &u8[], space: &string): Result<null, string> {
     const data = header(image, depth, profile, space)?;
     const top = rowsTopDown(image);
-    return unsafe writeRaster(path, image, data, image.width * image.height, 3 * (depth / 8), 0,
+    return unsafe writeRaster(path, image, data, image.width * image.height, rasterChannels(image, depth) * (depth / 8), 0,
         (frame, buffer, start, end) => unsafe interleave(buffer, frame, start, end, top, depth, space));
 }
 
@@ -186,6 +238,7 @@ unsafe fn strip16(target: u64, value: int) {
 
 // Retain the in-memory API for callers explicitly requesting an owned copy.
 export fn renderTiff(image: &Image, depth: int, profile: &u8[], space: string = "sRGB"): Result<u8[], string> {
+    if depth != 32 { return Err(tr("TIFF сохраняется только в Float32")); }
     return withTiff<u8[]>(image, depth, profile, space, (address, size) => unsafe readBytes(unsafe fromAddress(address), size));
 }
 
@@ -241,8 +294,9 @@ export fn exportFrame(path: &string, image: &Image, format: &string, depth: int,
     }
     if imageSuffix(format) == "" { return Err(tr("Неизвестный формат изображения")); }
     const profilePath = colorProfile(space)?;
-    const profile = readFileBounded(profilePath, maxProfileBytes)?;
-    const bits = format == "JPEG" ? 8 : depth;
+    const profile: u8[] = format == "TIFF" && image.channels == 1 ? [] : readFileBounded(profilePath, maxProfileBytes)?;
+    const bits = exportBits(format, depth);
+    if format == "PNG" && bits != 8 && bits != 16 { return Err(tr("Выберите 8 или 16 бит")); }
     // All intermediate files stay below the worker job directory. Only a
     // closed, validated output can be handed to the atomic publication path.
     const tmp = createDirectory(new TempOptions {prefix: "aperture-export-", directory: scratch})?;

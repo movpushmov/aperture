@@ -21,7 +21,7 @@ fn measure(image: &Image, profile: &u8[], depth: int, space: &string): Result<nu
 }
 
 fn exercise(channels: int): Result<null, string> {
-    // Uneven scanlines, distinct colour planes, clipped highlights, missing
+    // Uneven scanlines, distinct colour planes, extended highlights, missing
     // samples and odd ICC padding must all survive the optimized path.
     let frame = new Image {width: 1319, height: 983, channels: channels, samples: []};
     if channels == 1 { frame.cards.push("ROWORDER= 'TOP-DOWN'"); }
@@ -35,8 +35,7 @@ fn exercise(channels: int): Result<null, string> {
     const profile: u8[] = [0, 17, 47, 63, 82];
     for (let i = 0; i < 3; i += 1) {
         const space = i == 0 ? "sRGB" : i == 1 ? "Display P3" : "Adobe RGB (1998)";
-        measure(frame, profile, 8, space)?;
-        measure(frame, profile, 16, space)?;
+        measure(frame, profile, 32, space)?;
     }
     return Ok(null);
 }
@@ -51,7 +50,7 @@ fn large(format: &string, path: &string): Result<null, string> {
         frame.samples.push(f32(float((i ^ (i >> 8)) % 65537) / 65536.0));
     }
     const start = monotonicNanos();
-    exportFrame(path, frame, format, 16)?;
+    exportFrame(path, frame, format, format == "PNG" ? 16 : 32)?;
     eprint(format + " " + toString(int((monotonicNanos() - start) / u64(1000))) + " us");
     return Ok(null);
 }
