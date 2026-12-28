@@ -19,7 +19,7 @@ import {grid} from "./canvas";
 import {GraphStep, maskResult, stepLabel, stepTitle as stepName, stepUsesAmount, toolMatches, toolName, transformTitle} from "./graph";
 import {panelMotion} from "./motion";
 import {fromGraph, GraphWorkspace} from "./session";
-import {action, bar, caption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, rule, spacer} from "./widgets";
+import {action, bar, caption, endCaption, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, rule, spacer} from "./widgets";
 
 const palette = ["background", "stretch", "curves", "star-mask", "detail", "deconvolution", "denoise"];
 
@@ -378,8 +378,8 @@ fn codePanel(s: &GraphWorkspace, w: float, h: float): Node {
         (new Scroll {key: 640035, width: w, height: max(60.0, h - 159.0), padding: 20.0, gap: raw && file != "" ? 3.0 : 16.0, children: source}).render(),
         (new Scroll {key: 640036, width: w, height: 96.0, padding: 20.0, gap: 9.0, background: header, children: [
             bar([glyph(passed ? "check" : "code", 18.0, passed ? green : accent),
-                (new Text {value: passed ? notice : raw ? "WebAssembly" : "Teyra", width: w - 232.0, size: 14.0, color: ink}).render(),
-                spacer(), caption(tr("API нод v1"), 12.0)]),
+                caption(passed ? notice : raw ? "WebAssembly" : "Teyra", 14.0, ink),
+                endCaption(tr("API нод v1"), 12.0)]),
             caption(passed || notice == "" ? signature : notice, 13.0, passed ? accent : muted, false, 48),
         ]}).render(),
     ]}).render();
@@ -549,7 +549,7 @@ fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
             const pos = i;
             const key = u64(644000) + u64(i) * 4;
             rows.pushMove(rule(w));
-            rows.pushMove(bar([caption(tr("Параметр ") + toString(i + 1) + " · f32", 14.0, accent), spacer(),
+            rows.pushMove(bar([caption(tr("Параметр ") + toString(i + 1) + " · f32", 14.0, accent),
                 iconButton(key, tr("Убрать параметр"), "close", 32.0, () => removeControl(target, pos, false))]));
             rows.pushMove(fieldEditor(key + 1, tr("Название параметра ") + toString(i + 2), controls[i].label, w));
             rows.pushMove(fieldEditor(key + 2, tr("По умолчанию ") + toString(i + 2), controls[i].initial, w));
@@ -558,7 +558,7 @@ fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
         rows.pushMove(rule(w));
         rows.pushMove(caption(tr("Пробный запуск"), 14.0, ink));
         rows.pushMove(fieldEditor(640047, tr("Вход"), a.sample, w));
-        rows.pushMove(bar([caption(tr("Выход")), spacer(), caption(a.trial.value == "" ? "—" : a.trial.value, 15.0, green)]));
+        rows.pushMove(bar([caption(tr("Выход")), endCaption(a.trial.value == "" ? "—" : a.trial.value, 15.0, green)]));
     }
     rows.pushMove(menuItem(640072, a.showIdentifier.value ? tr("Скрыть реквизиты") : edit ? tr("Свойства ноды…") : tr("Идентификатор…"), w,
         () => { target.studio.showIdentifier.value = !target.studio.showIdentifier.value; }));

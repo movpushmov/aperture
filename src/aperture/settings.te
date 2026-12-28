@@ -23,7 +23,7 @@ import {updateUsage, openExample, acceptDelivery, catalogInstall, confirmUpdate,
 import {panelMotion} from "./motion";
 import {packageLabel} from "./packages";
 import {GraphWorkspace, toolDemoFor, chooseLocalNode, clearGraphCache, queuePreferences, savePreferences, status} from "./session";
-import {action, bar, caption, checkOption, choiceButton, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
+import {action, bar, caption, endCaption, checkOption, choiceButton, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
 
 const names = ["Основные", "Вычисления", "Кэш", "Интерфейс", "Плагины"];
 const symbols = ["settings", "layout", "cache", "focus", "plugin"];
@@ -331,7 +331,7 @@ fn details(s: &GraphWorkspace, w: float, installed: &PluginInfo[], example: &Bun
         const demo = toolDemoFor(s, example.id);
         if demo != null {
             rows.pushMove(panelMotion("catalog-demo", example.id, demoPair(demo, w)));
-            rows.pushMove(bar([caption("ESO / Igor Chekalin · CC BY 4.0", 11.5), spacer(), caption(tr("Пример обработки"), 11.5)]));
+            rows.pushMove(bar([caption("ESO / Igor Chekalin · CC BY 4.0", 11.5), endCaption(tr("Пример обработки"), 11.5)]));
         } else {
             const waiting = s.importTask.value != null;
             const cell = (w - 12.0) * 0.5;
@@ -428,7 +428,7 @@ fn pluginList(s: &GraphWorkspace, w: float, manage: fn(): void, examples: &Bundl
             (new TextInput {key: 650034, label: tr("Поиск плагинов"), placeholder: catalog ? tr("Поиск по каталогу") : tr("Поиск плагинов и нод"),
                 width: searchWidth - 44.0, size: 14.0, padding: 0.0, background: u32(0), focusColor: u32(0),
                 color: ink, placeholderColor: muted, model: clone(a.query)}).render()]}).render();
-    let rows = [bar([caption(tr("Плагины"), 23.0, ink), spacer(), action(650030, "GitHub…", 90.0, () => {
+    let rows = [bar([caption(tr("Плагины"), 23.0, ink), action(650030, "GitHub…", 90.0, () => {
             target.notice.value = ""; target.modal.value = "git";
         }), action(650031, tr("Установить из файла"), 167.0, () => chooseLocalNode(target))]),
         gap(catalog ? 9.0 : 5.0), bar([tabButton(650032, tr("Установленные"), 127.0, !catalog, () => {
@@ -550,7 +550,7 @@ fn settingsHeader(s: &GraphWorkspace, width: float, frame: &FrameLayout): Node {
     const target = clone(s);
     if width < 380.0 {
         return (new Row {width: width, height: frame.height, align: Align.Center, padding: frame.padding(),
-            background: header, children: [caption(tr("Настройки"), 15.0, ink), spacer(),
+            background: header, children: [caption(tr("Настройки"), 15.0, ink),
                 iconButton(650001, tr("Закрыть настройки"), "close", 34.0, () => leavePage(target))]}).render();
     }
     return (
@@ -630,14 +630,14 @@ export fn extensionsDialog(s: &GraphWorkspace, modal: &string, w: float, h: floa
             const plugin = &plan.plugins[0].manifest;
             const ui = supportsWorkspace(plugin.profile);
             const on = s.studio.enableAfterInstall.value;
-            return [bar([caption(tr("Установка плагина"), 19.0, ink), spacer(),
+            return [bar([caption(tr("Установка плагина"), 19.0, ink),
                     iconButton(655010, tr("Закрыть"), "close", 28.0, () => { target.studio.pending.value = null; target.modal.value = ""; }, 16.0)]),
                 bar([badge(ui ? 5 : plugin.mask ? 2 : 3), (new Column {gap: 6.0, children: [
                     caption(extensionLabel(plugin.id, plugin.name), 16.0, ink), caption(plugin.id + " · " + plugin.version)]}).render()], 14.0),
                 rule(w), caption(pluginInfo(plugin.id), 14.0, secondary, false, 3),
-                bar([caption(tr("Вход")), spacer(), caption(ui ? tr("Рабочая область") : plugin.id == "aperture.sho" ? "Hα, O III, S II  ·  Float32" : tr("Кадр  ·  Float32"), 14.0, secondary)]),
-                bar([caption(tr("Выход")), spacer(), caption(ui ? tr("Интерфейс") : plugin.mask ? tr("Маска  ·  Float32") : plugin.id == "aperture.sho" ? "RGB  ·  Float32" : tr("Кадр  ·  Float32"), 14.0, secondary)]),
-                bar([caption(tr("Тип")), spacer(), caption(ui ? tr("Плагин интерфейса") : tr("Нода WASM"), 14.0, ink)]),
+                bar([caption(tr("Вход")), endCaption(ui ? tr("Рабочая область") : plugin.id == "aperture.sho" ? "Hα, O III, S II  ·  Float32" : tr("Кадр  ·  Float32"), 14.0, secondary)]),
+                bar([caption(tr("Выход")), endCaption(ui ? tr("Интерфейс") : plugin.mask ? tr("Маска  ·  Float32") : plugin.id == "aperture.sho" ? "RGB  ·  Float32" : tr("Кадр  ·  Float32"), 14.0, secondary)]),
+                bar([caption(tr("Тип")), endCaption(ui ? tr("Плагин интерфейса") : tr("Нода WASM"), 14.0, ink)]),
                 rule(w), bar([glyph("check", 15.0, green), caption(tr("Совместим с API ") + (ui ? tr("интерфейса") : tr("нод")) + " v" + toString(plugin.api), 13.0, secondary)], 9.0),
                 checkOption(655011, tr("Включить после установки"), w, on,
                     () => { target.studio.enableAfterInstall.value = !on; }),
@@ -645,12 +645,12 @@ export fn extensionsDialog(s: &GraphWorkspace, modal: &string, w: float, h: floa
         }
         for (let i = 0; i < plan.nodes.length; i += 1) {
             const node = &plan.nodes[i];
-            rows.pushMove(bar([glyph("custom", 18.0), caption(extensionLabel(node.definition.id, node.definition.name), 14.0, ink), spacer(), caption(tr("Нода · ") + node.definition.kind)]));
+            rows.pushMove(bar([glyph("custom", 18.0), caption(extensionLabel(node.definition.id, node.definition.name), 14.0, ink), endCaption(tr("Нода · ") + node.definition.kind)]));
         }
         for (let i = 0; i < plan.plugins.length; i += 1) {
             const plugin = &plan.plugins[i].manifest;
             const capability = supportsWorkspace(plugin.profile) ? tr("Интерфейс") : tr("Изображение");
-            rows.pushMove(bar([glyph("plugin", 18.0), caption(extensionLabel(plugin.id, plugin.name), 14.0, ink), spacer(), caption(capability + " · WASM · API " + toString(plugin.api))]));
+            rows.pushMove(bar([glyph("plugin", 18.0), caption(extensionLabel(plugin.id, plugin.name), 14.0, ink), endCaption(capability + " · WASM · API " + toString(plugin.api))]));
         }
         if plan.revision != "" { rows.pushMove(caption(plan.origin + " · " + plan.revision, 12.0, muted, false, 4)); }
         return [caption(tr("Установка расширений"), 19.0, ink), caption(packageLabel(plan), 15.0, ink), rule(w),

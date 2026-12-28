@@ -533,7 +533,10 @@ fn drawCard(canvas: &Canvas, results: &CanvasResults, scene: &CanvasScene, posit
         path(iconPath(node.kind), x, area.y + 16.0 * scale, 1.16 * scale, u32(0), color, 1.45);
         const amount = nodeReadout(node);
         if amount != "" { styledText(amount, x + 30.0 * scale, area.y + 20.0 * scale, width - 30.0 * scale, 15.0 * scale, color, 0, 1, Align.End); }
-        styledText(nodeLabel(node), x, area.y + 69.0 * scale, width, 16.0 * scale, text, 0, 1);
+        const label = nodeLabel(node);
+        const room = area.width - 29.0 * scale;
+        const size = textWidth(label, 16.0 * scale, 0) <= room ? 16.0 : 14.5;
+        styledText(label, x, area.y + (78.6 - 0.6 * size) * scale, room, size * scale, text, 0, 1);
     }
     if phase == "failed" || phase == "running" || phase == "queued" || (phase == "cached" && results.processing) {
         const label = phase == "failed" ? tr("Ошибка") : phase == "running" ? tr("Пересчёт") : phase == "cached" ? tr("Из кэша") : tr("В очереди");

@@ -798,7 +798,7 @@ fn channelsDialog(session: &GraphWorkspace, size: &WindowSize, width: float): No
     });
     const stack = action(684218, tr("Усреднить по SNR²"), width, () => status(target, installSources(target, target.channels.value, true, 0, true)), kind == "");
     if kind == "" {
-        return [bar([caption(tr("Импорт кадров"), 19.0, ink, true), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target))]),
+        return [bar([caption(tr("Импорт кадров"), 19.0, ink, true), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target))]),
             caption(tr("Для общей сцены можно выровнять звёзды по первому кадру и сложить серию. Порядок можно менять."), 13.0, muted, false, 3),
             list,
             action(618221, tr("Только исходники"), width, () => status(target, installSources(target, target.channels.value, false, 0))), stack];
@@ -810,7 +810,7 @@ fn channelsDialog(session: &GraphWorkspace, size: &WindowSize, width: float): No
         reference.pushMove(action(u64(684211) + u64(i), portLabel(port), (width + 6.0) / float(ports.length + 1) - 6.0,
             () => { target.referenceChannel.value = port; }, false, session.referenceChannel.value == port));
     }
-    return [bar([caption(tr(toolName(kind)), 19.0, ink, true), spacer(), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target))]),
+    return [bar([caption(tr(toolName(kind)), 19.0, ink, true), iconButton(610401, tr("Закрыть"), "close", 26.0, () => close(target))]),
         caption(tr("Проверьте порядок каналов. Если звёзды смещены, выберите опорный канал."), 13.0, muted, false, 3),
         list,
         caption(tr("Опора для сборки каналов"), 13.0, ink, true), bar(reference),

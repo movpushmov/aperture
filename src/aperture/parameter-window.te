@@ -29,8 +29,9 @@ export fn hideParameters(panel: &ParameterWindow) {
 }
 
 fn insetFor(width: float): float => width < 380.0 ? 8.0 : 16.0;
+fn verticalInset(width: float, height: float): float => height < 510.0 ? 8.0 : insetFor(width);
 export fn parameterWidth(width: float): float => min(410.0, width - 2.0 * insetFor(width));
-export fn parameterLimit(width: float, height: float): float => height - 2.0 * insetFor(width);
+export fn parameterLimit(width: float, height: float): float => height - 2.0 * verticalInset(width, height);
 
 // Outside native painting font metrics may be unavailable. Use an upper
 // bound only to decide if scrolling is necessary. For a form that fits,
@@ -73,7 +74,8 @@ export fn fitParameterRows(rows: &mut Node[], width: float, gap: float, limit: f
         match &mut rows[i] {
             Node.Custom(plot) => {
                 if plot.key == 685030 || plot.key == 695006 {
-                    const shrink = min(total - limit, max(0.0, plot.height - 132.0));
+                    const minimum = limit < 380.0 ? 108.0 : 132.0;
+                    const shrink = min(total - limit, max(0.0, plot.height - minimum));
                     plot.height -= shrink;
                     total -= shrink;
                 }
@@ -100,11 +102,12 @@ export fn noteParameterBounds(panel: &ParameterWindow, canvas: &Canvas) {
 export fn parameterFrame(panel: &ParameterWindow, width: float, height: float, top: float, preferred: float): UiRect {
     const inset = insetFor(width);
     const w = parameterWidth(width);
-    const h = min(preferred, height - 2.0 * inset);
+    const margin = verticalInset(width, height);
+    const h = min(preferred, parameterLimit(width, height));
     const right = width - w - inset;
-    const point = panel.position.value ?? new UiPoint {x: right, y: top + inset};
+    const point = panel.position.value ?? new UiPoint {x: right, y: top + margin};
     const frame = new UiRect {width: w, height: h, x: max(inset, min(point.x, right)),
-        y: max(top + inset, min(point.y, top + height - h - inset))};
+        y: max(top + margin, min(point.y, top + height - h - margin))};
     write(panel.bounds, area => { area = clone(frame); });
     return frame;
 }

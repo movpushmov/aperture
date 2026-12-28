@@ -3,7 +3,9 @@ import {clone} from "std/memory";
 import {Button, Node, Scroll} from "std/ui";
 import {newGraphWorkspace, stopGraphWorkspace, addTool, dismissGraphParameters, openGraphParameters} from "../src/aperture/session";
 import {parameterWindow} from "../src/aperture/inspector";
-import {parameterRowsHeight} from "../src/aperture/parameter-window";
+import {fitParameterRows, parameterRowsHeight} from "../src/aperture/parameter-window";
+import {tonePanel, previewDistribution} from "../src/aperture/tone-panel";
+import {toneControls} from "../src/aperture/session";
 import {checkOption, choiceButton} from "../src/aperture/widgets";
 
 fn findChild(rows: &Node[], key: u64): Node | null {
@@ -64,11 +66,48 @@ test "The Curves point counter and both numeric fields fit above the footer at 7
         const window = parameterWindow(session, 888.0, height, 52.0);
         const body = form(window);
         expect(body.height == null).toBe(true);
-        expect(parameterRowsHeight(body.children, 374.0, body.gap) + 136.0 <= height - 32.0).toBe(true);
+        expect(parameterRowsHeight(body.children, 374.0, body.gap) + 138.0 <= height - 32.0).toBe(true);
         expect(find(window, 693000) != null && find(window, 693001) != null).toBe(true);
         expect(find(window, 685120) != null && find(window, 685121) != null).toBe(true);
         expect(find(window, 685100) != null && find(window, 685101) != null).toBe(true);
         expect(find(window, 685030) != null && find(window, 610243) != null).toBe(true);
+    }
+}
+
+test "Scaled Curves retains all channels, point fields and reset buttons without a cropped last row" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    addTool(session, "curves");
+    // Logical space below the 52 pt header at 1280 × 720, 125% and 150%.
+    const sizes = [524.0, 428.0];
+    for (let i = 0; i < sizes.length; i += 1) {
+        const height = sizes[i];
+        const window = parameterWindow(session, 570.0, height, 52.0);
+        const body = form(window);
+        expect(body.height == null).toBe(true);
+        expect(parameterRowsHeight(body.children, 374.0, body.gap) <= height - (height < 510.0 ? 138.0 : 170.0)).toBe(true);
+        for (let n = 0; n < 13; n += 1) { expect(find(window, u64(685000 + n)) != null).toBe(true); }
+        expect(find(window, 685100) != null && find(window, 685101) != null).toBe(true);
+        expect(find(window, 685140) != null && find(window, 685141) != null).toBe(true);
+        expect(find(window, 685153) != null && find(window, 619026) != null).toBe(true);
+    }
+}
+
+test "Hist keeps the output distribution with the preview and fits levels even with auto actions" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    addTool(session, "stretch");
+    const editor = toneControls(session);
+    const bins = [1, 0, 10, 4, 2];
+    expect(find(previewDistribution(320.0, clone(bins)), 685031) != null).toBe(true);
+    const sizes = [498.0, 418.0, 354.0];
+    for (let i = 0; i < sizes.length; i += 1) {
+        const available = sizes[i];
+        let rows = tonePanel(editor, 374.0, clone(bins), true, available);
+        expect(fitParameterRows(rows, 374.0, 6.0, available) == null).toBe(true);
+        expect(findChild(rows, 685031) == null && findChild(rows, 685030) != null).toBe(true);
+        expect(findChild(rows, 685110) != null && findChild(rows, 685112) != null).toBe(true);
+        expect(findChild(rows, 685104) != null && findChild(rows, 685141) != null).toBe(true);
     }
 }
 

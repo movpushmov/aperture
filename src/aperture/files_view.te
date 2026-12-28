@@ -36,7 +36,7 @@ import {framePreview} from "./inspector";
 import {panelMotion} from "./motion";
 import {GraphThumbnail, GraphWorkspace, activeGraph, markProjectSaved, assignCompare, chooseGraphSource, dialogStatus,
     nodePreview, openGraphSource, openNameSheet, openGraphParameters, startImageExport, status} from "./session";
-import {windowedRows, action, bar, caption, checkOption, choiceButton, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, roundPhoto, rule, spacer} from "./widgets";
+import {windowedRows, action, bar, caption, endCaption, checkOption, choiceButton, fieldEditor, gap, glyph, iconButton, iconPath, menuItem, roundPhoto, rule, spacer} from "./widgets";
 
 fn countOperations(graph: &ProcessingGraph): string {
     let n = 0;
@@ -325,11 +325,11 @@ fn fixedValue(label: &string, value: &string, w: float): Node =>
 
 fn fileField(key: u64, label: &string, model: &Store<TextEditor>, width: float, suffix: &string,
     focus: (fn(): Result<null, string>) | null, busy: bool = false): Node {
-    const end = suffix == "" ? 0.0 : min(width * 0.5, float(suffix.length) * 7.0 + 22.0);
-    let parts = [(new TextInput {key: key, label: label, model: clone(model), onFocus: focus, readOnly: busy, width: max(60.0, width - end), size: 14.0,
+    let parts = [(new TextInput {key: key, label: label, model: clone(model), onFocus: focus, readOnly: busy, size: 14.0,
         background: field, color: ink, focusColor: accent, radius: 9.0, padding: 11.0}).render()];
-    if end > 0.0 {
-        parts.pushMove((new Text {value: suffix, width: end - 18.0, size: 13.0, color: muted, align: Align.End, maxLines: 1}).render());
+    if suffix != "" {
+        parts.pushMove(endCaption(suffix, 13.0, muted, width * 0.5));
+        parts.pushMove((new Row {width: 4.0}).render());
     }
     return labeledControl(label, width, (new Row {width: width, height: 40.0, align: Align.Center, radius: 9.0, gap: 7.0,
         background: field, children: parts}).render());
@@ -490,7 +490,7 @@ fn nodeExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, ops: &Graph
     const name = (new TextInput {key: 660031, label: tr("Название ноды"), model: clone(s.nodeName), width: w,
         padding: 11.0, size: 14.0, background: field, color: ink, focusColor: accent, radius: 10.0}).render();
     rows.pushMove((new Column {width: w, height: 65.5, gap: 6.0, children: [
-        bar([caption(tr("Название ноды"), 13.0, muted), spacer(), (new Button {key: 660055,
+        bar([caption(tr("Название ноды"), 13.0, muted), (new Button {key: 660055,
             value: showId ? tr("Скрыть ID") : "ID", width: showId ? 80.0 : 26.0, height: 19.5, size: 12.0, padding: 0.0, color: muted,
             background: u32(0), align: Align.End, onClick: () => { target.studio.showIdentifier.value = !showId; }}).render()]),
         name]}).render());
@@ -566,10 +566,10 @@ fn graphExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, graph: &Fi
         const cell = (w - 8.0) * 0.5;
         rows.pushMove(bar([projectFormat(660025, tr("Апертура · .aproj"), tr("Проект целиком"), "aperture", cell, format != "ZIP", s.exportTask.value != null, () => { target.studio.exportFormat.value = "Апертура"; }),
             projectFormat(660026, tr("Архив ZIP"), tr("Исходник и граф"), "package", cell, format == "ZIP", s.exportTask.value != null, () => { target.studio.exportFormat.value = "ZIP"; })], 8.0));
-        rows.pushMove(bar([glyph("layout", 16.0), caption(tr("Граф с параметрами")), spacer(), caption(graphLabel(graph.title), 14.0, ink)]));
+        rows.pushMove(bar([glyph("layout", 16.0), caption(tr("Граф с параметрами")), endCaption(graphLabel(graph.title), 14.0, ink, w * 0.53)]));
         if graph.source != null {
             const name = graph.source ?? "";
-            rows.pushMove(bar([glyph("source", 16.0), caption(tr("Исходный снимок")), spacer(), caption(name, 14.0, ink)]));
+            rows.pushMove(bar([glyph("source", 16.0), caption(tr("Исходный снимок")), endCaption(name, 14.0, ink, w * 0.53)]));
         }
     } else {
         const cache: Shared<SheetLayer> | null = s.editingDiagram.value ? clone(s.sheetDiagram) : null;
@@ -684,8 +684,8 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
         let media: Node[] = [];
         if thumb != null {
             media.pushMove(framePreview(thumb, 660009, previewWidth, previewWidth * 0.96, graph.title));
-            media.pushMove(bar([caption(graph.label ?? graph.title), spacer(),
-                caption(thumb.info.channels == 3 ? "RGB · Float32" : tr("Моно · Float32"))]));
+            media.pushMove(bar([caption(graph.label ?? graph.title),
+                endCaption(thumb.info.channels == 3 ? "RGB · Float32" : tr("Моно · Float32"), 13.0, muted, previewWidth * 0.46)]));
         } else { media.pushMove(caption(tr("Предпросмотр недоступен"))); }
         const columns = (new Row {gap: 28.0, width: available, align: Align.Start, children: [
             (new Column {width: previewWidth, gap: 12.0, children: media}).render(),
@@ -786,7 +786,7 @@ fn shelfDetails(s: &GraphWorkspace, chosen: Shared<Diagram> | null, query: &stri
                     size: 14.0, padding: 6.0, align: Align.Center, color: u32(0xffffffff), background: blue,
                     onClick: () => requestInput(target, clone(graph), false)}).render(), (new Row {width: side}).render()]}).render());
             const legend = (new Row {width: inner, height: 19.5, gap: 17.0, align: Align.Center,
-                children: [caption(tr("Схема графа")), spacer(), caption(tr("━━   Изображение"), 13.0, secondary), caption(tr("┄┄   Маска"), 13.0, muted)]}).render();
+                children: [caption(tr("Схема графа")), endCaption(tr("━━   Изображение"), 13.0, secondary), endCaption(tr("┄┄   Маска"), 13.0, muted)]}).render();
             const chart = shelfCanvas(s, clone(graph), inner, drawing - top * 2.0 - 93.5);
             const style = s.studio.prefs.value.grid;
             right.pushMove((new Column {width: body, height: drawing, gap: 0.0, align: Align.Center,

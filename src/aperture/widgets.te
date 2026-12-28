@@ -12,6 +12,13 @@ import {RailMotion, hoverAmount, translucent} from "./motion";
 export fn caption(value: &string, size: float = labelSize, color: u32 = muted, bold: bool = false, lines: int = 1): Node =>
     (new Text {value: value, color: color, size: size, fontWeight: bold ? headingWeight : 400, maxLines: lines}).render();
 
+// A leading caption already fills the available row. Reserve only the
+// measured width of the suffix, leaving the rest for the main label.
+export fn endCaption(value: &string, size: float = labelSize, color: u32 = muted, limit: float = 220.0): Node =>
+    (new Column {fitWidth: true, maxWidth: limit, children: [
+        (new Text {value: value, size: size, color: color, align: Align.End, maxLines: 1}).render()
+    ]}).render();
+
 export fn checkOption(key: u64, title: &string, w: float, enabled: bool, press: fn(): void): Node {
     const label = clone(title);
     return (new Button {key: key, value: title, width: w, height: 22.0, padding: 0.0, background: u32(0), color: ink,

@@ -19,7 +19,7 @@ test "channel maps are editable, cancellable and round trip through project data
     const draft = store(new NodeSettings {tones: []});
     const edit = toneEditor(draft);
     resetToneEditor(edit, "curves");
-    expect(tonePanel(edit, 288.0, [], []).length > 5).toBe(true);
+    expect(tonePanel(edit, 288.0, []).length > 5).toBe(true);
     startCurveDrag(edit, 0.35, 0.75, -1);
     dragTone(edit, 0.42, 0.67);
     endToneDrag(edit, false);

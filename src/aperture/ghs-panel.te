@@ -4,7 +4,7 @@ import {min, max, round} from "std/math";
 import {clone} from "std/memory";
 import {Canvas, Custom, Node, Slider, UiRect, line, rect, strokeRect} from "std/ui";
 import {accent, amber, fault, ink, muted, outline, paper, field} from "./appearance";
-import {action, bar, caption, checkOption, spacer} from "./widgets";
+import {action, bar, caption, checkOption} from "./widgets";
 import {GhsSettings, ghsMap, ghsValue} from "./ghs";
 import {ToneEditor, currentGhs, setGhs, ghsValues} from "./tone-state";
 import {sampleTransfer, drawSamples} from "../plot_samples";
@@ -60,7 +60,7 @@ export fn ghsPanel(slider: &Shared<SliderSample | null>, editor: &ToneEditor, wi
             setGhs(target, current);
         }, false, key == s.channel));
     }
-    let rows = [bar([caption("GHS", 15.0, ink, true), spacer(), action(695005, tr("Сбросить"), 92.0,
+    let rows = [bar([caption("GHS", 15.0, ink, true), action(695005, tr("Сбросить"), 92.0,
         () => setGhs(target, new GhsSettings {strength: 0.0}))]), bar(buttons),
         (new Custom {key: 695006, label: tr("Кривая GHS"), width: width, height: min(185.0, width * 0.57),
             draw: canvas => transferPlot(canvas, s, bins, samples)}).render()];

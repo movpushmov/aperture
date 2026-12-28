@@ -8,7 +8,7 @@ import {parseValue} from "../plugins/runner";
 import {openAuthor} from "./author";
 import {floor, min, max, round} from "std/math";
 import {toneTool} from "./tone-map";
-import {tonePanel} from "./tone-panel";
+import {tonePanel, previewDistribution} from "./tone-panel";
 import {toneBins} from "./tone-histogram";
 import {clone, read} from "std/memory";
 import {toString} from "std/text";
@@ -271,6 +271,10 @@ fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, 
             metadataRow(sourceLabel(session, id), imageType + " · Float32", width, muted),
             metadataRow(size, state, width, accent),
         ]}).render());
+        if editing && node.kind == "stretch" {
+            const bins = histogram(output, toneControls(session).channel.value);
+            if bins.length > 0 { rows.pushMove(previewDistribution(width, bins)); }
+        }
         if output.info.snr != "" { rows.pushMove(stackReport(output.info.snr, width, 696012)); }
     }
     rows.pushMove(rule(width));
@@ -339,7 +343,7 @@ fn histogram(preview: &GraphThumbnail | null, channel: &string): int[] {
 import {snrPanel, stackReport} from "./snr-panel";
 import {ghsPanel} from "./ghs-panel";
 import {currentGhs} from "./tone-state";
-fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float, compact: bool): Node[] {
+fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float, compact: bool, available: float): Node[] {
     const target = clone(session);
     const parameters = clone(session.parameters);
     const draft = parameters.value;
@@ -362,9 +366,7 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float,
         const id = fromGraph<int>(session, graph => graphInput(graph, node.id, "image"));
         const editor = toneControls(session);
         const channel = editor.channel.value;
-        const draftImage = session.draftImage.value;
-        const output = draftImage == null ? nodePreview(session, node.id) : draftImage;
-        rows = tonePanel(editor, width, histogram(nodePreview(session, id), channel), histogram(output, channel), compact);
+        rows = tonePanel(editor, width, histogram(nodePreview(session, id), channel), compact, available);
         return rows;
     }
     if node.kind == "align" {
@@ -535,7 +537,7 @@ fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float, separate:
     });
 }
 
-fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float, compact: bool): Node[] {
+fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float, compact: bool, available: float): Node[] {
     const target = clone(session);
     const id = node.id;
     let rows: Node[] = [];
@@ -559,7 +561,7 @@ fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float, compa
         }
         rows.pushMove(action(610245, tr("Экспорт результата…"), width, () => startImageExport(target), true));
     } else {
-        rows.pushAll(operationParameters(session, node, width, compact));
+        rows.pushAll(operationParameters(session, node, width, compact, available));
         const error = session.draftError.value;
         if error != "" { rows.pushMove(caption(error, 12.0, fault, false, 3)); }
     }
@@ -635,18 +637,20 @@ fn parameterFooter(session: &GraphWorkspace, node: &GraphNode, width: float): No
 export fn parameterWindow(session: &GraphWorkspace, width: float, height: float, top: float): Node {
     const node = currentGraphNode(session);
     if node == null || session.panel.node.value != node.id { return gap(0.0); }
-    const inset = 16.0;
-    const gapSize = 8.0;
-    const chrome = 2.0 * inset + 4.0 * gapSize + 32.0 + 34.0 + 2.0;
+    const small = height < 510.0;
+    const inset = small ? 12.0 : 16.0;
+    const gapSize = small ? 6.0 : 8.0;
+    // Both the title (including the close button) and the footer are 34 pt.
+    const chrome = 2.0 * inset + 4.0 * gapSize + 2.0 * 34.0 + 2.0;
     const content = parameterWidth(width) - 2.0 * inset;
     const formWidth = max(280.0, content);
     const gutter = 2.0;
     const rowWidth = formWidth - 2.0 * gutter;
     const available = parameterLimit(width, height) - chrome - 2.0 * gutter;
     const tone = toneTool(node.kind) || node.kind == "ghs";
-    const rowGap = tone ? (available < 585.0 ? 6.0 : 8.0) : 10.0;
+    const rowGap = tone ? (available < 330.0 ? 4.0 : available < 585.0 ? 6.0 : 8.0) : 10.0;
     const compact = tone && available < (node.kind == "curves" ? 470.0 : 580.0);
-    let rows = parameterPane(session, node, rowWidth, compact);
+    let rows = parameterPane(session, node, rowWidth, compact, available);
     const viewport = fitParameterRows(rows, rowWidth, rowGap, available);
     const preferred = chrome + 2.0 * gutter + (viewport ?? parameterRowsHeight(rows, rowWidth, rowGap));
     const box = parameterFrame(session.panel, width, height, top, preferred);
