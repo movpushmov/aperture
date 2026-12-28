@@ -8,7 +8,7 @@ import {fieldGraph} from "./save_graph_fixture";
 import {parameterWindow} from "../src/aperture/inspector";
 import {fitParameterRows, parameterRowsHeight} from "../src/aperture/parameter-window";
 import {tonePanel, previewDistribution} from "../src/aperture/tone-panel";
-import {checkOption, choiceButton} from "../src/aperture/widgets";
+import {applicationBrand, checkOption, choiceButton} from "../src/aperture/widgets";
 
 fn findChild(rows: &Node[], key: u64): Node | null {
     for (let i = 0; i < rows.length; i += 1) {
@@ -160,6 +160,21 @@ test "Custom checkboxes and pickers own their padding exactly once" {
     const menu = choiceButton(2, "Project", 250.0, () => {}, false, "folder", true);
     expect(button(check, 1).padding).toBe(0.0);
     expect(button(menu, 2).padding).toBe(0.0);
+}
+
+test "The brand can expand for wider Linux system fonts without wrapping the project picker" {
+    const items = applicationBrand();
+    match &items[2] {
+        Node.Column(box) => {
+            expect(box.fitWidth).toBe(true);
+            expect((box.maxWidth ?? 0.0) >= 96.0).toBe(true);
+            match &box.children[0] {
+                Node.Text(label) => { expect(label.width == null && label.maxLines == 1).toBe(true); },
+                _ => panic("Missing app name"),
+            }
+        },
+        _ => panic("The app name must fit its native font"),
+    }
 }
 
 test "A short export sheet fits every format and keeps both actions outside scrolling content" {

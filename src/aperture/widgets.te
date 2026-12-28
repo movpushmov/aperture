@@ -171,8 +171,10 @@ export fn glyph(name: &string, size: float, color: u32 = accent): Node =>
 export fn applicationBrand(): Node[] => [
     (new Row {width: 1.0}).render(),
     glyph("aperture", 24.0),
-    (new Text {value: tr(apertureName), size: headingSize, fontWeight: headingWeight,
-        color: ink, width: 78.0, maxLines: 1}).render(),
+    (new Column {fitWidth: true, minWidth: 78.0, maxWidth: 104.0, children: [
+        (new Text {value: tr(apertureName), size: headingSize, fontWeight: headingWeight,
+            color: ink, maxLines: 1}).render(),
+    ]}).render(),
     (new Column {width: 1.0, height: 20.0, background: outline}).render()
 ];
 
