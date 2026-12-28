@@ -1,6 +1,8 @@
 import {expect} from "std/testing";
 import {clone, read, share, write} from "std/memory";
 import {Node, Slider} from "std/ui";
+import {store} from "std/reactivity";
+import {accent, headingStyle, sliderFocusWidth, withAppearance} from "../src/aperture/appearance";
 import {SliderSample, frameSlider, flushSlider, discardSlider} from "../src/aperture/slider";
 import {ghsPanel} from "../src/aperture/ghs-panel";
 import {newGraphWorkspace, stopGraphWorkspace, syncParameters, toneControls} from "../src/aperture/session";
@@ -17,6 +19,23 @@ fn takeSlider(node: &Node): Slider => match &node {
     Node.Slider(control) => clone(control),
     _ => panic("Expected a slider"),
 };
+
+test "A pointer drag never draws the platform ring and keyboard focus stays visible" {
+    const pending = share<SliderSample | null>(null);
+    const keyboard = store(false);
+    const render = (): Node => withAppearance(keyboard, () => frameSlider(pending,
+        new Slider {key: 1, value: 0.5}));
+    const pointer = takeSlider(render());
+    expect(pointer.focusWidth).toBe(0.0);
+    keyboard.value = true;
+    const focused = takeSlider(render());
+    expect(focused.focusWidth).toBe(1.0);
+    expect(focused.focusColor).toBe(accent);
+    keyboard.value = false;
+    expect(takeSlider(render()).focusWidth).toBe(0.0);
+    expect(sliderFocusWidth()).toBe(1.0);
+    expect(headingStyle() & 1).toBe(0);
+}
 
 fn commit(control: &Slider, value: float) {
     control.onChange(value);

@@ -1,3 +1,9 @@
+import {Context} from "std/context";
+import {clone} from "std/memory";
+import {Store} from "std/reactivity";
+import {Font, Node, styleFlags} from "std/ui";
+import {currentTheme, withTheme} from "std/ui/theme";
+
 export const paper: u32 = 0xff121316;
 export const surface: u32 = 0xff1b1c20;
 export const field: u32 = 0xff2b2d33;
@@ -16,6 +22,30 @@ export const header: u32 = 0xff191a1e;
 export const secondary: u32 = 0xffb9bdc8;
 export const activeWire: u32 = 0xff7faefa;
 export const sheet: u32 = 0xff202126;
+
+// Keep native text and canvas labels on the same proportional type scale.
+export const headingSize = 15.0;
+export const headingWeight = 600;
+export const labelSize = 13.0;
+export const noteSize = 12.0;
+export fn headingStyle(): int => styleFlags(Font.Sans, false, false, false, headingWeight, 0.0, 0.0);
+
+// Buttons already distinguish keyboard focus in the renderer. Sliders
+// outline every click, so only a visible slider observes input modality.
+struct FocusMode {keyboard: Store<bool>;}
+const focusMode = Context<FocusMode>.typedLocal();
+
+export fn withAppearance(keyboard: &Store<bool>, body: &fn(): Node): Node {
+    let theme = currentTheme();
+    theme.focus = accent;
+    theme.shape.focusWidth = 1.0;
+    return focusMode.with(new FocusMode {keyboard: clone(keyboard)}, () => withTheme(theme, body));
+}
+
+export fn sliderFocusWidth(): float {
+    const mode = focusMode.get();
+    return mode == null || mode.keyboard.value ? 1.0 : 0.0;
+}
 
 export fn portTint(port: &string): u32 => match port {
     "r" => 0xffff9397, "g" => 0xff89d6aa, "b" => 0xff8db7ff, "l" => 0xffebe6d3,

@@ -1,5 +1,6 @@
 import {finishPanelResize, flushPanelResize} from "./aperture/studio_state";
 import {flushSlider, frameSlider} from "./aperture/slider";
+import {withAppearance, sliderFocusWidth} from "./aperture/appearance";
 import {flushToneDrag} from "./aperture/tone-state";
 import {extensionLabel, extensionParameter, tr, isEnglish} from "./localization";
 import {control, ink, label, muted, panel, primary, processInput} from "./classic_widgets";
@@ -2399,6 +2400,7 @@ fn inspector(viewer: &Viewer, document: &Document, key: u64): Node {
         {action(key, mode, 178.0, false, () => changePreview(target, true, defaultMidtone))}
         {label(tr("Средние тона"), 13.0, muted)}
         <Slider key={key + u64(1)} width={188.0} min={0.02} max={0.50} step={0.01}
+            focusWidth={sliderFocusWidth()}
             label={tr("Средние тона")} value={displayMidtone(levels)}
             accent={primary} track={control} knob={ink}
             onCommit={value => changePreview(target, false, value)}/>
@@ -2872,8 +2874,10 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     const graphFrames = share(u64(0));
     const stfHeld = share(false);
     const appliedScale = store(100);
+    const keyboardFocus = store(true);
     const renderer = prepareUiRenderer(new WindowSize {width: float(width), height: float(height)},
-        (size: &WindowSize) => view(target, size, presented, appliedScale.value), () => requestRedraw())?;
+        (size: &WindowSize) => withAppearance(keyboardFocus, () => view(target, size, presented, appliedScale.value)),
+        () => requestRedraw())?;
     const native = share(new WindowRestore {});
     const failure = store<string | null>(null);
     const appliedLanguage = store(-1);
@@ -2882,6 +2886,10 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     defer { watchWindowCreation(false); }
     const result = window(tr(apertureName), width, height, event => {
         if event.kind == EventKind.Started { viewer.windowFrame.value = startWindowFrame(); }
+        const keyboard = event.kind == EventKind.KeyDown || event.kind == EventKind.AccessibilityFocus;
+        if (keyboard || event.kind == EventKind.PointerDown) && keyboardFocus.peek() != keyboard {
+            keyboardFocus.value = keyboard;
+        }
         if event.kind == EventKind.PointerDown { write(pointerPressed, down => { down = true; }); }
         if event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel ||
             (event.kind == EventKind.Focus && event.key == 0 && event.code == 0) {

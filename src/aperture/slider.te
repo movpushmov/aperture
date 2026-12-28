@@ -1,5 +1,6 @@
 import {clone, read, replace, share, write} from "std/memory";
 import {Node, Slider} from "std/ui";
+import {accent, ink, sliderFocusWidth} from "./appearance";
 
 // One captured pointer per window. Keep the destination independent of the
 // widget tree so rebuilding the panel cannot retain its old controls.
@@ -23,6 +24,9 @@ export fn discardSlider(pending: &Shared<SliderSample | null>) {
 // until draw, but commit release and keyboard actions synchronously.
 export fn frameSlider(pending: &Shared<SliderSample | null>, slider: Slider): Node {
     let control = slider;
+    control.focusWidth = sliderFocusWidth();
+    control.focusColor = accent;
+    control.knob = ink;
     const target = clone(pending);
     const key = control.key;
     const last = share(clone(control.value));

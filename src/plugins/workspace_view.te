@@ -1,4 +1,5 @@
 import {tr} from "../localization";
+import {sliderFocusWidth} from "../aperture/appearance";
 import {max, min} from "std/math";
 import {clone} from "std/memory";
 import {Align, Button, Checkbox, Column, Dialog, Font, Justify, Node, Overflow, Row, Scroll, Slider, Text, UiPoint, WindowSize, measureStyled,
@@ -275,6 +276,7 @@ export fn renderWorkspace(widget: &Widget, host: &WorkspaceView, width: float, h
             return (new Column {width: style.width, height: style.height, flex: style.flex, gap: 4.0, children: [
                 text(widget.text, style),
                 (new Slider {key: key, label: widget.text, min: widget.minimum, max: widget.maximum, value: widget.value,
+                    focusWidth: sliderFocusWidth(),
                     step: widget.step, accent: style.color ?? 0xff9ce1d8, track: style.background ?? 0xff283744,
                     onCommit: value => event(WorkspaceEvent.Change, action, value)}).render(),
             ]}).render();
