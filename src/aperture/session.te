@@ -95,7 +95,7 @@ export struct GraphFrameChoice {
 import {SnrArea, validSnr} from "./snr";
 export struct RegionPick {mode: int = 0; x: float = -1.0; y: float = -1.0; pending: Shared<SnrArea | null> = share<SnrArea | null>(null);}
 export struct GraphThumbnail {info: PreviewInfo; raster: PreviewRaster; histogram: Shared<int[]> | null = null;}
-export struct PreviewSlot {digest: string; anchor: string; mask: bool; image: GraphThumbnail;}
+export struct PreviewSlot {digest: string; anchor: string; mask: bool; stf: bool = false; image: GraphThumbnail;}
 export struct GraphToolHover {kind: string; anchor: UiPoint; started: u64 = 0;}
 export enum GraphMenu {Closed, Commands, More, Inspector, Projects}
 
@@ -250,7 +250,9 @@ export fn newGraphWorkspace(): GraphWorkspace {
     // Track form changes independently from the expensive JSON comparison.
     // A plain redraw should only read a scalar, even with many control points.
     const serial = share(u64(0));
+    const display = store(false);
     const draftInputs = computedLazy(() => {
+        const transfer = display.value;
         reportFailure(parameters.inspect(_ => {}));
         const primary = number.value;
         const controls = fields.value;
@@ -309,7 +311,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         previews: clone(previews), notice: store(""),
         currentTask: currentTask, previewTask: clone(previewTask),
         importTask: store<Future<null> | null>(null), revision: store(0), previewRevision: store(0),
-        stf: store(false), region: store(new RegionPick {}), pointer: newViewportPointer(), previewNav: store(new PreviewNav {}), previewPending: store(false),
+        stf: clone(display), region: store(new RegionPick {}), pointer: newViewportPointer(), previewNav: store(new PreviewNav {}), previewPending: store(false),
         cache: store<TempEntry | null>(null), tone: share(toneEditor(parameters)), parameters: clone(parameters), number: clone(number),
         fields: clone(fields), draftSignature: computedLazy(() => draftSignature(parameters, number, fields)),
         projectName: editor(), nodeName: editor(), nodeId: editor(),
@@ -742,10 +744,12 @@ export fn previewAnchor(graph: &ProcessingGraph, report: &GraphReport | null, co
     return graphResult(report, other, shownLane(graph.nodes[at]))?.artifact?.sha256 ?? "";
 }
 
-export fn cachedThumbnail(memo: &PreviewSlot[], digest: &string, mask: bool, anchor: &string): GraphThumbnail | null {
+// Keep the last frame on screen until its replacement is decoded. Only
+// the scheduler needs a strict display match. Mask pixels ignore STF.
+export fn cachedThumbnail(memo: &PreviewSlot[], digest: &string, mask: bool, anchor: &string, wanted: bool | null = null): GraphThumbnail | null {
     for (let i = 0; i < memo.length; i += 1) {
         if memo[i].digest == digest && memo[i].mask == mask && memo[i].anchor == anchor {
-            return clone(memo[i].image);
+            if mask || (wanted ?? memo[i].stf) == memo[i].stf { return clone(memo[i].image); }
         }
     }
     return null;
@@ -777,7 +781,7 @@ fn clearPreviews(session: &GraphWorkspace) {
 }
 
 fn cachePreview(memo: &mut PreviewSlot[], visible: &PreviewTarget[], digest: &string, mask: bool,
-    anchor: &string, image: &GraphPreview): Result<null, string> {
+    anchor: &string, image: &GraphPreview, stf: bool): Result<null, string> {
     const thumbnail = createThumbnail(image)?;
     for (let i = memo.length - 1; i >= 0; i -= 1) {
         if memo[i].digest == digest && memo[i].mask == mask && memo[i].anchor == anchor {
@@ -795,7 +799,7 @@ fn cachePreview(memo: &mut PreviewSlot[], visible: &PreviewTarget[], digest: &st
         reportFailure(memo[evict].image.raster.close());
         memo.splice(evict, 1);
     }
-    memo.pushMove(new PreviewSlot {digest: digest, mask: mask, anchor: anchor, image: thumbnail});
+    memo.pushMove(new PreviewSlot {digest: digest, mask: mask, anchor: anchor, stf: stf, image: thumbnail});
     return Ok(null);
 }
 
@@ -960,6 +964,7 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
             if revision != session.previewRevision.peek() { return null; }
         }
         reportFailure(session.previewPending.set(false));
+        const transfer = session.stf.peek();
         let desired = desiredPreviews(session);
         const priority = session.compare.peek().mode == "off" ? 1 : 2;
         // Large textures are retained only for the active view or comparison.
@@ -989,9 +994,9 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
                 cursor += 1;
                 if item == null { continue; }
                 const detail = cursor <= priority && session.previewNav.peek().factor > 1.0 && session.zoomTask.peek() == null;
-                const cached = cachedThumbnail(memo, item.sha256, mask, anchor);
+                const cached = cachedThumbnail(memo, item.sha256, mask, anchor, transfer);
                 if cached != null && (!detail || cached.info.detail) { continue; }
-                const reference: GraphThumbnail | null = anchor == "" ? null : cachedThumbnail(memo, anchor, false, "");
+                const reference: GraphThumbnail | null = anchor == "" ? null : cachedThumbnail(memo, anchor, false, "", transfer);
                 if anchor != "" && reference == null { continue; }
                 let duplicate = false;
                 for (let j = 0; j < jobs.length; j += 1) {
@@ -1001,7 +1006,7 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
                 total += i64(item.bytes);
                 if jobs.length > 0 && total > 33554432 { cursor -= 1; break; }
                 anchors.push(anchor);
-                jobs.pushMove(new ThumbnailRequest {item: item, mask: mask, stf: session.stf.value, detail: detail, scale: reference?.info.scale});
+                jobs.pushMove(new ThumbnailRequest {item: item, mask: mask, stf: transfer, detail: detail, scale: reference?.info.scale});
                 if cursor <= priority || total >= 33554432 { break; }
             }
             if jobs.length == 0 { break; }
@@ -1016,6 +1021,7 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
                 await ownFuture(waitForInputPause(clone(session.inputActivity)));
             }
             if revision != session.previewRevision.value { return null; }
+            if transfer != session.stf.peek() { break; }
             match result {
                 Ok(replies) => {
                     // A report, selection or comparison can change in flight.
@@ -1030,7 +1036,7 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
                         if at < 0 || (jobs[i].detail && (at >= focused || session.previewNav.peek().factor <= 1.0)) { continue; }
                         match &replies[i] {
                             Ok(image) => {
-                                match cachePreview(memo, desired, digest, jobs[i].mask, anchors[i], image) {
+                                match cachePreview(memo, desired, digest, jobs[i].mask, anchors[i], image, transfer) {
                                     Ok(_) => { changed = true; },
                                     Err(error) => { failure = error; },
                                 }
@@ -1054,11 +1060,14 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
 
 export fn toggleStf(session: &GraphWorkspace) {
     const editing = session.draftImage.value != null || session.draftTask.value != null;
-    stopPreviewQueue(session);
-    clearDraft(session);
-    clearPreviews(session);
+    // Toggling twice should neither kill a worker in the middle of writing
+    // its batch nor throw away a perfectly current set of textures.
+    noteInput(session.inputActivity, monotonicNanos());
     session.stf.value = !session.stf.value;
-    session.draftKey.value = editing ? "display-changed" : session.draftSignature.get();
+    if editing {
+        session.draftKey.value = "display-changed";
+        checkDraft(session);
+    }
     refreshGraphPreview(session);
 }
 

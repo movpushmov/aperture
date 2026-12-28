@@ -109,7 +109,7 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     (await ownFuture(settled(clone(s))))?;
     if !(nodePreview(s, 3)?.info.detail ?? false) { return Err("Missing detail: " + s.notice.peek()); }
     setPreviewNavigation(s, new PreviewNav {});
-    // Abort the in-flight queue and replace its outputs before they can display.
+    // Supersede work without killing the thumbnail process or publishing stale output.
     toggleStf(s);
     await sleep(5);
     toggleStf(s);
@@ -118,7 +118,18 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     if s.previews.peek().length != 6 || (nodePreview(s, 3)?.info.detail ?? true) {
         return Err("Stale preview after zoom: " + s.notice.peek());
     }
-    eprint("Zoom, cancellation and redisplay passed");
+    const updates = share(0);
+    const unsubscribe = s.previews.subscribe((batch, _) => {
+        if batch.length > 0 { write(updates, count => { count += 1; }); }
+    });
+    write(updates, count => { count = 0; });
+    for (let i = 0; i < 20; i += 1) { toggleStf(s); }
+    (await ownFuture(settled(clone(s))))?;
+    unsubscribe();
+    if read(updates, count => count) != 0 || s.previews.peek().length != 6 {
+        return Err("STF burst recomputed cached images");
+    }
+    eprint("Zoom, supersession and 20 cached STF toggles without any refill passed");
     for (let i = 0; i < 6; i += 1) {
         const start = monotonicNanos();
         toggleStf(s);
