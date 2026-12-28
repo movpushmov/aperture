@@ -79,6 +79,15 @@ export fn stopWorkers(pool: &WorkerPool) {
     export struct WorkerLane {idle: Shared<Child | null>;}
     fn newLane(): WorkerLane => new WorkerLane {idle: share<Child | null>(null)};
 
+    // A slider's first preview can borrow a parked thumbnail process.
+    // Never wait for a busy one; active requests own their child exclusively.
+    export fn draftLane(pool: &WorkerPool): WorkerLane {
+        if !read(pool.draft.idle, child => child != null) && read(pool.preview.idle, child => child != null) {
+            return clone(pool.preview);
+        }
+        return clone(pool.draft);
+    }
+
     fn checkout(lane: &WorkerLane): Child | null {
         return write(lane.idle, value => {
             const child = clone(value);
@@ -195,6 +204,7 @@ export fn stopWorkers(pool: &WorkerPool) {
 } else {
     export struct WorkerLane {enabled: bool = false;}
     fn newLane(): WorkerLane => new WorkerLane {};
+    export fn draftLane(pool: &WorkerPool): WorkerLane => pool.draft;
     fn closeLane(lane: &WorkerLane) {}
     export fn serve(perform: fn(&string[]): Result<null, string>, afterReply: fn(): void): int => 1;
     export async fn dispatchJob(lane: WorkerLane | null, args: string[], directory: string, watch: Shared<JobWatch> | null = null,

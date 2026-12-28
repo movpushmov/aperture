@@ -1,3 +1,4 @@
+import {configureRuntime} from "../src/aperture/resources";
 // Compile this as a desktop executable next to the UI library. Run with
 // one test FITS file. No open user project or existing cache is required.
 // Add --sources with a prefix followed by 510 numbered FITS files to measure import responsiveness.
@@ -77,7 +78,7 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     defer { const _ = scope.dispose(); }
     const s = scoped<GraphWorkspace>(scope, () => newGraphWorkspace());
     defer { stopGraphWorkspace(s); }
-    s.studio.prefs.value.backend = 1;
+    s.studio.prefs.value.backend = (environment("APERTURE_BENCH_AUTO")? ?? "") == "1" ? 0 : 1;
     s.studio.prefs.value.threads = 1;
     s.studio.prefs.value.disk = false;
     s.studio.prefs.value.hints = true;
@@ -145,7 +146,9 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     selectGraphNode(s, 2);
     openGraphParameters(s, 2);
     const baseline = s.draftKey.peek();
+    let last = monotonicNanos();
     for (let i = 0; i < 50; i += 1) {
+        last = monotonicNanos();
         s.parameters.value.value = 0.25 + 0.01 * float(i);
         checkDraft(s);
         // This burst crosses the old 250 ms timer three times.
@@ -155,12 +158,25 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
             return Err("A draft ran before the drag ended");
         }
     }
-    const last = monotonicNanos();
     (await ownFuture(settled(clone(s))))?;
     if s.draftKey.peek() != s.draftSignature.peek() { return Err("The final slider value was lost"); }
     eprint("Final draft after idle in " + toString(int((monotonicNanos() - last) / 1000000)) + " ms");
     if s.draftImage.peek() == null { return Err("Missing draft: " + s.draftError.peek()); }
     if s.revision.peek() != revision { return Err("A preview edit reran the graph"); }
+
+    if mode == "1" {
+        // Once the pool is warm, changing a value should not start another child.
+        for (let i = 0; i < 5; i += 1) {
+            const start = monotonicNanos();
+            s.parameters.value.value = 0.36 + float(i)*0.04;
+            checkDraft(s);
+            (await ownFuture(settled(clone(s))))?;
+            if s.draftImage.peek() == null || s.draftKey.peek() != s.draftSignature.peek() || s.revision.peek() != revision {
+                return Err("A warm draft produced a stale image or reran the graph");
+            }
+            eprint("Warm draft in " + toString(int((monotonicNanos() - start) / 1000000)) + " ms");
+        }
+    }
     eprint("Tool preview and 50 edits passed without a new graph run");
     return Ok(null);
 }
@@ -264,6 +280,7 @@ async fn probeSources(prefix: string): Result<null, string> {
 }
 
 async fn main(): int {
+    match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; }, }
     const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
     if isGraphWorker(input) { return runGraphWorker(input); }
     if input.length == 2 && input[1] == "--sources" {

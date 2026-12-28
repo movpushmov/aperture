@@ -5,7 +5,7 @@ import {monotonicNanos} from "std/time";
 // Trailing edge only. Controls show the newest value immediately, but an
 // uninterrupted gesture never starts an image job. One sleeper per consumer
 // reads the same clock again on wake, even after thousands of input events.
-export const editPause = 180;
+export const editPause = 150;
 
 export struct InteractionDelay {
     pending: bool = false;
