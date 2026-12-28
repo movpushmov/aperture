@@ -4,8 +4,9 @@ import {reportFailure} from "../diagnostics";
 import {sha256} from "std/crypto/sha256_stream";
 import {encodeHex} from "std/encoding";
 import {Map} from "std/maps";
-import {clone, replace} from "std/memory";
+import {clone, replace, writeWith} from "std/memory";
 import {fromUtf8, trim, toString} from "std/text";
+import {RecipeRecord, recipeText, unchangedRecipe} from "../batch_cache";
 import {BatchArtifact, BatchCache, batchRecipeKey, mirrorArtifact, loadBatchArtifact, reusedBatchArtifact, storeWorkingImage} from "../batch_cache";
 import {batchJson, parseBatchJson} from "../batch_manifest";
 import {Image} from "../image";
@@ -14,7 +15,7 @@ import {inspectBundle, parameterValue} from "../plugins/bundle";
 import {installedBundle} from "../plugins/catalog";
 import {runGroupPlugin, runNodeFile} from "../plugins/runner";
 import {loadFits} from "../fits";
-import {ImageAsset, loadImageAsset, readAssetImage, resolveAssetIndex, verifyFingerprints} from "../registration_plan_assets";
+import {ImageAsset, loadImageAsset, readAssetImage, resolveAssetIndex, verifyAssetFingerprint, verifyFingerprints} from "../registration_plan_assets";
 import {TempOptions, createDirectory} from "std/fs/temp";
 import {canonicalize, exists, readFileTextBounded} from "std/fs";
 import {AtomicWriteMode, writeTextAtomic} from "std/fs/atomic";
@@ -345,6 +346,39 @@ fn branchJob(cache: &EvaluationCache, node: &GraphNode, input: BatchArtifact, ma
     return Calculation.Branch(new BranchJob {cache: portable, node: clone(node), input: input, mask: mask});
 }
 
+// Evidence for one already completed request. Reusing its terminal report
+// requires every original source, every recipe and every object to match.
+// Aliased image rows carry no additional file dependencies.
+struct VerifiedItem {record: RecipeRecord; text: string = "";}
+export struct GraphProof {
+    sources: ImageAsset[] = [];
+    items: VerifiedItem[] = [];
+    complete: bool = false;
+}
+
+fn rememberHit(proof: &mut GraphProof, key: &string, item: &BatchArtifact, mask: bool = false) {
+    proof.items.pushMove(new VerifiedItem {record: new RecipeRecord {key: clone(key),
+        sha256: clone(item.sha256), bytes: item.bytes, mask: mask}});
+}
+
+export fn checkGraphProof(proof: &GraphProof, local: &BatchCache): bool {
+    if !proof.complete || proof.sources.length == 0 || proof.items.length == 0 { return false; }
+    const scanning = beginGraphScan(local.recipes, local.objects);
+    defer { if scanning { endGraphScan(); } }
+    for (let i = 0; i < proof.sources.length; i += 1) {
+        const asset = &proof.sources[i];
+        match canonicalize(asset.source.path) {
+            Ok(path) => { if path != asset.source.path { return false; } }, Err(_) => { return false; },
+        }
+        match verifyAssetFingerprint(asset) { Ok(_) => {}, Err(_) => { return false; } }
+    }
+    for (let i = 0; i < proof.items.length; i += 1) {
+        const item = &proof.items[i];
+        if !unchangedRecipe(local, item.record, item.text, scanning) { return false; }
+    }
+    return true;
+}
+
 // Only cache misses reserve a worker slot. A verified source, an image alias
 // and a hit of any size can be published without entering the work queue.
 struct SourceJob {asset: ImageAsset; index: int; key: string;}
@@ -363,7 +397,7 @@ fn useCached(report: &mut GraphReport, artifacts: &mut Map<string,BatchArtifact>
 
 fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, ports: &Ports,
     assets: &mut Map<string,ImageAsset>, artifacts: &mut Map<string,BatchArtifact>,
-    report: &mut GraphReport, row: int, end: int): Result<Calculation | null, string> {
+    report: &mut GraphReport, proof: &mut GraphProof, row: int, end: int): Result<Calculation | null, string> {
     if node.kind == "image" {
         const item = upstream(graph, ports.image, artifacts);
         if item == null { return Err(tr("Исходная ветка не рассчитана")); }
@@ -376,6 +410,7 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, 
         const key = batchRecipeKey("aperture-source-v1", [asset.sha256, toString(index)])?;
         const hit = reuse(cache, key, producesMask(node));
         if hit == null { return Ok(Calculation.Source(new SourceJob {asset: asset, index: index, key: key})); }
+        rememberHit(proof, key, hit);
         useCached(report, artifacts, row, hit);
         return Ok(null);
     }
@@ -383,6 +418,7 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, 
         const group = compositeJob(cache, graph, node, 0, artifacts)?;
         const hit = reuse(cache, group.key, false);
         if hit == null { return Ok(Calculation.Composite(group)); }
+        rememberHit(proof, group.key, hit);
         useCached(report, artifacts, row, hit);
         return Ok(null);
     }
@@ -399,7 +435,10 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, 
             const mask = report.results[i].lane == 0;
             const hit = reuse(cache, mask ? keys.mask : keys.sky, mask);
             if hit == null { missing = true; }
-            else { useCached(report, artifacts, i, hit); }
+            else {
+                rememberHit(proof, mask ? keys.mask : keys.sky, hit, mask);
+                useCached(report, artifacts, i, hit);
+            }
         }
         if missing { return Ok(branchJob(cache, node, input, weights)); }
         return Ok(null);
@@ -411,6 +450,7 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, 
     // Cached results must not suppress validation of installed modules.
     if node.kind == "custom" { checkGroupPlugins(node)?; }
     if node.kind == "plugin" { const _ = pluginValue(node)?; }
+    rememberHit(proof, key, hit, producesMask(node));
     useCached(report, artifacts, row, hit);
     return Ok(null);
 }
@@ -550,7 +590,7 @@ fn inputsReady(graph: &ProcessingGraph, node: &GraphNode, ports: &Ports, waiting
 export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache,
     onProgress: fn(&GraphReport): Result<null, string>, shared: BatchCache | null = null,
     backend: int = 1, allowReuse: bool = true, targetLane: int = -1, limits: BranchLimits | null = null,
-    editing: bool = false): Result<GraphReport, string> {
+    editing: bool = false, receipt: Shared<GraphProof> | null = null): Result<GraphReport, string> {
     // Only the live worker can provide a watched cache. Children use the
     // portable reader, as does any request without a verified local root.
     const scanning = allowReuse && limits != null && beginGraphScan(cache.recipes, cache.objects);
@@ -563,6 +603,7 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
     let report = new GraphReport {results: []};
     let artifacts = Map<string,BatchArtifact>.make();
     let assets = Map<string,ImageAsset>.make();
+    let proof = new GraphProof {};
     let nodeRows: OutputRef[] = [];
     let waiting = Map<int,bool>.make();
     for (let i = 0; i < order.length; i += 1) {
@@ -603,7 +644,7 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
                 report.results.pushMove(new GraphResult {id: node.id, lane: nodeRows[row].lane, state: "idle"});
                 row += 1;
             }
-            match planNode(layers, graph, node, ports, assets, artifacts, report, begin, row) {
+            match planNode(layers, graph, node, ports, assets, artifacts, report, proof, begin, row) {
                 Ok(candidate) => {
                     const work = match candidate { value: Calculation => value, null => { continue; } };
                     match &work {
@@ -646,6 +687,23 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
         }
     }
     verifyFingerprints(assets)?;
+    if receipt != null && allowReuse && target == 0 && report.failed == 0 && report.waiting == 0 &&
+        report.total > 0 && report.reused == report.total {
+        proof.complete = true;
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            const node = &graph.nodes[i];
+            if node.kind == "source" && !assets.has(node.path) { proof.complete = false; break; }
+        }
+        for (let i = 0; i < proof.items.length; i += 1) {
+            const text = recipeText(proof.items[i].record)?;
+            proof.items[i].text = text;
+        }
+        proof.sources = assets.values();
+        match receipt {
+            slot: Shared<GraphProof> => { writeWith(slot, proof, (dest, src) => { dest = clone(src); }); },
+            null => {},
+        }
+    }
     report.complete = true;
     onProgress(report)?;
     return Ok(report);

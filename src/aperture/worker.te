@@ -26,7 +26,7 @@ import {Image} from "../image";
 import {combineImages} from "./composite";
 import {multiInput} from "./graph";
 import {SourceScan, scanSources} from "./sources";
-import {BranchLimits, branchFlag, runBranchWorker, GraphReport, evaluateGraph, previewOperation} from "./evaluate";
+import {BranchLimits, branchFlag, runBranchWorker, GraphReport, GraphProof, checkGraphProof, evaluateGraph, previewOperation} from "./evaluate";
 import {GraphNode, ProcessingGraph, graphTool, maskResult, maximumProjectBytes, toolDefaults, toolName, validateGraph} from "./graph";
 import {editToneFrame, runOperation} from "./operations";
 
@@ -86,8 +86,12 @@ export fn progressDue(next: &mut u64, report: &GraphReport, now: u64): bool {
     return true;
 }
 
-fn writeProgress(path: &string, report: &GraphReport): Result<null, string> {
-    writeTextAtomic(path, batchJson(report)?, AtomicWriteMode.Replace)?;
+fn writeProgress(path: &string, report: &GraphReport, terminal: &Shared<string>): Result<null, string> {
+    const text = batchJson(report)?;
+    writeTextAtomic(path, text, AtomicWriteMode.Replace)?;
+    if report.complete && report.total > 0 && report.reused == report.total && text.length <= 1048576 {
+        writeWith(terminal, text, (to, value) => { to = clone(value); });
+    }
     return Ok(null);
 }
 
@@ -218,6 +222,33 @@ fn maintain(ledger: &Shared<CacheLedger>): Result<null, string> {
     return Ok(null);
 }
 
+import {pointRecipe} from "./pixels";
+
+fn replayableGraph(graph: &ProcessingGraph): bool {
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const kind = &graph.nodes[i].kind;
+        if kind == "plugin" || kind == "custom" || kind == "builtin" { return false; }
+    }
+    return true;
+}
+
+// Only the last fully cached, deterministic graph is kept. Exact request
+// bytes include preferences, ports, target, frame selections and settings.
+struct LastGraph {input: string; root: string; response: string; proof: GraphProof; device: int;}
+let previousGraph: LastGraph | null = null;
+
+fn verifiedReply(input: &string, local: &BatchCache, output: &string): Result<bool, string> {
+    match &previousGraph {
+        last: LastGraph => {
+            if last.input != input || last.root != local.objects || last.device != pointRecipe() ||
+                !checkGraphProof(last.proof, local) { return Ok(false); }
+            writeTextAtomic(output, last.response, AtomicWriteMode.Replace)?;
+            return Ok(true);
+        },
+        null => { return Ok(false); },
+    }
+}
+
 fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> {
     if isImageWorker(args) { return doImageWork(args); }
     if args.length == 3 && args[0] == exportFlag { return prepareExport(args[1], args[2]); }
@@ -245,8 +276,16 @@ fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> 
     if args.length != 4 || (args[0] != workerFlag && args[0] != previewFlag) { return Err(tr("Некорректный запрос графа")); }
     const input = readFileTextBounded(args[1], maximumProjectBytes)?;
     if args[0] == previewFlag { return makePreview(parseBatchJson<PreviewRequest>(input)?, args[2], args[3]); }
-    const request = parseBatchJson<EvaluationRequest>(input)?;
     const output = args[3];
+    const local = openBatchCache(ensureBatchDirectory(args[2])?)?;
+    if verifiedReply(input, local, output)? {
+        write(ledger, current => {
+            if current.root != null && monotonicNanos() - current.scanned > u64(30000000000) { current.pending = true; }
+        });
+        return Ok(null);
+    }
+    previousGraph = null;
+    const request = parseBatchJson<EvaluationRequest>(input)?;
     const prefs = &request.prefs;
     const mode = configureWorker(prefs.backend, prefs.threads, prefs.memoryGB)?;
     const quota = i64(prefs.quotaGB) * 1073741824;
@@ -260,11 +299,20 @@ fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> 
     const limits = new BranchLimits {directory: canonicalize(temporary.path())?, backend: prefs.backend,
         threads: prefs.threads, memory: prefs.memoryGB};
     const deadline = share(u64(0));
-    const report = evaluateGraph(request.graph, request.target, openBatchCache(ensureBatchDirectory(args[2])?)?,
+    const terminal = share("");
+    const receipt = share(new GraphProof {});
+    const report = evaluateGraph(request.graph, request.target, local,
         update => {
             if !writeWith(deadline, update, (next, value) => progressDue(next, value, monotonicNanos())) { return Ok(null); }
-            return writeProgress(output, update);
-        }, clone(disk), mode, prefs.reuse, -1, limits, request.editing)?;
+            return writeProgress(output, update, terminal);
+        }, clone(disk), mode, prefs.reuse, -1, limits, request.editing, clone(receipt))?;
+    if input.length <= 1048576 && read(receipt, value => value.complete) && replayableGraph(request.graph) {
+        const response = read(terminal, value => clone(value));
+        if response != "" {
+            previousGraph = new LastGraph {input: input, root: local.objects, response: response,
+                proof: read(receipt, value => clone(value)), device: pointRecipe()};
+        }
+    }
     if disk != null {
         let added = i64(0);
         for (let i = 0; i < report.results.length; i += 1) {
@@ -341,11 +389,7 @@ export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: 
     const directory = canonicalize(temporary.path())?;
     const input = join(directory, "request.json")?;
     const progress = join(directory, "progress.json")?;
-    let replayable = true;
-    for (let i = 0; i < graph.nodes.length; i += 1) {
-        const kind = &graph.nodes[i].kind;
-        if kind == "plugin" || kind == "custom" || kind == "builtin" { replayable = false; break; }
-    }
+    const replayable = replayableGraph(graph);
     const keepWorker = replayable && prefs.reuse;
     writeTextAtomic(input, evaluationPayload(graph, target, prefs)?, AtomicWriteMode.CreateNew)?;
     const watch = share(new JobWatch {last: monotonicNanos(), replayable: replayable});

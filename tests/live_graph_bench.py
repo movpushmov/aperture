@@ -75,6 +75,20 @@ def exercise(executable, folder, edge, nodes, runs):
             if count != nodes - 2 or changed[2]["sha256"] == original[2]["sha256"]:
                 raise ValueError("Changing a single branch affected unrelated results")
             print(f"edited branch {elapsed:.2f} ms, reused {count}/{nodes}", flush=True)
+            # Let the worker remember the complete report again. A changed
+            # recipe with the same length and mtime must invalidate that proof.
+            request()
+            records = cache / ".yasip-batch-cache" / "recipes"
+            path = next(path for path in sorted(records.glob("*.json"))
+                        if json.loads(path.read_bytes())["sha256"] == changed[2]["sha256"])
+            old = path.stat()
+            contents = path.read_bytes()
+            path.write_bytes(b"!" + contents[1:])
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            _, count, current = request()
+            if count != nodes - 2 or current[2]["sha256"] != changed[2]["sha256"]:
+                raise ValueError("An invalid recipe reused an obsolete report")
+            request()
             # Rewrite the source without a length or mtime change. Hash leases
             # must expire for user files, including in persistent workers.
             old = source.stat()
@@ -97,6 +111,7 @@ def exercise(executable, folder, edge, nodes, runs):
             if count != nodes - 2 or hashlib.sha256(obj.read_bytes()).hexdigest() != repaired[2]["sha256"]:
                 raise ValueError("An atomically replaced cache object was not repaired")
             if os.name != "nt":
+                request()
                 old = obj.stat()
                 with obj.open("r+b") as stream:
                     stream.seek(2880)
@@ -105,7 +120,17 @@ def exercise(executable, folder, edge, nodes, runs):
                 _, count, _ = request()
                 if count != nodes - 2 or hashlib.sha256(obj.read_bytes()).hexdigest() != repaired[2]["sha256"]:
                     raise ValueError("An in-place edit of a cache object was not repaired")
-            print("Source change and object recovery passed", flush=True)
+            if nodes <= 33:
+                # Neither an identical job in another cache nor a run with
+                # reuse disabled is entitled to a prior terminal report.
+                request()
+                cache = folder / "alternate"
+                if request()[1] != 0 or request()[1] != nodes:
+                    raise ValueError("The report did not follow the active cache")
+                prefs["reuse"] = False
+                if request()[1] != 0:
+                    raise ValueError("Reuse disabled but received a cached report")
+            print("Source change, recipe and object recovery passed", flush=True)
         finally:
             proc.stdin.close()
             try:

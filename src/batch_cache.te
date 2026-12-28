@@ -99,6 +99,20 @@ export fn reusedBatchArtifact(cache: &BatchCache, key: &string, scanning: bool =
     Ok(item) => item, Err(_) => null,
 };
 
+export fn recipeText(record: &RecipeRecord): Result<string, string> => Ok(batchJson(record)? + "\n");
+
+// Compare the exact bytes of the already validated record before trusting a
+// previous report. A changed representation goes back through the parser.
+export fn unchangedRecipe(cache: &BatchCache, record: &RecipeRecord, text: &string, scanning: bool): bool {
+    const same = match readRecipeText(cache, record.key, scanning) {
+        Ok(raw) => raw == text, Err(_) => false,
+    };
+    if !same { return false; }
+    if scanning { return knownObject(record.sha256, record.bytes); }
+    const path = match join(cache.objects, record.sha256 + ".fits") { Ok(name) => name, Err(_) => { return false; } };
+    return verifiedBatchOutput(path, record.sha256, record.bytes);
+}
+
 // Encode once. Both caches get independent atomic files from the same
 // immutable bytes. A recipe only becomes visible after its object does.
 fn publishEncoded(cache: &BatchCache, key: &string, record: &RecipeRecord,
@@ -109,7 +123,7 @@ fn publishEncoded(cache: &BatchCache, key: &string, record: &RecipeRecord,
     if metadata(path)? == null || !matchesArtifact(path, item) {
         publish(path)?;
     }
-    writeTextAtomic(index, batchJson(record)? + "\n", AtomicWriteMode.Replace)?;
+    writeTextAtomic(index, recipeText(record)?, AtomicWriteMode.Replace)?;
     return Ok(item);
 }
 
@@ -217,7 +231,7 @@ export fn mirrorArtifact(cache: &BatchCache, key: &string, item: &BatchArtifact,
         if !matchesArtifact(path, item) { return Err("Artifact changed while copying"); }
     }
     const record = new RecipeRecord {key: key, sha256: item.sha256, bytes: item.bytes, mask: mask};
-    writeTextAtomic(index, batchJson(record)? + "\n", AtomicWriteMode.Replace)?;
+    writeTextAtomic(index, recipeText(record)?, AtomicWriteMode.Replace)?;
     return Ok(new BatchArtifact {path: path, sha256: item.sha256, bytes: item.bytes, reused: true});
 }
 
