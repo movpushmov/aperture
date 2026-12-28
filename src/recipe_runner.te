@@ -12,7 +12,7 @@ import {applyProcessStep, findMask} from "./bound_process";
 import {loadFits, saveFits} from "./fits";
 import {runPluginFilePinned, runPluginImagePinned} from "./plugins/runner";
 import {WorkerLane} from "./aperture/live-worker";
-import {maskWindowResult, runImageProcessStep} from "./process_worker";
+import {ImageCompute, maskWindowResult, runImageProcessStep} from "./process_worker";
 import {PluginStep, RecipeStep, executedPlugin, executedProcess} from "./recipe";
 
 export struct RecipeResult { image: Shared<Image>; steps: RecipeStep[]; }
@@ -76,13 +76,13 @@ export fn runRecipeFileRecording(steps: &RecipeStep[], source: Image, views: &Na
 }
 
 async fn windowStep(step: RecipeStep, source: Shared<Image>, views: LiveImage[], activeId: string,
-    lane: WorkerLane | null): Result<Shared<Image>, string> {
+    lane: WorkerLane | null, compute: ImageCompute | null): Result<Shared<Image>, string> {
     match step {
-        RecipeStep.Process(process) => { return await ownFuture(runImageProcessStep(process, source, views, activeId, lane)); },
+        RecipeStep.Process(process) => { return await ownFuture(runImageProcessStep(process, source, views, activeId, lane, compute)); },
         RecipeStep.Plugin(plugin) => {
             const result = (await ownFuture(runPluginImagePinned(plugin.id, clone(source), plugin.value, plugin.moduleSha256)))?;
             match &plugin.mask {
-                mask: ViewMask => { return await ownFuture(maskWindowResult(source, result, clone(mask), views, activeId, lane)); },
+                mask: ViewMask => { return await ownFuture(maskWindowResult(source, result, clone(mask), views, activeId, lane, compute)); },
                 null => { return Ok(result); },
             }
         },
@@ -95,13 +95,13 @@ export async fn runRecipeInWindow(steps: RecipeStep[], source: Shared<Image>): R
 }
 
 export async fn runRecipeInWindowWithViews(steps: RecipeStep[], source: Shared<Image>, views: LiveImage[], activeId: string,
-    lane: WorkerLane | null = null): Result<RecipeResult, string> {
+    lane: WorkerLane | null = null, compute: ImageCompute | null = null): Result<RecipeResult, string> {
     if steps.length == 0 { return Err("The recipe has no steps"); }
     let current = source;
     let completed: RecipeStep[] = [];
     for (let i = 0; i < steps.length; i += 1) {
         const step = clone(steps[i]);
-        const result = await ownFuture(windowStep(clone(step), clone(current), clone(views), activeId, clone(lane)));
+        const result = await ownFuture(windowStep(clone(step), clone(current), clone(views), activeId, clone(lane), clone(compute)));
         match result {
             Ok(image) => {
                 match &step {

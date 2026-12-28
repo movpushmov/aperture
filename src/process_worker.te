@@ -9,6 +9,8 @@ import {executablePath} from "std/platform";
 import {ownFuture, sleep} from "std/tasks";
 import {monotonicNanos} from "std/time";
 import {toString} from "std/text";
+import {parse} from "std/schema";
+import {configureWorker, finishWorker} from "./aperture/compute";
 import {loadFits, loadWorkerFits, saveFits, stageWorkerFits} from "./fits";
 import {Image} from "./image";
 import {LiveImage, ViewMask, finishMaskedEdit, validViewId} from "./image_views";
@@ -18,13 +20,22 @@ import {applyProcessStep} from "./bound_process";
 import {loadBoundViews, parseViewOptions} from "./view_bindings";
 import {WorkerLane, dispatchJob} from "./aperture/live-worker";
 
+// Pass the selected backend with each request. A parked worker may have
+// been started before the user changed the device or its resource limits.
+export struct ImageCompute {
+    backend: int = 0;
+    threads: int = 0;
+    memoryGB: int = 8;
+}
+
+const deviceFlag = "--aperture-image-device";
 const workerFlag = "--yasip-image-worker";
 const boundFlag = "--yasip-view-worker";
 const blendFlag = "--yasip-blend-worker";
 const timeoutMillis = 180000;
 
 export fn isImageWorker(arguments: &string[]): bool => arguments.length > 0 &&
-    (arguments[0] == workerFlag || arguments[0] == boundFlag || arguments[0] == blendFlag);
+    (arguments[0] == deviceFlag || arguments[0] == workerFlag || arguments[0] == boundFlag || arguments[0] == blendFlag);
 
 fn liveIndex(views: &LiveImage[], id: &string): Result<int, string> {
     for (let i = 0; i < views.length; i += 1) { if views[i].id == id { return Ok(i); } }
@@ -37,11 +48,16 @@ async fn stageView(directory: string, row: int, source: Shared<Image>): Result<s
     return Ok(path);
 }
 
-async fn runStaged(arguments: string[], inputs: string[], output: string, lane: WorkerLane | null): Result<Shared<Image>, string> {
+async fn runStaged(arguments: string[], inputs: string[], output: string, lane: WorkerLane | null, compute: ImageCompute | null): Result<Shared<Image>, string> {
     // Every input path is absolute. A Windows process must not hold a
     // job directory as its working directory after a cancellation.
     const working = parent(executablePath()?)? ?? "";
-    (await ownFuture(dispatchJob(lane, arguments, working, null, true, timeoutMillis)))?;
+    let command: string[] = [];
+    if compute != null {
+        command = [deviceFlag, toString(compute.backend), toString(compute.threads), toString(compute.memoryGB)];
+    }
+    command.pushAll(arguments);
+    (await ownFuture(dispatchJob(lane, command, working, null, true, timeoutMillis)))?;
     // Release only the files we created. Splitting input retirement from
     // output retirement avoids unlinking several large planes at once.
     // The directory owner handles cancellations and retries any failure.
@@ -57,7 +73,7 @@ async fn runStaged(arguments: string[], inputs: string[], output: string, lane: 
 }
 
 export async fn runImageProcess(command: string, parameters: string[], source: Shared<Image>,
-    lane: WorkerLane | null = null): Result<Shared<Image>, string> {
+    lane: WorkerLane | null = null, compute: ImageCompute | null = null): Result<Shared<Image>, string> {
     const staging = createDirectory(new TempOptions {prefix: "yasip-process-"})?;
     defer { reportFailure(staging.cleanup()); }
     const directory = canonicalize(staging.path())?;
@@ -66,16 +82,16 @@ export async fn runImageProcess(command: string, parameters: string[], source: S
     (await ownFuture(stageWorkerFits(input, source)))?;
     let arguments = [workerFlag, input, output, command];
     arguments.pushAll(parameters);
-    return await ownFuture(runStaged(arguments, [input], output, lane));
+    return await ownFuture(runStaged(arguments, [input], output, lane, compute));
 }
 
 export async fn runImageProcessStep(step: ProcessStep, source: Shared<Image>, views: LiveImage[], activeId: string,
-    lane: WorkerLane | null = null): Result<Shared<Image>, string> {
+    lane: WorkerLane | null = null, compute: ImageCompute | null = null): Result<Shared<Image>, string> {
     const alias = step.targetId ?? activeId;
     const process = parseImageProcess(resolveProcess(step)?.id, step.parameters, 0)?;
     let names = processViewIds(process);
     if names.length == 0 && step.mask == null && step.command != "pixelmath" {
-        return await ownFuture(runImageProcess(step.command, clone(step.parameters), source, lane));
+        return await ownFuture(runImageProcess(step.command, clone(step.parameters), source, lane, compute));
     }
     const maskId = match &step.mask { mask: ViewMask => mask.id, null => "" };
     if maskId != "" {
@@ -103,11 +119,11 @@ export async fn runImageProcessStep(step: ProcessStep, source: Shared<Image>, vi
         arguments.push("--view"); arguments.push(id); arguments.push(path);
     }
     (await ownFuture(stageWorkerFits(input, source)))?;
-    return await ownFuture(runStaged(arguments, staged, output, lane));
+    return await ownFuture(runStaged(arguments, staged, output, lane, compute));
 }
 
 export async fn maskWindowResult(before: Shared<Image>, processed: Shared<Image>, mask: ViewMask, views: LiveImage[], activeId: string,
-    lane: WorkerLane | null = null): Result<Shared<Image>, string> {
+    lane: WorkerLane | null = null, compute: ImageCompute | null = null): Result<Shared<Image>, string> {
     if mask.id == activeId { return Err("A view cannot serve as its own mask"); }
     const staging = createDirectory(new TempOptions {prefix: "yasip-mask-"})?;
     defer { reportFailure(staging.cleanup()); }
@@ -120,10 +136,29 @@ export async fn maskWindowResult(before: Shared<Image>, processed: Shared<Image>
     (await ownFuture(stageWorkerFits(input, before)))?;
     (await ownFuture(stageWorkerFits(result, processed)))?;
     return await ownFuture(runStaged([blendFlag, input, result, reference, output, mask.id, mask.inverted ? "invert" : "normal"],
-        [input, result, reference], output, lane));
+        [input, result, reference], output, lane, compute));
+}
+
+fn limitArgument(text: &string): Result<int,string> {
+    return match parse<int>(text) { Ok(value) => Ok(value), Err(_) => Err("Invalid editor worker limits") };
 }
 
 export fn doImageWork(arguments: &string[]): Result<null, string> {
+    if arguments.length == 0 || arguments[0] != deviceFlag { return processImage(arguments); }
+    if arguments.length < 8 || (arguments[4] != workerFlag && arguments[4] != boundFlag && arguments[4] != blendFlag) {
+        return Err("Invalid editor worker command");
+    }
+    const backend = limitArgument(arguments[1])?;
+    const threads = limitArgument(arguments[2])?;
+    const memory = limitArgument(arguments[3])?;
+    if backend < 0 || backend > 2 || threads < 0 || threads > 64 || memory < 1 || memory > 256 {
+        return Err("Invalid editor worker limits");
+    }
+    configureWorker(backend, threads, memory)?;
+    return processImage(arguments.slice(4, arguments.length));
+}
+
+fn processImage(arguments: &string[]): Result<null, string> {
     if arguments.length < 4 { return Err("Invalid image worker request"); }
     if arguments[0] == blendFlag {
         if arguments.length != 7 || !validViewId(arguments[5]) || (arguments[6] != "normal" && arguments[6] != "invert") { return Err("Invalid mask worker request"); }
@@ -155,6 +190,7 @@ export fn doImageWork(arguments: &string[]): Result<null, string> {
 }
 
 export fn runImageWorker(arguments: &string[]): int {
+    defer { finishWorker(); }
     return match doImageWork(arguments) {
         Ok(_) => 0,
         Err(error) => { eprint(error); return 1; },

@@ -63,6 +63,7 @@ import {IntensityChannel, IntensityHistogram, intensityHistogram, parseIntensity
 import {intensityPlot} from "./intensity_plot";
 import {EditHistory, acceptEdit, appliedSteps, beginEdit, releaseEdit, writeEdit} from "./edit_history";
 import {PluginStep, ProcessStep, RecipeStep, defaultMask, loadRecipe, referencedViews, resolveProcess, saveRecipe} from "./recipe";
+import {ImageCompute} from "./process_worker";
 import {RecipeResult, runRecipeInWindowWithViews} from "./recipe_runner";
 import {DrizzleResult} from "./drizzle";
 import {StackForm, StackMaster, StackMode, StackSensor, newStackForm} from "./stack_form";
@@ -1531,7 +1532,10 @@ async fn commitEdit(viewer: Viewer, owner: OpenDocument, original: Shared<Image>
 async fn applyInViewer(viewer: Viewer, owner: OpenDocument, edit: ImageEdit, source: Shared<Image>, views: LiveImage[], revision: int): null {
     await sleep(1);
     const caption = edit.plugin ? tr("Плагин применён") : edit.label + tr(" · результат готов");
-    const result = await ownFuture(runRecipeInWindowWithViews(clone(edit.steps), clone(source), views, owner.id, clone(viewer.graph.workers.editor)));
+    const prefs = viewer.graph.studio.prefs.peek();
+    const compute = new ImageCompute {backend: prefs.backend, threads: prefs.threads, memoryGB: prefs.memoryGB};
+    const result = await ownFuture(runRecipeInWindowWithViews(clone(edit.steps), clone(source),
+        views, owner.id, clone(viewer.graph.workers.editor), compute));
     if owner.closed.value || owner.generation.value != revision { return null; }
     let reason = "";
     match result {

@@ -20,7 +20,7 @@ import {runGraphWorker} from "../src/aperture/worker";
 import {LiveImage, ViewMask} from "../src/image_views";
 import {ProcessStep, RecipeStep, defaultMask} from "../src/recipe";
 import {runRecipeInWindowWithViews} from "../src/recipe_runner";
-import {isImageWorker, maskWindowResult, runImageWorker, runImageProcess} from "../src/process_worker";
+import {ImageCompute, isImageWorker, maskWindowResult, runImageWorker, runImageProcess} from "../src/process_worker";
 
 struct Ticks {last: u64; at: int = 0; first: u64 = 0; longest: u64 = 0; count: int = 0; over: int = 0;}
 
@@ -126,7 +126,18 @@ async fn maskedEdits(lane: WorkerLane): Result<null, string> {
         RecipeStep.Process(new ProcessStep {command: "pixelmath", parameters: ["Light+Ha"]})], mask);
     const failed = await ownFuture(runImageProcess("missing", [], clone(input), clone(lane)));
     match failed { Ok(_) => { return Err("Accepted an unknown process"); }, Err(_) => {} }
-    const output = (await ownFuture(runRecipeInWindowWithViews(steps, clone(input), clone(views), "Light", clone(lane))))?;
+    const bad = await ownFuture(runImageProcess("flip-x", [], clone(input), clone(lane), new ImageCompute {threads: 65}));
+    match bad { Ok(_) => { return Err("Ignored invalid editor settings"); }, Err(_) => {} }
+    for (let i = 0; i < 3; i += 1) {
+        const device = new ImageCompute {backend: i, threads: 2};
+        const frame = (await ownFuture(runImageProcess("range-mask", ["0.2", "0.8", "0.05", "0"],
+            clone(input), clone(lane), device)))?;
+        if !read(frame, data => data.samples.length == 2 && data.samples[0] == f32(0.0) && data.samples[1] == f32(1.0)) {
+            return Err("Wrong mask after device switch");
+        }
+    }
+    const output = (await ownFuture(runRecipeInWindowWithViews(steps, clone(input), clone(views),
+        "Light", clone(lane), new ImageCompute {backend: 1})))?;
     if output.steps.length != 2 || !read(output.image, image => image.samples[0] == f32(0.75) && image.samples[1] == f32(0.875)) {
         return Err("Masked expression changed");
     }
