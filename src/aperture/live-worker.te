@@ -175,7 +175,11 @@ export fn stopWorkers(pool: &WorkerPool) {
                 const reason = trim(fromUtf8Lossy(diagnostic));
                 return Err(reason == "" ? tr(failed) : reason);
             }
-            await sleep(4);
+            // Pick up warm replies promptly. A long integration should not
+            // wake the UI task hundreds of times per second.
+            const elapsed = monotonicNanos() - start;
+            await sleep(elapsed < u64(4000000) ? 1 : elapsed < u64(24000000) ? 2 :
+                elapsed < u64(160000000) ? 4 : 12);
         }
         return Err(tr(failed));
     }

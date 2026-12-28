@@ -2,6 +2,7 @@ import {configureRuntime} from "../src/aperture/resources";
 // Compile this as a desktop executable next to the UI library. Run with
 // one test FITS file. No open user project or existing cache is required.
 // Add --sources with a prefix followed by 510 numbered FITS files to measure import responsiveness.
+// Add --queue to measure the full workspace path with a 33-node graph.
 // Add --capacity with a small FITS (e.g. 320x320) to exercise eviction and A/B.
 import {args, stopGroup} from "std/process";
 import {canonicalize, writeBytes} from "std/fs";
@@ -73,7 +74,59 @@ async fn checkCapacity(s: GraphWorkspace): Result<null,string> {
     return Ok(null);
 }
 
-async fn probe(path: string, capacity: bool): Result<null, string> {
+import {noteInput, editPause} from "../src/interaction";
+
+async fn checkQueue(s: GraphWorkspace): Result<null, string> {
+    if s.previews.peek().length != 17 || nodePreview(s, 3) == null { return Err("Queue setup: " + s.notice.peek()); }
+    const initial = s.previewRevision.peek();
+    const counters = share([0, 0]);
+    const stopReports = s.report.subscribe((report, _) => {
+        if report != null && !report.complete { write(counters, counts => { counts[0] += 1; }); }
+    });
+    defer { stopReports(); }
+    const stopImages = s.previews.subscribe((images, _) => {
+        if images.length > 0 { write(counters, counts => { counts[1] += 1; }); }
+    });
+    defer { stopImages(); }
+    write(counters, counts => { counts = [0, 0]; });
+    // A stream of unrelated input should defer the job as well as its reply.
+    noteInput(s.inputActivity, monotonicNanos());
+    runGraph(s);
+    for (let i = 0; i < 35; i += 1) {
+        await sleep(7);
+        noteInput(s.inputActivity, monotonicNanos());
+        if s.currentTask.peek() == null { return Err("Ran during sustained input"); }
+    }
+    const end = monotonicNanos();
+    (await ownFuture(settled(clone(s))))?;
+    const pause = int((monotonicNanos() - end)/1000000);
+    if pause + 1 < editPause { return Err("Skipped the input pause"); }
+    eprint("Post-input warmup " + toString(pause) + " ms");
+    for (let i = 0; i < 16; i += 1) {
+        const start = monotonicNanos();
+        runGraph(s);
+        let tick = start;
+        let longest = u64(0);
+        while s.currentTask.peek() != null || s.previewTask.peek() != null {
+            await sleep(1);
+            const now = monotonicNanos();
+            if now - tick > longest { longest = now - tick; }
+            if now - start > u64(5000000000) { return Err("Queue timeout"); }
+            tick = now;
+        }
+        const report = s.report.peek();
+        if report == null || !report.complete || report.reused != 33 || report.finished != 33 ||
+            report.failed != 0 || nodePreview(s, 3) == null { return Err("Stale results: " + s.notice.peek()); }
+        eprint("QUEUE " + toString((tick-start)/1000) + " " + toString(longest/1000));
+    }
+    if initial != s.previewRevision.peek() || read(counters, counts => counts[0]+counts[1]) != 0 {
+        return Err("Cached graph published intermediate work or reloaded an image");
+    }
+    eprint("No queued or intermediate reports, no image reloads");
+    return Ok(null);
+}
+
+async fn probe(path: string, capacity: bool, queue: bool): Result<null, string> {
     const scope = createScope();
     defer { const _ = scope.dispose(); }
     const s = scoped<GraphWorkspace>(scope, () => newGraphWorkspace());
@@ -86,10 +139,10 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     let graph = activeGraph(s);
     graph.nodes.pushMove(new GraphNode {id: 1, kind: "source", title: "Field", path: path,
         settings: new NodeSettings {}});
-    for (let i = 0; i < (capacity ? 30 : 5); i += 1) {
+    for (let i = 0; i < (capacity ? 30 : queue ? 16 : 5); i += 1) {
         const op = 2 + i * 2;
         graph.nodes.pushMove(new GraphNode {id: op, kind: "stretch", title: "Levels",
-            settings: new NodeSettings {value: capacity ? 0.12 + 0.025 * float(i) : 0.2 + 0.09 * float(i)}});
+            settings: new NodeSettings {value: capacity || queue ? 0.12 + 0.025 * float(i) : 0.2 + 0.09 * float(i)}});
         graph.nodes.pushMove(new GraphNode {id: op + 1, kind: "image", title: "Result", settings: new NodeSettings {}});
         graph.edges.pushMove(new GraphEdge {from: 1, to: op});
         graph.edges.pushMove(new GraphEdge {from: op, to: op + 1});
@@ -99,6 +152,7 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     syncParameters(s);
     runGraph(s);
     (await ownFuture(settled(clone(s))))?;
+    if queue { return await ownFuture(checkQueue(clone(s))); }
     if capacity { return await ownFuture(checkCapacity(clone(s))); }
     if nodePreview(s, 3) == null || s.previews.peek().length != 6 {
         return Err("Initial queue: " + toString(s.previews.peek().length) + " " + s.notice.peek());
@@ -300,6 +354,7 @@ async fn main(): int {
         return match await ownFuture(probeSources(input[0])) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
     }
     const capacity = input.length == 2 && input[1] == "--capacity";
-    if !capacity && input.length != 1 { eprint("Supply a test FITS file and optional --capacity"); return 1; }
-    return match await ownFuture(probe(input[0], capacity)) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
+    const queue = input.length == 2 && input[1] == "--queue";
+    if !capacity && !queue && input.length != 1 { eprint("Supply a test FITS file and optional --capacity or --queue"); return 1; }
+    return match await ownFuture(probe(input[0], capacity, queue)) { Ok(_) => 0, Err(error) => { eprint(error); 1 }, };
 }

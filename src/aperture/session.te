@@ -581,7 +581,8 @@ async fn executeGraph(session: GraphWorkspace, target: int, cache: string, revis
     reportFailure(session.currentTask.set(null));
     match result {
         Ok(report) => {
-            session.report.value = mergeGraphReports(report, initial);
+            const complete = target == 0 && report.complete && report.waiting == 0;
+            const cached = complete && report.reused == report.total && report.failed == 0;
             // A later action (e.g. validation of a file name) owns its notice.
             if report.failed > 0 || session.notice.peek() == tr("Пересчёт графа") {
                 reportFailure(session.notice.set(report.failed > 0 ? tr("Ошибок в графе · ") + toString(report.failed) :
@@ -589,7 +590,12 @@ async fn executeGraph(session: GraphWorkspace, target: int, cache: string, revis
                     report.reused == report.finished ? tr("В кэше · ") + toString(report.finished) :
                     tr("Пересчитано ") + toString(report.finished - report.reused) + tr(" · из кэша ") + toString(report.reused)));
             }
-            refreshGraphPreview(session);
+            // A complete run supersedes every lane, so there is no previous
+            // branch to merge. A cached run usually has all its textures too.
+            if complete { session.report.value = report; }
+            else { session.report.value = mergeGraphReports(report, initial); }
+            if cached && session.previewNav.peek().factor <= 1.0 { refreshAvailablePreview(session); }
+            else { refreshGraphPreview(session); }
         },
         Err(error) => { cancelGraphRun(session); reportFailure(session.notice.set(error)); },
     };
@@ -814,10 +820,12 @@ fn createThumbnail(image: &GraphPreview): Result<GraphThumbnail, string> {
 fn refreshAvailablePreview(session: &GraphWorkspace) {
     if session.previewPending.peek() { return; }
     const desired = desiredPreviews(session);
+    const transfer = session.stf.peek();
+    const memo = session.previews.peek();
     for (let i = 0; i < desired.length; i += 1) {
         const target = &desired[i];
         const digest = target.item?.sha256;
-        if digest != null && previewSlot(session, digest, target.mask, target.anchor) == null {
+        if digest != null && cachedThumbnail(memo, digest, target.mask, target.anchor, transfer) == null {
             refreshGraphPreview(session);
             return;
         }
