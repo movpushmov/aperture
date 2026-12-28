@@ -1,0 +1,38 @@
+// Windows graph worker. No cached hash is accepted without a retained
+// native read lease and a fresh lookup of the current file identity.
+import {Pointer, fromAddress, utf16, free, readBytes} from "std/ffi";
+import {allocate} from "std/raw";
+import {fromUtf8} from "std/text";
+import native fn startScan(recipes: Pointer, objects: Pointer): int from "aperture_compute.dll" as "ap_cache_begin";
+import native fn finishScan(): void from "aperture_compute.dll" as "ap_cache_end";
+import native fn readRecipe(key: Pointer, out: Pointer, bound: int): int from "aperture_compute.dll" as "ap_cache_record";
+import native fn knownFile(key: Pointer, size: int): int from "aperture_compute.dll" as "ap_cache_known";
+
+export fn beginGraphScan(recipes: &string, objects: &string): bool {
+    const a = match utf16(recipes) { Ok(p) => p.address(), Err(_) => { return false; } };
+    defer { unsafe free(unsafe fromAddress(a)); }
+    const b = match utf16(objects) { Ok(p) => p.address(), Err(_) => { return false; } };
+    defer { unsafe free(unsafe fromAddress(b)); }
+    return unsafe startScan(unsafe fromAddress(a), unsafe fromAddress(b)) == 1;
+}
+
+export fn endGraphScan() { unsafe finishScan(); }
+
+export fn graphRecord(key: &string, bound: int): Result<string,string> {
+    if bound <= 0 || bound > 4096 { return Err("Cache unavailable"); }
+    const name = utf16(key)?.address();
+    defer { unsafe free(unsafe fromAddress(name)); }
+    const out = unsafe allocate(u64(bound));
+    const data = out.address();
+    if data == 0 { return Err("Cannot allocate a cache record"); }
+    defer { unsafe free(unsafe fromAddress(data)); }
+    const size = unsafe readRecipe(unsafe fromAddress(name), unsafe fromAddress(data), bound);
+    if size <= 0 || size > bound { return Err("Missing cache record"); }
+    return fromUtf8(unsafe readBytes(out, size)?);
+}
+
+export fn knownObject(key: &string, size: int): bool {
+    const name = match utf16(key) { Ok(p) => p.address(), Err(_) => { return false; } };
+    defer { unsafe free(unsafe fromAddress(name)); }
+    return unsafe knownFile(unsafe fromAddress(name), size) == 1;
+}

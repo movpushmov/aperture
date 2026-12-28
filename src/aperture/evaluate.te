@@ -52,8 +52,12 @@ export struct GraphReport {
 @cfg(os == "macos" || os == "linux") {
     import {beginGraphScan, endGraphScan} from "../posix_fits";
 } else {
-    fn beginGraphScan(recipes: &string, objects: &string): bool => false;
-    fn endGraphScan() {}
+    @cfg(os == "windows") {
+        import {beginGraphScan, endGraphScan} from "../windows_cache";
+    } else {
+        fn beginGraphScan(recipes: &string, objects: &string): bool => false;
+        fn endGraphScan() {}
+    }
 }
 struct EvaluationCache {local: BatchCache; shared: BatchCache | null; backend: int; reuse: bool; scanning: bool = false;}
 

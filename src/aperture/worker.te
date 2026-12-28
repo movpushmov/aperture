@@ -86,9 +86,32 @@ export fn progressDue(next: &mut u64, report: &GraphReport, now: u64): bool {
     return true;
 }
 
+@cfg(os == "windows") {
+    import native fn pausePublication(ms: u32): void from "kernel32.dll" as "Sleep";
+
+    // A progress reader may briefly hold the previous file open on Windows.
+    // Only this worker retries an atomic replacement. Never wait inside the UI,
+    // change the treatment of CreateNew, or expose a partially written report.
+    fn publishReport(path: &string, text: &string): Result<bool, string> {
+        for (let delay = 1; delay <= 16; delay *= 2) {
+            match writeTextAtomic(path, text, AtomicWriteMode.Replace) {
+                Ok(done) => { return Ok(done); },
+                Err(reason) => {
+                    if reason != "cannot publish atomic file" { return Err(reason); }
+                    unsafe pausePublication(u32(delay));
+                },
+            }
+        }
+        return writeTextAtomic(path, text, AtomicWriteMode.Replace);
+    }
+} else {
+    fn publishReport(path: &string, text: &string): Result<bool, string> =>
+        writeTextAtomic(path, text, AtomicWriteMode.Replace);
+}
+
 fn writeProgress(path: &string, report: &GraphReport, terminal: &Shared<string>): Result<null, string> {
     const text = batchJson(report)?;
-    writeTextAtomic(path, text, AtomicWriteMode.Replace)?;
+    publishReport(path, text)?;
     if report.complete && report.total > 0 && report.reused == report.total && text.length <= 1048576 {
         writeWith(terminal, text, (to, value) => { to = clone(value); });
     }
@@ -291,7 +314,7 @@ fn verifiedReply(input: &string, local: &BatchCache, output: &string): Result<bo
         last: LastGraph => {
             if last.input != input || last.root != local.objects || last.device != pointRecipe() ||
                 !checkGraphProof(last.proof, local) { return Ok(false); }
-            writeTextAtomic(output, last.response, AtomicWriteMode.Replace)?;
+            publishReport(output, last.response)?;
             return Ok(true);
         },
         null => { return Ok(false); },

@@ -221,16 +221,19 @@ def verify(zip_path):
             if not math.isclose(a, b, rel_tol=1e-5, abs_tol=1e-5):
                 raise RuntimeError(f"CPU and auto blur disagree: {a} and {b}")
 
-        # Run through the editor's Teyra bridge as well as the native kernel
-        # tests. Only an explicit GPU request opts into device arithmetic.
+        # Point operations use the same device selection and cache partition
+        # as spatial filters, including CPU fallback on headless hosts.
         blur_graph["nodes"][1].update(kind="stretch", title="Stretch", settings=dict(value=0.62))
         scalar = filter_node(1)
         automatic = filter_node(0, reuse=True)
         accelerated = filter_node(2, reuse=True)
-        if not automatic["reused"] or automatic["sha256"] != scalar["sha256"]:
-            raise RuntimeError("Auto should reuse the scalar stretch recipe")
-        if accelerated["reused"] != device.startswith("CPU"):
-            raise RuntimeError("Incorrect explicit stretch recipe")
+        if automatic["reused"] != device.startswith("CPU"):
+            raise RuntimeError(f"Incorrect automatic stretch recipe for {device}")
+        if not accelerated["reused"] or automatic["sha256"] != accelerated["sha256"]:
+            raise RuntimeError("Explicit GPU did not reuse the automatic stretch result")
+        cpu_again = filter_node(1, reuse=True)
+        if not cpu_again["reused"] or cpu_again["sha256"] != scalar["sha256"]:
+            raise RuntimeError("Device selection invalidated the scalar stretch result")
         for a, b in zip(samples(scalar), samples(accelerated)):
             if not math.isclose(a, b, rel_tol=1e-5, abs_tol=1e-5):
                 raise RuntimeError(f"Stretch mismatch: {a} and {b}")

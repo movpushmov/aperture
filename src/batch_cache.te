@@ -69,8 +69,12 @@ fn imageArtifact(path: &string): Result<BatchArtifact, string> {
 @cfg(os == "macos" || os == "linux") {
     import {graphRecord, knownObject} from "./posix_fits";
 } else {
-    fn graphRecord(key: &string, bound: int): Result<string, string> => Err("Cache unavailable");
-    fn knownObject(key: &string, size: int): bool => false;
+    @cfg(os == "windows") {
+        import {graphRecord, knownObject} from "./windows_cache";
+    } else {
+        fn graphRecord(key: &string, bound: int): Result<string, string> => Err("Cache unavailable");
+        fn knownObject(key: &string, size: int): bool => false;
+    }
 }
 
 fn readRecipeText(cache: &BatchCache, key: &string, scanning: bool): Result<string, string> {

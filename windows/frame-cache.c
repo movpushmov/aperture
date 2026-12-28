@@ -60,6 +60,13 @@ static int object_path(const wchar_t *path) {
            wcsstr(path, L"/.yasip-batch-cache/objects/") != NULL;
 }
 
+static int matches_digest(const wchar_t *key, const unsigned char hash[32]) {
+    const wchar_t *hex = L"0123456789abcdef";
+    for (int i = 0; i < 32; ++i)
+        if (key[2*i] != hex[hash[i] >> 4] || key[2*i+1] != hex[hash[i] & 15]) return 0;
+    return 1;
+}
+
 static Frame *oldest(int with_bytes) {
     Frame *best = NULL;
     for (int i = 0; i < LIMIT; ++i) {
@@ -76,6 +83,10 @@ __declspec(dllexport) void ap_limit_frames(int gb) {
 }
 
 void ap_keep(HANDLE file, const wchar_t *name, int size, const unsigned char *hash, const unsigned char *bytes) {
+    // Do not hold a read lease on a damaged cache object. Some Windows
+    // filesystems will not replace an open destination despite SHARE_DELETE.
+    int object = object_path(name);
+    if (object && !matches_digest(name + wcslen(name) - 69, hash)) return;
     BY_HANDLE_FILE_INFORMATION id = {0};
     Frame *f = find(file, size, &id);
     if (!ap_live || !id.dwVolumeSerialNumber || (!id.nFileIndexHigh && !id.nFileIndexLow) ||
@@ -88,7 +99,7 @@ void ap_keep(HANDLE file, const wchar_t *name, int size, const unsigned char *ha
         f = oldest(0);
         drop(f);
         *f = (Frame){.file=pin, .size=size, .volume=id.dwVolumeSerialNumber,
-            .high=id.nFileIndexHigh, .low=id.nFileIndexLow, .object=object_path(name)};
+            .high=id.nFileIndexHigh, .low=id.nFileIndexLow, .object=object};
         memcpy(f->hash, hash, 32);
     }
     f->touched = ++clock_tick;
@@ -126,7 +137,94 @@ int ap_reduced(const unsigned char *buffer, uint64_t *values, int count, int col
     return 1;
 }
 
+// One pair of canonical, local cache directories per synchronous graph scan.
+// Only validated SHA-256 basenames are appended. File IDs are still checked
+// on every lookup, even when the lease for a previous file remains open.
+typedef struct {
+    HANDLE file;
+    wchar_t *name;
+    size_t length;
+} CacheDirectory;
+static CacheDirectory recipes, objects;
+
+static void close_directory(CacheDirectory *dir) {
+    if (dir->file && dir->file != INVALID_HANDLE_VALUE) CloseHandle(dir->file);
+    free(dir->name);
+    *dir = (CacheDirectory){0};
+}
+
+__declspec(dllexport) void ap_cache_end(void) {
+    close_directory(&recipes);
+    close_directory(&objects);
+}
+
+static int open_directory(CacheDirectory *dir, const wchar_t *path) {
+    if (!path || wcslen(path) < 4 || path[1] != L':' || path[2] != L'\\') return 0;
+    const size_t length = wcslen(path);
+    if (length > 32690) return 0;
+    // The existing session validates the parent. Deny rename of the
+    // directory while the file records are being scanned.
+    HANDLE f = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    dir->file = f;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(f, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    dir->name = malloc((length + 71) * sizeof(wchar_t));
+    if (!dir->name || GetFinalPathNameByHandleW(f, dir->name, (DWORD)length+5, FILE_NAME_NORMALIZED) != length+4 ||
+        wcsncmp(dir->name, L"\\\\?\\", 4) || wcscmp(dir->name+4, path)) return 0;
+    memcpy(dir->name, path, length*sizeof(wchar_t));
+    dir->name[length] = L'\\';
+    dir->length = length+1;
+    return 1;
+}
+
+__declspec(dllexport) int ap_cache_begin(const wchar_t *a, const wchar_t *b) {
+    ap_cache_end();
+    if (!ap_live || !open_directory(&recipes, a) || !open_directory(&objects, b)) {
+        ap_cache_end();
+        return 0;
+    }
+    return 1;
+}
+
+static HANDLE open_entry(CacheDirectory *dir, const wchar_t *key, const wchar_t *suffix, DWORD access) {
+    if (!dir->file || !key || wcslen(key) != 64 || wcsspn(key, L"0123456789abcdef") != 64)
+        return INVALID_HANDLE_VALUE;
+    wchar_t *leaf = dir->name + dir->length;
+    memcpy(leaf, key, 64*sizeof(wchar_t));
+    memcpy(leaf+64, suffix, 6*sizeof(wchar_t));
+    return CreateFileW(dir->name, access, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                       FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+}
+
+__declspec(dllexport) int ap_cache_record(const wchar_t *key, unsigned char *out, int bound) {
+    if (!out || bound < 1 || bound > 4096) return 0;
+    HANDLE f = open_entry(&recipes, key, L".json", GENERIC_READ);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD got = 0;
+    int ok = GetFileInformationByHandle(f, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+        !info.nFileSizeHigh && info.nFileSizeLow > 0 && info.nFileSizeLow <= (DWORD)bound &&
+        ReadFile(f, out, info.nFileSizeLow, &got, NULL) && got == info.nFileSizeLow;
+    CloseHandle(f);
+    return ok ? (int)got : 0;
+}
+
+__declspec(dllexport) int ap_cache_known(const wchar_t *key, int size) {
+    if (size <= 0) return 0;
+    HANDLE f = open_entry(&objects, key, L".fits", FILE_READ_ATTRIBUTES);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    unsigned char hash[32];
+    int ok = ap_cached(f, size, hash, NULL) && matches_digest(key, hash);
+    CloseHandle(f);
+    return ok;
+}
+
 void ap_end_request(void) {
+    ap_cache_end();
     source = NULL;
     for (int i = 0; i < LIMIT; ++i) {
         if (!frames[i].object) drop(frames + i);
