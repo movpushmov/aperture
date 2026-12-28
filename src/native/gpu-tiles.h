@@ -316,6 +316,46 @@ static int mask_tiles(void *ctx, Submit submit, uint64_t *edited, const uint64_t
 
 // Cases with a second input read the destination (e.g. a smoothed plane)
 // and an immutable reference. Reduction passes can write a single plane.
+// One plane of a constant, planar, quadratic or cubic background. Append the
+// clipped horizontal span and four coefficients for each row to the tile.
+// The CPU fits sparse samples in double precision. The device evaluates and
+// subtracts the field, with no intermediate full-resolution background image.
+static int background_tiles(void *ctx, Submit submit, uint64_t *cells, int count, const double *p, int length) {
+    if (!p || length < 9 || !(p[0] >= 1 && p[0] <= 65535*16) ||
+        !(p[1] >= 1 && p[1] <= 65535*8) || (p[2] != 0 && p[2] != 1)) return 0;
+    int w = (int)p[0], h = (int)p[1];
+    if (p[0] != w || p[1] != h || (int64_t)w*h != count || length != 3+6*h) return 0;
+    int rows = (TILE_PIXELS - w + 1) / (w+6);
+    if (rows > h) rows = h;
+    size_t capacity = (size_t)(rows + (6*rows+w-1)/w)*w;
+    float *stage = malloc(capacity*sizeof(float)), *out = malloc((size_t)count*sizeof(float));
+    int ok = stage && out;
+    Filter f = {.radius=-33, .width=w, .weights={(float)p[2], w > 1 ? 1.f/(w-1) : 0.f}};
+    for (int y = 0; ok && y < h; y += rows) {
+        int r = h-y < rows ? h-y : rows, n = w*r;
+        f.height = r + (6*r+w-1)/w;
+        f.weights[775] = (float)n;
+        pack_cells(stage, cells+y*w, n);
+        const double *params = p+3+6*y;
+        for (int i = 0; i < 6*r; ++i) {
+            if (!isfinite(params[i]) || fabs(params[i]) > FLT_MAX) { ok = 0; break; }
+            stage[n+i] = (float)params[i];
+        }
+        if (!ok) break;
+        memset(stage+n+6*r, 0, (size_t)(f.height*w-n-6*r)*sizeof(float));
+        float *plane = out + y*w;
+        ok = submit(ctx, f, stage, plane, 0, r);
+        for (int i = 0; ok && i < n; ++i) {
+            if (!isfinite(stage[i])) plane[i] = stage[i];
+            else if (!isfinite(plane[i])) ok = 0;
+        }
+    }
+    if (ok) commit_cells(cells, out, count);
+    free(stage);
+    free(out);
+    return ok;
+}
+
 static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int capacity,
                        const uint64_t *source, int count, const double *p, int length) {
     //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
@@ -330,6 +370,7 @@ static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int cap
         if (!source) return 0;
         op = op == 31 ? 8 : 9;
     }
+    if (op == 33) return !source && capacity >= count && background_tiles(ctx, submit, dest, count, p, length);
     if (op == 29) return star_tiles(ctx, submit, dest, capacity, source, count, p, length);
     if (op == 28) return !source && capacity >= count && mirror_tiles(ctx, submit, dest, count, p, length);
     if (op < 1 || op > 30 || op == 23 ||

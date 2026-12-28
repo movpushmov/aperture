@@ -352,6 +352,19 @@ void main(uint3 pos : SV_DispatchThreadID) {
     int x = int(pos.x), y = int(pos.y);
     if (x >= width || y >= height) return;
     int at = y * width + x;
+    if (radius == -33) {
+        int n = int(weights[193].w);
+        if (at >= n) return;
+        float original = samples[at];
+        if (!validSample(original)) { result[at] = original; return; }
+        int base = n + 6*y;
+        float px = min(max(float(x), samples[base]), samples[base+1]);
+        float u = (2.0f*px - float(width-1))*weights[0].y;
+        float model = samples[base+2] + u*(samples[base+3] +
+                      u*(samples[base+4] + u*samples[base+5]));
+        result[at] = weights[0].x == 1.0f ? model : original - model;
+        return;
+    }
     if (radius == -29) {
         int frameHeight = height/2, n = frameHeight*width;
         if (y >= frameHeight) return;

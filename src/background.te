@@ -1,3 +1,4 @@
+import {PixelPass, pixelRange, pointRecipe} from "./aperture/pixels";
 import {sort} from "std/collections";
 import {absFloat, isFinite, max, min} from "std/math";
 import {clone} from "std/memory";
@@ -202,6 +203,39 @@ fn evaluatedRow(image: &Image, fit: &BackgroundFit, row: &BackgroundRow, axis: &
     return values;
 }
 
+// Reduce the bivariate polynomial to one cubic per row in double precision.
+// Fold the pedestal into its constant term before conversion to Float32. A
+// near-singular surface, division or a radial fit uses the reference path.
+fn devicePlane(image: &Image, start: int, settings: &BackgroundSettings, fit: &BackgroundFit,
+    domain: &BackgroundDomain, marginX: float, marginY: float, pedestal: float, output: &mut f32[]): bool {
+    if fit.surface == BackgroundSurface.ThinPlate || settings.product == BackgroundProduct.Divide ||
+        image.width > 65535*16 || image.height > 65535*8 || pointRecipe() != 4 { return false; }
+    const model = settings.product == BackgroundProduct.Model;
+    let c = clone(fit.coefficients);
+    if c.length != 1 && c.length != 3 && c.length != 6 && c.length != 10 { return false; }
+    while c.length < 10 { c.push(0.0); }
+    if !model && settings.preservePedestal { c[0] -= pedestal; }
+    let magnitude = 0.0;
+    for (let i = 0; i < c.length; i += 1) { magnitude += absFloat(c[i]); }
+    // Bound absolute rounding error even near a cancellation. Keep high
+    // dynamic range models on the double-precision implementation.
+    if !isFinite(magnitude) || magnitude > 16.0 { return false; }
+    let params = [float(image.width), float(image.height), model ? 1.0 : 0.0];
+    params.reserve(3 + 6*image.height);
+    const longest = max(image.width, image.height);
+    for (let y = 0; y < image.height; y += 1) {
+        const row = domainRow(domain, y, marginX, marginY);
+        const v = normalizedPosition(row.y, image.height, longest, fit.surface);
+        params.push(row.first);
+        params.push(row.last);
+        params.push(c[0] + v * (c[2] + v * (c[5] + v*c[9])));
+        params.push(c[1] + v * (c[4] + v*c[8]));
+        params.push(c[3] + v*c[7]);
+        params.push(c[6]);
+    }
+    return pixelRange(PixelPass.Background, output, start, start + image.width*image.height, params);
+}
+
 fn renderPlane(image: &Image, channel: int, settings: &BackgroundSettings, fit: &BackgroundFit,
     pedestal: float, floor: float, step: int, output: &mut f32[]): Result<null, string> {
     const automatic = settings.centers.length == 0;
@@ -212,6 +246,9 @@ fn renderPlane(image: &Image, channel: int, settings: &BackgroundSettings, fit: 
     const domain = sampleDomain(fit.knots);
     const longest = max(image.width, image.height);
     const start = channel * image.width * image.height;
+    if devicePlane(image, start, settings, fit, domain, marginX, marginY, pedestal, output) {
+        return Ok(null);
+    }
     let xs: int[] = [];
     let ys: int[] = [];
     let top: float[] = [];
@@ -238,7 +275,7 @@ fn renderPlane(image: &Image, channel: int, settings: &BackgroundSettings, fit: 
         let column = 0;
         for (let x = 0; x < image.width; x += 1) {
             const original = image.samples[start + y * image.width + x];
-            if !isFinite(original) { output.push(original); continue; }
+            if !isFinite(original) { continue; }
             let model = 0.0;
             if step == 1 {
                 const u = normalizedPosition(min(max(float(x), row.first), row.last), image.width, longest, fit.surface);
@@ -261,14 +298,14 @@ fn renderPlane(image: &Image, channel: int, settings: &BackgroundSettings, fit: 
             }
             const sample = f32(value);
             if !isFinite(sample) { return Err("Background processing result exceeds the finite Float32 range"); }
-            output.push(sample);
+            output[start + y * image.width + x] = sample;
         }
     }
     return Ok(null);
 }
 
 export fn applyBackground(image: &Image, settings: &BackgroundSettings): Result<Image, string> {
-    const count = validateImage(image)?;
+    const _ = validateImage(image)?;
     validateSettings(settings)?;
     const centers = samplingCenters(image, settings)?;
     const automaticRadius = min(12, (min(image.width, image.height) - 1) / (4 * (settings.grid - 1)));
@@ -283,8 +320,7 @@ export fn applyBackground(image: &Image, settings: &BackgroundSettings): Result<
     const source = settings.centers.length == 0 ? "auto" : "manual";
     cards.push("HISTORY YASIP: background " + productName(settings.product) + " " + surfaceName(settings.surface)
         + " " + source + " " + policy + " radius " + toString(radius));
-    let samples: f32[] = [];
-    samples.reserve(count);
+    let samples = clone(image.samples);
     for (let channel = 0; channel < image.channels; channel += 1) {
         const knots = samplePlane(image, channel * image.width * image.height, settings, centers, radius);
         const fit = fitBackgroundSurface(settings.surface, knots, settings.centers.length == 0)?;

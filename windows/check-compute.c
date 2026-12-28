@@ -268,6 +268,41 @@ static int check_color_curves(int gpu) {
 }
 
 int ap_mask(uint64_t *, int, const uint64_t *, int, const uint64_t *, int, int, int, int);
+static int check_background(int gpu) {
+    // Odd dimensions force row padding and an incomplete final dispatch.
+    enum { w = 31, h = 25, count = w*h, len = 3+6*h };
+    double table[len] = {w, h, 0};
+    uint64_t pixels[count+2], saved[count+2];
+    for (int y = 0; y < h; ++y) {
+        double *p = table+3+6*y;
+        p[0] = .1*y; p[1] = w-1-.25*y;
+        p[2] = .125-y*.01; p[3] = .2; p[4] = -.4; p[5] = .03*y;
+    }
+    for (int i = 0; i < count+2; ++i) saved[i] = cell(i%47 == 0 ? NAN : (i%51-15)/13.f);
+    for (int mode = 0; mode <= 1; ++mode) {
+        memcpy(pixels, saved, sizeof saved);
+        table[2] = mode;
+        ap_configure(0, 2);
+        int ret = ap_apply(33, pixels+1, count, NULL, count, table, len);
+        if (ret != (gpu ? 2 : 0) || saved[0] != pixels[0] || saved[count+1] != pixels[count+1]) return 51;
+        for (int i = 0; i < count; ++i) {
+            const double *p = table+3+6*(i/w);
+            float original = value(saved[i+1]), actual = value(pixels[i+1]);
+            if (!isfinite(original)) { if (!isnan(actual)) return 52; continue; }
+            double u = 2*fmin(fmax(i%w, p[0]), p[1])/(w-1)-1;
+            double model = p[2]+u*(p[3]+u*(p[4]+u*p[5]));
+            double expected = gpu ? (mode ? model : original-model) : original;
+            if (!isfinite(actual) || fabs(actual-expected) > 2e-6) return 53;
+        }
+    }
+    memcpy(pixels, saved, sizeof saved);
+    if (ap_apply(33, pixels+1, count, NULL, count, table, len-1) ||
+        memcmp(pixels, saved, sizeof saved)) return 54;
+    ap_configure(0, 2);
+    printf("Background model, subtraction, clipped domain and missing samples passed\n");
+    return 0;
+}
+
 static int check_masks(int gpu) {
     uint64_t original[12], dest[12], saved[12];
     uint64_t mono[] = {cell(1),cell(.25f),cell(NAN),cell(0)};
@@ -313,6 +348,7 @@ int main(int argc, char **argv) {
     if (!err) err = check_extended(gpu);
     if (!err) err = check_color_curves(gpu);
     if (!err) err = check_masks(gpu);
+    if (!err) err = check_background(gpu);
     ap_finish();
     if (!err && ap_compute_mode() != 0) return 13;
     return err;

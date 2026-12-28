@@ -140,19 +140,27 @@ fn timings(): Result<null, string> {
     let tone = flatChannel("stretch", "rgb");
     tone.midtones = 0.33;
     const node = new GraphNode {id: 2, kind: "stretch", title: "Levels", settings: new NodeSettings {tones: [tone]}};
+    timeNode(frame, node, "midtones", 10)?;
+    const background = new GraphNode {id: 3, kind: "background", title: "Background",
+        settings: new NodeSettings {mode: "plane", value: 0.68}};
+    return timeNode(frame, background, "background", 3);
+}
+
+fn timeNode(frame: &Image, node: &GraphNode, label: &string, repeats: int): Result<null, string> {
     for (let mode = 1; mode >= 0; mode -= 1) {
         configureWorker(mode, 2, 0)?;
         let total = 0.0;
         let sum = 0.0;
-        for (let i = 0; i < 12; i += 1) {
+        for (let i = 0; i < repeats+2; i += 1) {
             const start = monotonicNanos();
             const result = runOperation(node, frame, [])?;
             const duration = float(monotonicNanos() - start) / 1000000.0;
             if i >= 2 { total += duration; }
             sum += float(result.samples[123]);
         }
-        eprint((mode == 1 ? "CPU" : "GPU") + " graph midtones 2048x2048 mean ms " +
-            toString(total/10.0) + " check " + toString(sum));
+        if mode == 0 && pointRecipe() != 4 { return Err("Device fallback in " + label); }
+        eprint((mode == 1 ? "CPU" : "GPU") + " graph " + label + " 2048x2048 mean ms " +
+            toString(total/float(repeats)) + " check " + toString(sum));
     }
     return Ok(null);
 }
@@ -164,6 +172,11 @@ fn check(): Result<null, string> {
     peak = max(peak, composite("lrgb-combine", 1049, 1013, 15)?);
     peak = max(peak, composite("lrgb-combine", 155, 79, 9)?);
     let passes = 3;
+    const backgrounds = ["constant", "plane", "quadratic", "cubic"];
+    for (let i = 0; i < backgrounds.length; i += 1) {
+        peak = max(peak, compare(source, "background", new NodeSettings {mode: backgrounds[i], value: 0.7})?);
+        passes += 1;
+    }
     for (let mode = 0; mode < 8; mode += 1) {
         peak = max(peak, viewMask(mode == 3 ? 709 : 37, mode == 3 ? 673 : 51,
             (mode & 4) != 0, (mode & 1) != 0, (mode & 2) != 0)?);
