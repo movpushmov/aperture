@@ -23,7 +23,7 @@ import {updateUsage, openExample, acceptDelivery, catalogInstall, confirmUpdate,
 import {panelMotion} from "./motion";
 import {packageLabel} from "./packages";
 import {GraphWorkspace, toolDemoFor, chooseLocalNode, clearGraphCache, queuePreferences, savePreferences, status} from "./session";
-import {action, bar, caption, endCaption, checkOption, choiceButton, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
+import {applicationBrand, action, bar, caption, endCaption, checkOption, choiceButton, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
 
 const names = ["Основные", "Вычисления", "Кэш", "Интерфейс", "Плагины"];
 const symbols = ["settings", "layout", "cache", "focus", "plugin"];
@@ -548,21 +548,12 @@ fn settingsSidebar(s: &GraphWorkspace, sidebar: float, section: int, installed: 
 
 fn settingsHeader(s: &GraphWorkspace, width: float, frame: &FrameLayout): Node {
     const target = clone(s);
-    if width < 380.0 {
-        return (new Row {width: width, height: frame.height, align: Align.Center, padding: frame.padding(),
-            background: header, children: [caption(tr("Настройки"), 15.0, ink),
-                iconButton(650001, tr("Закрыть настройки"), "close", 34.0, () => leavePage(target))]}).render();
-    }
-    return (
-        <Row align={Align.Center} background={header} gap={12.0} height={frame.height} padding={frame.padding()} width={width}>
-            <Row width={1.0} />
-            {glyph("aperture", 24.0)}
-            <Text color={ink} size={16.0} value={tr("Апертура")} width={78.0} />
-            <Text color={secondary} size={14.0} value={tr("│   Настройки")} width={152.0} />
-            {spacer()}
-            {iconButton(650001, tr("Закрыть настройки"), "close", 34.0, () => leavePage(target))}
-        </Row>
-    );
+    let content: Node[] = width >= 380.0 ? applicationBrand() : [];
+    content.pushMove(caption(tr("Настройки"), 14.0, secondary));
+    content.pushMove(iconButton(650001, tr("Закрыть настройки"), "close", 36.0, () => leavePage(target)));
+    if width >= 380.0 { content.pushMove((new Row {width: 1.0}).render()); }
+    return (new Row {width: width, height: frame.height, align: Align.Center, padding: frame.padding(),
+        background: header, gap: 8.0, children: content}).render();
 }
 
 export fn settingsView(s: &GraphWorkspace, width: float, height: float, manage: fn(): void, frame: &FrameLayout): Node {

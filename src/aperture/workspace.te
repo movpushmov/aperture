@@ -26,7 +26,7 @@ import {trackGraphSockets, grid, changeGraphZoom, navigateGraph, graphCanvas, no
 import {ToolDemo, toolDemoHeight, toolDemoView} from "./demo";
 import {openNameSheet, shownResult} from "./session";
 import {inputChoices, socketName} from "./wiring";
-import {graphInput, GraphNode, apertureName, imagePorts, portLabel, nodeIndex, toolName, toolMatches, transformTitle} from "./graph";
+import {graphInput, GraphNode, imagePorts, portLabel, nodeIndex, toolName, toolMatches, transformTitle} from "./graph";
 import {suggestedComposition, sourceLabelText, sourceName, sourceDisplay} from "./sources";
 import {inspectorPane, parameterWindow} from "./inspector";
 import {panelMotion} from "./motion";
@@ -34,7 +34,7 @@ import {fromBook, firstProjectSource, projectLabels, fromGraph, rewireGraph, Gra
     addLibraryNode, addTool, addWasmNode, autoArrange, cancelSourceScan, cancelGitImport, cancelGraphRun, chooseGraphProject, chooseGraphSource, chooseLocalNode,
     cancelTask, status, dialogStatus, openGraphSource, chooseSaveGraph, hideToolHint, commitCodeNode, commitGroupNode, createGraphProject, createTransferTarget, importFromGit, nodePreview, runGraph, selectGraphNode,
     savePreferences, showCodeEditor, showToolHint, showLibrary, switchGraph, switchProject, toggleGraphMenu, toolDemoFor} from "./session";
-import {windowedRows, panelShadow, iconButton, rule, action, bar, caption, fieldEditor, gap, glyph, iconAction, iconPath, menuItem, spacer} from "./widgets";
+import {applicationBrand, windowedRows, panelShadow, iconButton, rule, action, bar, caption, fieldEditor, gap, glyph, iconAction, iconPath, menuItem, spacer} from "./widgets";
 
 const projectRowHeight = 36.0;
 
@@ -343,14 +343,8 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
             onClick: () => { if open { target.menu.value = GraphMenu.Closed; } else { toggleGraphMenu(target, GraphMenu.Commands); } }}).render()],
         content: open ? [commandList(session, host, 272.0, height)] : [],
     }).render();
-    let content: Node[] = [];
     const branded = width >= 432.0;
-    if branded {
-        content.pushMove((new Row {width: 1.0}).render());
-        content.pushMove(glyph("aperture", 24.0));
-        content.pushMove((new Text {value: tr(apertureName), size: 15.0, fontWeight: 600, color: ink, width: 78.0, maxLines: 1}).render());
-        content.pushMove((new Column {width: 1.0, height: 20.0, background: outline}).render());
-    }
+    let content: Node[] = branded ? applicationBrand() : [];
     content.pushMove(menu);
     const title = !graph.empty && width > 790.0 ? graphLabel(graph.title) : "";
     content.pushMove(projectPicker(session, width - (branded ? 304.0 : 144.0), height, allowMenu, title));

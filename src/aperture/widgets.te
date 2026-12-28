@@ -6,7 +6,8 @@ import {monotonicNanos} from "std/time";
 import {Align, Button, Canvas, Column, Font, Icon, Justify, Node, Row, Text, TextInput,
     TextInputMode, path, rect, strokeRect, styledText, withClip} from "std/ui";
 import {TextEditor} from "std/ui/input";
-import {accent, blue, field, headingWeight, ink, labelSize, muted, paper, secondary, tint} from "./appearance";
+import {accent, blue, field, headingSize, headingWeight, ink, labelSize, muted, outline, paper, secondary, tint} from "./appearance";
+import {apertureName} from "./graph";
 import {RailMotion, hoverAmount, translucent} from "./motion";
 
 export fn caption(value: &string, size: float = labelSize, color: u32 = muted, bold: bool = false, lines: int = 1): Node =>
@@ -166,6 +167,14 @@ export fn iconPath(name: &string): string => match name {
 
 export fn glyph(name: &string, size: float, color: u32 = accent): Node =>
     (new Icon {path: iconPath(name), size: size, color: color, strokeWidth: 1.55, width: size}).render();
+
+export fn applicationBrand(): Node[] => [
+    (new Row {width: 1.0}).render(),
+    glyph("aperture", 24.0),
+    (new Text {value: tr(apertureName), size: headingSize, fontWeight: headingWeight,
+        color: ink, width: 78.0, maxLines: 1}).render(),
+    (new Column {width: 1.0, height: 20.0, background: outline}).render()
+];
 
 export fn iconAction(key: u64, title: &string, name: &string, active: bool, hovered: bool,
     motion: &Shared<RailMotion>, reduced: bool, press: fn(): void): Node {

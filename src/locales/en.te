@@ -930,7 +930,6 @@ fn addSettings3(messages: &mut Map<string, string>) {
     messages.set("Нет установленных расширений", "No extensions installed");
     messages.set("Создать пак…", "Create pack…");
     messages.set("Включённые ноды появятся в библиотеке.", "Enabled nodes appear in the library.");
-    messages.set("│   Настройки", "│   Settings");
     messages.set("Закрыть настройки", "Close settings");
     messages.set("Обновить", "Update");
     messages.set("Заменить", "Replace");
