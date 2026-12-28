@@ -1,6 +1,7 @@
 import {configureRuntime} from "../src/aperture/resources";
 // Build beside the packaged device library and run with an actual GPU.
 // This is a strict integration probe: a fallback must not pass as GPU work.
+import {clone} from "std/memory";
 import {eprint} from "std/io";
 import {isFinite, max, absFloat} from "std/math";
 import {toString} from "std/text";
@@ -159,6 +160,46 @@ fn check(): Result<null, string> {
         const x = float(i)/127.0;
         dense.pushMove(new CurvePoint {x: x, y: x*x});
     }
+    const colors = ["L", "a", "b*", "C", "H", "S", "sat", "rb", "gm"];
+    let recipe: ToneLayer[] = [];
+    for (let i = 0; i < colors.length; i += 1) {
+        const neutral = i >= 6;
+        const map = new ToneLayer {channel: colors[i], points: [
+            new CurvePoint {x: 0.0, y: neutral ? 0.35 : 0.0},
+            new CurvePoint {x: 0.312, y: neutral ? 0.71 : 0.37},
+            new CurvePoint {x: 0.714, y: neutral ? 0.57 : 0.68},
+            new CurvePoint {x: 1.0, y: neutral ? 0.52 : 1.0}]};
+        peak = max(peak, compare(source, "curves", new NodeSettings {tones: [clone(map)]})?);
+        recipe.push(map);
+        passes += 1;
+    }
+    // Grey, nearly grey, high dynamic range, one undefined channel
+    // and a very faint sky exercise both the shader and the guards.
+    const shades = new Image {width: 8, height: 1, channels: 3, cards: [], samples: [
+        0.0, 0.00001, 0.5, 0.5, 1.0, 3.1, -0.2, missingSample(),
+        0.0, 0.00001, 0.5, 0.50000006, 1.0, 3.1, -0.2, 0.3,
+        0.0, 0.00001, 0.5, 0.5, 1.0, 3.1, -0.2, 0.2]};
+    peak = max(peak, compare(shades, "curves", new NodeSettings {tones: clone(recipe)})?);
+    peak = max(peak, compare(source, "curves", new NodeSettings {tones: recipe})?);
+    const unstable = ["C", "S", "H"];
+    for (let i = 0; i < unstable.length; i += 1) {
+        const lift = new ToneLayer {channel: unstable[i], points: [
+            new CurvePoint {x: 0.0, y: 0.18}, new CurvePoint {x: 1.0, y: 0.93}]};
+        if compare(shades, "curves", new NodeSettings {tones: [lift]})? != 0.0 {
+            return Err("Colour wrap or neutral guard failed for " + unstable[i]);
+        }
+        passes += 1;
+    }
+    const neutral = ["L", "a", "b*", "C", "H", "S"];
+    for (let i = 0; i < neutral.length; i += 1) {
+        const identity = flatChannel("curves", neutral[i]);
+        peak = max(peak, compare(shades, "curves", new NodeSettings {tones: [identity]})?);
+        passes += 1;
+    }
+    passes += 1;
+    peak = max(peak, compare(source, "saturation", new NodeSettings {
+        tones: [new ToneLayer {channel: "sat", points: clone(dense)}]})?);
+    passes += 2;
     const fine = new ToneLayer {channel: "rgb", points: dense};
     peak = max(peak, compare(source, "curves", new NodeSettings {tones: [fine]})?);
     passes += 1;

@@ -63,6 +63,24 @@ static int blur_tiles(void *ctx, Submit submit, float *data, int w, int h, const
     return separable_tiles(ctx, submit, data, w, h, weights, length, 0);
 }
 
+// One coefficient vector and a split-precision X coordinate per knot.
+// Slot 127 can hold the last endpoint of a full-resolution curve.
+static int pack_curve(float *w, int offset, const double *a, int segments) {
+    if (segments < 1 || offset + segments >= 128 || a[0] != 0 || a[5*segments] != 1) return 0;
+    for (int i = 0; i <= segments; ++i) {
+        if (i > 0 && a[5*i]-a[5*i-5] < 1e-8) return 0;
+        // Retain the residual so adjacent knots can share a rounded high
+        // part. A narrow transfer curve must not shift a faint signal.
+        int k = offset + i;
+        w[512+k] = (float)a[5*i];
+        w[640+k] = (float)(a[5*i] - w[512+k]);
+        w[4*k] = (float)a[5*i+1];
+        if (i < segments)
+            for (int j = 1; j < 4; ++j) w[4*k+j] = (float)a[5*i+1+j];
+    }
+    return 1;
+}
+
 static int build_params(Filter *f, int op, const double *a, int size) {
     if (!a || size < 1 || size > 770) return 0;
     for (int i = 0; i < size; ++i) if (!isfinite(a[i]) || fabs(a[i]) > FLT_MAX) return 0;
@@ -70,19 +88,23 @@ static int build_params(Filter *f, int op, const double *a, int size) {
     if (op == 11) {
         // Each segment supplies x, y, linear, quadratic, cubic, then the last x,y.
         int segments = (size-2)/5;
-        if (segments < 1 || segments > 127 || size != 5*segments+2 ||
-            a[0] != 0 || a[5*segments] != 1) return 0;
-        for (int i = 0; i <= segments; ++i) {
-            if (i > 0 && a[5*i]-a[5*i-5] < 1e-8) return 0;
-            // Retain the residual so adjacent knots can share a rounded high
-            // part. A narrow transfer curve must not shift a faint signal.
-            w[512+i] = (float)a[5*i];
-            w[640+i] = (float)(a[5*i] - w[512+i]);
-            if (i < segments) for (int j = 0; j < 4; ++j) w[4*i+j] = (float)a[5*i+1+j];
-        }
+        if (size != 5*segments+2 || !pack_curve(w, 0, a, segments)) return 0;
         w[772] = (float)segments;
-        w[773] = (float)a[5*segments+1];
         return 1;
+    }
+    if (op == 30) {
+        int pos = 0, knots = 0;
+        for (int axis = 0; axis < 9; ++axis) {
+            if (pos >= size || a[pos] < -1 || a[pos] > 127 || (int)a[pos] != a[pos]) return 0;
+            int segments = (int)a[pos++];
+            // Zero means absent, -1 is the identity even for HDR data.
+            if (segments <= 0) { w[776+axis] = (float)segments; continue; }
+            if (size-pos < 5*segments+2 || !pack_curve(w, knots, a+pos, segments)) return 0;
+            w[776+axis] = (float)(knots*128 + segments);
+            knots += segments+1;
+            pos += 5*segments+2;
+        }
+        return pos == size;
     }
     for (int i = 0; i < size; ++i) w[i] = (float)a[i];
     if (op == 1 || op == 10) {
@@ -244,15 +266,15 @@ static int star_tiles(void *ctx, Submit submit, uint64_t *cells, int count, cons
 // and an immutable reference. Reduction passes can write a single plane.
 static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int capacity,
                        const uint64_t *source, int count, const double *p, int length) {
-    //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27
-    static const int in[]  = {0,1,1,1,3,3,3,3,4,2, 1, 1, 2, 2, 6, 1, 1, 2, 2, 1, 3, 3, 1, 0, 1, 3, 1, 3};
-    static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 3, 1, 1};
-    static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4, 0,16,16, 6, 6};
+    //                         1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+    static const int in[]  = {0,1,1,1,3,3,3,3,4,2, 1, 1, 2, 2, 6, 1, 1, 2, 2, 1, 3, 3, 1, 0, 1, 3, 1, 3, 0, 0, 3};
+    static const int out[] = {0,1,1,1,3,3,3,1,3,1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 3, 1, 1, 0, 0, 3};
+    static const int arg[] = {0,3,16,2,1,1,1,1,1,1,5, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 3, 4, 0,16,16, 6, 6, 0, 0, 0};
     if (!dest || count <= 0 || count > 100000000) return 0;
     if (op == 29) return star_tiles(ctx, submit, dest, capacity, source, count, p, length);
     if (op == 28) return !source && capacity >= count && mirror_tiles(ctx, submit, dest, count, p, length);
-    if (op < 1 || op > 27 || op == 23 ||
-        (length != arg[op] && op != 11)) return 0;
+    if (op < 1 || op > 30 || op == 23 ||
+        (length != arg[op] && op != 11 && op != 30)) return 0;
     Filter f = {.radius = -op, .width = 1024};
     if (!build_params(&f, op, p, length)) return 0;
     int pair = (op >= 12 && op <= 14) || op == 17 || op == 18;

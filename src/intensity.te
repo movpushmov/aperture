@@ -373,6 +373,23 @@ export fn curveValue(settings: &CurveSettings, value: float): float {
     return normalized(first.y + t * (segment.linear + t * (segment.quadratic + t * segment.cubic)));
 }
 
+// Serialize the same polynomial coefficients for scalar and colour
+// passes. A colour transform includes a count for each of its nine axes.
+// Identity must preserve highlights, unlike an ordinary clamped spline.
+export fn appendDeviceCurve(data: &mut float[], curve: &CurveSettings, axis: bool): int {
+    if axis && curve.identity { data.push(-1.0); return 0; }
+    const last = curve.segments.length;
+    if last < 1 || last > 127 { return 129; }
+    if axis { data.push(float(last)); }
+    for (let i = 0; i < last; i += 1) {
+        const segment = &curve.segments[i];
+        if curve.points[i+1].x - curve.points[i].x < 1.0e-8 { return 129; }
+        data.pushAll([curve.points[i].x, curve.points[i].y, segment.linear, segment.quadratic, segment.cubic]);
+    }
+    data.pushAll([curve.points[last].x, curve.points[last].y]);
+    return last + 1;
+}
+
 export fn applyCurve(image: &Image, settings: &CurveSettings, fast: bool = false): Result<Image, string> {
     const region = selection(image, settings.channel)?;
     let output = clone<Image>(image);
@@ -382,12 +399,9 @@ export fn applyCurve(image: &Image, settings: &CurveSettings, fast: bool = false
     if fast && last <= 127 && pointRecipe() == 4 {
         let coefficients: float[] = [];
         coefficients.reserve(last*5 + 2);
-        for (let i = 0; i < last; i += 1) {
-            const segment = &settings.segments[i];
-            coefficients.pushAll([settings.points[i].x, settings.points[i].y, segment.linear, segment.quadratic, segment.cubic]);
+        if appendDeviceCurve(coefficients, settings, false) <= 128 {
+            applied = pixelRange(PixelPass.Spline, output.samples, region.first, region.end, coefficients);
         }
-        coefficients.pushAll([settings.points[last].x, settings.points[last].y]);
-        applied = pixelRange(PixelPass.Spline, output.samples, region.first, region.end, coefficients);
     }
     if !applied {
         for (let i = region.first; i < region.end; i += 1) {

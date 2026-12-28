@@ -2,7 +2,8 @@ import {tr} from "../localization";
 import {FLOAT32_MAX, absFloat, isFinite, max, min} from "std/math";
 import {clone} from "std/memory";
 import {Image, validateImage} from "../image";
-import {CurveSettings, applyCurve, applyHistogram, curveValue} from "../intensity";
+import {PixelPass, pixelPass, pointRecipe} from "./pixels";
+import {CurveSettings, appendDeviceCurve, applyCurve, applyHistogram, curveValue} from "../intensity";
 import {applyStretch, autoRange} from "../tone";
 import {ToneLayer, compileCurve, layerIndex, levelSettings, validTone} from "./tone-map";
 
@@ -28,6 +29,7 @@ fn inverseLab(x: float): float => x > 6.0 / 29.0 ? x * x * x : (x - 4.0 / 29.0) 
 
 struct ColorMaps {
     curves: CurveSettings[];
+    needsPrecision: bool = false;
     light: int = -1;
     a: int = -1;
     b: int = -1;
@@ -51,8 +53,43 @@ fn compileColors(layers: &ToneLayer[]): Result<ColorMaps, string> {
             _ => { continue; },
         };
         maps.curves.pushMove(compileCurve(layer)?);
+        // Near grey a tiny rounding error may flip the hue entirely.
+        // Raising zero chroma or introducing a discontinuity at the hue
+        // wrap makes that difference visible. Keep those presets precise.
+        const points = &layer.points;
+        if (layer.channel == "C" || layer.channel == "S") && points[0].y != 0.0 {
+            maps.needsPrecision = true;
+        }
+        if layer.channel == "H" {
+            const delta = absFloat(points[points.length-1].y - points[0].y);
+            if delta != 0.0 && delta != 1.0 { maps.needsPrecision = true; }
+        }
+        // Colour coordinates are computed from the input channels. Guard
+        // high-gain segments that amplify their Float32 rounding error.
+        for (let j = 1; j < points.length; j += 1) {
+            if absFloat(points[j].y-points[j-1].y) > 8.0*(points[j].x-points[j-1].x) {
+                maps.needsPrecision = true;
+            }
+        }
     }
     return Ok(maps);
+}
+
+// A single tiled pass shares pre-adjustment luminance across every
+// channel. Dense presets beyond the uniform budget use the reference path.
+fn deviceColor(image: &mut Image, maps: &ColorMaps): bool {
+    if maps.needsPrecision || pointRecipe() != 4 { return false; }
+    const axes = [maps.light, maps.a, maps.b, maps.chroma, maps.hue,
+        maps.saturation, maps.tonal, maps.temperature, maps.tint];
+    let params: float[] = [];
+    let knots = 0;
+    for (let i = 0; i < axes.length; i += 1) {
+        const at = axes[i];
+        if at < 0 { params.push(0.0); continue; }
+        knots += appendDeviceCurve(params, maps.curves[at], true);
+        if knots > 128 { return false; }
+    }
+    return pixelPass(PixelPass.ColorCurves, image.samples, params);
 }
 
 // D65 linear RGB. Change L*, a*, b* before polar chroma/hue. For the
@@ -60,6 +97,10 @@ fn compileColors(layers: &ToneLayer[]): Result<ColorMaps, string> {
 fn mapColor(image: &mut Image, maps: &ColorMaps): Result<null, string> {
     if maps.curves.length == 0 { return Ok(null); }
     if image.channels != 3 { return Err(tr("Цветовые кривые требуют кадр RGB")); }
+    if deviceColor(image, maps) {
+        image.cards.push("HISTORY Aperture color curves, linear RGB D65");
+        return Ok(null);
+    }
     const n = image.width * image.height;
     const polar = maps.hue >= 0 || maps.chroma >= 0;
     const perceptual = polar || maps.light >= 0 || maps.a >= 0 || maps.b >= 0;

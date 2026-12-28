@@ -230,6 +230,29 @@ static int check_extended(int gpu) {
     return 0;
 }
 
+static int check_color_curves(int gpu) {
+    // Constant temperature and tint curves share one pass. A bad sample
+    // in one input must leave all three components of that pixel alone.
+    const double args[] = {0,0,0,0,0,0,0,
+        1, 0,.75,0,0,0,1,.75,
+        1, 0,.25,0,0,0,1,.25};
+    uint64_t image[] = {cell(.375f),cell(.51f),cell(.125f),cell(NAN),cell(-.25f),cell(3.0f)};
+    const int count = (int)(sizeof args/sizeof args[0]);
+    ap_configure(0, 1);
+    if (ap_apply(30, image, 6, NULL, 6, args, count) != (gpu ? 2 : 0)) return 40;
+    double temp = gpu ? exp2(.5) : 1, tint = gpu ? exp2(-.25) : 1;
+    if (fabs(value(image[0])-.375*temp/tint) > 2e-6 ||
+        fabs(value(image[2])-.125*tint*tint) > 2e-6 ||
+        fabs(value(image[4])+.25/temp/tint) > 2e-6 ||
+        value(image[1]) != .51f || !isnan(value(image[3])) || value(image[5]) != 3.0f) return 41;
+    uint64_t saved[6];
+    memcpy(saved, image, sizeof image);
+    if (ap_apply(30, image, 6, NULL, 6, args, count-1) != 0 ||
+        memcmp(saved, image, sizeof image) != 0) return 42;
+    printf("Combined colour curves, partial inputs and missing samples passed\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int status = ap_gpu_status(), gpu = status > 0;
     printf("Device: %s / %s (probe %d)\n", ap_gpu_name(),
@@ -247,6 +270,7 @@ int main(int argc, char **argv) {
     if (!err) err = check_points(gpu);
     if (!err) err = check_levels(gpu);
     if (!err) err = check_extended(gpu);
+    if (!err) err = check_color_curves(gpu);
     ap_finish();
     if (!err && ap_compute_mode() != 0) return 13;
     return err;

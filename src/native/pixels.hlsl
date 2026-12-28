@@ -144,6 +144,99 @@ float applyGhs(float x, float4 p, float4 low, float4 high, float4 extra) {
 }
 
 #ifdef AP_METAL
+#define CURVE_ARGS , constant float4 *weights
+#define CURVE_TABLE , weights
+#else
+#define CURVE_ARGS
+#define CURVE_TABLE
+#endif
+
+// A descriptor packs the first knot and interval count in seven bits
+// each. Scalar RGB/K curves start at zero and share this evaluator.
+float transferCurve(float value, int descriptor CURVE_ARGS) {
+    if (descriptor <= 0 || !validSample(value)) return value;
+    int lo = descriptor / 128, hi = lo + descriptor % 128;
+    if (value <= 0.0f) return weights[lo].x;
+    if (value >= 1.0f) return weights[hi].x;
+    while (hi - lo > 1) {
+        int k = (hi + lo) / 2;
+        precise float distanceToKnot = (value-weights[128+k/4][k%4])-weights[160+k/4][k%4];
+        if (distanceToKnot < 0.0f) hi = k;
+        else lo = k;
+    }
+    float left = weights[128+lo/4][lo%4], right = weights[128+hi/4][hi%4];
+    float dl = weights[160+lo/4][lo%4], dr = weights[160+hi/4][hi%4];
+    precise float t = ((value-left)-dl)/((right-left)+(dr-dl));
+    float4 poly = weights[lo];
+    return saturate(poly.x + t * (poly.y + t * (poly.z + t * poly.w)));
+}
+
+float labValue(float x) {
+    if (x <= 216.0f/24389.0f) return (841.0f/108.0f)*x + 4.0f/29.0f;
+    float f = pow(x, 1.0f/3.0f);
+    return f + (x-f*f*f)/(3.0f*f*f);
+}
+
+float labInverse(float x) {
+    return x > 6.0f/29.0f ? x*x*x : (x-4.0f/29.0f)*(108.0f/841.0f);
+}
+
+// Preserve tone-process.te order: D65 Lab, polar chroma/hue, saturation,
+// then the three tonal axes evaluated at the original linear luminance.
+float3 colorCurves(float3 rgb, float lum CURVE_ARGS) {
+    float4 labAxes = weights[194], colorAxes = weights[195];
+    float tint = weights[196].x;
+    const float turn = 6.283185307179586f;
+    bool polar = colorAxes.x != 0.0f || labAxes.w != 0.0f;
+    if (polar || labAxes.x != 0.0f || labAxes.y != 0.0f || labAxes.z != 0.0f) {
+        float fx = labValue((0.4124564f*rgb.x+0.3575761f*rgb.y+0.1804375f*rgb.z)/0.95047f);
+        float fy = labValue(0.2126729f*rgb.x+0.7151522f*rgb.y+0.0721750f*rgb.z);
+        float fz = labValue((0.0193339f*rgb.x+0.1191920f*rgb.y+0.9503041f*rgb.z)/1.08883f);
+        float a = 500.0f*(fx-fy), b = 200.0f*(fy-fz);
+        if (labAxes.x > 0.0f)
+            fy = (100.0f*transferCurve((116.0f*fy-16.0f)/100.0f,int(labAxes.x) CURVE_TABLE)+16.0f)/116.0f;
+        if (labAxes.y > 0.0f) a = 256.0f*transferCurve(0.5f+a/256.0f,int(labAxes.y) CURVE_TABLE)-128.0f;
+        if (labAxes.z > 0.0f) b = 256.0f*transferCurve(0.5f+b/256.0f,int(labAxes.z) CURVE_TABLE)-128.0f;
+        if (polar) {
+            float chroma = sqrt(a*a+b*b);
+            float hue = chroma == 0.0f ? 0.0f : atan2(b,a)/turn;
+            if (hue < 0.0f) hue += 1.0f;
+            if (labAxes.w > 0.0f) chroma = 150.0f*transferCurve(chroma/150.0f,int(labAxes.w) CURVE_TABLE);
+            if (colorAxes.x > 0.0f) hue = transferCurve(hue,int(colorAxes.x) CURVE_TABLE);
+            a = chroma*cos(turn*hue);
+            b = chroma*sin(turn*hue);
+        }
+        float x = 0.95047f*labInverse(fy+a/500.0f);
+        float y = labInverse(fy);
+        float z = 1.08883f*labInverse(fy-b/200.0f);
+        rgb = float3(3.2404542f*x-1.5371385f*y-0.4985314f*z,
+            -0.9692660f*x+1.8760108f*y+0.0415560f*z, 0.0556434f*x-0.2040259f*y+1.0572252f*z);
+    }
+    if (colorAxes.y > 0.0f) {
+        float peak = max(rgb.x, max(rgb.y,rgb.z));
+        float span = peak - min(rgb.x, min(rgb.y,rgb.z));
+        if (peak > 0.0f && span > 0.0f)
+            rgb = peak + (rgb-peak)*(transferCurve(span/peak,int(colorAxes.y) CURVE_TABLE)*peak/span);
+    }
+    if (colorAxes.z != 0.0f) {
+        float change = 2.0f*transferCurve(lum,int(colorAxes.z) CURVE_TABLE)-1.0f;
+        rgb += change*(rgb-lightness(rgb.x,rgb.y,rgb.z));
+    }
+    if (colorAxes.w != 0.0f) {
+        float f = exp2(2.0f*transferCurve(lum,int(colorAxes.w) CURVE_TABLE)-1.0f);
+        rgb.x *= f;
+        rgb.z /= f;
+    }
+    if (tint != 0.0f) {
+        float f = exp2(transferCurve(lum,int(tint) CURVE_TABLE)-0.5f);
+        rgb.y *= f*f;
+        rgb.x /= f;
+        rgb.z /= f;
+    }
+    return rgb;
+}
+
+#ifdef AP_METAL
 inline void pointPass(int i, device const float *samples, device float *result,
                       int radius, constant float4 *weights) {
 #else
@@ -173,23 +266,7 @@ void pointPass(int i) {
     } else if (radius == -10) {
         result[i] = ok ? transferLevels(v, p, weights[1]) : v;
     } else if (radius == -11) {
-        // Up to 127 irregular intervals, arbitrary interpolation polynomials.
-        int lo = 0, hi = int(weights[193].x);
-        if (!ok || v <= 0.0f || v >= 1.0f) {
-            result[i] = !ok ? v : v <= 0.0f ? p.x : weights[193].y;
-            return;
-        }
-        while (hi - lo > 1) {
-            int k = (hi + lo) / 2;
-            precise float distanceToKnot = (v-weights[128+k/4][k%4])-weights[160+k/4][k%4];
-            if (distanceToKnot < 0.0f) hi = k;
-            else lo = k;
-        }
-        float left = weights[128+lo/4][lo%4], right = weights[128+hi/4][hi%4];
-        float dl = weights[160+lo/4][lo%4], dr = weights[160+hi/4][hi%4];
-        precise float t = ((v-left)-dl)/((right-left)+(dr-dl));
-        float4 poly = weights[lo];
-        result[i] = saturate(poly.x + t * (poly.y + t * (poly.z + t * poly.w)));
+        result[i] = transferCurve(v, int(weights[193].x) CURVE_TABLE);
     } else if (radius == -12 || radius == -13) {
         float a = samples[n+i];
         result[i] = !validSample(a) ? a : radius == -13 ? a - p.x*v :
@@ -239,7 +316,9 @@ void pointPass(int i) {
             return;
         }
         float3 rgb = float3(v,g,b);
-        if (radius == -25) {
+        if (radius == -30) {
+            if (valid) rgb = colorCurves(rgb, l CURVE_TABLE);
+        } else if (radius == -25) {
             if (valid && validSample(l) && l > 0.0f) {
                 float gain = applyGhs(l, p, weights[1], weights[2], weights[3])/l;
                 rgb *= min(gain, 1.0f/max(v, max(g,b)));
