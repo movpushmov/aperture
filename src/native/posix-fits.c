@@ -57,10 +57,7 @@ static int read_all(int fd, unsigned char *data, int length, int offset) {
 #include "frame-watch.h"
 
 // Keep the scratch buffer bounded even when a FITS image is multiple GiB.
-API int ap_sha256_file(const char *path, int expected, unsigned char *out) {
-    if (!path || !out || expected <= 0) return 0;
-    int fd = open_expected(path, expected);
-    if (fd < 0) return 0;
+static int digest_descriptor(int fd, int expected, unsigned char *out) {
     struct stat before, after;
     if (fstat(fd, &before) || !S_ISREG(before.st_mode) || before.st_size != expected) {
         close(fd); return 0;
@@ -105,6 +102,14 @@ API int ap_sha256_file(const char *path, int expected, unsigned char *out) {
     close(fd);
     return ok;
 }
+
+API int ap_sha256_file(const char *path, int expected, unsigned char *out) {
+    if (!path || !out || expected <= 0) return 0;
+    int fd = open_expected(path, expected);
+    return fd < 0 ? 0 : digest_descriptor(fd, expected, out);
+}
+
+#include "cache-scan.h"
 
 // Verify the entire cache object, padding included, before decoding any
 // of its samples. A plain, user-selected HDU can be read as a range.

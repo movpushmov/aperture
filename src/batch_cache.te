@@ -66,20 +66,36 @@ fn imageArtifact(path: &string): Result<BatchArtifact, string> {
     return Ok(new BatchArtifact {path: path, sha256: asset.sha256, bytes: int(asset.stamp.size)});
 }
 
-fn checkedRecipe(cache: &BatchCache, key: &string): Result<BatchArtifact, string> {
+@cfg(os == "macos" || os == "linux") {
+    import {graphRecord, knownObject} from "./posix_fits";
+} else {
+    fn graphRecord(key: &string, bound: int): Result<string, string> => Err("Cache unavailable");
+    fn knownObject(key: &string, size: int): bool => false;
+}
+
+fn readRecipeText(cache: &BatchCache, key: &string, scanning: bool): Result<string, string> {
+    if scanning { return graphRecord(key, maximumRecipeBytes); }
     const path = recipePath(cache, key)?;
     if canonicalize(path)? != path { return Err("Unexpected batch recipe link"); }
-    const record = parseBatchJson<RecipeRecord>(readFileTextBounded(path, maximumRecipeBytes)?)?;
+    return readFileTextBounded(path, maximumRecipeBytes);
+}
+
+fn checkedRecipe(cache: &BatchCache, key: &string, scanning: bool): Result<BatchArtifact, string> {
+    const record = parseBatchJson<RecipeRecord>(readRecipeText(cache, key, scanning)?)?;
     if record.version != 1 || record.key != key || !digestName(record.sha256) || record.bytes <= 0 {
         return Err("Malformed batch recipe");
     }
-    let item = imageArtifact(join(cache.objects, record.sha256 + ".fits")?)?;
+    const path = join(cache.objects, record.sha256 + ".fits")?;
+    if scanning && knownObject(record.sha256, record.bytes) {
+        return Ok(new BatchArtifact {path: path, sha256: record.sha256, bytes: record.bytes, reused: true});
+    }
+    let item = imageArtifact(path)?;
     if item.sha256 != record.sha256 || item.bytes != record.bytes { return Err("Batch artifact checksum changed"); }
     item.reused = true;
     return Ok(item);
 }
 
-export fn reusedBatchArtifact(cache: &BatchCache, key: &string): BatchArtifact | null => match checkedRecipe(cache, key) {
+export fn reusedBatchArtifact(cache: &BatchCache, key: &string, scanning: bool = false): BatchArtifact | null => match checkedRecipe(cache, key, scanning) {
     Ok(item) => item, Err(_) => null,
 };
 

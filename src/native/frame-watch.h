@@ -24,6 +24,10 @@ typedef struct {
     uint64_t age;
     struct stat stamp;
     unsigned char hash[32];
+    // Short recipe records share the descriptor budget with full frames.
+    // A new token must never inherit the previous file's bytes.
+    int record_size;
+    unsigned char record[320];
 } FrameWatch;
 
 static FrameWatch watches[AP_WATCH_LIMIT];
@@ -48,6 +52,7 @@ static void retire_watch(FrameWatch *entry) {
     inotify_rm_watch(events, entry->token);
 #endif
     entry->age = 0;
+    entry->record_size = 0;
 }
 
 API void ap_watch_files(int enable) {

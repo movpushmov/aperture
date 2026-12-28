@@ -15,6 +15,10 @@ import {resolve} from "./native_symbols";
 
 struct FitsLibrary {
     watch: u64 = 0;
+    begin: u64 = 0;
+    end: u64 = 0;
+    record: u64 = 0;
+    known: u64 = 0;
     hash: u64 = 0;
     load: u64 = 0;
     unpack: u64 = 0;
@@ -28,6 +32,10 @@ let library: FitsLibrary | null = null;
 fn functions(handle: u64): Result<FitsLibrary, string> {
     return Ok(new FitsLibrary {
         watch: match resolve(handle, "ap_watch_files") { Ok(value) => value, Err(_) => u64(0) },
+        begin: match resolve(handle, "ap_cache_begin") { Ok(value) => value, Err(_) => u64(0) },
+        end: match resolve(handle, "ap_cache_end") { Ok(value) => value, Err(_) => u64(0) },
+        record: match resolve(handle, "ap_cache_record") { Ok(value) => value, Err(_) => u64(0) },
+        known: match resolve(handle, "ap_cache_known") { Ok(value) => value, Err(_) => u64(0) },
         hash: resolve(handle, "ap_sha256_file")?,
         load: resolve(handle, "ap_fits_read")?,
         unpack: resolve(handle, "ap_fits_unpack")?,
@@ -124,4 +132,49 @@ export unsafe fn publishRgba(name: Pointer, data: Pointer, length: int): int {
     const address = api().preview;
     if address == 0 { return 0; }
     return publishFile(fromAddress(address), name, data, length);
+}
+
+import {utf8 as nativePath, free, readBytes} from "std/ffi";
+import {allocate} from "std/raw";
+import {fromUtf8} from "std/text";
+import native fn startScan(address: Pointer, recipes: Pointer, objects: Pointer): int from "pointer";
+import native fn finishScan(address: Pointer): void from "pointer";
+import native fn readRecipe(address: Pointer, key: Pointer, out: Pointer, bound: int): int from "pointer";
+import native fn knownFile(address: Pointer, key: Pointer, size: int): int from "pointer";
+
+export fn beginGraphScan(recipes: &string, objects: &string): bool {
+    const lib = api();
+    if lib.begin == 0 || lib.end == 0 || lib.record == 0 || lib.known == 0 { return false; }
+    const a = match nativePath(recipes) { Ok(p) => p.address(), Err(_) => { return false; } };
+    defer { unsafe free(unsafe fromAddress(a)); }
+    const b = match nativePath(objects) { Ok(p) => p.address(), Err(_) => { return false; } };
+    defer { unsafe free(unsafe fromAddress(b)); }
+    return unsafe startScan(unsafe fromAddress(lib.begin), unsafe fromAddress(a), unsafe fromAddress(b)) == 1;
+}
+
+export fn endGraphScan() {
+    const address = api().end;
+    if address != 0 { unsafe finishScan(unsafe fromAddress(address)); }
+}
+
+export fn graphRecord(key: &string, bound: int): Result<string,string> {
+    const address = api().record;
+    if address == 0 || bound <= 0 || bound > 4096 { return Err("Cache unavailable"); }
+    const name = nativePath(key)?.address();
+    defer { unsafe free(unsafe fromAddress(name)); }
+    const out = unsafe allocate(u64(bound));
+    const data = out.address();
+    if data == 0 { return Err("Cannot allocate a cache record"); }
+    defer { unsafe free(unsafe fromAddress(data)); }
+    const size = unsafe readRecipe(unsafe fromAddress(address), unsafe fromAddress(name), unsafe fromAddress(data), bound);
+    if size <= 0 || size > bound { return Err("Missing cache record"); }
+    return fromUtf8(unsafe readBytes(out, size)?);
+}
+
+export fn knownObject(key: &string, size: int): bool {
+    const address = api().known;
+    if address == 0 { return false; }
+    const name = match nativePath(key) { Ok(value) => value.address(), Err(_) => { return false; } };
+    defer { unsafe free(unsafe fromAddress(name)); }
+    return unsafe knownFile(unsafe fromAddress(address), unsafe fromAddress(name), size) == 1;
 }

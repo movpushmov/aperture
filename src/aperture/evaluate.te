@@ -25,8 +25,8 @@ import {monotonicNanos} from "std/time";
 import {configureWorker, filterRecipe} from "./compute";
 import {starMaskImage, starBackground} from "./filters";
 import {join} from "std/path";
-import {GraphNode, NodeDefinition, NodeSettings, ProcessingGraph, graphInput, parameterValues, producesMask, nodeIndex, validatedOrder} from "./graph";
-import {maximumProjectBytes, isImage, inputEdge, edgeOutput, outputCount, imageInputRows, multiInput, missingInputs, portLabel} from "./graph";
+import {GraphNode, NodeDefinition, NodeSettings, ProcessingGraph, parameterValues, producesMask, nodeIndex, validatedOrder} from "./graph";
+import {maximumProjectBytes, isImage, edgeInput, edgeOutput, outputCount, imageInputRows, multiInput, missingInputs, portLabel} from "./graph";
 import {combineImages} from "./composite";
 import {checkGroupPlugins, editToneFrame, runOperation} from "./operations";
 
@@ -48,11 +48,17 @@ export struct GraphReport {
     complete: bool = false;
 }
 
-struct EvaluationCache {local: BatchCache; shared: BatchCache | null; backend: int; reuse: bool;}
+@cfg(os == "macos" || os == "linux") {
+    import {beginGraphScan, endGraphScan} from "../posix_fits";
+} else {
+    fn beginGraphScan(recipes: &string, objects: &string): bool => false;
+    fn endGraphScan() {}
+}
+struct EvaluationCache {local: BatchCache; shared: BatchCache | null; backend: int; reuse: bool; scanning: bool = false;}
 
 fn reuse(cache: &EvaluationCache, key: &string, mask: bool): BatchArtifact | null {
     if !cache.reuse { return null; }
-    const local = reusedBatchArtifact(cache.local, key);
+    const local = reusedBatchArtifact(cache.local, key, cache.scanning);
     if local != null { return local; }
     const disk = clone(cache.shared);
     if disk == null { return null; }
@@ -159,9 +165,28 @@ export fn mergeGraphReports(report: &GraphReport, previous: &GraphReport | null)
     return merged;
 }
 
-fn upstream(graph: &ProcessingGraph, id: int, port: &string, artifacts: &Map<string,BatchArtifact>): BatchArtifact | null {
-    const cable = inputEdge(graph, id, port, 0);
-    if cable == null { return null; }
+// Index unary image and mask inputs once. Keep edge rows, not output
+// artifacts, so each lookup sees exactly the results available in this run.
+struct Ports {image: int = -1; mask: int = -1;}
+
+fn indexPorts(graph: &ProcessingGraph, positions: &Map<int,int>): Ports[] {
+    let inputs: Ports[] = [];
+    inputs.reserve(graph.nodes.length);
+    for (let i = 0; i < graph.nodes.length; i += 1) { inputs.pushMove(new Ports {}); }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if edgeInput(edge) != 0 { continue; }
+        const at = positions.get(edge.to) ?? -1;
+        if at < 0 { continue; }
+        if edge.port == "image" { inputs[at].image = i; }
+        if edge.port == "mask" { inputs[at].mask = i; }
+    }
+    return inputs;
+}
+
+fn upstream(graph: &ProcessingGraph, row: int, artifacts: &Map<string,BatchArtifact>): BatchArtifact | null {
+    if row < 0 { return null; }
+    const cable = &graph.edges[row];
     return artifacts.get(keyOf(cable.from, edgeOutput(cable)));
 }
 
@@ -314,13 +339,10 @@ struct BranchJob {
     threads: int = 1;
 }
 
-fn branchJob(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
-    artifacts: &Map<string,BatchArtifact>): Result<BranchJob, string> {
-    const input = upstream(graph, node.id, "image", artifacts);
-    if input == null { return Err(graphInput(graph, node.id, "image") == 0 ? tr("Подключите вход изображения") : tr("Исходная ветка не рассчитана")); }
-    const mask = upstream(graph, node.id, "mask", artifacts);
-    if graphInput(graph, node.id, "mask") != 0 && mask == null { return Err(tr("Ветка маски не рассчитана")); }
-    return Ok(new BranchJob {cache: clone(cache), node: clone(node), input: input, mask: mask});
+fn branchJob(cache: &EvaluationCache, node: &GraphNode, input: BatchArtifact, mask: BatchArtifact | null): Calculation {
+    let portable = clone(cache);
+    portable.scanning = false;
+    return Calculation.Branch(new BranchJob {cache: portable, node: clone(node), input: input, mask: mask});
 }
 
 // Only cache misses reserve a worker slot. A verified source, an image alias
@@ -339,11 +361,11 @@ fn useCached(report: &mut GraphReport, artifacts: &mut Map<string,BatchArtifact>
     report.results[row] = new GraphResult {id: id, lane: lane, state: state, artifact: hit};
 }
 
-fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
+fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, ports: &Ports,
     assets: &mut Map<string,ImageAsset>, artifacts: &mut Map<string,BatchArtifact>,
     report: &mut GraphReport, row: int, end: int): Result<Calculation | null, string> {
     if node.kind == "image" {
-        const item = upstream(graph, node.id, "image", artifacts);
+        const item = upstream(graph, ports.image, artifacts);
         if item == null { return Err(tr("Исходная ветка не рассчитана")); }
         useCached(report, artifacts, row, item);
         return Ok(null);
@@ -364,10 +386,14 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
         useCached(report, artifacts, row, hit);
         return Ok(null);
     }
-    const job = branchJob(cache, graph, node, artifacts)?;
-    if !cache.reuse { return Ok(Calculation.Branch(job)); }
+    if ports.image < 0 { return Err(tr("Подключите вход изображения")); }
+    const input = upstream(graph, ports.image, artifacts);
+    if input == null { return Err(tr("Исходная ветка не рассчитана")); }
+    const weights = upstream(graph, ports.mask, artifacts);
+    if ports.mask >= 0 && weights == null { return Err(tr("Ветка маски не рассчитана")); }
+    if !cache.reuse { return Ok(branchJob(cache, node, input, weights)); }
     if node.kind == "remove-stars" {
-        const keys = starKeys(node, job.input, filterRecipe(cache.backend, node.kind))?;
+        const keys = starKeys(node, input, filterRecipe(cache.backend, node.kind))?;
         let missing = false;
         for (let i = row; i < end; i += 1) {
             const mask = report.results[i].lane == 0;
@@ -375,13 +401,13 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode,
             if hit == null { missing = true; }
             else { useCached(report, artifacts, i, hit); }
         }
-        if missing { return Ok(Calculation.Branch(job)); }
+        if missing { return Ok(branchJob(cache, node, input, weights)); }
         return Ok(null);
     }
-    const recipe = filterRecipe(cache.backend, node.kind, job.mask != null);
-    const key = operationKey(recipe, node, job.input, job.mask)?;
+    const recipe = filterRecipe(cache.backend, node.kind, weights != null);
+    const key = operationKey(recipe, node, input, weights)?;
     const hit = reuse(cache, key, producesMask(node));
-    if hit == null { return Ok(Calculation.Branch(job)); }
+    if hit == null { return Ok(branchJob(cache, node, input, weights)); }
     // Cached results must not suppress validation of installed modules.
     if node.kind == "custom" { checkGroupPlugins(node)?; }
     if node.kind == "plugin" { const _ = pluginValue(node)?; }
@@ -506,8 +532,12 @@ fn finishRows(report: &mut GraphReport, artifacts: &mut Map<string,BatchArtifact
     }
 }
 
-fn inputsReady(graph: &ProcessingGraph, node: &GraphNode, waiting: &Map<int,bool>): bool {
+fn inputsReady(graph: &ProcessingGraph, node: &GraphNode, ports: &Ports, waiting: &Map<int,bool>): bool {
     if node.kind == "source" { return true; }
+    if !multiInput(node.kind) {
+        return ports.image >= 0 && !waiting.has(graph.edges[ports.image].from) &&
+            (ports.mask < 0 || !waiting.has(graph.edges[ports.mask].from));
+    }
     if missingInputs(graph, node, 0) != "" { return false; }
     if waiting.size() == 0 { return true; }
     for (let i = 0; i < graph.edges.length; i += 1) {
@@ -521,9 +551,15 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
     onProgress: fn(&GraphReport): Result<null, string>, shared: BatchCache | null = null,
     backend: int = 1, allowReuse: bool = true, targetLane: int = -1, limits: BranchLimits | null = null,
     editing: bool = false): Result<GraphReport, string> {
-    const layers = new EvaluationCache {local: clone(cache), shared: shared, backend: backend, reuse: allowReuse};
+    // Only the live worker can provide a watched cache. Children use the
+    // portable reader, as does any request without a verified local root.
+    const scanning = allowReuse && limits != null && beginGraphScan(cache.recipes, cache.objects);
+    defer { if scanning { endGraphScan(); } }
+    const layers = new EvaluationCache {local: clone(cache), shared: shared, backend: backend, reuse: allowReuse, scanning: scanning};
     const order = validatedOrder(graph)?;
-    const needed = target == 0 ? Map<string,bool>.make() : reachable(graph, nodePositions(graph), target, targetLane, false)?;
+    const positions = nodePositions(graph);
+    const links = indexPorts(graph, positions);
+    const needed = target == 0 ? Map<string,bool>.make() : reachable(graph, positions, target, targetLane, false)?;
     let report = new GraphReport {results: []};
     let artifacts = Map<string,BatchArtifact>.make();
     let assets = Map<string,ImageAsset>.make();
@@ -534,7 +570,7 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
         // During editing a multi-port node can be only partially wired.
         // Leave that subgraph pending. Explicit target requests still fail
         // with the precise missing-port error.
-        if editing && target == 0 && !inputsReady(graph, node, waiting) {
+        if editing && target == 0 && !inputsReady(graph, node, links[order[i]], waiting) {
             waiting.set(node.id, true);
             report.waiting += 1;
             continue;
@@ -556,17 +592,18 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
             const node = &graph.nodes[nodeRows[row].index];
             const unary = !isImage(node) && !multiInput(node.kind);
             if pending.length > 0 && !unary { break; }
-            if unary && limits != null {
-                const input = upstream(graph, node.id, "image", artifacts);
+            const ports = &links[nodeRows[row].index];
+            if unary && limits != null && pending.length > 0 {
+                const input = upstream(graph, ports.image, artifacts);
                 const size = i64(input?.bytes ?? 0) * 8;
-                if pending.length > 0 && bytes + size > i64(limits.memory) * 1073741824 { break; }
+                if bytes + size > i64(limits.memory) * 1073741824 { break; }
             }
             const begin = row;
             while row < nodeRows.length && nodeRows[row].index == nodeRows[begin].index {
                 report.results.pushMove(new GraphResult {id: node.id, lane: nodeRows[row].lane, state: "idle"});
                 row += 1;
             }
-            match planNode(layers, graph, node, assets, artifacts, report, begin, row) {
+            match planNode(layers, graph, node, ports, assets, artifacts, report, begin, row) {
                 Ok(candidate) => {
                     const work = match candidate { value: Calculation => value, null => { continue; } };
                     match &work {
@@ -579,7 +616,7 @@ export fn evaluateGraph(graph: &ProcessingGraph, target: int, cache: &BatchCache
                     pending.pushMove(new PendingJob {row: begin, work: work});
                     // GPU operations share the live worker and its resident buffers.
                     // Independent CPU branches can still use the bounded pool.
-                    if !unary || filterRecipe(layers.backend, node.kind, upstream(graph, node.id, "mask", artifacts) != null) >= 100 { break; }
+                    if !unary || filterRecipe(layers.backend, node.kind, ports.mask >= 0) >= 100 { break; }
                 },
                 Err(error) => { finishRows(report, artifacts, begin, Err(error)); },
             }
