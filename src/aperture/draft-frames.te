@@ -1,0 +1,58 @@
+// One process handles a lane of interactive requests. Keep the inputs to
+// the operation, never a rendered result. Editing a mask, channel or level
+// always recomputes from an unmodified, verified Float32 frame.
+import {clone, read, readWith, share, writeWith} from "std/memory";
+import {Image} from "../image";
+import {FitsReadPlan} from "../fits";
+import {BatchArtifact, loadBatchFrame, verifiedBatchOutput} from "../batch_cache";
+
+const sampleLimit = 4 * 720 * 720;
+struct FrameKey {sha256: string; bytes: int; edge: int; scale: int;}
+struct ReducedFrame {key: FrameKey; width: int; height: int; count: int; pixels: Shared<Image>;}
+struct FrameSet {items: ReducedFrame[];}
+const recent = share(new FrameSet {items: []});
+
+fn findFrame(frames: &FrameSet, key: &FrameKey): ReducedFrame | null {
+    for (let i = 0; i < frames.items.length; i += 1) {
+        const item = &frames.items[i];
+        if item.key.bytes == key.bytes && item.key.sha256 == key.sha256 &&
+            item.key.scale == key.scale && item.key.edge == key.edge { return clone(item); }
+    }
+    return null;
+}
+
+fn remember(frames: &mut FrameSet, latest: &ReducedFrame) {
+    let entries = [clone(latest)];
+    let remaining = sampleLimit - latest.count;
+    for (let i = 0; i < frames.items.length && entries.length < 4; i += 1) {
+        const row = &frames.items[i];
+        if row.count <= remaining {
+            remaining -= row.count;
+            entries.push(clone(row));
+        }
+    }
+    frames.items = entries;
+}
+
+export fn draftFrame(item: &BatchArtifact, plan: &mut FitsReadPlan, editing: bool): Result<Image, string> {
+    if !editing || plan.edge <= 0 || plan.edge > 720 { return loadBatchFrame(item, plan); }
+    const key = new FrameKey {sha256: item.sha256, bytes: item.bytes, edge: plan.edge, scale: plan.scale};
+    const cached = readWith(recent, key, findFrame);
+    if cached != null {
+        // The digest named in a request cannot vouch for the current file.
+        // File watches / read leases make this cheap while it stays unchanged.
+        if !verifiedBatchOutput(item.path, item.sha256, item.bytes) {
+            return Err("Batch artifact changed before use: " + item.path);
+        }
+        plan.sourceWidth = cached.width;
+        plan.sourceHeight = cached.height;
+        return Ok(read(cached.pixels, image => clone(image)));
+    }
+    const image = loadBatchFrame(item, plan)?;
+    if image.samples.length <= sampleLimit && image.cards.length <= 2048 {
+        const saved = new ReducedFrame {key: key, width: plan.sourceWidth, height: plan.sourceHeight,
+            count: image.samples.length, pixels: share(clone(image))};
+        writeWith(recent, saved, remember);
+    }
+    return Ok(image);
+}

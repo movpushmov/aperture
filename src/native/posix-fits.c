@@ -114,11 +114,29 @@ API int ap_fits_read(const char *path, unsigned char *data, int length,
         offset > expected - length || (hash && (offset || expected != length))) return 0;
     int fd = open_expected(path, expected);
     if (fd < 0) return 0;
-    int ok = read_all(fd, data, length, offset) && regular_size(fd, expected);
-    close(fd);
-    if (!ok || !hash) return ok;
+    if (!hash) {
+        int ok = read_all(fd, data, length, offset) && regular_size(fd, expected);
+        close(fd);
+        return ok;
+    }
+    // Install the watch before reading. Never serve a saved digest for
+    // data being decoded, but retain the one we just verified for the next
+    // draft if no change raced the read.
+    struct stat before, after;
+    int hit = 0;
+    if (fstat(fd, &before) || !S_ISREG(before.st_mode) || before.st_size != expected) {
+        close(fd); return 0;
+    }
+    FrameWatch *entry = watch_file(fd, &before, &hit);
     unsigned char actual[32];
-    if (!digest(data, length, actual) || memcmp(actual, hash, sizeof(actual))) return 0;
+    int ok = read_all(fd, data, length, offset) && digest(data, length, actual) &&
+             !memcmp(actual, hash, sizeof(actual));
+    if (entry) drain_changes();
+    ok = ok && (!entry || entry->age) && !fstat(fd, &after) && same_stamp(&before, &after);
+    if (entry && ok) memcpy(entry->hash, actual, 32);
+    if (entry && !ok) retire_watch(entry);
+    close(fd);
+    if (!ok) return 0;
     for (int at = 0; at < length && at < MAX_HEADER; at += 80) {
         if (length - at >= 80 && !memcmp(data + at, "END     ", 8)) return (at / BLOCK + 1) * BLOCK;
     }
