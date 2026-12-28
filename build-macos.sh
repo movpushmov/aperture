@@ -139,6 +139,8 @@ for example in examples/*/*.yasip-plugin examples/*/*.aplugin; do
 done
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --deep --strict "$app"
+# The nested project must support standalone WASM modules inside the app checkout.
+"$bundle/Resources/NodeSDK/bin/teyra" check examples/teyra-gain/gain.te --lib --target wasm32-unknown-unknown
 # Run the same pipeline as the editor with no developer tools on PATH.
 mkdir "$staging/sdk-home"
 env -i HOME="$PWD/$staging/sdk-home" TMPDIR="$PWD/$staging/sdk-home" PATH=/dev/null \
