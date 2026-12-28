@@ -11,7 +11,8 @@ import {ToneLayer, flatChannel, originalLayer, validTone} from "../src/aperture/
 import {applyTone} from "../src/aperture/tone-process";
 import {toneEditor, readToneNumbers, selectTone, resetToneEditor, startCurveDrag, dragTone, endToneDrag, queueToneDrag, flushToneDrag,
     currentLayer, removePoint, resetLayers} from "../src/aperture/tone-state";
-import {tonePanel} from "../src/aperture/tone-panel";
+import {tonePanel, handleTone} from "../src/aperture/tone-panel";
+import {Canvas, Event, EventKind} from "std/ui";
 import {sampleBins, toneBins, autoClip} from "../src/aperture/tone-histogram";
 
 test "channel maps are editable, cancellable and round trip through project data" {
@@ -124,6 +125,34 @@ test "all interpolation modes and color spaces survive a graph operation" {
             expect(absFloat(float(actual.samples[j]) - float(expected.samples[j])) < 0.000001).toBe(true);
         }
     }
+}
+
+test "Stretch commits the release coordinate even without a last move, curves allow click selection" {
+    const model = store(new NodeSettings {tones: []});
+    const editor = toneEditor(model);
+    const canvas = new Canvas {x: 0.0, y: 0.0, width: 220.0, height: 134.0, focused: true};
+    let e = new Event {kind: EventKind.PointerDown, key: 685030, code: 0, x: 110.0, y: 60.0,
+        width: 900.0, height: 700.0, scale: 1.0, seconds: 0.0, text: "", flags: 0, selectionAnchor: 0, selectionFocus: 0};
+    resetToneEditor(editor, "stretch");
+    expect(handleTone(editor, e, canvas)).toBe(true);
+    e.kind = EventKind.PointerMove;
+    e.x = 98.0;
+    expect(handleTone(editor, e, canvas)).toBe(true);
+    e.kind = EventKind.PointerUp;
+    e.x = 76.0;
+    expect(handleTone(editor, e, canvas)).toBe(true);
+    flushToneDrag(editor);
+    expect(currentLayer(editor).midtones).toBe(0.33);
+    model.value = new NodeSettings {tones: []};
+    resetToneEditor(editor, "curves");
+    startCurveDrag(editor, 0.5, 0.5, -1);
+    endToneDrag(editor, false);
+    e.kind = EventKind.PointerDown;
+    e.x = 114.0;
+    expect(handleTone(editor, e, canvas)).toBe(true);
+    e.kind = EventKind.PointerUp;
+    expect(handleTone(editor, e, canvas)).toBe(true);
+    expect(currentLayer(editor).points[1].x).toBe(0.5);
 }
 
 test "Tone drags apply at draw, release flushes the last sample and cancel discards it" {

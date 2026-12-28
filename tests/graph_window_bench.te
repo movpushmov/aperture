@@ -266,8 +266,26 @@ fn prepareSave(s: &GraphWorkspace, group: int, image: &PreviewRaster) {
 
 import {noteInput} from "../src/interaction";
 import {openGraphParameters, dismissGraphParameters, toneControls, checkDraft} from "../src/aperture/session";
-import {startCurveDrag, queueToneDrag, flushToneDrag, endToneDrag} from "../src/aperture/tone-state";
+import {currentLayer, flushToneDrag} from "../src/aperture/tone-state";
+import {UiRect, UiRenderer} from "std/ui";
+import {absFloat} from "std/math";
 import {environment as benchEnvironment} from "std/platform";
+
+// Use the renderer's actual hit regions, including scrolling and clipping.
+// Resolve the horizontal span once, outside all measured frames.
+fn stretchTrack(renderer: &UiRenderer, width: float, height: float): UiRect {
+    for (let y = 20.0; y < height; y += 16.0) {
+        for (let x = 20.0; x < width; x += 32.0) {
+            if renderer.pointerCaptureAt(x, y) != 685030 { continue; }
+            let left = x;
+            let right = x;
+            while left > 0.0 && renderer.pointerCaptureAt(left - 1.0, y) == 685030 { left -= 1.0; }
+            while right < width && renderer.pointerCaptureAt(right, y) == 685030 { right += 1.0; }
+            return new UiRect {x: left + 10.0, y: y, width: right - left - 20.0, height: 1.0};
+        }
+    }
+    return new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0};
+}
 
 // Mirrors a 33-node document while editing the midtones of the last stretch.
 // Drive the real native renderer. A mock drawing backend cannot exercise icons,
@@ -302,6 +320,7 @@ fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compac
         size => graphWorkspaceView(s, host, size, true), () => requestRedraw())?;
     defer { const _ = renderer.close(); }
     const revision = s.revision.peek();
+    const track = share(new UiRect {x: 0.0, y: 0.0, width: 0.0, height: 0.0});
     return window("Aperture · tone test", width, height, e => {
         if e.kind == EventKind.Frame { return WindowControl.Redraw; }
         if e.kind != EventKind.Draw { return WindowControl.None; }
@@ -312,15 +331,39 @@ fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compac
             previous = start;
             return delta;
         });
-        if frame == 10 { startCurveDrag(editor, 0.5, 0.5, 1); }
-        if frame >= 10 && frame < 130 {
-            noteInput(s.inputActivity, start);
-            for (let i = 0; i < 20; i += 1) {
-                queueToneDrag(editor, 0.2 + float(((frame - 10) * 20 + i) % 1200) / 2000.0, 0.5);
+        if frame == 9 {
+            const area = stretchTrack(renderer, e.width, e.height);
+            if area.width < 40.0 { eprint("Missing visible stretch control"); return -1; }
+            write(track, box => { box = clone(area); });
+        }
+        if frame >= 10 && frame <= 130 {
+            const box = read(track, value => clone(value));
+            let pointer = clone(e);
+            pointer.key = 685030;
+            pointer.y = box.y;
+            pointer.code = 0;
+            if frame == 10 {
+                pointer.kind = EventKind.PointerDown;
+                pointer.x = box.x + box.width * currentLayer(editor).midtones;
+                match renderer.dispatch(pointer) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; } }
+                if editor.dragging.peek() != 1 { eprint("Failed to capture midtones"); return -1; }
+            }
+            const release = frame == 130;
+            pointer.kind = release ? EventKind.PointerUp : EventKind.PointerMove;
+            const samples = release ? 1 : 20;
+            for (let i = 0; i < samples; i += 1) {
+                noteInput(s.inputActivity, monotonicNanos());
+                const level = release ? 0.37 : 0.2 + float(((frame - 10) * 20 + i) % 1200) / 2000.0;
+                pointer.x = box.x + box.width * level;
+                match renderer.dispatch(pointer) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; } }
             }
             flushToneDrag(editor);
+            const actual = currentLayer(editor).midtones;
+            if absFloat(actual - (pointer.x - box.x) / box.width) * box.width > 1.5 ||
+                (release && editor.dragging.peek() != -1) {
+                eprint("Lost last midtone position at " + toString(frame)); return -1;
+            }
         }
-        if frame == 130 { endToneDrag(editor, false); }
         if frame == 136 { dismissGraphParameters(s); }
         match renderer.dispatch(e) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; } }
         checkDraft(s);

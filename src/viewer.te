@@ -4,7 +4,7 @@ import {flushToneDrag} from "./aperture/tone-state";
 import {extensionLabel, extensionParameter, tr, isEnglish} from "./localization";
 import {control, ink, label, muted, panel, primary, processInput} from "./classic_widgets";
 import {reportFailure} from "./diagnostics";
-import {InteractionDelay, postpone, remainingMillis, noteInput, inputWait, waitForInputPause} from "./interaction";
+import {InteractionDelay, postpone, remainingMillis, noteInput, inputWait, waitForInputPause, editPause} from "./interaction";
 import {cancelDisplayEdit} from "./documents";
 import {checkDraft, cancelTask} from "./aperture/session";
 import {scaleWindow, localizeWindow} from "./aperture/compute";
@@ -2048,7 +2048,9 @@ fn resetObservations(viewer: &Viewer) {
 
 async fn deliverObservations(viewer: Viewer): null {
     while true {
-        const wait = read(viewer.observations, pending => remainingMillis(pending.delay, monotonicNanos(), 100));
+        const now = monotonicNanos();
+        const wait = max(inputWait(viewer.graph.inputActivity, now),
+            read(viewer.observations, pending => remainingMillis(pending.delay, now, editPause)));
         if wait == 0 { break; }
         await sleep(wait);
     }

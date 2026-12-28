@@ -114,7 +114,13 @@ export fn handleTone(editor: &ToneEditor, event: &Event, canvas: &Canvas): bool 
     }
     if editor.dragging.value < 0 { return false; }
     if event.kind == EventKind.PointerMove { queueToneDrag(editor, x, y); return true; }
-    if event.kind == EventKind.PointerUp { endToneDrag(editor, false); return true; }
+    if event.kind == EventKind.PointerUp {
+        // A host may combine the final move with button-up. Stretch markers
+        // follow the pointer, whereas a click near a curve point only selects it.
+        if editor.kind.peek() == "stretch" { queueToneDrag(editor, x, y); }
+        endToneDrag(editor, false);
+        return true;
+    }
     if event.kind == EventKind.PointerCancel || (event.kind == EventKind.Focus && event.code == 0) {
         endToneDrag(editor, true);
         return true;
