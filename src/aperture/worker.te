@@ -10,7 +10,7 @@ import {monotonicNanos} from "std/time";
 import {eprint} from "std/io";
 import {FitsReadPlan} from "../fits";
 import {draftFrame} from "./draft-frames";
-import {clone, replace, share, read, write, writeWith} from "std/memory";
+import {clone, replace, share, read, readWith, write, writeWith} from "std/memory";
 import {join} from "std/path";
 import {liveFlag, JobWatch, WorkerLane, dispatchJob, serve} from "./live-worker";
 import {ownFuture, sleep} from "std/tasks";
@@ -95,8 +95,42 @@ fn writeProgress(path: &string, report: &GraphReport, terminal: &Shared<string>)
     return Ok(null);
 }
 
-fn loadGraphReport(path: &string): Result<GraphReport, string> =>
-    parseBatchJson<GraphReport>(readFileTextBounded(path, maximumProjectBytes)?);
+// One bounded pair per workspace. Never bypass dispatch or compare file
+// names to answer a request. Only the worker can verify the inputs, recipes,
+// device and output objects. The UI may skip encoding an unchanged document
+// or decoding a byte-for-byte identical, newly received response.
+const wireLimit = 1048576;
+export struct GraphTransport {
+    revision: u64 = 0;
+    preferences: string = "";
+    payload: string = "";
+    response: string = "";
+    decoded: GraphReport | null = null;
+}
+export struct GraphMessage {text: string; replayable: bool; keepWorker: bool; remember: bool;}
+
+fn previousReport(wire: &GraphTransport, text: &string): GraphReport | null {
+    if wire.response == text { return clone(wire.decoded); }
+    return null;
+}
+
+fn loadGraphReport(path: &string, wire: &Shared<GraphTransport>, remember: bool): Result<GraphReport, string> {
+    const text = readFileTextBounded(path, maximumProjectBytes)?;
+    const small = remember && text.length <= wireLimit;
+    if small {
+        const previous = readWith(wire, text, previousReport);
+        if previous != null { return Ok(previous); }
+    }
+    const report = parseBatchJson<GraphReport>(text)?;
+    if small && report.complete && report.total > 0 && report.reused == report.total &&
+        report.finished == report.total && report.waiting == 0 && report.failed == 0 {
+        writeWith(wire, report, (last, value) => {
+            last.response = text;
+            last.decoded = clone(value);
+        });
+    }
+    return Ok(report);
+}
 
 fn stackSample(item: &BatchArtifact, plan: &Shared<FitsReadPlan>, keep: bool): Result<Image,string> {
     let local = read(plan, current => clone(current));
@@ -399,17 +433,38 @@ export fn evaluationPayload(graph: ProcessingGraph, target: int, prefs: Preferen
     return batchJson(new EvaluationRequest {editing: true, graph: snapshot, target: target, prefs: prefs});
 }
 
-export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: int, cache: string, prefs: Preferences,
-    edits: InputActivity, callback: fn(&GraphReport): void): Result<GraphReport, string> {
+export fn graphMessage(wire: &Shared<GraphTransport>, revision: u64, target: int, prefs: Preferences,
+    snapshot: &fn(): ProcessingGraph): Result<GraphMessage, string> {
+    const reuse = prefs.reuse;
+    const allow = reuse && target == 0;
+    const settings = allow ? batchJson(prefs)? : "";
+    if allow {
+        const previous = read(wire, last => last.revision == revision && last.preferences == settings ? clone(last.payload) : "");
+        if previous != "" { return Ok(new GraphMessage {text: previous, replayable: true, keepWorker: true, remember: true}); }
+    }
+    const graph = snapshot();
+    const reusable = replayableGraph(graph);
+    const text = evaluationPayload(graph, target, prefs)?;
+    if allow && reusable && text.length <= wireLimit {
+        writeWith(wire, text, (last, data) => {
+            last.revision = revision;
+            last.preferences = settings;
+            last.payload = clone(data);
+        });
+    }
+    return Ok(new GraphMessage {text: text, replayable: reusable, keepWorker: reusable && reuse, remember: reusable && allow});
+}
+
+export async fn graphInWorker(lane: WorkerLane, wire: Shared<GraphTransport>, request: Result<GraphMessage, string>,
+    cache: string, edits: InputActivity, callback: fn(&GraphReport): void): Result<GraphReport, string> {
+    const message = request?;
     const temporary = createDirectory(new TempOptions {prefix: "aperture-run-"})?;
     defer { reportFailure(temporary.cleanup()); }
     const directory = canonicalize(temporary.path())?;
     const input = join(directory, "request.json")?;
     const progress = join(directory, "progress.json")?;
-    const replayable = replayableGraph(graph);
-    const keepWorker = replayable && prefs.reuse;
-    writeTextAtomic(input, evaluationPayload(graph, target, prefs)?, AtomicWriteMode.CreateNew)?;
-    const watch = share(new JobWatch {last: monotonicNanos(), replayable: replayable});
+    writeTextAtomic(input, message.text, AtomicWriteMode.CreateNew)?;
+    const watch = share(new JobWatch {last: monotonicNanos(), replayable: message.replayable});
     const monitor = follow(progress, clone(edits), report => {
         write(watch, job => { job.last = monotonicNanos(); job.complete = report.complete; });
         // The complete report is returned by graphInWorker. Publishing it
@@ -417,13 +472,13 @@ export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: 
         if !report.complete { callback(report); }
     });
     defer { monitor.cancel(); }
-    (await ownFuture(dispatchJob(lane, [workerFlag, input, cache, progress], directory, watch, keepWorker)))?;
+    (await ownFuture(dispatchJob(lane, [workerFlag, input, cache, progress], directory, watch, message.keepWorker)))?;
     // The result is complete on disk. Stop the poller before yielding, so
     // it cannot decode or publish anything while the final read is deferred.
     monitor.cancel();
     const finished = monotonicNanos();
     if inputWait(edits, finished) > 0 { await ownFuture(waitForInputPause(edits)); }
-    const report = loadGraphReport(progress)?;
+    const report = loadGraphReport(progress, wire, message.remember)?;
     if !report.complete { return Err(tr("Неполный отчёт графа")); }
     return Ok(report);
 }

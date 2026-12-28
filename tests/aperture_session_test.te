@@ -242,10 +242,10 @@ test "a curve drag invalidates the preview signature but cancellation restores t
     expect(currentLayer(editor).points.length).toBe(2);
 }
 
-import {clone, share} from "std/memory";
+import {clone, read, share, write} from "std/memory";
 import {indexOf} from "std/text";
 import {PreviewScale} from "../src/aperture/preview_scale";
-import {evaluationPayload, GraphPreview, PreviewInfo, takePreviewPath, progressDue} from "../src/aperture/worker";
+import {evaluationPayload, graphMessage, GraphPreview, PreviewInfo, takePreviewPath, progressDue} from "../src/aperture/worker";
 
 test "Graph jobs validate revisions but send only the live graph without discarding the project history" {
     const session = newGraphWorkspace();
@@ -272,6 +272,49 @@ test "Graph jobs validate revisions but send only the live graph without discard
     expect(evaluationPayload(clone(graph), 3, session.studio.prefs.peek())? != payload).toBe(true);
     graph.nodes[1].history = [new NodeRevision {date: "", description: "", settings: new NodeSettings {radius: -1.0}}];
     expect(evaluationPayload(graph, 3, session.studio.prefs.peek())).toBeErr();
+}
+
+test "Only the same full workspace request skips creating another snapshot" {
+    const s = newGraphWorkspace();
+    defer { stopGraphWorkspace(s); }
+    let graph = activeGraph(s);
+    graph.nodes = [
+        new GraphNode {id: 1, kind: "source", path: canonicalize(".")?, title: "Input", settings: new NodeSettings {}},
+        new GraphNode {id: 2, kind: "stretch", title: "Levels", settings: new NodeSettings {value: 0.5}},
+        new GraphNode {id: 3, kind: "image", title: "Result", settings: new NodeSettings {}}
+    ];
+    graph.edges = [new GraphEdge {from: 1, to: 2}, new GraphEdge {from: 2, to: 3}];
+    graph.selected = 3;
+    publishGraph(s, clone(graph), true);
+    const calls = share(0);
+    const snapshot = () => {
+        write(calls, n => { n += 1; });
+        return activeGraph(s);
+    };
+    let prefs = s.studio.prefs.peek();
+    prefs.reuse = true;
+    const rev = s.book.revision.peek();
+    const first = graphMessage(s.transport, rev, 0, clone(prefs), snapshot)?;
+    expect(first.text).toBe(evaluationPayload(activeGraph(s), 0, clone(prefs))?);
+    expect(graphMessage(s.transport, rev, 0, clone(prefs), snapshot)?.text).toBe(first.text);
+    expect(read(calls, n => n)).toBe(1);
+    const branch = graphMessage(s.transport, rev, 3, clone(prefs), snapshot)?;
+    expect(branch.text).toBe(evaluationPayload(activeGraph(s), 3, clone(prefs))?);
+    expect(branch.remember).toBe(false);
+    expect(graphMessage(s.transport, rev, 0, clone(prefs), snapshot)?.text).toBe(first.text);
+    expect(read(calls, n => n)).toBe(2);
+    prefs.threads += 1;
+    const changed = graphMessage(s.transport, rev, 0, clone(prefs), snapshot)?;
+    expect(changed.text != first.text).toBe(true);
+    graph.nodes[1].settings.value = 0.33;
+    publishGraph(s, graph, true);
+    const edited = graphMessage(s.transport, s.book.revision.peek(), 0, clone(prefs), snapshot)?;
+    expect(edited.text != changed.text).toBe(true);
+    expect(edited.text).toBe(evaluationPayload(activeGraph(s), 0, clone(prefs))?);
+    prefs.reuse = false;
+    expect(graphMessage(s.transport, s.book.revision.peek(), 0, clone(prefs), snapshot)?.keepWorker).toBe(false);
+    expect(graphMessage(s.transport, s.book.revision.peek(), 0, prefs, snapshot)?.remember).toBe(false);
+    expect(read(calls, n => n)).toBe(6);
 }
 
 test "Progress coalesces short jobs and always writes the terminal snapshot" {

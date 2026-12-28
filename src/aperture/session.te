@@ -55,7 +55,7 @@ import {Delivery, loadDelivery} from "./packages";
 import {LibraryNode, installLibraryNode, listLibrary, loadNodeManifest, useLibraryNode, useWasmNode} from "./library";
 import {RailMotion, elapsedMillis, nodeSelectMillis, railFadeMillis, retargetRail} from "./motion";
 import {PreviewRaster, loadPreviewRaster} from "./preview-raster";
-import {sourcesInWorker, GraphPreview, takePreviewPath, PreviewInfo, draftInWorker, graphInWorker, ThumbnailRequest, thumbnailBatchLimit, thumbnailsInWorker, toolInWorker} from "./worker";
+import {sourcesInWorker, GraphPreview, takePreviewPath, PreviewInfo, draftInWorker, GraphTransport, graphMessage, graphInWorker, ThumbnailRequest, thumbnailBatchLimit, thumbnailsInWorker, toolInWorker} from "./worker";
 
 export struct ProjectTab {path: string = ""; project: GraphProject; dirty: bool = false;}
 export struct GraphBook {active: int = 0; projects: ProjectTab[];}
@@ -145,6 +145,7 @@ export struct GridDots {
 
 import {SheetLayer, releaseLayer} from "./sheet-backdrop";
 export struct GraphWorkspace {
+    transport: Shared<GraphTransport> = share(new GraphTransport {});
     backdrop: Shared<SheetLayer> = share(new SheetLayer {});
     backdropRevision: Signal<u64>;
     sheetDiagram: Shared<SheetLayer> = share(new SheetLayer {});
@@ -496,6 +497,7 @@ export fn resetGraph(session: &GraphWorkspace) {
     cancelSourceScan(session);
     cancelGraphRun(session);
     stopPreviewQueue(session);
+    write(session.transport, wire => { wire = new GraphTransport {}; });
     session.report.value = null;
     clearPreviews(session);
     hideToolHint(session);
@@ -567,10 +569,11 @@ async fn executeGraph(session: GraphWorkspace, target: int, cache: string, revis
     }
     if revision != session.revision.peek() { return null; }
     // Wait before copying the document or serializing its execution plan.
-    const graph = activeGraph(session);
-    const initial = session.report.value;
     const progress = clone(session);
-    const result = await ownFuture(graphInWorker(clone(session.workers.graph), graph, target, cache, session.studio.prefs.value,
+    const message = graphMessage(session.transport, session.book.revision.peek(), target,
+        session.studio.prefs.peek(), () => activeGraph(progress));
+    const initial = session.report.value;
+    const result = await ownFuture(graphInWorker(clone(session.workers.graph), clone(session.transport), message, cache,
         clone(session.inputActivity), report => {
         if progress.revision.value == revision {
             progress.report.value = mergeGraphReports(report, initial);
@@ -2147,6 +2150,7 @@ export fn clearGraphCache(session: &GraphWorkspace) {
     stopPreviewQueue(session);
     hideToolHint(session);
     stopWorkers(session.workers);
+    write(session.transport, wire => { wire = new GraphTransport {}; });
     session.report.value = null;
     clearPreviews(session);
     match session.cache.value { directory: TempEntry => { reportFailure(directory.cleanup()); }, null => {}, };
