@@ -12,23 +12,37 @@ import {catalogDemo} from "./demo";
 import {Member} from "./archives";
 import {LibraryNode} from "./library";
 import {exportNode, installDelivery, makePack, packageLabel} from "./packages";
-import {dataRoot} from "./studio_state";
-import {diskCache, pruneCache} from "./storage";
+import {waitForInputPause} from "../interaction";
+import {cacheUsageInWorker} from "./worker";
 import {GraphWorkspace, clearGraphCache, cancelTask, toolDemoFor, dialogStatus, hideToolHint, reloadLibrary, showLibrary, status} from "./session";
 
-fn inspectCache(s: &GraphWorkspace, clear: bool): Result<null, string> {
-    const prefs = s.studio.prefs.value;
-    const limit = clear ? i64(0) : i64(prefs.quotaGB) * 1073741824;
-    s.studio.usage.value = pruneCache(diskCache(dataRoot()?)?, limit, prefs.retention)?;
-    return Ok(null);
+// Scanning the object store can take seconds on a network or spinning disk.
+// Only the final quota matters, but an explicit clear must never be lost.
+async fn inspectCache(s: GraphWorkspace): null {
+    await sleep(1);
+    while s.usagePending.peek() {
+        if !s.clearPending.peek() { await ownFuture(waitForInputPause(clone(s.inputActivity))); }
+        const clear = s.clearPending.peek();
+        s.clearPending.value = false;
+        s.usagePending.value = false;
+        const prefs = s.studio.prefs.peek();
+        const result = await ownFuture(cacheUsageInWorker(clone(s.workers.files), prefs.quotaGB, prefs.retention, clear));
+        match result {
+            Ok(usage) => {
+                if !s.usagePending.peek() { s.studio.usage.value = usage; }
+                if clear { s.notice.value = tr("Кэш очищен"); }
+            },
+            Err(error) => { s.notice.value = error; },
+        };
+    }
+    s.usageTask.value = null;
+    return null;
 }
 
 export fn updateUsage(s: &GraphWorkspace, clear: bool = false) {
-    if clear { clearGraphCache(s); }
-    match inspectCache(s, clear) {
-        Ok(_) => { if clear { s.notice.value = tr("Кэш очищен"); } },
-        Err(error) => { s.notice.value = error; },
-    };
+    if clear { clearGraphCache(s); s.clearPending.value = true; }
+    s.usagePending.value = true;
+    if s.usageTask.peek() == null { s.usageTask.value = inspectCache(clone(s)); }
 }
 
 export fn preferences(s: &GraphWorkspace, section: int) {

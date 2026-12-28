@@ -178,7 +178,7 @@ fn paintViewport(state: &mut ViewportSurfaceState, frame: &ViewportFrame, view: 
     // reproject cached tiles and the reduced raster. Refine in small slices
     // after the last sample, always making progress once the deadline passes.
     const now = monotonicNanos();
-    const wait = remainingMillis(state.movement, now, 75, 220);
+    const wait = remainingMillis(state.movement, now, 100);
     if wait == 0 { state.movement = new InteractionDelay {}; }
     const limit = now + u64(3500000);
     const initial = state.tiles.length;

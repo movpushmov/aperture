@@ -32,6 +32,8 @@ import {runOperation} from "./operations";
 const workerFlag = "--aperture-graph-worker";
 const previewFlag = "--aperture-graph-preview";
 const thumbnailsFlag = "--aperture-thumbnails";
+const usageFlag = "--aperture-cache-usage";
+struct CacheRequest {quotaGB: int; retention: int; clear: bool;}
 const scanFlag = "--aperture-scan-sources";
 import {integrateSnr, SnrOptions, snrSummary} from "./snr";
 import {autoStf} from "./preview_scale";
@@ -48,7 +50,7 @@ const previewEdge = 720;
 const detailEdge = 2560;
 
 import {configureWorker, finishWorker} from "./compute";
-import {diskCache, pruneCache} from "./storage";
+import {CacheUsage, diskCache, pruneCache} from "./storage";
 import {Preferences, dataRoot} from "./studio_state";
 
 struct EvaluationRequest {editing: bool = false; graph: ProcessingGraph; target: int; prefs: Preferences;}
@@ -185,7 +187,7 @@ fn makeThumbnails(directory: &string): Result<null, string> {
 }
 
 export fn isGraphWorker(args: &string[]): bool =>
-    args.length > 0 && (args[0] == liveFlag || args[0] == workerFlag || args[0] == branchFlag || args[0] == previewFlag || args[0] == thumbnailsFlag || args[0] == scanFlag || args[0] == exportFlag);
+    args.length > 0 && (args[0] == liveFlag || args[0] == workerFlag || args[0] == branchFlag || args[0] == previewFlag || args[0] == thumbnailsFlag || args[0] == usageFlag || args[0] == scanFlag || args[0] == exportFlag);
 
 // Cache accounting is local to a persistent worker. New objects give an
 // upper bound until the next sweep. A periodic rescan picks up other windows.
@@ -214,6 +216,14 @@ fn maintain(ledger: &Shared<CacheLedger>): Result<null, string> {
 fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> {
     if isImageWorker(args) { return doImageWork(args); }
     if args.length == 3 && args[0] == exportFlag { return prepareExport(args[1], args[2]); }
+    if args.length == 2 && args[0] == usageFlag {
+        const job = parseBatchJson<CacheRequest>(readFileTextBounded(join(args[1], "limits.json")?, 4096)?)?;
+        if job.quotaGB < 1 || job.quotaGB > 1024 || job.retention < 0 || job.retention > 365 { return Err("Invalid cache limits"); }
+        const limit = job.clear ? i64(0) : i64(job.quotaGB) * 1073741824;
+        const usage = pruneCache(diskCache(dataRoot()?)?, limit, job.retention)?;
+        writeTextAtomic(join(args[1], "usage.json")?, batchJson(usage)?, AtomicWriteMode.CreateNew)?;
+        return Ok(null);
+    }
     if args.length == 2 && args[0] == scanFlag {
         const input = join(args[1], "sources.json")?;
         const paths = parseBatchJson<string[]>(readFileTextBounded(input, maximumProjectBytes)?)?;
@@ -277,14 +287,12 @@ export fn runGraphWorker(args: &string[]): int {
 
 async fn follow(path: string, edits: InputActivity, callback: fn(&GraphReport): void): null {
     let previous = "";
-    let last = monotonicNanos();
     while true {
         await sleep(150);
         const now = monotonicNanos();
         // The worker atomically replaces one progress file. Skip obsolete
         // versions before doing any file I/O or decoding large result arrays.
-        if inputWait(edits, last, now) > 0 { continue; }
-        last = now;
+        if inputWait(edits, now) > 0 { continue; }
         match readFileTextBounded(path, maximumProjectBytes) {
             Ok(value) => {
                 if value == previous { continue; }
@@ -335,10 +343,20 @@ export async fn graphInWorker(lane: WorkerLane, graph: ProcessingGraph, target: 
     // it cannot decode or publish anything while the final read is deferred.
     monitor.cancel();
     const finished = monotonicNanos();
-    if inputWait(edits, finished, finished) > 0 { await ownFuture(waitForInputPause(edits, finished)); }
+    if inputWait(edits, finished) > 0 { await ownFuture(waitForInputPause(edits)); }
     const report = loadGraphReport(progress)?;
     if !report.complete { return Err(tr("Неполный отчёт графа")); }
     return Ok(report);
+}
+
+export async fn cacheUsageInWorker(lane: WorkerLane, quotaGB: int, days: int, clear: bool): Result<CacheUsage, string> {
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-usage-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const directory = canonicalize(temporary.path())?;
+    const request = new CacheRequest {quotaGB: quotaGB, retention: days, clear: clear};
+    writeTextAtomic(join(directory, "limits.json")?, batchJson(request)?, AtomicWriteMode.CreateNew)?;
+    (await ownFuture(dispatchJob(lane, [usageFlag, directory], directory, null, true)))?;
+    return parseBatchJson<CacheUsage>(readFileTextBounded(join(directory, "usage.json")?, 4096)?);
 }
 
 export async fn sourcesInWorker(lane: WorkerLane, paths: string[]): Result<SourceScan, string> {

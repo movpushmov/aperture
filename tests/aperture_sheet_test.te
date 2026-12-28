@@ -91,19 +91,19 @@ test "Editing a name preserves graph caches while navigation only expires the ba
 import {inputWait, noteInput, InputActivity} from "../src/interaction";
 import {monotonicNanos} from "std/time";
 
-test "Name edits reserve idle time independently for report and preview publication" {
+test "Input bursts keep both reports and previews deferred until the same quiet period" {
     const edits = new InputActivity {};
     const preview = clone(edits);
-    expect(inputWait(edits, 0, 10)).toBe(0);
+    expect(inputWait(edits, 10)).toBe(0);
     noteInput(edits, 10000000);
-    expect(inputWait(preview, 10000000, 11000000)).toBe(179);
+    expect(inputWait(preview, 11000000)).toBe(179);
     noteInput(edits, 179000000);
-    expect(inputWait(preview, 10000000, 358999999)).toBe(1);
-    expect(inputWait(preview, 10000000, 359000000)).toBe(0);
+    expect(inputWait(preview, 358999999)).toBe(1);
+    expect(inputWait(preview, 359000000)).toBe(0);
     for (let i = 0; i < 12; i += 1) { noteInput(edits, u64(400000000 + 100000000 * i)); }
-    expect(inputWait(edits, 400000000, 1600000000)).toBe(0);
-    expect(inputWait(preview, 1400000000, 1600000000)).toBe(80);
-    expect(inputWait(preview, 1400000000, 1680000000)).toBe(0);
+    expect(inputWait(edits, 1600000000)).toBe(80);
+    expect(inputWait(preview, 1600000000)).toBe(80);
+    expect(inputWait(preview, 1680000000)).toBe(0);
 }
 
 test "Opening Save reserves time before the first key without creating an empty preview row" {
@@ -113,7 +113,7 @@ test "Opening Save reserves time before the first key without creating an empty 
     const start = monotonicNanos();
     startFile(s, "save-project");
     expect(s.filePreviewRow.peek()).toBe(false);
-    expect(inputWait(s.nameEdits, start, start) > 0).toBe(true);
+    expect(inputWait(s.inputActivity, start) > 0).toBe(true);
     expect(s.currentTask.peek() == null).toBe(true);
 }
 

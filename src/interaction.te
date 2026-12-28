@@ -1,50 +1,45 @@
-// One wake-up per burst. Times come from the monotonic UI clock, in ns.
-// The quiet period absorbs jitter. A deadline still permits live feedback
-// during a long gesture, without starving the final sample.
-export struct InteractionDelay {
-    pending: bool = false;
-    first: u64 = 0;
-    latest: u64 = 0;
-}
-
-export fn postpone(delay: &mut InteractionDelay, now: u64) {
-    if !delay.pending { delay.first = now; }
-    delay.latest = now;
-    delay.pending = true;
-}
-
-export fn remainingMillis(delay: &InteractionDelay, now: u64, quiet: int, maximum: int): int {
-    if !delay.pending { return 0; }
-    const idle = delay.latest + u64(quiet) * 1000000;
-    const limit = delay.first + u64(maximum) * 1000000;
-    const due = idle < limit ? idle : limit;
-    return now >= due ? 0 : int((due - now + 999999) / 1000000);
-}
-
 import {read, share, write} from "std/memory";
 import {sleep} from "std/tasks";
 import {monotonicNanos} from "std/time";
 
-// An edit must not enqueue a task per key or subscribe the window to its own
-// activity. Each consumer has a separate deadline so neither a thumbnail nor a
-// progress update can starve the other during continuous input.
+// Trailing edge only. Controls show the newest value immediately, but an
+// uninterrupted gesture never starts an image job. One sleeper per consumer
+// reads the same clock again on wake, even after thousands of input events.
+export const editPause = 180;
+
+export struct InteractionDelay {
+    pending: bool = false;
+    latest: u64 = 0;
+}
+
+export fn postpone(delay: &mut InteractionDelay, now: u64) {
+    delay.latest = now;
+    delay.pending = true;
+}
+
+export fn remainingMillis(delay: &InteractionDelay, now: u64, quiet: int): int {
+    if !delay.pending || quiet <= 0 { return 0; }
+    const elapsed = now > delay.latest ? now - delay.latest : u64(0);
+    const duration = u64(quiet) * 1000000;
+    return elapsed >= duration ? 0 : int((duration - elapsed + 999999) / 1000000);
+}
+
+// A shared, non-reactive clock. Wheel events, captured pointer motion, text
+// composition and key repeat must not themselves invalidate the view tree.
 export struct InputActivity {
-    private latest: Shared<u64> = share(u64(0));
+    private activity: Shared<InteractionDelay> = share(new InteractionDelay {});
 }
 
 export fn noteInput(activity: &InputActivity, now: u64) {
-    write(activity.latest, timestamp => { timestamp = now; });
+    write(activity.activity, delay => { postpone(delay, now); });
 }
 
-export fn inputWait(activity: &InputActivity, since: u64, now: u64): int {
-    const latest = read(activity.latest, timestamp => timestamp);
-    if latest == 0 { return 0; }
-    return remainingMillis(new InteractionDelay {pending: true, first: since, latest: latest}, now, 180, 1200);
-}
+export fn inputWait(activity: &InputActivity, now: u64, quiet: int = editPause): int =>
+    read(activity.activity, delay => remainingMillis(delay, now, quiet));
 
-export async fn waitForInputPause(activity: InputActivity, since: u64): null {
+export async fn waitForInputPause(activity: InputActivity, quiet: int = editPause): null {
     while true {
-        const delay = inputWait(activity, since, monotonicNanos());
+        const delay = inputWait(activity, monotonicNanos(), quiet);
         if delay == 0 { break; }
         await sleep(delay);
     }

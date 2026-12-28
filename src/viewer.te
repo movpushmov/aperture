@@ -4,8 +4,8 @@ import {flushToneDrag} from "./aperture/tone-state";
 import {extensionLabel, extensionParameter, tr, isEnglish} from "./localization";
 import {control, ink, label, muted, panel, primary, processInput} from "./classic_widgets";
 import {reportFailure} from "./diagnostics";
-import {InteractionDelay, postpone, remainingMillis, noteInput} from "./interaction";
-import {nameSheet} from "./aperture/sheet-backdrop";
+import {InteractionDelay, postpone, remainingMillis, noteInput, inputWait, waitForInputPause} from "./interaction";
+import {cancelDisplayEdit} from "./documents";
 import {checkDraft, cancelTask} from "./aperture/session";
 import {scaleWindow, localizeWindow} from "./aperture/compute";
 import {FileMetadata, canonicalize} from "std/fs";
@@ -101,6 +101,7 @@ struct PendingNavigation {
 }
 
 struct WorkspaceObservations {
+    slider: WorkspaceInteraction | null = null;
     delay: InteractionDelay = new InteractionDelay {};
     view: bool = false;
     resize: bool = false;
@@ -336,6 +337,7 @@ fn refreshOverlay(viewer: &Viewer, doc: &OpenDocument, reuseCoverage: bool) {
 }
 
 fn presentDocument(viewer: &Viewer, owner: &OpenDocument, document: Document, caption: &string) {
+    cancelDisplayEdit(owner);
     const old = owner.image.value;
     if old.width != document.width || old.height != document.height {
         owner.viewState.value = reconcileViewState(owner.viewState.value, document.width, document.height);
@@ -982,28 +984,46 @@ fn saveDocumentAs(viewer: &Viewer, stretched: bool, format: AstroFormat) {
 
 fn saveDocument(viewer: &Viewer, stretched: bool) { saveDocumentAs(viewer, stretched, AstroFormat.Fits); }
 
-fn changePreview(viewer: &Viewer, toggleMode: bool, midtone: float) {
-    match activeDocument(viewer) {
-        owner: OpenDocument => {
-            let next = owner.image.value;
-            if toggleMode { next.linear = !next.linear; }
-            else { next.midtone = midtone; next.linear = false; }
-            const level = next.linear ? 0.5 : next.midtone;
-            const range = clone(next.range);
-            match makeBackdrop(next.reduced, range, level) {
-                Ok(raster) => {
-                    const previous = clone(next.raster);
-                    next.raster = raster;
-                    owner.image.value = next;
-                    owner.displayRevision.value += 1;
-                    reportFailure(previous.close());
-                    refreshOverlay(viewer, owner, true);
-                },
-                Err(error) => { viewer.status.value = error; },
-            };
+fn applyDisplay(viewer: &Viewer, owner: &OpenDocument, toggleMode: bool, midtone: float) {
+    let next = owner.image.value;
+    if toggleMode { next.linear = !next.linear; }
+    else { next.midtone = midtone; next.linear = false; }
+    const level = next.linear ? 0.5 : next.midtone;
+    const range = clone(next.range);
+    match makeBackdrop(next.reduced, range, level) {
+        Ok(raster) => {
+            const previous = clone(next.raster);
+            next.raster = raster;
+            owner.image.value = next;
+            owner.displayRevision.value += 1;
+            reportFailure(previous.close());
+            refreshOverlay(viewer, owner, true);
         },
-        null => {},
+        Err(error) => { setDocumentStatus(viewer, owner, error); },
     };
+}
+
+async fn commitDisplay(viewer: Viewer, owner: OpenDocument): null {
+    await sleep(1);
+    await ownFuture(waitForInputPause(clone(viewer.graph.inputActivity)));
+    const latest = owner.pendingLevel.peek();
+    owner.pendingLevel.value = null;
+    owner.levelTask.value = null;
+    if latest != null && !owner.closed.peek() { applyDisplay(viewer, owner, false, latest); }
+    return null;
+}
+
+fn changePreview(viewer: &Viewer, toggleMode: bool, midtone: float) {
+    const owner = activeDocument(viewer);
+    if owner == null { return; }
+    if toggleMode {
+        cancelDisplayEdit(owner);
+        applyDisplay(viewer, owner, true, midtone);
+        return;
+    }
+    noteInput(viewer.graph.inputActivity, monotonicNanos());
+    owner.pendingLevel.value = midtone;
+    if owner.levelTask.peek() == null { owner.levelTask.value = commitDisplay(clone(viewer), clone(owner)); }
 }
 
 fn action(id: u64, value: string, width: float, emphasized: bool, click: fn(): void, disabled: bool = false): Node {
@@ -2016,7 +2036,7 @@ fn notifyViewChange(viewer: &Viewer) {
 
 // View and Resize carry a snapshot taken at dispatch, not an incremental
 // delta. Keep one pending notification of each kind per workspace. Explicit
-// actions and text/slider commits still go through the ordered event queue.
+// actions and submitted text still go through the ordered event queue.
 fn resetObservations(viewer: &Viewer) {
     cancelTask(viewer.observationTask);
     write(viewer.observations, pending => { pending = new WorkspaceObservations {}; });
@@ -2024,7 +2044,7 @@ fn resetObservations(viewer: &Viewer) {
 
 async fn deliverObservations(viewer: Viewer): null {
     while true {
-        const wait = read(viewer.observations, pending => remainingMillis(pending.delay, monotonicNanos(), 50, 120));
+        const wait = read(viewer.observations, pending => remainingMillis(pending.delay, monotonicNanos(), 100));
         if wait == 0 { break; }
         await sleep(wait);
     }
@@ -2034,6 +2054,8 @@ async fn deliverObservations(viewer: Viewer): null {
         return current;
     });
     reportFailure(viewer.observationTask.set(null));
+    const slider = clone(ready.slider);
+    if slider != null { sendInteraction(viewer, slider); }
     if ready.resize { sendInteraction(viewer, new WorkspaceInteraction {event: WorkspaceEvent.Resize, id: "", value: null}); }
     if ready.view { sendInteraction(viewer, new WorkspaceInteraction {event: WorkspaceEvent.View, id: "", value: null}); }
     return null;
@@ -2167,6 +2189,22 @@ fn sendWorkspaceEvent(viewer: &Viewer, event: WorkspaceEvent, id: string, value:
         _ => {},
     };
     if event == WorkspaceEvent.View || event == WorkspaceEvent.Resize { observeLater(viewer, event); return; }
+    // Coalesce successive values of the same WASM slider. A different
+    // control or an explicit action is an ordering barrier for that value.
+    const numeric = event == WorkspaceEvent.Change && match &value { _number: float => true, _ => false };
+    const previous = write(viewer.observations, pending => {
+        if pending.slider != null && (!numeric || (pending.slider?.id ?? "") != id) { return replace(pending.slider, null); }
+        return null;
+    });
+    if previous != null && event != WorkspaceEvent.Document { sendInteraction(viewer, previous); }
+    if numeric {
+        write(viewer.observations, pending => {
+            pending.slider = new WorkspaceInteraction {event: event, id: clone(id), value: clone(value)};
+            postpone(pending.delay, monotonicNanos());
+        });
+        if viewer.observationTask.peek() == null { viewer.observationTask.value = deliverObservations(clone(viewer)); }
+        return;
+    }
     if event == WorkspaceEvent.Document {
         resetObservations(viewer);
         write(viewer.pendingNavigation, pending => { pending = null; });
@@ -2337,7 +2375,9 @@ fn pluginDialog(viewer: &Viewer, state: &PluginPanel, hasImage: bool, busy: bool
 fn inspector(viewer: &Viewer, document: &Document, key: u64): Node {
     const target = clone(viewer);
     const format = document.channels == 1 ? tr("Моно") : "RGB";
-    const mode = document.linear ? tr("Линейный") : tr("Растяжка");
+    const current = activeDocument(viewer);
+    const pending = current != null ? current.pendingLevel.value : null;
+    const mode = document.linear && pending == null ? tr("Линейный") : tr("Растяжка");
     const stats = document.stats.valid == 0 ? [label(tr("Нет конечных отсчётов"), 13.0, muted)] : [
         label(tr("Минимум   ") + toString(document.stats.minimum), 13.0, muted),
         label(tr("Максимум   ") + toString(document.stats.maximum), 13.0, muted),
@@ -2351,7 +2391,7 @@ fn inspector(viewer: &Viewer, document: &Document, key: u64): Node {
         {action(key, mode, 178.0, false, () => changePreview(target, true, defaultMidtone))}
         {label(tr("Средние тона"), 13.0, muted)}
         <Slider key={key + u64(1)} width={188.0} min={0.02} max={0.50} step={0.01}
-            label={tr("Средние тона")} value={document.linear ? 0.5 : document.midtone}
+            label={tr("Средние тона")} value={pending ?? (document.linear ? 0.5 : document.midtone)}
             accent={primary} track={control} knob={ink}
             onCommit={value => changePreview(target, false, value)}/>
         {action(key + u64(2), tr("Области и масштаб"), 182.0, false, () => showNavigation(target, null, false))}
@@ -2822,22 +2862,24 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     const failure = store<string | null>(null);
     const appliedScale = store(100);
     const appliedLanguage = store(-1);
-    const quietAfter = share(u64(0));
+    const pointerPressed = share(false);
     const result = window(tr(apertureName), width, height, event => {
-        if (event.kind == EventKind.KeyDown || event.kind == EventKind.Text || event.kind == EventKind.Preedit) &&
-            viewer.graphVisible.peek() && nameSheet(viewer.graph.modal.peek()) {
-            noteInput(viewer.graph.nameEdits, monotonicNanos());
+        if event.kind == EventKind.PointerDown { write(pointerPressed, down => { down = true; }); }
+        if event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel ||
+            (event.kind == EventKind.Focus && event.key == 0 && event.code == 0) {
+            write(pointerPressed, down => { down = false; });
+        }
+        if event.kind == EventKind.Text || event.kind == EventKind.Preedit || event.kind == EventKind.Scroll ||
+            event.kind == EventKind.KeyDown || event.kind == EventKind.Resized ||
+            event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp ||
+            (event.kind == EventKind.PointerMove && read(pointerPressed, down => down)) {
+            noteInput(viewer.graph.inputActivity, monotonicNanos());
         }
         if event.kind == EventKind.Draw || event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp ||
             event.kind == EventKind.KeyDown || event.kind == EventKind.PointerCancel || event.kind == EventKind.Focus {
             // PointerUp supplies a final position to the slider itself.
             if event.kind != EventKind.PointerUp { flushSlider(viewer.graph.studio.slider); }
             flushNavigation(viewer);
-        }
-        if event.kind == EventKind.Scroll || event.kind == EventKind.KeyDown || event.kind == EventKind.Resized ||
-            event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp ||
-            (event.kind == EventKind.PointerMove && event.key != 0) {
-            write(quietAfter, until => { until = monotonicNanos() + u64(400000000); });
         }
         if event.kind == EventKind.Idle {
             const currentLanguage = isEnglish() ? 1 : 0;
@@ -2870,7 +2912,7 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
         }
         if event.kind == EventKind.Idle {
             flushWindowChange(viewer, native);
-            if viewer.graphVisible.value && read(quietAfter, until => monotonicNanos() >= until) { autosave(viewer.graph); }
+            if viewer.graphVisible.value && inputWait(viewer.graph.inputActivity, monotonicNanos(), 400) == 0 { autosave(viewer.graph); }
         }
         if event.kind == EventKind.Draw {
             if viewer.graphVisible.peek() {

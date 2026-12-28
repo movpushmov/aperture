@@ -144,11 +144,21 @@ async fn probe(path: string, capacity: bool): Result<null, string> {
     hideToolHint(s);
     selectGraphNode(s, 2);
     openGraphParameters(s, 2);
+    const baseline = s.draftKey.peek();
     for (let i = 0; i < 50; i += 1) {
         s.parameters.value.value = 0.25 + 0.01 * float(i);
         checkDraft(s);
+        // This burst crosses the old 250 ms timer three times.
+        await sleep(18);
+        if s.draftImage.peek() != null || s.draftKey.peek() != baseline ||
+            read(s.workers.draft.idle, child => child != null) {
+            return Err("A draft ran before the drag ended");
+        }
     }
+    const last = monotonicNanos();
     (await ownFuture(settled(clone(s))))?;
+    if s.draftKey.peek() != s.draftSignature.peek() { return Err("The final slider value was lost"); }
+    eprint("Final draft after idle in " + toString(int((monotonicNanos() - last) / 1000000)) + " ms");
     if s.draftImage.peek() == null { return Err("Missing draft: " + s.draftError.peek()); }
     if s.revision.peek() != revision { return Err("A preview edit reran the graph"); }
     eprint("Tool preview and 50 edits passed without a new graph run");

@@ -21,7 +21,7 @@ import {demoPair} from "./demo";
 import {updateUsage, openExample, acceptDelivery, catalogInstall, confirmUpdate, dependency, enabled, exportPicked, pick, preferences, selected, togglePlugin} from "./extensions";
 import {panelMotion} from "./motion";
 import {packageLabel} from "./packages";
-import {GraphWorkspace, toolDemoFor, chooseLocalNode, clearGraphCache, savePreferences, status} from "./session";
+import {GraphWorkspace, toolDemoFor, chooseLocalNode, clearGraphCache, queuePreferences, savePreferences, status} from "./session";
 import {action, bar, caption, checkOption, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
 
 const names = ["Основные", "Вычисления", "Кэш", "Интерфейс", "Плагины"];
@@ -135,7 +135,7 @@ fn limitControl(s: &GraphWorkspace, cache: bool, limit: int): Node {
             accent: accent, track: field, onChange: v => {
                 const gigabytes = values[int(v)];
                 reportFailure(prefs.update(p => { if cache { p.quotaGB = gigabytes; } else { p.memoryGB = gigabytes; } }));
-            }, onCommit: _ => { savePreferences(target); if cache { updateUsage(target); } }}),
+            }, onCommit: _ => { queuePreferences(target); if cache { updateUsage(target); } }}),
         (new Text {width: 52.0, value: toString(limit) + tr(" ГБ"), size: 13.0, align: Align.End, color: secondary}).render(),
     ]}).render();
 }

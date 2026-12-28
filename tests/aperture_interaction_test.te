@@ -245,21 +245,21 @@ test "Manual sky and signal boxes follow reverse drags on the reference image" {
 import {InteractionDelay, postpone, remainingMillis} from "../src/interaction";
 import {setPreviewNavigation, checkDraft, stopGraphWorkspace} from "../src/aperture/session";
 
-test "Bursts wait for quiet, hit a fixed deadline and round up sub-millisecond waits" {
+test "A sustained edit never starts processing and the trailing sample fires once after quiet" {
     let change = new InteractionDelay {};
-    expect(remainingMillis(change, 0, 85, 250)).toBe(0);
-    for (let i = 0; i < 250; i += 1) {
+    expect(remainingMillis(change, 0, 180)).toBe(0);
+    for (let i = 0; i <= 10000; i += 1) {
         const now = u64(i) * 1000000;
         postpone(change, now);
-        expect(remainingMillis(change, now, 85, 250) > 0).toBe(true);
+        expect(remainingMillis(change, now, 180)).toBe(180);
     }
-    expect(remainingMillis(change, 249999999, 85, 250)).toBe(1);
-    expect(remainingMillis(change, 250000000, 85, 250)).toBe(0);
+    expect(remainingMillis(change, 10179999999, 180)).toBe(1);
+    expect(remainingMillis(change, 10180000000, 180)).toBe(0);
     change = new InteractionDelay {};
     postpone(change, 332000000);
     postpone(change, 342000000);
-    expect(remainingMillis(change, 426999999, 85, 250)).toBe(1);
-    expect(remainingMillis(change, 427000000, 85, 250)).toBe(0);
+    expect(remainingMillis(change, 426999999, 85)).toBe(1);
+    expect(remainingMillis(change, 427000000, 85)).toBe(0);
 }
 
 test "Zoom and A/B split gestures do not change the canvas or schedule a graph run" {

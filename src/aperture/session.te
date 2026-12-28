@@ -1,4 +1,4 @@
-import {InteractionDelay, postpone, remainingMillis, InputActivity, inputWait, noteInput, waitForInputPause} from "../interaction";
+import {editPause, InteractionDelay, postpone, remainingMillis, InputActivity, inputWait, noteInput, waitForInputPause} from "../interaction";
 import {tr} from "../localization";
 import {PreviewNav} from "./preview-nav";
 import {ViewportPointer, newViewportPointer} from "../viewport_geometry";
@@ -135,7 +135,6 @@ export struct CanvasScene {
 struct DraftActivity {
     seen: u64 = 0;
     delay: InteractionDelay = new InteractionDelay {};
-    runningSince: u64 = 0;
 }
 
 export struct GridDots {
@@ -149,7 +148,11 @@ export struct GraphWorkspace {
     backdropRevision: Signal<u64>;
     sheetDiagram: Shared<SheetLayer> = share(new SheetLayer {});
     editingDiagram: Store<bool> = store(false);
-    nameEdits: InputActivity = new InputActivity {};
+    inputActivity: InputActivity = new InputActivity {};
+    preferenceTask: Store<Future<null> | null> = store<Future<null> | null>(null);
+    usageTask: Store<Future<null> | null> = store<Future<null> | null>(null);
+    usagePending: Store<bool> = store(false);
+    clearPending: Store<bool> = store(false);
     filePreviewRow: Store<bool> = store(false);
     workers: WorkerPool;
     studio: Studio;
@@ -404,6 +407,8 @@ fn stopPreviewQueue(session: &GraphWorkspace) {
 
 import {discardSlider} from "./slider";
 export fn stopGraphWorkspace(session: &GraphWorkspace) {
+    cancelTask(session.usageTask);
+    if session.preferenceTask.peek() != null { savePreferences(session); }
     cancelTask(session.saveTask);
     flushSaveQueue(session.saves);
     releaseLayer(session.backdrop);
@@ -549,12 +554,18 @@ fn graphCache(session: &GraphWorkspace): Result<string, string> {
     return match folder { entry: TempEntry => canonicalize(entry.path()), null => Err(tr("Кэш недоступен")), };
 }
 
-async fn executeGraph(session: GraphWorkspace, graph: ProcessingGraph, target: int, cache: string, revision: int): null {
+async fn executeGraph(session: GraphWorkspace, target: int, cache: string, revision: int): null {
     await sleep(1);
+    if inputWait(session.inputActivity, monotonicNanos()) > 0 {
+        await ownFuture(waitForInputPause(clone(session.inputActivity)));
+    }
+    if revision != session.revision.peek() { return null; }
+    // Wait before copying the document or serializing its execution plan.
+    const graph = activeGraph(session);
     const initial = session.report.value;
     const progress = clone(session);
     const result = await ownFuture(graphInWorker(clone(session.workers.graph), graph, target, cache, session.studio.prefs.value,
-        clone(session.nameEdits), report => {
+        clone(session.inputActivity), report => {
         if progress.revision.value == revision {
             progress.report.value = mergeGraphReports(report, initial);
             refreshAvailablePreview(progress);
@@ -580,8 +591,7 @@ async fn executeGraph(session: GraphWorkspace, graph: ProcessingGraph, target: i
 }
 
 export fn runGraph(session: &GraphWorkspace, target: int = 0) {
-    const graph = activeGraph(session);
-    if graph.nodes.length == 0 { return; }
+    if fromGraph<bool>(session, graph => graph.nodes.length == 0) { return; }
     // An explicit run supersedes any stale request. Cancellation advances
     // the generation before the new worker can publish its first report.
     if session.currentTask.value != null { cancelGraphRun(session); }
@@ -590,7 +600,7 @@ export fn runGraph(session: &GraphWorkspace, target: int = 0) {
         Ok(cache) => {
             session.notice.value = tr("Пересчёт графа");
             session.revision.value += 1;
-            const task = executeGraph(clone(session), graph, target, cache, session.revision.value);
+            const task = executeGraph(clone(session), target, cache, session.revision.value);
             session.currentTask.value = task;
         },
         Err(error) => { session.notice.value = error; },
@@ -842,6 +852,9 @@ export fn hideToolHint(session: &GraphWorkspace) {
 
 async fn toolPreview(session: GraphWorkspace, artifact: BatchArtifact, kind: string): null {
     await sleep(155);
+    if inputWait(session.inputActivity, monotonicNanos()) > 0 {
+        await ownFuture(waitForInputPause(clone(session.inputActivity)));
+    }
     const digest = artifact.sha256;
     const temporary = match createDirectory(new TempOptions {prefix: "aperture-preview-"}) {
         Ok(folder) => folder,
@@ -912,7 +925,7 @@ fn cancelZoomDelay(session: &GraphWorkspace) {
 
 async fn requestDetail(session: GraphWorkspace): null {
     while true {
-        const delay = read(session.zoomDelay, current => remainingMillis(current, monotonicNanos(), 90, 240));
+        const delay = read(session.zoomDelay, current => remainingMillis(current, monotonicNanos(), 125));
         if delay <= 0 { break; }
         await sleep(delay);
     }
@@ -938,6 +951,10 @@ export fn setPreviewNavigation(session: &GraphWorkspace, next: PreviewNav) {
 async fn previewGraph(session: GraphWorkspace, revision: int): null {
     await sleep(1);
     while revision == session.previewRevision.value {
+        if inputWait(session.inputActivity, monotonicNanos()) > 0 {
+            await ownFuture(waitForInputPause(clone(session.inputActivity)));
+            if revision != session.previewRevision.peek() { return null; }
+        }
         reportFailure(session.previewPending.set(false));
         let desired = desiredPreviews(session);
         const priority = session.compare.peek().mode == "off" ? 1 : 2;
@@ -991,8 +1008,8 @@ async fn previewGraph(session: GraphWorkspace, revision: int): null {
             defer { reportFailure(temporary.cleanup()); }
             const result = await ownFuture(thumbnailsInWorker(clone(session.workers.preview), clone(temporary), clone(jobs)));
             const finished = monotonicNanos();
-            if inputWait(session.nameEdits, finished, finished) > 0 {
-                await ownFuture(waitForInputPause(clone(session.nameEdits), finished));
+            if inputWait(session.inputActivity, finished) > 0 {
+                await ownFuture(waitForInputPause(clone(session.inputActivity)));
             }
             if revision != session.previewRevision.value { return null; }
             match result {
@@ -1163,10 +1180,13 @@ export fn draftSources(session: &GraphWorkspace): DraftSources | null {
 }
 
 async fn renderDraft(session: GraphWorkspace): null {
-    // Reuse this one sleeper while the user is typing or dragging. Upper
-    // bound the delay so long gestures still produce intermediate previews.
+    await sleep(1);
+    // Field edits and raw input can arrive on opposite sides of Draw.
+    // Wait for both to settle before collecting sources or creating a worker.
     while true {
-        const delay = read(session.draftActivity, state => remainingMillis(state.delay, monotonicNanos(), 85, 250));
+        const now = monotonicNanos();
+        const delay = max(inputWait(session.inputActivity, now),
+            read(session.draftActivity, state => remainingMillis(state.delay, now, editPause)));
         if delay <= 0 { break; }
         await sleep(delay);
     }
@@ -1177,6 +1197,13 @@ async fn renderDraft(session: GraphWorkspace): null {
         state.delay = new InteractionDelay {};
     });
     const key = session.draftSignature.peek();
+    if key == session.panel.baseline.peek() {
+        const old = session.draftImage.peek();
+        if old != null { session.draftImage.value = null; reportFailure(old.raster.close()); }
+        session.draftKey.value = key;
+        reportFailure(session.draftTask.set(null));
+        return null;
+    }
     if key == session.draftKey.peek() { reportFailure(session.draftTask.set(null)); return null; }
     let draft = match draftSources(session) {
         value: DraftSources => value,
@@ -1201,10 +1228,13 @@ async fn renderDraft(session: GraphWorkspace): null {
         },
     };
     defer { reportFailure(temporary.cleanup()); }
-    write(session.draftActivity, state => { state.runningSince = monotonicNanos(); });
     const value = await ownFuture(draftInWorker(clone(session.workers.draft), clone(temporary), replace(draft.inputs, []),
         clone(draft.mask), clone(draft.node), isMask, session.studio.prefs.value, draft.connected, session.stf.value));
-    write(session.draftActivity, state => { state.runningSince = u64(0); });
+    // Finish the in-flight command without killing a warm worker on every
+    // pointer change. Discard superseded output before importing its raster.
+    if inputWait(session.inputActivity, monotonicNanos()) > 0 {
+        await ownFuture(waitForInputPause(clone(session.inputActivity)));
+    }
     // Also guard edits not yet seen by the next Draw event.
     if version != session.draftInputs.peek() && draftEnabled(session) {
         write(session.draftActivity, state => {
@@ -1245,17 +1275,12 @@ export fn checkDraft(session: &GraphWorkspace) {
         write(session.draftActivity, state => { state.seen = version; });
         return;
     }
-    const running = write(session.draftActivity, state => {
+    write(session.draftActivity, state => {
         state.seen = version;
         postpone(state.delay, now);
-        return state.runningSince;
     });
     if session.draftError.peek() != "" { session.draftError.value = ""; }
-    if session.draftTask.peek() != null {
-        if running == 0 || elapsedMillis(running, now) < 250.0 { return; }
-        cancelTask(session.draftTask);
-        write(session.draftActivity, state => { state.runningSince = u64(0); });
-    }
+    if session.draftTask.peek() != null { return; }
     session.draftTask.value = renderDraft(clone(session));
 }
 
@@ -1585,7 +1610,7 @@ export fn openNameSheet(session: &GraphWorkspace, kind: &string) {
         const id = fromGraph<int>(session, graph => graph.selected);
         session.filePreviewRow.value = nodePreview(session, id) != null;
     }
-    noteInput(session.nameEdits, monotonicNanos());
+    noteInput(session.inputActivity, monotonicNanos());
     session.notice.value = "";
     session.modal.value = kind;
 }
@@ -2106,7 +2131,23 @@ export fn clearGraphCache(session: &GraphWorkspace) {
     session.notice.value = tr("Кэш сеанса очищен");
 }
 
-export fn savePreferences(session: &GraphWorkspace) => status(session, persist(session.studio.prefs.value));
+export fn savePreferences(session: &GraphWorkspace) {
+    cancelTask(session.preferenceTask);
+    status(session, persist(session.studio.prefs.value));
+}
+
+async fn commitPreferences(s: GraphWorkspace): null {
+    await sleep(1);
+    await ownFuture(waitForInputPause(clone(s.inputActivity)));
+    s.preferenceTask.value = null;
+    savePreferences(s);
+    return null;
+}
+
+export fn queuePreferences(s: &GraphWorkspace) {
+    noteInput(s.inputActivity, monotonicNanos());
+    if s.preferenceTask.peek() == null { s.preferenceTask.value = commitPreferences(clone(s)); }
+}
 
 fn rememberProject(s: &GraphWorkspace, path: &string) {
     s.studio.prefs.value.last = path;

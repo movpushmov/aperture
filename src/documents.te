@@ -54,6 +54,8 @@ export struct OpenDocument {
     caption: Store<string>;
     viewState: Store<ViewState>;
     displayRevision: Store<int>;
+    pendingLevel: Store<float | null> = store<float | null>(null);
+    levelTask: Store<Future<null> | null> = store<Future<null> | null>(null);
 }
 
 export struct Documents { items: OpenDocument[] = []; activeId: string = ""; syncNavigation: bool = false; }
@@ -240,9 +242,16 @@ export fn cancelDocumentJob(doc: &OpenDocument) {
     };
 }
 
+export fn cancelDisplayEdit(doc: &OpenDocument) {
+    const job = doc.levelTask.peek();
+    if job != null { doc.levelTask.value = null; job.cancel(); }
+    if doc.pendingLevel.peek() != null { doc.pendingLevel.value = null; }
+}
+
 export fn closeOpenDocument(doc: &OpenDocument) {
     if doc.closed.value { return; }
     doc.closed.value = true;
+    cancelDisplayEdit(doc);
     cancelDocumentJob(doc);
     clearMaskOverlay(doc);
     reportFailure(doc.image.value.raster.close());
