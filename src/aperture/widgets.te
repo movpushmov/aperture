@@ -4,7 +4,7 @@ import {Store} from "std/reactivity";
 import {VirtualList} from "std/ui/kit/virtual";
 import {monotonicNanos} from "std/time";
 import {Align, Button, Canvas, Column, Font, Icon, Justify, Node, Row, Text, TextInput,
-    TextInputMode, path, rect, strokeRect, styledText} from "std/ui";
+    TextInputMode, path, rect, strokeRect, styledText, withClip} from "std/ui";
 import {TextEditor} from "std/ui/input";
 import {accent, blue, field, ink, muted, paper, secondary, tint} from "./appearance";
 import {RailMotion, hoverAmount, translucent} from "./motion";
@@ -202,22 +202,62 @@ export fn roundPhoto(x: float, y: float, width: float, height: float, radius: fl
     path("M16 16 H0 C8.84 16 16 8.84 16 0 Z", x + width - radius, y + height - radius, scale, color, u32(0), 0.0);
 }
 
-// The native renderer has no CSS shadow property. Draw non-overlapping
-// rounded bands sampled from the Gaussian edge response before the fill.
-// Avoid stacking many nearly transparent fills over the entire workspace.
-export fn panelShadow(c: &Canvas, radius: float, fill: u32, dialog: bool): Result<null, string> {
+// Only the corners depend on radius. The desktop compositor caches a
+// full bitmap per stroked box, so a stack of dialog-sized contours would
+// evict the whole texture cache on every keystroke. Reuse the same small
+// round mask at all four corners and fill the straight runs directly.
+@cfg(os == "macos") { const directShadow = true; } else { const directShadow = false; }
+
+fn shadowBands(c: &Canvas, radius: float, dy: float, spacing: float, shade: float,
+    corner: bool, x: float, y: float) {
     const edge = [0.726, 0.655, 0.579, 0.500, 0.421, 0.345, 0.274, 0.212, 0.159,
         0.115, 0.081, 0.055, 0.036, 0.023, 0.014, 0.008, 0.005];
+    for (let i = 0; i < edge.length; i += 1) {
+        const d = (float(i) - 3.0) * spacing;
+        const r = radius + d;
+        const color = translucent(u32(0), edge[i] * shade);
+        if r < 0.0 || color == 0 { continue; }
+        if directShadow {
+            // Core Graphics strokes the contour without a backing texture.
+            strokeRect(c.x - d, c.y + dy - d, c.width + 2.0 * d, c.height + 2.0 * d, r, spacing, color);
+        } else {
+            if corner {
+                strokeRect(x - r, y - r, 2.0 * r, 2.0 * r, r, spacing, color);
+                continue;
+            }
+            const inset = d + 0.5 * spacing;
+            const width = c.width - 2.0 * radius;
+            const height = c.height - 2.0 * radius;
+            if width > 0.0 {
+                rect(c.x + radius, c.y + dy - inset, width, spacing, 0.0, color);
+                rect(c.x + radius, c.y + dy + c.height + inset - spacing, width, spacing, 0.0, color);
+            }
+            if height > 0.0 {
+                rect(c.x - inset, c.y + radius + dy, spacing, height, 0.0, color);
+                rect(c.x + c.width + inset - spacing, c.y + radius + dy, spacing, height, 0.0, color);
+            }
+        }
+    }
+}
+
+export fn panelShadow(c: &Canvas, radius: float, fill: u32, dialog: bool): Result<null, string> {
     for (let layer = 0; layer < 2; layer += 1) {
         const dy = layer == 0 ? (dialog ? 20.0 : 8.0) : 2.0;
         const spacing = layer == 0 ? (dialog ? 7.0 : 3.0) : 1.0;
         const shade = layer == 0 ? (dialog ? 0.4 : 0.267) : (dialog ? 0.2 : 0.133);
-        for (let i = 0; i < edge.length; i += 1) {
-            const d = (float(i) - 3.0) * spacing;
-            const rounding = radius + d;
-            if rounding < 0.0 { continue; }
-            strokeRect(c.x - d, c.y + dy - d, c.width + 2.0 * d, c.height + 2.0 * d,
-                rounding, spacing, translucent(u32(0), edge[i] * shade));
+        shadowBands(c, radius, dy, spacing, shade, false, 0.0, 0.0);
+        if !directShadow {
+            const extent = radius + 14.0 * spacing;
+            for (let i = 0; i < 4; i += 1) {
+                const left = i % 2 == 0;
+                const top = i < 2;
+                const x = c.x + (left ? radius : c.width - radius);
+                const y = c.y + dy + (top ? radius : c.height - radius);
+                withClip(left ? x - extent : x, top ? y - extent : y, extent, extent, () => {
+                    shadowBands(c, radius, dy, spacing, shade, true, x, y);
+                    return Ok(null);
+                })?;
+            }
         }
     }
     rect(c.x, c.y, c.width, c.height, radius, fill);

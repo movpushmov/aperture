@@ -454,22 +454,32 @@ fn drawCard(canvas: &Canvas, results: &CanvasResults, scene: &CanvasScene, posit
     const fill = photo ? (selection ? u32(0xff203f67) : u32(0xff182d49)) :
         (selection ? u32(0xff562b36) : u32(0xff3c222b));
     const radius = (photo ? 18.0 : 14.0) * scale;
+    // A stack card can be tens of thousands of pixels tall. Its straight
+    // sides are identical at every row. Clip just the chrome, keeping any
+    // artificial corner outside the view, including the widest glow and
+    // shadow. Text, sockets, wires and hit testing still use the real box.
+    const padding = radius + max(24.0, 8.0 * scale);
+    let body = clone(area);
+    if area.height > canvas.height + 2.0 * padding {
+        body.y = max(area.y, canvas.y - padding);
+        body.height = min(area.y + area.height, canvas.y + canvas.height + padding) - body.y;
+    }
     if scale > 0.28 {
         if results.moving {
             // The two visible shadow bands suffice during a wheel gesture.
             // Do not build eight rounded meshes per card at each new scale.
-            strokeRect(area.x, area.y + 3.0, area.width, area.height, radius, 4.0, translucent(u32(0), opacity * 0.062));
-            strokeRect(area.x - 3.0, area.y + 1.0, area.width + 6.0, area.height + 6.0,
+            strokeRect(body.x, body.y + 3.0, body.width, body.height, radius, 4.0, translucent(u32(0), opacity * 0.062));
+            strokeRect(body.x - 3.0, body.y + 1.0, body.width + 6.0, body.height + 6.0,
                 radius + 3.0, 3.0, translucent(u32(0), opacity * 0.030));
-        } else { lift(area, radius, opacity); }
+        } else { lift(body, radius, opacity); }
     }
     if selection || phase == "running" {
         const expand = (3.0 + 3.5 * (selection ? glow : pulse)) * scale;
-        rect(area.x - expand, area.y - expand, area.width + expand * 2.0, area.height + expand * 2.0,
+        rect(body.x - expand, body.y - expand, body.width + expand * 2.0, body.height + expand * 2.0,
             radius + expand, translucent(border, opacity * (0.08 + 0.16 * (selection ? glow : pulse))));
     }
-    rect(area.x, area.y, area.width, area.height, radius, translucent(fill, opacity));
-    strokeRect(area.x, area.y, area.width, area.height, radius, selection ? 1.65 : 1.0, translucent(border, opacity));
+    rect(body.x, body.y, body.width, body.height, radius, translucent(fill, opacity));
+    strokeRect(body.x, body.y, body.width, body.height, radius, selection ? 1.65 : 1.0, translucent(border, opacity));
     if scale < 0.28 { return; }
     const x = area.x + 16.5 * scale;
     const width = area.width - 33.0 * scale;
@@ -932,7 +942,10 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
         }
         if moving { endZoomTiles(); }
         if prefs.minimap {
-            minimap(canvas, data, scene, view, now, reduced, presented ? revision : u64(0));
+            // The minimap has no result labels or thumbnails. A worker
+            // progress update changes the cards, but not the map texture.
+            const fixedMap = scene.dragIndex < 0 && pose.fold == 0.0 && (reduced || now >= scene.appearance.until);
+            minimap(canvas, data, scene, view, now, reduced, fixedMap ? scene.layoutRevision : u64(0));
         }
         return Ok(null);
     });

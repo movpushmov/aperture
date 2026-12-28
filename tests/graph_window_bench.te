@@ -358,13 +358,24 @@ fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compac
     });
 }
 
+@cfg(os == "windows") {
+    import native fn layerCounter(builds: int): u64 from "teyra_ui_native.dll" as "ap_ui_layer_counter";
+    fn reportLayers() {
+        const hits = unsafe layerCounter(0);
+        const builds = unsafe layerCounter(1);
+        eprint("LAYERS hits=" + toString(hits) + " builds=" + toString(builds));
+    }
+} else { fn reportLayers() {} }
+
 fn run(): Result<null, string> {
     configureRuntime()?;
     const image = makeRaster()?;
     defer {const _ = image.close();}
     const s = newGraphWorkspace();
     defer {stopGraphWorkspace(s);}
-    s.reducedMotion.value=true;
+    const focus = benchEnvironment("APERTURE_BENCH_CASE")? ?? "";
+    const animation = benchEnvironment("APERTURE_BENCH_MOTION")? ?? "";
+    s.reducedMotion.value=animation != "1";
     s.studio.prefs.value.grid=1;
     s.studio.prefs.value.minimap=true;
     populate(s,31);
@@ -387,9 +398,12 @@ fn run(): Result<null, string> {
         if e.kind!=EventKind.Draw {return WindowControl.None;}
         const index=write(step,n=>{n+=1;return n-1;});
         const frame=index%26;
-        const group=index/26;
-        if group>=30 {print("DONE "+toString(read(builds,n=>n)));return WindowControl.Close;}
+        const first = focus == "export" ? 22 : focus == "stack" ? 10 : focus == "keys" ? 20 : 0;
+        const end = focus == "export" ? 23 : focus == "stack" ? 12 : 30;
+        const group=first+index/26;
+        if group>=end {reportLayers();print("DONE "+toString(read(builds,n=>n)));return WindowControl.Close;}
         if frame==0 {
+            if group==1 || group==10 || group==11 || group==22 || group==23 { reportLayers(); }
             if group==1 {populate(s,511);}
             write(s.drag,d=>{d=new GraphDrag {};});
             s.nav.value = group==2 ? new GraphNavigation {fold:0.0} :
