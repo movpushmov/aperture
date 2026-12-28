@@ -898,7 +898,9 @@ export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: Fram
     const right = shelfDetails(s, chosen, query, small, body, side, top, h);
     const available = frame.available(width);
     let items = [iconButton(660024, tr("Закрыть библиотеку"), "back", 36.0, () => leavePage(target))];
-    if available >= 520.0 { items.pushMove(caption(tr("Библиотека графов"), 16.0, ink)); }
+    if available >= 520.0 {
+        items.pushMove((new Text {width: 168.0, value: tr("Библиотека графов"), size: 16.0, maxLines: 1, color: ink}).render());
+    }
     items.pushMove(spacer());
     items.pushMove(shelfProject(s, max(100.0, min(254.0, available - 76.0))));
     const topBar = (new Row {width: available, height: frame.height, background: header, padding: frame.padding(),

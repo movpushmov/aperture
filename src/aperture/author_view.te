@@ -11,7 +11,7 @@ import {fileName} from "std/path";
 import {slice, startsWith, indexOf, TextBuilder, toLowerCase, toString, trim} from "std/text";
 import {jsxNode, Align, Button, Column, Custom, Dialog, Font, Node, Popup, Row, UiPoint, Scroll, ScrollAxis, Slider, Text, TextInput, TextInputMode,
     Event, EventKind, UiRenderer, line, path, rect, strokeRect, styledText} from "std/ui";
-import {accent, activeWire, field, green, header, ink, muted, outline, paper, raised, secondary, surface, tint} from "./appearance";
+import {accent, activeWire, blue, field, green, header, ink, muted, outline, paper, raised, secondary, surface, tint} from "./appearance";
 import {supportsImage} from "../plugins/admission";
 import {addControl, removeControl, makePrimary, addPluginStep, addStep, buildNode, changeEditorMode, leavePage, removeStep, selectSource} from "./author";
 import {grid} from "./canvas";
@@ -552,38 +552,65 @@ fn properties(s: &GraphWorkspace, width: float, h: float, group: bool): Node {
     return (new Scroll {key: 640049, width: width, height: h, background: surface, gap: 15.0, padding: 20.0, children: rows}).render();
 }
 
-export fn authorView(s: &GraphWorkspace, width: float, height: float, frame: &FrameLayout): Node {
+fn authorTools(s: &GraphWorkspace, mode: int, width: float, height: float): Node {
     const target = clone(s);
-    const mode = s.studio.mode.value;
-    const group = mode == 0;
     const edit = s.currentCode.value != 0;
     const busy = s.importTask.value != null;
+    const compact = width < 540.0;
+    let headerItems = [iconButton(640001, tr("Отмена"), "back", 36.0, () => leavePage(target))];
+    if (edit && !compact) || (!edit && width >= 780.0) {
+        const titleWidth: float = edit ? min(470.0, width - 420.0) : 142.0;
+        const prefix = edit ? fromGraph<string>(s, graph => graphLabel(graph.title)) + "   /   " : "";
+        const name = clone(s.nodeName);
+        headerItems.pushMove(jsxNode(() => (new Text {value: edit ? prefix + name.value.text() : tr("Новая нода"),
+            width: titleWidth, maxLines: 1, size: 16.0, color: ink}).render()));
+    }
+    if !edit {
+        headerItems.pushMove(spacer());
+        const names = [tr("Конструктор"), "Teyra", "WASM"];
+        const icons = ["layout", "code", "package"];
+        let switches: Node[] = [];
+        for (let i = 0; i < names.length; i += 1) {
+            const index = i;
+            const key = u64(640002) + u64(i);
+            const choose = () => changeEditorMode(target, index);
+            const fill = index == mode ? field : u32(0);
+            if compact {
+                switches.pushMove((new Column {width: 34.0, height: 32.0, background: fill, radius: 8.0,
+                    children: [iconButton(key, names[i], icons[i], 34.0, choose)]}).render());
+            } else {
+                switches.pushMove((new Button {key: key, value: names[i], width: i == 0 ? 136.0 : 78.0, height: 32.0,
+                    size: 13.5, padding: 3.0, align: Align.Center, color: index == mode ? ink : muted,
+                    background: fill, radius: 8.0, onClick: choose}).render());
+            }
+        }
+        headerItems.pushMove((new Row {width: compact ? 114.0 : 304.0, padding: 4.0, gap: 2.0,
+            background: paper, radius: 11.0, children: switches}).render());
+    }
+    headerItems.pushMove(spacer());
+    headerItems.pushMove(iconButton(640048, tr("Экспортировать .anode…"), "output", 32.0, () => buildNode(target, "export")));
+    if edit && !compact { headerItems.pushMove(action(640007, tr("Отмена"), 90.0, () => leavePage(target))); }
+    const save = () => buildNode(target, "save");
+    const label = busy ? tr("Проверка…") : width < 620.0 ? tr("Сохранить") :
+        edit ? tr("Сохранить изменения") : tr("Сохранить в библиотеку");
+    if width < 360.0 {
+        headerItems.pushMove((new Column {width: 36.0, height: 32.0, background: blue, radius: 8.0,
+            children: [iconButton(640005, label, busy ? "clock" : "save", 36.0, save)]}).render());
+    } else {
+        headerItems.pushMove(action(640005, label, width < 620.0 ? 112.0 : 190.0, save, true));
+    }
+    return (new Row {width: width, height: height, padding: min(6.0, (height - 40.0) * 0.5), gap: 8.0,
+        background: header, align: Align.Center, children: headerItems}).render();
+}
+
+export fn authorView(s: &GraphWorkspace, width: float, height: float, frame: &FrameLayout): Node {
+    const mode = s.studio.mode.value;
+    const group = mode == 0;
     const w = max(862.0, width);
     const toolbarHeight = max(40.0, frame.height);
     const h = height - toolbarHeight;
     const available = frame.available(width);
-    const headerWidth = max(edit ? 540.0 : 780.0, available);
-    const titleWidth: float = min(470.0, headerWidth - 420.0);
-    const prefix = edit ? fromGraph<string>(s, graph => graphLabel(graph.title)) + "   /   " : "";
-    const name = clone(s.nodeName);
-    let headerItems = [iconButton(640001, tr("Отмена"), "back", 36.0, () => leavePage(target)),
-        jsxNode(() => (new Text {value: edit ? prefix + name.value.text() : tr("Новая нода"),
-            width: edit ? titleWidth : 142.0, size: 16.0, color: ink}).render()), spacer()];
-    const names = [tr("Конструктор"), "Teyra", "WASM"];
-    if !edit {
-        let switches: Node[] = [];
-        for (let i = 0; i < names.length; i += 1) {
-            const index = i;
-            switches.pushMove((new Button {key: u64(640002) + u64(i), value: names[i], width: i == 0 ? 136.0 : 78.0, height: 32.0,
-                size: 13.5, padding: 3.0, align: Align.Center, color: index == mode ? ink : muted, background: index == mode ? field : u32(0),
-                radius: 8.0, onClick: () => changeEditorMode(target, index)}).render());
-        }
-        headerItems.pushMove((new Row {width: 304.0, padding: 4.0, gap: 2.0, background: paper, radius: 11.0, children: switches}).render());
-    }
-    headerItems.pushMove(spacer());
-    headerItems.pushMove(iconButton(640048, tr("Экспортировать .anode…"), "output", 32.0, () => buildNode(target, "export")));
-    if edit { headerItems.pushMove(action(640007, tr("Отмена"), 90.0, () => leavePage(target))); }
-    headerItems.pushMove(action(640005, busy ? tr("Проверка…") : edit ? tr("Сохранить изменения") : tr("Сохранить в библиотеку"), 190.0, () => buildNode(target, "save"), true));
+    const headerWidth = max(270.0, available);
     const right = w <= 1040.0 ? 264.0 : group ? min(384.0, max(304.0, w * 0.2325)) : min(384.0, max(320.0, w * 0.25));
     const left = group ? (w <= 1040.0 ? 188.0 : min(264.0, max(204.0, w * 0.165))) : 0.0;
     const center = w - right - left;
@@ -594,8 +621,7 @@ export fn authorView(s: &GraphWorkspace, width: float, height: float, frame: &Fr
     }
     else { columns.pushMove(codePanel(s, center, h)); }
     columns.pushMove(properties(s, right, h, group));
-    const topBar = (new Row {width: headerWidth, height: toolbarHeight, padding: min(6.0, (toolbarHeight - 40.0) * 0.5), gap: 8.0,
-        background: header, align: Align.Center, children: headerItems}).render();
+    const topBar = authorTools(s, mode, headerWidth, toolbarHeight);
     const content = panelMotion("author-mode", toString(mode), bar(columns, 0.0));
     let layers = [
         framedToolbar(frame, fitRow(640051, topBar, available, headerWidth, toolbarHeight), width, toolbarHeight, header),
