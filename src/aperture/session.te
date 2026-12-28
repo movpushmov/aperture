@@ -43,7 +43,7 @@ import {SourceInput, SourceScan, scanSources, orderChannels, canStack, suggested
 import {Socket, Link} from "./wiring";
 import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
     ProcessingGraph, arrangeGraph, blankGraph, blankProject, connectGraph, disconnectGraph, graphInput, groupMembers, parameterValues, stepSettings,
-    maskResult, producesMask, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
+    maskResult, producesMask, requiresMask, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
     removeGraphNode, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
 import {FoldOffset, FocusLayout, CameraMotion, GraphAppearance, cameraMoving} from "./graph_motion";
 import {suggestedImageName} from "./image_export";
@@ -444,7 +444,7 @@ fn stopPreviewQueue(session: &GraphWorkspace) {
     cancelZoomDelay(session);
 }
 
-import {discardSlider} from "./slider";
+import {discardSlider, flushSlider} from "./slider";
 export fn stopGraphWorkspace(session: &GraphWorkspace) {
     cancelTask(session.usageTask);
     cancelTask(session.deviceTask);
@@ -631,6 +631,11 @@ async fn executeGraph(session: GraphWorkspace, target: int, cache: string, revis
             // branch to merge. A cached run usually has all its textures too.
             if complete { session.report.value = report; }
             else { session.report.value = mergeGraphReports(report, initial); }
+            // A draft may have run before the newly connected source was
+            // ready. Retry it through the regular input debounce just once.
+            if draftEnabled(session) && session.draftKey.peek() == "inputs-changed" {
+                write(session.draftActivity, state => { state.seen = 0; });
+            }
             if cached && session.previewNav.peek().factor <= 1.0 { refreshAvailablePreview(session); }
             else { refreshGraphPreview(session); }
         },
@@ -1221,7 +1226,7 @@ fn collectDraft(graph: &ProcessingGraph, report: &GraphReport | null): DraftSour
     if inputs.length == 0 { return null; }
     const maskEdge = inputEdge(graph, node.id, "mask", 0);
     const mask: BatchArtifact | null = maskEdge == null ? null : graphResult(report, maskEdge.from, edgeOutput(maskEdge))?.artifact;
-    if maskEdge != null && mask == null { return null; }
+    if mask == null && (maskEdge != null || requiresMask(node.kind)) { return null; }
     return new DraftSources {node: clone(node), inputs: inputs, mask: mask, connected: connected};
 }
 
@@ -1399,6 +1404,20 @@ export fn dismissGraphParameters(session: &GraphWorkspace) {
     syncParameters(session);
 }
 
+// Changing a wire replaces the preview sources, not the values the user
+// is editing. Keep Cancel tied to the last committed settings.
+fn inputsChanged(session: &GraphWorkspace, id: int) {
+    if session.panel.node.peek() == id {
+        flushSlider(session.studio.slider);
+        if pendingParameters(session) {
+            clearDraft(session);
+            session.draftKey.value = "inputs-changed";
+            return;
+        }
+    }
+    syncParameters(session);
+}
+
 export fn moveGraphNode(session: &GraphWorkspace, id: int, x: float, y: float) {
     const at = fromGraph<int>(session, graph => nodeIndex(graph, id));
     if at < 0 { return; }
@@ -1436,7 +1455,7 @@ export fn rewireGraph(session: &GraphWorkspace, from: int, to: int, port: &strin
             const interrupted = session.currentTask.value != null;
             invalidateLane(session, graph, to, lane);
             publishGraph(session, graph, true, true);
-            syncParameters(session);
+            inputsChanged(session, to);
             if pending == "" || interrupted { runGraph(session); }
             else {
                 session.notice.value = tr("Подключите входы ") + pending;
@@ -1457,7 +1476,7 @@ export fn cutGraphInput(session: &GraphWorkspace, id: int, port: &string, lane: 
     const at = nodeIndex(graph, id);
     const ready = at >= 0 && missingInputs(graph, graph.nodes[at], lane) == "";
     publishGraph(session, graph, true, true);
-    syncParameters(session);
+    inputsChanged(session, id);
     if ready || interrupted {
         runGraph(session);
         return;
@@ -1522,19 +1541,25 @@ fn insertGraphNode(session: &GraphWorkspace, node: GraphNode): Result<null, stri
     const ports = imagePorts(addition.kind, addition.slots);
     const composite = multiInput(addition.kind);
     const kind = addition.kind;
+    const mask = parent != 0 && requiresMask(kind) && producesMask(graph.nodes[selected]);
     appendOperation(graph, addition);
-    if parent != 0 && (!composite || kind == "align" || kind == "snr") { connectGraph(graph, parent, id, ports[0])?; }
+    if parent != 0 && (!composite || kind == "align" || kind == "snr") {
+        connectGraph(graph, parent, id, mask ? "mask" : ports[0])?;
+    }
     graph.selected = id;
     validateGraph(graph)?;
     // A disconnected addition cannot invalidate any running branch.
-    if parent != 0 && !composite { cancelGraphRun(session); }
+    const pending = requiresMask(kind) ? missingInputs(graph, graph.nodes[nodeIndex(graph, id)], 0) : "";
+    const ready = parent != 0 && !composite && pending == "";
+    if ready { cancelGraphRun(session); }
     publishGraph(session, graph, true);
     hideToolHint(session);
     session.modal.value = "";
     session.nav.value = new GraphNavigation {};
     syncParameters(session);
     openGraphParameters(session, id);
-    if parent != 0 && !composite { runGraph(session); }
+    if ready { runGraph(session); }
+    else if pending != "" { session.notice.value = tr("Подключите входы ") + pending; }
     else { session.notice.value = tr("Перетащите связь от изображения ко входу операции"); }
     return Ok(null);
 }
@@ -1646,6 +1671,7 @@ fn readParameters(session: &GraphWorkspace): Result<NodeSettings, string> {
 }
 
 fn updateParameters(session: &GraphWorkspace): Result<null, string> {
+    flushSlider(session.studio.slider);
     let args: string[] = [];
     const editors = session.fields.value;
     for (let i = 0; i < editors.length; i += 1) { args.push(editors[i].input.value); }
@@ -1659,6 +1685,17 @@ export fn commitGraphParameters(session: &GraphWorkspace) {
         Ok(_) => hideParameters(session.panel),
         Err(error) => { session.draftError.value = error; session.notice.value = error; },
     };
+}
+
+// Explicit saves include the form visible at submission. Autosave, Cancel
+// and closing the name sheet without submitting leave drafts untouched.
+export fn prepareProjectSave(session: &GraphWorkspace): Result<null, string> {
+    const owner = session.panel.node.peek();
+    if owner == 0 { return Ok(null); }
+    flushSlider(session.studio.slider);
+    if !pendingParameters(session) { return Ok(null); }
+    if fromGraph<int>(session, graph => graph.selected) != owner { return Err(tr("Выберите ноду")); }
+    return updateParameters(session);
 }
 
 export fn restoreGraphParameters(session: &GraphWorkspace, revision: &NodeRevision) =>
@@ -1676,6 +1713,7 @@ export fn openNameSheet(session: &GraphWorkspace, kind: &string) {
 }
 
 export fn startImageExport(session: &GraphWorkspace) {
+    flushSlider(session.studio.slider);
     if pendingParameters(session) {
         session.menu.value = GraphMenu.Closed;
         session.modal.value = "";
@@ -1837,6 +1875,7 @@ async fn runSaveQueue(s: GraphWorkspace): null {
 // Even a tiny project may live on a slow volume. Coalesce identical
 // shortcuts here and leave encoding, validation and staging to the file lane.
 fn queueProjectSave(s: &GraphWorkspace, path: &string, createOnly: bool = false): Result<null, string> {
+    prepareProjectSave(s)?;
     const file = endsWith(path, projectExtension) ? path : path + projectExtension;
     const revision = s.book.revision.peek();
     fromBook<Result<null, string>>(s, book => enqueueSave(s.saves, file, revision, book.projects[book.active].project, createOnly))?;

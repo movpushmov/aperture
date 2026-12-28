@@ -5,6 +5,13 @@ import {SliderSample, frameSlider, flushSlider, discardSlider} from "../src/aper
 import {ghsPanel} from "../src/aperture/ghs-panel";
 import {newGraphWorkspace, stopGraphWorkspace, syncParameters, toneControls} from "../src/aperture/session";
 import {currentGhs, readToneNumbers, resetToneEditor} from "../src/aperture/tone-state";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {createDirectory, TempOptions} from "std/fs/temp";
+import {join} from "std/path";
+import {loadGraphProject, saveGraphProject, GraphNode, NodeSettings, ProcessingGraph} from "../src/aperture/graph";
+import {parameterWindow} from "../src/aperture/inspector";
+import {GraphWorkspace, activeGraphTab, addTool, openGraphParameters, commitGraphParameters,
+    dismissGraphParameters, pendingParameters, prepareProjectSave, publishGraph, rewireGraph, cutGraphInput} from "../src/aperture/session";
 
 fn takeSlider(node: &Node): Slider => match &node {
     Node.Slider(control) => clone(control),
@@ -55,6 +62,95 @@ fn ghsSlider(row: &Node): Slider => match &row {
     Node.Row(content) => takeSlider(content.children[1]),
     _ => panic("Expected GHS controls"),
 };
+
+fn findControl(rows: &Node[], key: u64): Slider | null {
+    for (let i = 0; i < rows.length; i += 1) {
+        const found: Slider | null = match &rows[i] {
+            Node.Slider(s) => s.key == key ? clone(s) : null,
+            Node.Dialog(dialog) => findControl(dialog.children, key),
+            Node.Shared(layer) => findControl([layer.child()], key),
+            Node.Scroll(scroll) => findControl(scroll.children, key),
+            Node.Column(column) => findControl(column.children, key),
+            Node.Row(row) => findControl(row.children, key),
+            _ => null,
+        };
+        if found != null { return found; }
+    }
+    return null;
+}
+
+fn blurSlider(session: &GraphWorkspace): Slider {
+    const control = findControl([parameterWindow(session, 1000.0, 800.0, 45.0)], 610242);
+    if control == null { panic("Missing mask radius control"); }
+    return control;
+}
+
+test "Apply keeps the last mask radius before the next draw, in history and on disk" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-radius-"})?;
+    defer { const _ = temp.cleanup(); }
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    addTool(session, "range-mask");
+    const blur = blurSlider(session);
+    commit(blur, 3.5);
+    expect(blurSlider(session).value).toBe(3.5);
+    blur.onChange(4.5);
+    blur.onChange(6.5);
+    commitGraphParameters(session);
+    openGraphParameters(session, 1);
+    expect(blurSlider(session).value).toBe(6.5);
+    commit(blurSlider(session), 0.0);
+    commitGraphParameters(session);
+    const file = join(temp.path(), "mask.aperture-project")?;
+    saveGraphProject(file, activeGraphTab(session).project, AtomicWriteMode.CreateNew)?;
+    const project = loadGraphProject(file)?;
+    const node = &project.graphs[0].nodes[0];
+    expect(node.settings.radius).toBe(0.0);
+    const history = node.history ?? [];
+    expect(history.length).toBe(2);
+    expect(history[1].settings.radius).toBe(6.5);
+}
+
+test "Wiring the open mask keeps a blur draft while Cancel restores the saved value" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const temp = createDirectory(new TempOptions {prefix: "aperture-rewire-"})?;
+    defer { const _ = temp.cleanup(); }
+    const source = new GraphNode {id: 1, title: "Test", kind: "source", path: join(temp.path(), "fixture.fits")?, settings: new NodeSettings {}};
+    publishGraph(session, new ProcessingGraph {title: "Mask", nodes: [source], edges: []}, false);
+    addTool(session, "soften-mask");
+    const initial = blurSlider(session).value;
+    commit(blurSlider(session), 7.5);
+    expect(pendingParameters(session)).toBe(true);
+    rewireGraph(session, 1, 2, "image", 0, 0);
+    expect(blurSlider(session).value).toBe(7.5);
+    cutGraphInput(session, 2, "image", 0);
+    expect(blurSlider(session).value).toBe(7.5);
+    dismissGraphParameters(session);
+    openGraphParameters(session, 2);
+    expect(blurSlider(session).value).toBe(initial);
+}
+
+test "Explicit project save includes the pending radius once without closing the editor" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const kinds = ["star-mask", "remove-stars", "soften-mask", "range-mask"];
+    for (let i = 0; i < kinds.length; i += 1) {
+        addTool(session, kinds[i]);
+        const id = session.panel.node.peek();
+        blurSlider(session).onChange(2.5);
+        prepareProjectSave(session)?;
+        expect(session.panel.node.peek()).toBe(id);
+        expect(pendingParameters(session)).toBe(false);
+        prepareProjectSave(session)?;
+        dismissGraphParameters(session);
+        openGraphParameters(session, id);
+        expect(blurSlider(session).value).toBe(2.5);
+        const graph = activeGraphTab(session).project.graphs[0];
+        const revision = graph.nodes[id - 1].history ?? [];
+        expect(revision.length).toBe(1);
+    }
+}
 
 test "GHS refreshes numeric fields at draw and never transfers queued edits to a new selection" {
     const session = newGraphWorkspace();

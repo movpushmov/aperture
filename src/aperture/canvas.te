@@ -18,7 +18,7 @@ import {portTint, activeWire, accent, amber, fault, field, green, ink, muted, ou
 import {iconPath, roundPhoto} from "./widgets";
 import {Socket, Link, linkEdge, linkProblem, portX, portY, sameSocket, socketAt, socketName} from "./wiring";
 import {sourceDisplay} from "./sources";
-import {expandedCard, inputPorts, stackRows, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, multiInput, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
+import {expandedCard, inputPorts, stackRows, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, namedInputs, requiresMask, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
 import {cameraMoving, CameraPose, FoldOffset, focusLayout, focusMember, projectFocus, projectRows, advanceCamera, edgeAppearance, nodeAppearance, updateGraphAppearance} from "./graph_motion";
 import {elapsedMillis, nodeSelectMillis, processingWave, smoothStep, translucent} from "./motion";
 import {ImageView} from "std/ui/image";
@@ -268,6 +268,7 @@ fn reversedPorts(graph: &ProcessingGraph, index: &CanvasIndex, boxes: &UiRect[] 
 export fn nodeSummary(node: &GraphNode): string {
     if node.kind == "source" { return sourceDisplay(node); }
     if node.kind == "image" { return tr("Обработанный снимок"); }
+    if requiresMask(node.kind) { return tr("Кадр") + " × " + tr("Маска"); }
     if node.settings.tones != null { return node.kind == "stretch" ? tr("Уровни каналов") : tr("Кривые каналов"); }
     if node.kind == "snr" { return tr("Веса SNR²"); }
     if node.kind == "ghs" { return tr("Гиперболическое"); }
@@ -302,6 +303,7 @@ fn port(x: float, y: float, color: u32, opacity: float, mask: bool) {
 }
 
 fn readout(node: &GraphNode): string {
+    if requiresMask(node.kind) { return ""; }
     if node.kind == "deconvolution" { return toString(node.settings.iterations) + tr(" ит."); }
     if node.kind == "soften-mask" { return numberText(node.settings.radius) + " px"; }
     if node.kind == "plugin" || (node.kind == "custom" && (node.settings.value < -1.0 || node.settings.value > 1.0)) {
@@ -365,10 +367,10 @@ fn drawSockets(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasScene, po
         const name = dynamic ? "F" + toString(j + 1) : names[j];
         const py = dynamic ? start + step * float(j) : area.y + area.height * portY(node, 0, name);
         const branch = name == "mask";
-        const tint = branch || multiInput(node.kind) ? portTint(name) : normal;
+        const tint = branch || namedInputs(node.kind) ? portTint(name) : normal;
         const empty = dynamic ? stack[j] < 0 : !occupiedPort(graph, scene.index, position, name);
         markSocket(new Socket {id: node.id, port: name}, link, input, py, tint, opacity, branch, empty);
-        if multiInput(node.kind) {
+        if namedInputs(node.kind) {
             const x = reverse ? input - 58.0 * scale : input + 16.0 * scale;
             styledText(portLabel(name), x, py - 7.5 * scale, 42.0 * scale, 12.5 * scale, translucent(tint, opacity),
                 1, 1, reverse ? Align.End : Align.Start);
@@ -379,7 +381,8 @@ fn drawSockets(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasScene, po
         const y = area.y + area.height * portY(node, i, "");
         const chosen = i == shownLane(node);
         if expandedCard(node) {
-            const title = count > 1 ? outputName(node, i) : node.kind == "mix" ? signalValue(node.kind, node.settings.value) : (node.kind == "align" || node.kind == "snr") ? tr("Кадр") : "RGB";
+            const title = count > 1 ? outputName(node, i) : node.kind == "mix" ? signalValue(node.kind, node.settings.value) :
+                requiresMask(node.kind) ? tr("Результат") : (node.kind == "align" || node.kind == "snr") ? tr("Кадр") : "RGB";
             if chosen && count > 1 {
                 rect(area.x + 12.0 * scale, y - 13.0 * scale, area.width - 24.0 * scale, 26.0 * scale,
                     7.0 * scale, translucent(0xff713b46, opacity * 0.78));
@@ -793,7 +796,7 @@ fn wireLayout(graph: &ProcessingGraph, index: &CanvasIndex): SceneWire[] {
         wires.pushMove(new SceneWire {
             fromY: portY(graph.nodes[source], edgeOutput(edge), ""),
             toY: portY(target, edgeInput(edge), edge.port),
-            tint: multiInput(target.kind) ? portTint(edge.port) : u32(0),
+            tint: namedInputs(target.kind) ? portTint(edge.port) : u32(0),
             mask: edge.port == "mask" || (target.kind == "image" && producesMask(target))
         });
     }

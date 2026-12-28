@@ -4,7 +4,7 @@ import {toString} from "std/text";
 import {clone} from "std/memory";
 import {UiRect} from "std/ui";
 import {GraphEdge, GraphNode, ProcessingGraph, acceptsNodeMask, cardHeightFor, checkConnection, availableImages,
-    graphInput, imagePorts, inputPorts, stackRows, stackSlot, isImage, multiInput, nodeIndex, portLabel, producesMask} from "./graph";
+    graphInput, imagePorts, inputPorts, stackRows, stackSlot, isImage, namedInputs, nodeIndex, portLabel, producesMask} from "./graph";
 
 // Only the reusable output of an image and the declared inputs of an
 // operation are interactive. Producer links are immutable.
@@ -23,14 +23,14 @@ export fn sameSocket(a: &Socket, b: &Socket): bool => a.id == b.id && a.lane == 
 export fn portY(node: &GraphNode, slot: int, name: &string): float {
     if name == "" {
         if node.kind == "remove-stars" { return slot == 0 ? 0.477 : 0.777; }
-        return multiInput(node.kind) ? 0.60 : 0.5;
+        return namedInputs(node.kind) ? 0.60 : 0.5;
     }
     if node.kind == "snr" {
         const n = stackSlot(name, node.slots);
         if n == 0 { return 0.5; }
         return (49.0 + 26.0 * float(n - 1)) / cardHeightFor(node);
     }
-    if multiInput(node.kind) {
+    if namedInputs(node.kind) {
         const ports = inputPorts(node);
         for (let i = 0; i < ports.length; i += 1) {
             if ports[i] == name { return (49.0 + 26.0 * float(i)) / cardHeightFor(node); }

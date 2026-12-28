@@ -225,6 +225,28 @@ test "adding a reference node preserves the running generation and selects the r
     expect(session.revision.value).toBe(revision);
 }
 
+test "Apply Mask starts from either selected result and never queues a one-input job" {
+    const session = newGraphWorkspace();
+    defer { stopGraphWorkspace(session); }
+    const revision = session.revision.peek();
+    addTool(session, "range-mask");
+    selectGraphNode(session, 2);
+    addTool(session, "apply-mask");
+    const first = activeGraph(session);
+    expect(graphInput(first, 3, "mask")).toBe(2);
+    expect(graphInput(first, 3, "image")).toBe(0);
+    expect(session.panel.node.peek()).toBe(3);
+    expect(session.revision.peek()).toBe(revision);
+    selectGraphNode(session, 4);
+    addTool(session, "apply-mask");
+    const second = activeGraph(session);
+    expect(graphInput(second, 5, "image")).toBe(4);
+    expect(graphInput(second, 5, "mask")).toBe(0);
+    session.report.value = new GraphReport {results: [available(4)], total: 1, finished: 1};
+    expect(draftSources(session) == null).toBe(true);
+    expect(session.revision.peek()).toBe(revision);
+}
+
 test "a curve drag invalidates the preview signature but cancellation restores the stored map" {
     const session = newGraphWorkspace();
     addTool(session, "curves");
@@ -245,7 +267,32 @@ test "a curve drag invalidates the preview signature but cancellation restores t
 import {clone, read, share, write} from "std/memory";
 import {indexOf} from "std/text";
 import {PreviewScale} from "../src/aperture/preview_scale";
-import {evaluationPayload, graphMessage, GraphPreview, PreviewInfo, takePreviewPath, progressDue} from "../src/aperture/worker";
+import {evaluationPayload, graphMessage, GraphPreview, PreviewInfo, takePreviewPath, progressDue, scaleMaskDraft} from "../src/aperture/worker";
+import {FitsReadPlan} from "../src/fits";
+import {parseRangeMask} from "../src/range_mask";
+
+test "Mask preview scales original pixel radii without changing the saved recipe or threshold" {
+    const fitted = new FitsReadPlan {sourceWidth: 2880, sourceHeight: 4320, edge: 720, scale: 75};
+    const binned = new FitsReadPlan {sourceWidth: 1441, sourceHeight: 1440, edge: 720};
+    const kinds = ["range-mask", "soften-mask", "remove-stars", "star-mask"];
+    for (let i = 0; i < kinds.length; i += 1) {
+        const node = new GraphNode {id: 1, title: "Test", kind: kinds[i], settings: new NodeSettings {value: 0.25, radius: 6.0}};
+        let draft = clone(node);
+        scaleMaskDraft(draft, fitted, 360, 540)?;
+        expect(draft.settings.radius).toBe(0.75);
+        expect(draft.settings.value).toBe(0.25);
+        expect(node.settings.radius).toBe(6.0);
+        let bins = clone(node);
+        scaleMaskDraft(bins, binned, 481, 480)?;
+        expect(bins.settings.radius).toBe(2.0);
+    }
+    let advanced = new GraphNode {id: 2, title: "Range", kind: "builtin", command: "range-mask",
+        arguments: ["0.25", "0.66", "0.05", "4.0"], settings: new NodeSettings {}};
+    scaleMaskDraft(advanced, fitted, 360, 540)?;
+    const range = parseRangeMask(advanced.arguments ?? [], 0)?;
+    expect(range.sigma).toBe(0.5);
+    expect(range.feather).toBe(0.05);
+}
 
 test "Graph jobs validate revisions but send only the live graph without discarding the project history" {
     const session = newGraphWorkspace();

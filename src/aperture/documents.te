@@ -10,7 +10,7 @@ import {endsWith, fromUtf8, toLowerCase, toString, utf8} from "std/text";
 import {batchSubdirectory} from "../batch_cache";
 import {batchJson, parseBatchJson} from "../batch_manifest";
 import {Member, packFiles, unpackFiles} from "./archives";
-import {GraphProject, ProcessingGraph, blankGraph, upgradeGraph, upgradeProject, loadGraphProject, maximumProjectBytes, validateGraph, validateGraphProject} from "./graph";
+import {GraphProject, ProcessingGraph, blankGraph, upgradeGraph, upgradeProject, upgradeToolResults, loadGraphProject, maximumProjectBytes, validateGraph, validateGraphProject} from "./graph";
 import {starterGraphs} from "./graph_presets";
 import {dataRoot} from "./studio_state";
 
@@ -26,6 +26,7 @@ export fn templateGraph(graph: &ProcessingGraph, keepPreview: bool): Result<Proc
         if graph.nodes[i].kind == "output" { legacy = true; break; }
     }
     let copy = legacy ? upgradeGraph(graph)? : clone(graph);
+    upgradeToolResults(copy);
     let inputs = 0;
     let outputs = 0;
     for (let i = 0; i < copy.nodes.length; i += 1) {

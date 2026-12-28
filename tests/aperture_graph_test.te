@@ -14,6 +14,9 @@ import {GraphEdge, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeSetti
 import {starterGraphs} from "../src/aperture/graph_presets";
 import {readTemplate, saveTemplate} from "../src/aperture/documents";
 import {runOperation, validateNodeCode} from "../src/aperture/operations";
+import {NamedImage} from "../src/image_views";
+import {processGraphFrame} from "../src/aperture/evaluate";
+import {availableImages, disconnectGraph, groupStep, inputPorts, missingInputs, producesMask, upgradeProject} from "../src/aperture/graph";
 
 fn operation(id: int, kind: &string): GraphNode =>
     new GraphNode {id: id, kind: kind, title: kind, settings: new NodeSettings {}};
@@ -87,6 +90,111 @@ fn artifact(report: &GraphReport, id: int): Result<BatchArtifact, string> {
     return match &row.artifact {
         output: BatchArtifact => Ok(clone(output)), null => Err(row.detail),
     };
+}
+
+test "An explicit mask multiplies once and an optional mask protects the original frame" {
+    const frame = new Image {width: 3, height: 1, channels: 1, samples: [-0.5, 0.75, 2.0]};
+    const weights = [new NamedImage {id: "Mask", image: new Image {width: 3, height: 1, channels: 1, samples: [0.0, 0.5, 1.0]}}];
+    const direct = operation(1, "apply-mask");
+    expect(runOperation(direct, frame, [])).toBeErr();
+    expect(processGraphFrame(direct, clone(frame), [])).toBeErr();
+    const preview = processGraphFrame(direct, clone(frame), clone(weights))?;
+    const standalone = runOperation(direct, frame, weights)?;
+    expect(preview.samples[0]).toBe(f32(0.0));
+    expect(preview.samples[1]).toBe(f32(0.375));
+    expect(preview.samples[2]).toBe(f32(2.0));
+    expect(standalone.samples[1]).toBe(preview.samples[1]);
+    let gain = operation(2, "exposure");
+    gain.settings.value = 0.625;
+    const protected = processGraphFrame(gain, clone(frame), clone(weights))?;
+    expect(protected.samples[0]).toBe(f32(-0.5));
+    expect(protected.samples[1]).toBe(f32(1.125));
+    expect(protected.samples[2]).toBe(f32(4.0));
+    expect(frame.samples[1]).toBe(f32(0.75));
+    expect(weights[0].image.samples[1]).toBe(f32(0.5));
+}
+
+test "Advanced Range Mask results from v2 projects are reusable without changing their arguments or original edges" {
+    let graph = new ProcessingGraph {title: "Advanced", nodes: [], edges: []};
+    let range = operation(1, "builtin");
+    range.title = "My range";
+    range.command = "range-mask";
+    range.arguments = ["0.25", "0.75", "0.02", "1.25", "luminance", "binary", "normal"];
+    const mask = appendOperation(graph, clone(range));
+    expect(producesMask(graph.nodes[1])).toBe(true);
+    appendOperation(graph, operation(3, "curves"));
+    connectGraph(graph, mask, 3, "image")?;
+    graph.nodes[1].command = "";
+    const project = upgradeProject(new GraphProject {version: 2, title: "Test", graphs: [graph]})?;
+    let restored = clone(project.graphs[0]);
+    expect(restored.nodes[0].title).toBe("My range");
+    expect(producesMask(restored.nodes[1])).toBe(true);
+    expect(graphInput(restored, 3, "image")).toBe(mask);
+    expect(producesMask(restored.nodes[3])).toBe(false);
+    expect((restored.nodes[0].arguments ?? [])[3]).toBe("1.25");
+    appendOperation(restored, operation(5, "apply-mask"));
+    connectGraph(restored, mask, 5, "mask")?;
+    connectGraph(restored, 4, 5, "image")?;
+    validateGraph(restored)?;
+}
+
+test "A required mask waits for both inputs, fans out to protected edits and invalidates dependent cache entries" {
+    const temp = createDirectory(new TempOptions {prefix: "aperture-mask-graph-"})?;
+    defer { const _ = temp.cleanup(); }
+    const file = join(temp.path(), "frame.fits")?;
+    saveFits(file, sampleImage(), AtomicWriteMode.CreateNew)?;
+    const cache = openBatchCache(canonicalize(temp.path())?)?;
+    let graph = new ProcessingGraph {title: "Masks", nodes: [newSourceNode(1, file, 0)?], edges: []};
+    let range = operation(2, "range-mask");
+    range.settings.radius = 0.0;
+    const mask = appendOperation(graph, range);
+    connectGraph(graph, 1, 2, "image")?;
+    const direct = operation(4, "apply-mask");
+    const result = appendOperation(graph, clone(direct));
+    const ports = inputPorts(direct);
+    expect(ports.length).toBe(2);
+    expect(ports[0]).toBe("image");
+    expect(ports[1]).toBe("mask");
+    expect(groupStep("apply-mask", "")).toBe(false);
+    expect(producesMask(graph.nodes[4])).toBe(false);
+    connectGraph(graph, 1, 4, "image")?;
+    expect(missingInputs(graph, direct, 0) != "").toBe(true);
+    const candidates = availableImages(graph, 4, "mask", 0)?;
+    expect(candidates.length).toBe(1);
+    expect(graph.nodes[candidates[0]].id).toBe(mask);
+    expect(connectGraph(graph, 1, 4, "mask")).toBeErr();
+    const editing = evaluateGraph(graph, 0, cache, _r => Ok(null), null, 1, true, -1, null, true)?;
+    expect(editing.failed).toBe(0);
+    expect(editing.waiting).toBe(2);
+    const strict = evaluateGraph(graph, result, cache, _r => Ok(null))?;
+    expect(strict.failed > 0).toBe(true);
+    expect(artifact(strict, result)).toBeErr();
+    connectGraph(graph, mask, 4, "mask")?;
+    expect(missingInputs(graph, direct, 0)).toBe("");
+    let gain = operation(6, "exposure");
+    gain.settings.value = 0.625;
+    const edited = appendOperation(graph, gain);
+    connectGraph(graph, 1, 6, "image")?;
+    connectGraph(graph, mask, 6, "mask")?;
+    const first = evaluateGraph(graph, 0, cache, _r => Ok(null))?;
+    expect(first.failed).toBe(0);
+    const cut = loadBatchArtifact(artifact(first, result)?)?;
+    const corrected = loadBatchArtifact(artifact(first, edited)?)?;
+    expect(cut.samples[0]).toBe(f32(0.0));
+    expect(cut.samples[4]).toBe(f32(1.0));
+    expect(corrected.samples[0]).toBe(f32(-0.5));
+    expect(corrected.samples[4]).toBe(f32(2.0));
+    graph.nodes[1].settings.radius = 1.5;
+    const second = evaluateGraph(graph, 0, cache, _r => Ok(null))?;
+    expect(second.failed).toBe(0);
+    expect(artifact(first, mask)?.sha256 != artifact(second, mask)?.sha256).toBe(true);
+    expect(artifact(first, result)?.sha256 != artifact(second, result)?.sha256).toBe(true);
+    expect(artifact(first, edited)?.sha256 != artifact(second, edited)?.sha256).toBe(true);
+    const again = evaluateGraph(graph, 0, cache, _r => Ok(null))?;
+    expect(again.reused).toBe(again.total);
+    disconnectGraph(graph, 6, "mask", 0);
+    const plain = evaluateGraph(graph, edited, cache, _r => Ok(null))?;
+    expect(loadBatchArtifact(artifact(plain, edited)?)?.samples[0]).toBe(f32(-1.0));
 }
 
 test "Aperture graph preserves signed Float32 and reuses branches after changing a parameter" {

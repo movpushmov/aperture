@@ -580,7 +580,7 @@ fn libraryList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[
         rows.pushMove(bar([glyph("custom", 17.0), menuItem(u64(666000) + u64(i), extensionLabel(entry.definition.id, entry.definition.name), width - 30.0, () => addLibraryNode(target, entry))]));
     }
     const tools = ["remove-stars", "background", "stretch", "curves", "star-mask", "detail",
-        "deconvolution", "denoise", "soften-mask", "range-mask", "ghs"];
+        "deconvolution", "denoise", "soften-mask", "range-mask", "ghs", "apply-mask"];
     first = true;
     for (let i = 0; i < tools.length; i += 1) {
         const kind = tools[i];

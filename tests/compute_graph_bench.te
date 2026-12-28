@@ -6,7 +6,7 @@ import {eprint} from "std/io";
 import {isFinite, max, absFloat} from "std/math";
 import {toString} from "std/text";
 import {monotonicNanos} from "std/time";
-import {blendWorkingMask, blendWithMask} from "../src/image_views";
+import {applyWorkingMask, blendWorkingMask, blendWithMask} from "../src/image_views";
 import {Image, missingSample, float32FromBits, float32Bits} from "../src/image";
 import {CurvePoint} from "../src/intensity";
 import {configureWorker, filterRecipe, finishWorker} from "../src/aperture/compute";
@@ -114,7 +114,22 @@ fn viewMask(width: int, height: int, rgb: bool, flipped: bool, inverted: bool): 
         float32Bits(edited.samples[1]) != float32Bits(expected.samples[1]) {
         return Err("Device fallback or changed endpoints in masked edit");
     }
-    return comparePixels("mask", expected, edited);
+    const peak = comparePixels("mask", expected, edited)?;
+    if inverted { return Ok(peak); }
+    // Include a missing source at a black pixel and an exact negative
+    // zero at a white one. CPU and Metal/SDL must agree across tiles.
+    original.samples[0] = missingSample();
+    original.samples[1] = float32FromBits(u32(0x80000000));
+    let direct = clone(original);
+    const cpu = configureWorker(1, 2, 0)?;
+    applyWorkingMask(direct, weights)?;
+    const auto = configureWorker(0, 2, 0)?;
+    applyWorkingMask(original, weights)?;
+    if pointRecipe() != 4 || filterRecipe(cpu, "apply-mask", true) == filterRecipe(auto, "apply-mask", true) ||
+        original.samples[0] != f32(0.0) || float32Bits(original.samples[1]) != u32(0x80000000) {
+        return Err("Device fallback or changed endpoints in Apply Mask");
+    }
+    return Ok(max(peak, comparePixels("apply-mask", direct, original)?));
 }
 
 fn composite(kind: &string, width: int, height: int, connected: int): Result<float, string> {
@@ -196,9 +211,10 @@ fn check(): Result<null, string> {
         passes += 1;
     }
     for (let mode = 0; mode < 8; mode += 1) {
-        peak = max(peak, viewMask(mode == 3 ? 709 : 37, mode == 3 ? 673 : 51,
+        const tiled = mode == 1 || mode == 3;
+        peak = max(peak, viewMask(tiled ? 709 : 37, tiled ? 673 : 51,
             (mode & 4) != 0, (mode & 1) != 0, (mode & 2) != 0)?);
-        passes += 1;
+        passes += (mode & 2) == 0 ? 2 : 1;
     }
     for (let i = 0; i < signalTools.length; i += 1) {
         peak = max(peak, compare(source, signalTools[i].kind, new NodeSettings {value: 0.361, radius: 1.3})?);

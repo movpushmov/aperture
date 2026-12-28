@@ -139,6 +139,7 @@ export fn maskAt(node: &GraphNode, slot: int): bool => match node.kind {
     "source" => false,
     "image" => node.command == "mask",
     "remove-stars" => slot == 0,
+    "builtin" => node.command == "range-mask",
     "plugin" => node.definition?.mask ?? false,
     "custom" => node.definition?.mask ?? false,
     _ => maskResult(node.kind),
@@ -156,7 +157,9 @@ export fn acceptsMask(kind: &string): bool =>
     !multiInput(kind) && kind != "source" && kind != "image" && kind != "remove-stars" && kind != "soften-mask" && !maskResult(kind) && !channelTool(kind);
 
 export fn acceptsNodeMask(node: &GraphNode): bool {
-    if !acceptsMask(node.kind) || producesMask(node) { return false; }
+    // The full range process also supports protected, same-channel edits
+    // in existing projects. Its result can itself act as a weight map.
+    if !acceptsMask(node.kind) || (node.kind != "builtin" && producesMask(node)) { return false; }
     if node.kind != "custom" { return true; }
     const steps = node.definition?.steps ?? [];
     for (let i = 0; i < steps.length; i += 1) {
@@ -167,6 +170,11 @@ export fn acceptsNodeMask(node: &GraphNode): bool {
 
 // The order here defines the port labels, pixel planes and recipe identity.
 export fn multiInput(kind: &string): bool => kind == "rgb-combine" || kind == "lrgb-combine" || kind == "mix" || kind == "align" || kind == "snr";
+
+// An explicit mask has one frame plus one required weight map. Keep the
+// map out of imagePorts so it never acts as a second RGB plane or frame.
+export fn requiresMask(kind: &string): bool => kind == "apply-mask";
+export fn namedInputs(kind: &string): bool => multiInput(kind) || requiresMask(kind);
 
 import {codeUnitAt} from "std/text";
 // Avoid rebuilding a full list of names for every cable on a large stack.
@@ -259,7 +267,7 @@ export fn missingInputs(graph: &ProcessingGraph, node: &GraphNode, lane: int): s
         }
         return count >= 2 ? "" : tr("минимум два кадра");
     }
-    const ports = imagePorts(node.kind, node.slots);
+    const ports = requiresMask(node.kind) ? inputPorts(node) : imagePorts(node.kind, node.slots);
     if node.kind == "lrgb-combine" && node.settings.mode != "" && graphInput(graph, node.id, node.settings.mode) == 0 {
         return portLabel(node.settings.mode);
     }
@@ -277,7 +285,7 @@ export fn missingInputs(graph: &ProcessingGraph, node: &GraphNode, lane: int): s
 
 export fn graphTool(kind: &string): bool =>
     kind == "remove-stars" || kind == "background" || kind == "ghs" || kind == "stretch" || kind == "curves" || kind == "star-mask" || kind == "detail" ||
-    kind == "deconvolution" || kind == "denoise" || kind == "soften-mask" || kind == "range-mask" || signalIndex(kind) >= 0;
+    kind == "deconvolution" || kind == "denoise" || kind == "soften-mask" || kind == "range-mask" || requiresMask(kind) || signalIndex(kind) >= 0;
 
 export fn toolName(kind: &string): string => match kind {
     "rgb-combine" => "Сборка RGB",
@@ -294,6 +302,7 @@ export fn toolName(kind: &string): string => match kind {
     "curves" => "Кривые",
     "star-mask" => "Маска звёзд",
     "range-mask" => "Маска диапазона",
+    "apply-mask" => "Применить маску",
     "detail" => "Локальные детали",
     "deconvolution" => "Деконволюция",
     "denoise" => "Шумоподавление",
@@ -431,7 +440,9 @@ export fn validateDefinition(definition: &NodeDefinition): Result<null, string> 
 }
 
 export fn groupStep(kind: &string, command: &string): bool =>
-    (kind == "plugin" && validPluginId(command)) || (graphTool(kind) && kind != "remove-stars" && kind != "soften-mask" && kind != "range-mask") || (kind == "builtin" && command != "range-mask" && processByCommand(command) != null);
+    (kind == "plugin" && validPluginId(command)) ||
+    (graphTool(kind) && !requiresMask(kind) && kind != "remove-stars" && kind != "soften-mask" && kind != "range-mask") ||
+    (kind == "builtin" && command != "range-mask" && processByCommand(command) != null);
 
 // Resolve the image branch in processing order. Drawing and exporting a
 // selected group must agree even when adjacent cards belong to other lanes.
@@ -637,7 +648,13 @@ fn imagePlanes(nodes: &GraphNode[], index: &GraphOrder, rgbInput: int = -1): Res
         const kind = node.kind;
         if kind == "source" { planes[at] = node.channels ?? 0; }
         else if kind == "rgb-combine" || kind == "lrgb-combine" { planes[at] = 3; }
-        else if maskResult(kind) || channelTool(kind) || (kind == "image" && producesMask(node)) { planes[at] = 1; }
+        else if kind == "builtin" && node.command == "range-mask" {
+            const args = node.arguments ?? [];
+            const perChannel = args.length > 4 && args[4] == "channels";
+            planes[at] = !perChannel ? 1 : at == rgbInput ? 3 : parent < 0 ? 0 : planes[parent];
+        }
+        else if (maskResult(kind) && kind != "soften-mask") || channelTool(kind) ||
+            (kind == "image" && producesMask(node) && parent >= 0 && nodes[parent].kind == "remove-stars") { planes[at] = 1; }
         else if (parent >= 0 || at == rgbInput) && (graphTool(kind) || kind == "image") {
             planes[at] = at == rgbInput ? 3 : planes[parent];
         }
@@ -866,12 +883,12 @@ export fn removeGraphNode(graph: &mut ProcessingGraph, id: int): bool {
     return true;
 }
 
-export fn expandedCard(node: &GraphNode): bool => multiInput(node.kind) || outputCount(node) > 1;
+export fn expandedCard(node: &GraphNode): bool => namedInputs(node.kind) || outputCount(node) > 1;
 
 export fn cardHeightFor(node: &GraphNode): float {
     if isImage(node) { return 198.0; }
     if node.kind == "snr" { return 50.0 + float(node.slots) * 26.0; }
-    return multiInput(node.kind) ? 50.0 + float(imagePorts(node.kind, node.slots).length) * 26.0 : 108.0;
+    return namedInputs(node.kind) ? 50.0 + float(inputPorts(node).length) * 26.0 : 108.0;
 }
 
 export fn arrangeGraph(graph: &mut ProcessingGraph): Result<null, string> {
@@ -1006,6 +1023,24 @@ export fn upgradeGraph(old: &ProcessingGraph): Result<ProcessingGraph, string> {
     return Ok(graph);
 }
 
+// Earlier v2 projects tagged the advanced Range Mask result as a plain
+// image. Repair just that producer's generated image on import, before
+// validating links. Never infer a mask from a user title or file name.
+export fn upgradeToolResults(graph: &mut ProcessingGraph) {
+    if graph.nodes.length > maximumGraphNodes || graph.edges.length > maximumGraphEdges { return; }
+    let rows = Map<int,int>.make();
+    for (let i = 0; i < graph.nodes.length; i += 1) { rows.set(graph.nodes[i].id, i); }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        const from = rows.get(edge.from) ?? -1;
+        const to = rows.get(edge.to) ?? -1;
+        if from < 0 || to < 0 || graph.nodes[to].kind != "image" { continue; }
+        if graph.nodes[from].kind == "builtin" && graph.nodes[from].command == "range-mask" && graph.nodes[to].command == "" {
+            graph.nodes[to].command = "mask";
+        }
+    }
+}
+
 export fn upgradeProject(input: GraphProject): Result<GraphProject, string> {
     let project = input;
     if project.version == 1 && project.graphs.length <= 32 {
@@ -1014,6 +1049,9 @@ export fn upgradeProject(input: GraphProject): Result<GraphProject, string> {
             project.graphs[i] = converted;
         }
         project.version = 2;
+    }
+    if project.version == 2 && project.graphs.length <= 32 {
+        for (let i = 0; i < project.graphs.length; i += 1) { upgradeToolResults(project.graphs[i]); }
     }
     validateGraphProject(project)?;
     return Ok(project);

@@ -1,5 +1,5 @@
 import {clone} from "std/memory";
-import {pixelMask, pointRecipe} from "./aperture/pixels";
+import {pixelApplyMask, pixelMask, pointRecipe} from "./aperture/pixels";
 import {isFinite} from "std/math";
 import {codeUnitAt, slice} from "std/text";
 import {Image, rowsTopDown, sameSampling, validateImage} from "./image";
@@ -25,32 +25,40 @@ export fn imageViewIndex(views: &NamedImage[], id: &string): int {
     return -1;
 }
 
-fn validateMask(before: &Image, after: &Image, mask: &Image): Result<null, string> {
-    validateImage(before)?;
-    validateImage(after)?;
+fn validateWeights(target: &Image, mask: &Image): Result<null, string> {
+    validateImage(target)?;
     validateImage(mask)?;
+    if !maskCompatible(target, mask) { return Err("The mask must match the target dimensions and be monochrome or match its channels"); }
+    return Ok(null);
+}
+
+fn validateMask(before: &Image, after: &Image, mask: &Image): Result<null, string> {
+    validateWeights(before, mask)?;
+    validateImage(after)?;
     if !sameSampling(before, after) { return Err("A masked edit must preserve the target's geometry and channels"); }
-    if !maskCompatible(before, mask) { return Err("The mask must match the target dimensions and be monochrome or match its channels"); }
     return Ok(null);
 }
 
 // Use direct copies at both endpoints, including a missing sample or signed zero.
 // A missing mask value protects that pixel in either inversion state.
-fn blendPixels(before: &Image, after: &mut Image, mask: &Image, inverted: bool, flipped: bool): Result<null, string> {
-    const area = before.width * before.height;
-    for (let c = 0; c < before.channels; c += 1) {
+// An empty baseline denotes black. No full-size zero image is needed.
+fn blendPixels(before: &f32[], after: &mut Image, mask: &Image, inverted: bool, flipped: bool): Result<null, string> {
+    const black = before.length == 0;
+    const area = after.width * after.height;
+    for (let c = 0; c < after.channels; c += 1) {
         const channelBase = c * area;
         const maskBase = mask.channels == 1 ? 0 : channelBase;
-        for (let y = 0; y < before.height; y += 1) {
-            const row = channelBase + y * before.width;
-            const maskRow = maskBase + (flipped ? before.height - 1 - y : y) * before.width;
-            for (let x = 0; x < before.width; x += 1) {
+        for (let y = 0; y < after.height; y += 1) {
+            const row = channelBase + y * after.width;
+            const maskRow = maskBase + (flipped ? after.height - 1 - y : y) * after.width;
+            for (let x = 0; x < after.width; x += 1) {
                 const pos = row + x;
                 const weight = float(mask.samples[maskRow + x]);
                 const fraction = inverted ? 1.0 - weight : weight;
-                if !isFinite(weight) || fraction <= 0.0 { after.samples[pos] = before.samples[pos]; }
+                if !isFinite(weight) || fraction <= 0.0 { after.samples[pos] = black ? f32(0.0) : before[pos]; }
                 else if fraction < 1.0 {
-                    after.samples[pos] = f32((1.0 - fraction) * float(before.samples[pos]) + fraction * float(after.samples[pos]));
+                    const base = black ? 0.0 : (1.0 - fraction) * float(before[pos]);
+                    after.samples[pos] = f32(base + fraction * float(after.samples[pos]));
                 }
             }
         }
@@ -60,7 +68,7 @@ fn blendPixels(before: &Image, after: &mut Image, mask: &Image, inverted: bool, 
 
 export fn blendWithMask(before: &Image, after: &mut Image, mask: &Image, inverted: bool): Result<null, string> {
     validateMask(before, after, mask)?;
-    return blendPixels(before, after, mask, inverted, rowsTopDown(before) != rowsTopDown(mask));
+    return blendPixels(before.samples, after, mask, inverted, rowsTopDown(before) != rowsTopDown(mask));
 }
 
 export fn blendWorkingMask(before: &mut Image, after: &mut Image, mask: &mut Image, inverted: bool): Result<null, string> {
@@ -71,7 +79,16 @@ export fn blendWorkingMask(before: &mut Image, after: &mut Image, mask: &mut Ima
     if pointRecipe() == 4 && pixelMask(after.samples, before.samples, mask.samples, w, h, flipped, inverted) {
         return Ok(null);
     }
-    return blendPixels(before, after, mask, inverted, flipped);
+    return blendPixels(before.samples, after, mask, inverted, flipped);
+}
+
+export fn applyWorkingMask(target: &mut Image, mask: &mut Image): Result<null, string> {
+    validateWeights(target, mask)?;
+    const flipped = rowsTopDown(target) != rowsTopDown(mask);
+    const w = target.width;
+    const h = target.height;
+    if pointRecipe() == 4 && pixelApplyMask(target.samples, mask.samples, w, h, flipped) { return Ok(null); }
+    return blendPixels([], target, mask, false, flipped);
 }
 
 export fn finishMaskedEdit(before: &Image, after: &mut Image, pixels: &Image, binding: &ViewMask): Result<null, string> {

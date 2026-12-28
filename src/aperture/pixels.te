@@ -62,14 +62,22 @@ export fn pixelPair(op: int, values: &mut f32[], reference: &mut f32[], params: 
 // per-channel replication or row reversal of an entire image is required.
 export fn pixelMask(edited: &mut f32[], original: &mut f32[], weights: &mut f32[],
     width: int, height: int, flipped: bool, inverted: bool): bool {
-    const count = edited.length;
     const length = original.length;
+    const input = cells(original, 0, length);
+    if input == 0 { return false; }
+    const flags = (flipped ? 1 : 0) + (inverted ? 2 : 0);
+    return maskPass(edited, weights, width, height, input, length, flags);
+}
+
+export fn pixelApplyMask(edited: &mut f32[], weights: &mut f32[], width: int, height: int, flipped: bool): bool =>
+    maskPass(edited, weights, width, height, u64(0), 0, flipped ? 5 : 4);
+
+fn maskPass(edited: &mut f32[], weights: &mut f32[], width: int, height: int, input: u64, length: int, flags: int): bool {
+    const count = edited.length;
     const size = weights.length;
     const dest = cells(edited, 0, count);
-    const input = cells(original, 0, length);
     const mask = cells(weights, 0, size);
-    if dest == 0 || input == 0 || mask == 0 { return false; }
-    const flags = (flipped ? 1 : 0) + (inverted ? 2 : 0);
+    if dest == 0 || mask == 0 { return false; }
     return unsafe blend(unsafe fromAddress(dest), count, unsafe fromAddress(input), length,
         unsafe fromAddress(mask), size, width, height, flags) == 2;
 }

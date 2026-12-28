@@ -27,9 +27,9 @@ import {configureWorker, filterRecipe} from "./compute";
 import {starMaskImage, starBackground} from "./filters";
 import {join} from "std/path";
 import {GraphNode, NodeDefinition, NodeSettings, ProcessingGraph, parameterValues, producesMask, nodeIndex, validatedOrder} from "./graph";
-import {maximumProjectBytes, isImage, edgeInput, edgeOutput, outputCount, imageInputRows, multiInput, missingInputs, portLabel} from "./graph";
+import {maximumProjectBytes, isImage, edgeInput, edgeOutput, outputCount, imageInputRows, multiInput, missingInputs, portLabel, requiresMask} from "./graph";
 import {combineImages} from "./composite";
-import {checkGroupPlugins, editToneFrame, runOperation} from "./operations";
+import {applyMaskFrame, checkGroupPlugins, editToneFrame, runOperation} from "./operations";
 
 export struct GraphResult {
     id: int;
@@ -208,22 +208,39 @@ fn pluginValue(node: &GraphNode): Result<float | null, string> {
     return Ok(parameterValue(installed.manifest, node.settings.value)?);
 }
 
-fn pluginOutput(node: &GraphNode, input: &BatchArtifact, parameter: float | null): Result<Image, string> {
+fn pluginOutput(node: &GraphNode, path: &string, parameter: float | null): Result<Image, string> {
     const temporary = createDirectory(new TempOptions {prefix: "aperture-wasm-node-"})?;
     defer { reportFailure(temporary.cleanup()); }
     const file = join(canonicalize(temporary.path())?, "result.fits")?;
     const def = clone(node.definition);
     const extra: float[] = def == null ? [] : parameterValues(def, node.settings);
-    runNodeFile(node.command, input.path, file, parameter, node.pluginDigest, extra)?;
+    runNodeFile(node.command, path, file, parameter, node.pluginDigest, extra)?;
     return loadFits(file);
 }
 
-export fn previewOperation(node: &GraphNode, source: &Image, views: &NamedImage[], verifiedFrame: string = ""): Result<Image, string> {
-    if node.kind == "custom" { checkGroupPlugins(node)?; }
-    if node.kind != "plugin" { return runOperation(node, source, views, verifiedFrame); }
+fn previewPlugin(node: &GraphNode, source: &Image): Result<Image, string> {
     const def = clone(node.definition);
     const extra: float[] = def == null ? [] : parameterValues(def, node.settings);
     return runGroupPlugin(node.command, source, pluginValue(node)?, node.pluginDigest, extra);
+}
+
+// Drafts and full-size artifacts must use the same mask semantics. Apply
+// Mask uses black as the baseline and consumes the frame once. For normal
+// operations the unmodified frame stays alive until the final blend.
+export fn processGraphFrame(node: &GraphNode, source: Image, overlays: NamedImage[], verifiedFrame: string = "",
+    file: string = "", parameter: float | null = null): Result<Image, string> {
+    let image = source;
+    let views = overlays;
+    if requiresMask(node.kind) {
+        applyMaskFrame(image, views)?;
+        return Ok(image);
+    }
+    if views.length == 0 && editToneFrame(image, node)? { return Ok(image); }
+    if node.kind == "custom" && file == "" { checkGroupPlugins(node)?; }
+    let output = node.kind != "plugin" ? runOperation(node, image, views, verifiedFrame)? :
+        file == "" ? previewPlugin(node, image)? : pluginOutput(node, file, parameter)?;
+    if views.length > 0 { blendWorkingMask(image, output, views[0].image, false)?; }
+    return Ok(output);
 }
 
 fn operationKey(recipe: int, node: &GraphNode, input: &BatchArtifact, mask: &BatchArtifact | null): Result<string, string> {
@@ -235,17 +252,13 @@ fn operationKey(recipe: int, node: &GraphNode, input: &BatchArtifact, mask: &Bat
 
 fn renderArtifact(node: &GraphNode, input: &BatchArtifact, mask: &BatchArtifact | null,
     parameter: float | null, remember: bool): Result<Image, string> {
-    let image = loadBatchArtifact(input)?;
-    if mask == null && editToneFrame(image, node)? { return Ok(image); }
+    const image = loadBatchArtifact(input)?;
     let views: NamedImage[] = [];
     match &mask {
         value: BatchArtifact => { views.pushMove(new NamedImage {id: "Mask", image: loadBatchArtifact(value)?}); },
         null => {},
     };
-    let output = node.kind == "plugin" ? pluginOutput(node, input, parameter)? :
-        runOperation(node, image, views, remember ? input.sha256 : "")?;
-    if views.length > 0 { blendWorkingMask(image, output, views[0].image, false)?; }
-    return Ok(output);
+    return processGraphFrame(node, image, views, remember ? input.sha256 : "", input.path, parameter);
 }
 
 fn processArtifact(cache: &EvaluationCache, node: &GraphNode, input: &BatchArtifact,
@@ -433,6 +446,7 @@ fn planNode(cache: &EvaluationCache, graph: &ProcessingGraph, node: &GraphNode, 
         return Ok(null);
     }
     if ports.image < 0 { return Err(tr("Подключите вход изображения")); }
+    if ports.mask < 0 && requiresMask(node.kind) { return Err(tr("Подключите входы ") + portLabel("mask")); }
     const input = upstream(graph, ports.image, artifacts);
     if input == null { return Err(tr("Исходная ветка не рассчитана")); }
     const weights = upstream(graph, ports.mask, artifacts);
@@ -584,7 +598,7 @@ fn inputsReady(graph: &ProcessingGraph, node: &GraphNode, ports: &Ports, waiting
     if node.kind == "source" { return true; }
     if !multiInput(node.kind) {
         return ports.image >= 0 && !waiting.has(graph.edges[ports.image].from) &&
-            (ports.mask < 0 || !waiting.has(graph.edges[ports.mask].from));
+            (ports.mask < 0 ? !requiresMask(node.kind) : !waiting.has(graph.edges[ports.mask].from));
     }
     if missingInputs(graph, node, 0) != "" { return false; }
     if waiting.size() == 0 { return true; }

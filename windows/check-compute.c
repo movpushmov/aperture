@@ -348,6 +348,9 @@ static int check_masks(int gpu) {
         ap_mask(dest,12,original,11,mono,4,2,2,1) ||
         ap_mask(dest,12,original,12,mono,4,2,3,2) ||
         ap_mask(dest,12,original,12,mono,4,2,2,4) ||
+        ap_mask(dest,12,NULL,12,mono,4,2,2,4) ||
+        ap_mask(dest,12,NULL,0,mono,4,2,2,0) ||
+        ap_mask(dest,12,NULL,0,mono,4,2,2,6) ||
         memcmp(dest,saved,sizeof dest)) return 47;
     for (int flags = 0; flags < 4; ++flags) {
         memcpy(dest,saved,sizeof dest);
@@ -358,7 +361,16 @@ static int check_masks(int gpu) {
             if (value(dest[i]) != (gpu ? i+w*(i+8) : value(saved[i]))) return 49;
         }
     }
-    printf("Masked edits, row order, inversion and invalid buffer lengths passed\n");
+    for (int flip = 0; flip < 2; ++flip) {
+        memcpy(dest,saved,sizeof dest);
+        if (ap_mask(dest,12,NULL,0,mono,4,2,2,4+flip) != (gpu ? 2 : 0)) return 57;
+        for (int i = 0; i < 12; ++i) {
+            float w = value(mono[i%4 ^ (flip*2)]);
+            float expected = isfinite(w) ? w*value(saved[i]) : 0;
+            if (value(dest[i]) != (gpu ? expected : value(saved[i]))) return 58;
+        }
+    }
+    printf("Masked edits, Apply Mask, row order, inversion and invalid buffer lengths passed\n");
     return 0;
 }
 

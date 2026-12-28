@@ -279,8 +279,10 @@ static int mask_tiles(void *ctx, Submit submit, uint64_t *edited, const uint64_t
         f.weights[775] = (float)n;
         // Swap endpoints for inversion instead of rounding 1-weight to
         // exactly one when the original weight is positive but tiny.
-        pack_cells(stage, (invert ? edited : original)+at, n);
-        pack_cells(stage+n, (invert ? original : edited)+at, n);
+        float *base = invert ? stage+n : stage;
+        if (original) pack_cells(base, original+at, n);
+        else memset(base, 0, (size_t)n*sizeof(float));
+        pack_cells(invert ? stage : stage+n, edited+at, n);
         float *mask = stage+2*n;
         for (int j = 0; j < n;) {
             int pos = (at+j) % size;
@@ -300,7 +302,7 @@ static int mask_tiles(void *ctx, Submit submit, uint64_t *edited, const uint64_t
         if (!submit(ctx, f, stage, stage, 0, (n+f.width-1)/f.width)) { ok = 0; break; }
         for (int i = 0; i < n; ++i) {
             if (isfinite(stage[i])) continue;
-            uint32_t a = (uint32_t)original[at+i], b = (uint32_t)edited[at+i];
+            uint32_t a = original ? (uint32_t)original[at+i] : 0, b = (uint32_t)edited[at+i];
             if ((a & 0x7f800000u) != 0x7f800000u && (b & 0x7f800000u) != 0x7f800000u) {
                 ok = 0;
                 break;

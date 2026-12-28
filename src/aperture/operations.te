@@ -8,7 +8,7 @@ import {clone} from "std/memory";
 import {toString, trim} from "std/text";
 import {applyBackground, parseBackground} from "../background";
 import {Image} from "../image";
-import {NamedImage} from "../image_views";
+import {NamedImage, applyWorkingMask} from "../image_views";
 import {CurveInterpolation, CurvePoint, IntensityChannel, curveInPlace, makeCurve} from "../intensity";
 import {PixelMathSettings, applyPixelMath, parsePixelMath, pixelMathViewIds} from "../pixelmath";
 import {applyImageProcessWithViews, parseImageProcess, processByCommand} from "../processes";
@@ -20,7 +20,7 @@ import {supportsImage} from "../plugins/admission";
 import {inspectBundle, parameterValue} from "../plugins/bundle";
 import {installedBundle} from "../plugins/catalog";
 import {runGroupPlugin} from "../plugins/runner";
-import {groupValue, GraphNode, GraphStep, NodeDefinition, NodeSettings, validateDefinition} from "./graph";
+import {groupValue, GraphNode, GraphStep, NodeDefinition, NodeSettings, requiresMask, validateDefinition} from "./graph";
 import {apertureMix, deconvolveImage, smoothImage, starBackground, starMaskImage} from "./filters";
 
 fn compiledExpression(expression: &string, amount: float): Result<PixelMathSettings, string> {
@@ -124,7 +124,18 @@ export fn checkGroupPlugins(node: &GraphNode): Result<null, string> {
     return Ok(null);
 }
 
+export fn applyMaskFrame(frame: &mut Image, views: &mut NamedImage[]): Result<null, string> {
+    if views.length != 1 || views[0].id != "Mask" { return Err(tr("Подключите входы ") + tr("Маска")); }
+    return applyWorkingMask(frame, views[0].image);
+}
+
 export fn runOperation(node: &GraphNode, source: &Image, views: &NamedImage[], verifiedFrame: string = ""): Result<Image, string> {
+    if requiresMask(node.kind) {
+        let frame = clone(source);
+        let inputs = clone(views);
+        applyMaskFrame(frame, inputs)?;
+        return Ok(frame);
+    }
     if node.kind == "remove-stars" {
         const mask = starMaskImage(source, node.settings, verifiedFrame)?;
         if (node.view ?? 0) == 1 { return Ok(starBackground(source, mask)); }

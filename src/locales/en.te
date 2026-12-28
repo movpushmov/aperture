@@ -495,6 +495,11 @@ fn addGraph(messages: &mut Map<string, string>) {
     messages.set("Растяжение", "Stretch");
     messages.set("Кривые", "Curves");
     messages.set("Маска звёзд", "Star mask");
+    messages.set("Применить маску", "Apply Mask");
+    messages.set("Размытие (σ)", "Blur (σ)");
+    messages.set("Белые участки маски сохраняют сигнал, чёрные обнуляют его. Серый ослабляет сигнал пропорционально яркости маски.", "White areas preserve the signal, black areas set it to zero. Gray scales the signal in proportion to mask brightness.");
+    messages.set("Чёрное защищает исходные пиксели, белое даёт полный эффект операции.", "Black protects the original pixels. White applies the full effect.");
+    messages.set("Для защиты областей соедините маску с ромбом на операции.", "To protect areas, connect the mask to the diamond on an operation.");
     messages.set("Маска диапазона", "Range mask");
     messages.set("Локальные детали", "Local detail");
     messages.set("Деконволюция", "Deconvolution");

@@ -18,11 +18,11 @@ import {raised, portTint, accent, amber, fault, field, ink, muted, outline, pape
 import {Socket} from "./wiring";
 import {sourceDisplay} from "./sources";
 import {sourceRow} from "./canvas-index";
-import {isImage, outputName, inputPorts, outputCount, multiInput, missingInputs, ProcessingGraph, portLabel, shownLane, GraphNode, NodeSettings, graphInput, producesMask, toolName, nodeIndex} from "./graph";
+import {isImage, outputName, inputPorts, outputCount, requiresMask, missingInputs, ProcessingGraph, portLabel, shownLane, GraphNode, NodeSettings, graphInput, producesMask, toolName, nodeIndex} from "./graph";
 import {panelMotion} from "./motion";
 import {toneControls, shownResult, selectLane, GraphCompare, GraphMenu, GraphThumbnail, GraphWorkspace, fromGraph, currentGraphNode, assignCompare, chooseGraphSource,
     openGraphParameters, dismissGraphParameters, commitGraphParameters, cutGraphInput, deleteGraphNode, nodePreview, restoreGraphParameters, setCompareMode,
-    showCodeEditor, startImageExport, toggleGraphMenu} from "./session";
+    addTool, showCodeEditor, startImageExport, toggleGraphMenu} from "./session";
 import {panelShadow, windowedRows, glyph, roundPhoto, rule, iconButton, action, bar, caption, gap, menuItem, spacer} from "./widgets";
 
 import {Event, requestRedraw} from "std/ui";
@@ -323,6 +323,9 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float,
     const draft = parameters.value;
     const signal = signalIndex(node.kind);
     let rows: Node[] = [];
+    if requiresMask(node.kind) {
+        return [caption(tr("Белые участки маски сохраняют сигнал, чёрные обнуляют его. Серый ослабляет сигнал пропорционально яркости маски."), 13.0, muted, false, 5)];
+    }
     if node.kind == "snr" {
         rows = snrPanel(session, node, width);
         return rows;
@@ -431,7 +434,7 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float,
         if node.origin != "" { rows.pushMove(caption(node.origin + " · " + node.revision, 11.0, muted, false, 2)); }
     } else if node.kind != "deconvolution" && node.kind != "soften-mask" {
         const label = node.kind == "mix" ? tr("Доля B") : node.kind == "lrgb-combine" ? tr("Доля L") : signal >= 0 ? tr(signalTools[signal].parameter) : (node.kind == "star-mask" || node.kind == "remove-stars") ? tr("Порог выделения") :
-            node.kind == "background" ? tr("Сила коррекции") : tr("Интенсивность");
+            node.kind == "range-mask" ? tr("Нижний порог") : node.kind == "background" ? tr("Сила коррекции") : tr("Интенсивность");
         rows.pushMove(sliderField(session.studio.slider, 610241, label, signalValue(node.kind, draft.value),
             draft.value, 0.0, 1.0, 0.01, width, value => {
                 parameters.value.value = value;
@@ -440,7 +443,8 @@ fn operationParameters(session: &GraphWorkspace, node: &GraphNode, width: float,
     if (signal >= 0 && signalTools[signal].radius) || node.kind == "soften-mask" || node.kind == "detail" || node.kind == "denoise" || node.kind == "star-mask" || node.kind == "remove-stars" ||
         node.kind == "range-mask" || (node.kind == "deconvolution" && draft.mode != "stars") {
         const lower = node.kind == "deconvolution" ? 0.35 : 0.0;
-        rows.pushMove(sliderField(session.studio.slider, 610242, tr("Радиус"), numberText(round(draft.radius * 10.0) / 10.0) + " px",
+        const label = node.kind == "soften-mask" || node.kind == "range-mask" ? tr("Размытие (σ)") : tr("Радиус");
+        rows.pushMove(sliderField(session.studio.slider, 610242, label, numberText(round(draft.radius * 10.0) / 10.0) + " px",
             draft.radius, lower, 12.0, 0.1, width, value => {
                 parameters.value.radius = value;
             }));
@@ -465,7 +469,7 @@ fn inputRow(session: &GraphWorkspace, graph: &ProcessingGraph, id: int, optional
     const target = clone(session);
     const source = graphInput(graph, id, name);
     const idx = source == 0 ? -1 : nodeIndex(graph, source);
-    let text = optional || name == "mask" ? tr("Необязательно…") : tr("Подключить…");
+    let text = optional ? tr("Необязательно…") : tr("Подключить…");
     if idx >= 0 {
         const other = &graph.nodes[idx];
         text = other.kind == "source" ? sourceDisplay(other) : nodeLabel(other) + "  ·  #" + toString(other.id);
@@ -495,10 +499,15 @@ fn inputRows(session: &GraphWorkspace, node: &GraphNode, width: float): Node[] {
     }
     const ports = inputPorts(node);
     const optional = node.kind == "lrgb-combine";
+    const protective = !requiresMask(node.kind);
     return fromGraph<Node[]>(session, graph => {
         let rows: Node[] = [clone(heading)];
         for (let i = 0; i < ports.length; i += 1) {
-            rows.pushMove(inputRow(session, graph, id, optional, ports[i], i, u64(693000 + i), width));
+            const mask = protective && ports[i] == "mask";
+            rows.pushMove(inputRow(session, graph, id, optional || mask, ports[i], i, u64(693000 + i), width));
+            if mask && graphInput(graph, id, "mask") != 0 {
+                rows.pushMove(caption(tr("Чёрное защищает исходные пиксели, белое даёт полный эффект операции."), 12.0, muted, false, 3));
+            }
         }
         rows.pushMove(rule(width));
         return rows;
@@ -522,7 +531,12 @@ fn parameterPane(session: &GraphWorkspace, node: &GraphNode, width: float, compa
             rows.pushMove(caption(tr("Создано операцией «") + nodeTitle(session, producer) + "»", 13.0, muted, false, 2));
             rows.pushMove(action(618226, tr("К параметрам операции"), width, () => openGraphParameters(target, producer)));
         }
-        rows.pushMove(caption(tr("Тяните связь от выхода изображения к каждой нужной операции."), 13.0, muted, false, 3));
+        if producesMask(node) {
+            rows.pushMove(caption(tr("Для защиты областей соедините маску с ромбом на операции."), 13.0, muted, false, 3));
+            rows.pushMove(action(618227, tr("Применить маску"), width, () => addTool(target, "apply-mask")));
+        } else {
+            rows.pushMove(caption(tr("Тяните связь от выхода изображения к каждой нужной операции."), 13.0, muted, false, 3));
+        }
         rows.pushMove(action(610245, tr("Экспорт результата…"), width, () => startImageExport(target), true));
     } else {
         rows.pushAll(operationParameters(session, node, width, compact));
@@ -551,13 +565,15 @@ fn nodeHistory(session: &GraphWorkspace, node: &GraphNode, width: float): Node[]
 }
 
 fn canApply(node: &GraphNode): bool {
-    if isImage(node) { return false; }
+    if isImage(node) || requiresMask(node.kind) { return false; }
     const definition = clone(node.definition);
     return definition == null || definition.kind != "group" || definition.exposed >= 0;
 }
 
 // Reserve a stable viewport while values, errors and preview rasters change.
 fn preferredHeight(node: &GraphNode, fields: int): float {
+    if node.kind == "image" && producesMask(node) { return 374.0; }
+    if requiresMask(node.kind) { return 362.0; }
     if node.kind == "source" || node.kind == "image" { return 280.0; }
     if node.kind == "snr" || node.kind == "ghs" || toneTool(node.kind) { return 720.0; }
     const base = 190.0 + 46.0 * float(inputPorts(node).length);

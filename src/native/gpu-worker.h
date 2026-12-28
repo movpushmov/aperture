@@ -78,8 +78,11 @@ static int cell_blur(uint64_t *cells, int count, const double *p, int length) {
 // committed after the last tile, so a failed dispatch can use the CPU path.
 API int ap_mask(uint64_t *dest, int count, const uint64_t *original, int length,
                 const uint64_t *weights, int size, int width, int height, int flags) {
-    if (!dest || !original || !weights || count < 1 || count > 100000000 || count != length ||
-        width < 1 || height < 1 || flags < 0 || flags > 3) return 0;
+    // Bit 2 requests a black baseline (Apply Mask). Old callers still
+    // have to supply a matching, non-null original for protected edits.
+    if (!dest || !weights || count < 1 || count > 100000000 ||
+        width < 1 || height < 1 || flags < 0 || flags > 5) return 0;
+    if ((flags & 4) ? (original || length != 0) : (!original || count != length)) return 0;
     int64_t area = (int64_t)width * height;
     if (area > count || (count != area && count != 3*area) || (size != area && size != count)) return 0;
     if (ap_point_mode() != 4) return 0;

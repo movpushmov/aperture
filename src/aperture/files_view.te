@@ -27,7 +27,8 @@ import {diagramSheet, SheetLayer} from "./sheet-backdrop";
 import {Diagram} from "./canvas-index";
 import {grid, shelfCanvas, templateCanvas, prepareDiagram, drawGraphStamp} from "./canvas";
 import {addTemplate, readShelf, readTemplate, saveTemplate, templateGraph} from "./documents";
-import {cancelTask, fromBook, fromGraph, firstProjectSource, projectLabels, shownResult, writeProjectRequest} from "./session";
+import {addTool, cancelTask, fromBook, fromGraph, firstProjectSource, prepareProjectSave, projectLabels, shownResult, writeProjectRequest} from "./session";
+import {producesMask} from "./graph";
 import {nodeBytes} from "./packages";
 import {isImage, appendOperation, GraphStep, maskResult, stepLabel, NodeSettings, GraphNode, GraphEdge, blankGraph, NodeDefinition, toolName, ProcessingGraph, nodeIndex, projectExtension, maximumProjectBytes, validNodeTitle} from "./graph";
 import {exportBits, imageSuffix, withFileSuffix} from "./image_export";
@@ -242,6 +243,12 @@ export fn submitFile(s: &GraphWorkspace, kind: &string, extension: &string) {
         s.notice.value = tr("Проверьте название файла");
         return;
     }
+    if kind != "export-image" {
+        match prepareProjectSave(s) {
+            Ok(_) => {},
+            Err(error) => { s.notice.value = error; return; },
+        }
+    }
     if kind == "export-project" || kind == "export-image" || kind == "save-project" {
         s.notice.value = "";
         s.studio.dropdown.value = u64(0);
@@ -400,6 +407,12 @@ fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
         menuItem(660001, tr("Показать превью"), w, () => { target.modal.value = ""; target.historyVisible.value = false; }),
         menuItem(619030, tr("Параметры"), w, () => { target.modal.value = ""; openGraphParameters(target, id); }),
         menuItem(660002, tr("Экспорт изображения…"), w, () => startFile(target, "export-image"))];
+    if kind == "result" && fromGraph<bool>(s, graph => {
+        const row = nodeIndex(graph, id);
+        return row >= 0 && producesMask(graph.nodes[row]);
+    }) {
+        rows.pushMove(menuItem(660112, tr("Применить маску"), w, () => addTool(target, "apply-mask")));
+    }
     if kind == "selection" {
         if count > 0 {
             const label = count > 1 ? tr("Мягкая проявка") : selected.label ?? tr("Мягкая проявка");
