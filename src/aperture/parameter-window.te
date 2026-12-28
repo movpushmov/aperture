@@ -13,6 +13,7 @@ export struct ParameterWindow {
     node: Store<int> = store(0);
     baseline: Store<string> = store("");
     position: Store<UiPoint | null> = store<UiPoint | null>(null);
+    private bounds: Shared<UiRect | null> = share<UiRect | null>(null);
     private drag: Shared<WindowDrag> = share(new WindowDrag {});
 }
 
@@ -31,8 +32,18 @@ export fn parameterFrame(panel: &ParameterWindow, width: float, height: float, t
     const h = min(preferred, height - 2.0 * inset);
     const right = width - w - inset;
     const point = panel.position.value ?? new UiPoint {x: right, y: top + inset};
-    return new UiRect {width: w, height: h, x: max(inset, min(point.x, right)),
+    const frame = new UiRect {width: w, height: h, x: max(inset, min(point.x, right)),
         y: max(top + inset, min(point.y, top + height - h - inset))};
+    write(panel.bounds, area => { area = clone(frame); });
+    return frame;
+}
+
+// A non-modal dialog leaves the canvas active outside the card. Let native
+// scroll views under the pointer handle the wheel before the graph zooms.
+export fn overParameters(panel: &ParameterWindow, x: float, y: float): bool {
+    if panel.node.peek() == 0 { return false; }
+    return read(panel.bounds, area => area != null && x >= area.x && y >= area.y &&
+        x < area.x + area.width && y < area.y + area.height);
 }
 
 export fn flushWindowDrag(panel: &ParameterWindow) {

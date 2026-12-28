@@ -22,7 +22,7 @@ import {startFile, showShelf} from "../src/aperture/files_view";
 import {resetEditor} from "std/ui/forms";
 import {GraphMenu, GraphBook, ProjectTab, GraphFrameChoice, GraphWorkspace, GraphNavigation, GraphDrag, fromBook, fromGraph, newGraphWorkspace, stopGraphWorkspace, publishGraph, syncParameters} from "../src/aperture/session";
 import {projectExtension, loadGraphProject, validateGraphProject, GraphEdge, GraphNode, GraphProject, ProcessingGraph, NodeSettings} from "../src/aperture/graph";
-import {newViewportPointer} from "../src/viewport_geometry";
+import {newViewportPointer, trackViewportPointer} from "../src/viewport_geometry";
 import {handleGraph} from "../src/aperture/canvas";
 import {scoped, createScope} from "std/reactivity";
 
@@ -455,6 +455,7 @@ fn run(): Result<null, string> {
                     move.x=first.x+first.width*0.5;
                     move.y=first.y+first.height*0.5;
                 }
+                trackViewportPointer(pointer, move);
                 match renderer.dispatch(move) {Ok(_)=>{},Err(reason)=>{eprint(reason);return -1;}};
             }
             move.kind=EventKind.Scroll;
@@ -505,7 +506,7 @@ fn run(): Result<null, string> {
         if group==11 && frame>=24 {
             const expected=frame==24 ? endKey : startKey;
             if renderer.visibleButtonBounds(expected)==null {
-                eprint("Missing item "+toString(expected)+" after wheel in "+toString(group));return -1;
+                eprint("Missing item "+toString(expected)+" after wheel in "+toString(group)+" offset "+toString(s.stackOffset.peek()));return -1;
             }
             if frame==24 {
                 let activate=clone(e);

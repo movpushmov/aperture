@@ -12,6 +12,7 @@ import {clone, read, readWith, share, write, writeWith} from "std/memory";
 import {toString} from "std/text";
 import {monotonicNanos} from "std/time";
 import {Align, path, Canvas, Custom, Event, EventKind, Modifier, Node, UiPoint, UiRect, line, rect, requestRedraw, strokeRect, styledText, withClip} from "std/ui";
+import {overParameters} from "./parameter-window";
 import {ViewportPointer, viewportPointerLocation} from "../viewport_geometry";
 import {portTint, activeWire, accent, amber, fault, field, green, ink, muted, outline, paper, purple, surface} from "./appearance";
 import {iconPath, roundPhoto} from "./widgets";
@@ -1300,7 +1301,10 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
         requestRedraw();
         return true;
     }
+    if event.kind == EventKind.PointerDown && overParameters(session.panel, event.x, event.y) { return false; }
     if event.kind == EventKind.Scroll && isFinite(event.y) && event.y != 0.0 {
+        const at = viewportPointerLocation(pointer);
+        if at != null && overParameters(session.panel, at.x, at.y) { return false; }
         if read(session.drag, drag => drag.mode != "") { return true; }
         const factor = 1.0 + min(360.0, absFloat(event.y)) / 150.0;
         scrollGraphZoom(session, pointer, canvas, event.y > 0.0 ? factor : 1.0 / factor);

@@ -679,6 +679,13 @@ test "Only a click on an operation opens settings and cancel restores the commit
     handleGraph(session, pointer, input(EventKind.PointerDown, 581.0, 396.0), canvas);
     handleGraph(session, pointer, input(EventKind.PointerUp, 581.0, 396.0), canvas);
     expect(session.panel.node.peek()).toBe(7);
+    const box = parameterFrame(session.panel, 900.0, 700.0, 0.0, 480.0);
+    trackViewportPointer(pointer, input(EventKind.PointerMove, box.x + 80.0, box.y + 120.0));
+    expect(handleGraph(session, pointer, input(EventKind.Scroll, 0.0, 20.0), canvas)).toBe(false);
+    expect(handleGraph(session, pointer, input(EventKind.PointerDown, box.x + 8.0, box.y + 10.0), canvas)).toBe(false);
+    expect(session.nav.peek().zoom).toBe(1.0);
+    trackViewportPointer(pointer, input(EventKind.PointerMove, 20.0, 60.0));
+    expect(handleGraph(session, pointer, input(EventKind.Scroll, 0.0, 20.0), canvas)).toBe(true);
     expect(session.historyVisible.peek()).toBe(false);
     expect(pendingParameters(session)).toBe(false);
     session.parameters.value.value = 0.9;
