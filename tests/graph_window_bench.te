@@ -15,7 +15,8 @@ import {SourceInput} from "../src/aperture/sources";
 import {AstroFrame} from "../src/formats";
 import {openAuthor} from "../src/aperture/author";
 import {BatchArtifact} from "../src/batch_cache";
-import {PreviewInfo} from "../src/aperture/worker";
+import {PreviewInfo, isGraphWorker, runGraphWorker} from "../src/aperture/worker";
+import {args} from "std/process";
 import {PreviewScale} from "../src/aperture/preview_scale";
 import {GraphThumbnail, PreviewSlot} from "../src/aperture/session";
 import {startFile, showShelf} from "../src/aperture/files_view";
@@ -199,6 +200,7 @@ fn prepareSave(s: &GraphWorkspace, group: int, image: &PreviewRaster) {
         const ready = share(false);
         const edits = share(0);
         const outside = share(0);
+        const submitted = share(u64(0));
         window("Aperture input test", 1440, 900, e => {
             if e.kind == EventKind.KeyDown || e.kind == EventKind.KeyUp ||
                 e.kind == EventKind.Text || e.kind == EventKind.Preedit {
@@ -218,6 +220,17 @@ fn prepareSave(s: &GraphWorkspace, group: int, image: &PreviewRaster) {
             const before = monotonicNanos();
             const code = match renderer.dispatch(e) { Ok(v) => v, Err(error) => { eprint(error); return -1; } };
             if e.kind == EventKind.Draw {
+                const startSave = read(submitted, value => value);
+                if startSave != 0 {
+                    const elapsed = monotonicNanos() - startSave;
+                    if s.exportTask.peek() != null {
+                        if elapsed > u64(30000000000) { eprint("Save worker timeout"); return -1; }
+                        return WindowControl.RequestFrame;
+                    }
+                    if s.modal.peek() != "" { eprint("Save failed: " + s.notice.peek()); return -1; }
+                    eprint("SAVED " + toString(elapsed / 1000));
+                    return WindowControl.Close;
+                }
                 if !read(ready, value => value) {
                     match requestFocus(fieldKey) {
                         Ok(focused) => { if !focused { return WindowControl.Redraw; } },
@@ -238,7 +251,11 @@ fn prepareSave(s: &GraphWorkspace, group: int, image: &PreviewRaster) {
                         const start = monotonicNanos();
                         match renderer.dispatch(click) { Ok(_) => {}, Err(reason) => { eprint(reason); return -1; } }
                         eprint("WRITE " + toString(int((monotonicNanos() - start) / 1000)));
-                        if s.modal.peek() != "" { eprint(s.notice.peek()); return -1; }
+                        // Activation only starts the save. Keep the event loop alive until
+                        // the worker publishes the archive and the sheet dismisses itself.
+                        if s.exportTask.peek() == null { eprint("Save did not start: " + s.notice.peek()); return -1; }
+                        write(submitted, value => { value = start; });
+                        return WindowControl.RequestFrame;
                     }
                     return WindowControl.Close;
                 }
@@ -411,7 +428,6 @@ fn toneProbe(s: &GraphWorkspace, host: &GraphHost, image: &PreviewRaster, compac
 } else { fn reportLayers() {} }
 
 fn run(): Result<null, string> {
-    configureRuntime()?;
     const image = makeRaster()?;
     defer {const _ = image.close();}
     const s = newGraphWorkspace();
@@ -589,6 +605,9 @@ fn run(): Result<null, string> {
     });
 }
 async fn main():int {
+    match configureRuntime() { Ok(_) => {}, Err(error) => { eprint(error); return 1; }, }
+    const input = match args() { Ok(value) => value, Err(_) => { return 1; }, };
+    if isGraphWorker(input) { return runGraphWorker(input); }
     const scope=createScope();
     defer {const _=scope.dispose();}
     return scoped<int>(scope,()=>match run(){Ok(_)=>0,Err(e)=>{eprint(e);return 1;}});
