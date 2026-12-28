@@ -262,6 +262,58 @@ static int star_tiles(void *ctx, Submit submit, uint64_t *cells, int count, cons
     return ok;
 }
 
+// The mask may be mono or RGB and may have the opposite row order.
+// Pack just one tile of three planes. Do not duplicate a mono mask per
+// channel or concatenate three full-resolution Teyra arrays.
+static int mask_tiles(void *ctx, Submit submit, uint64_t *edited, const uint64_t *original,
+                      const uint64_t *weights, int count, int size, int w, int h, int flags) {
+    int reversed = flags & 1, invert = flags & 2;
+    int tile = count < TILE_PIXELS/3 ? count : TILE_PIXELS/3;
+    float *stage = calloc(((size_t)tile*3+1023)/1024*1024, sizeof(float));
+    float *save = count > tile ? malloc((size_t)count*sizeof(float)) : stage;
+    Filter f = {.radius = -7, .width = 1024};
+    int ok = stage && save;
+    for (int at = 0; ok && at < count; at += tile) {
+        int n = count-at < tile ? count-at : tile;
+        f.height = (3*n + f.width-1)/f.width;
+        f.weights[775] = (float)n;
+        // Swap endpoints for inversion instead of rounding 1-weight to
+        // exactly one when the original weight is positive but tiny.
+        pack_cells(stage, (invert ? edited : original)+at, n);
+        pack_cells(stage+n, (invert ? original : edited)+at, n);
+        float *mask = stage+2*n;
+        for (int j = 0; j < n;) {
+            int pos = (at+j) % size;
+            int end = size - pos;
+            if (reversed) {
+                int row = (pos/w) % h;
+                end = w - pos%w;
+                pos += (h-1-2*row)*w;
+            }
+            int span = n-j < end ? n-j : end;
+            pack_cells(mask+j, weights+pos, span);
+            j += span;
+        }
+        if (invert) {
+            for (int i = 0; i < n; ++i) if (!isfinite(mask[i])) mask[i] = 1.0f;
+        }
+        if (!submit(ctx, f, stage, stage, 0, (n+f.width-1)/f.width)) { ok = 0; break; }
+        for (int i = 0; i < n; ++i) {
+            if (isfinite(stage[i])) continue;
+            uint32_t a = (uint32_t)original[at+i], b = (uint32_t)edited[at+i];
+            if ((a & 0x7f800000u) != 0x7f800000u && (b & 0x7f800000u) != 0x7f800000u) {
+                ok = 0;
+                break;
+            }
+        }
+        if (save != stage) memcpy(save+at, stage, (size_t)n*sizeof(float));
+    }
+    if (ok) commit_cells(edited, save, count);
+    if (save != stage) free(save);
+    free(stage);
+    return ok;
+}
+
 // Cases with a second input read the destination (e.g. a smoothed plane)
 // and an immutable reference. Reduction passes can write a single plane.
 static int pixel_tiles(void *ctx, Submit submit, int op, uint64_t *dest, int capacity,

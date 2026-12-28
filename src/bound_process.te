@@ -1,5 +1,5 @@
 import {Image} from "./image";
-import {NamedImage, ViewMask, finishMaskedEdit, imageViewIndex, maskCompatible} from "./image_views";
+import {NamedImage, ViewMask, finishMaskedEdit, finishWorkingMask, imageViewIndex, maskCompatible} from "./image_views";
 import {applyImageProcessWithViews, parseImageProcess, permitsMask} from "./processes";
 import {ProcessStep, resolveProcess} from "./recipe";
 
@@ -11,17 +11,31 @@ export fn findMask(target: &Image, views: &NamedImage[], mask: &ViewMask, active
     return Ok(index);
 }
 
-export fn applyProcessStep(target: &Image, step: &ProcessStep, views: &NamedImage[], activeId: &string): Result<Image, string> {
+fn applyStep(target: &Image, step: &ProcessStep, views: &NamedImage[], activeId: &string,
+    maskIndex: &mut int): Result<Image, string> {
     const choice = resolveProcess(step)?;
     const process = parseImageProcess(choice.id, step.parameters, 0)?;
-    let maskIndex = -1;
     match &step.mask {
         mask: ViewMask => {
             if !permitsMask(choice.id) { return Err("This geometric process requires the mask to be disabled"); }
             maskIndex = findMask(target, views, mask, activeId)?;
         }, null => {},
     }
-    let output = applyImageProcessWithViews(target, process, views, step.targetId ?? activeId)?;
+    return applyImageProcessWithViews(target, process, views, step.targetId ?? activeId);
+}
+
+export fn applyWorkingStep(target: &mut Image, step: &ProcessStep, views: &mut NamedImage[], activeId: &string): Result<Image, string> {
+    let index = -1;
+    let output = applyStep(target, step, views, activeId, index)?;
+    match &step.mask {
+        mask: ViewMask => { finishWorkingMask(target, output, views[index].image, mask)?; }, null => {},
+    }
+    return Ok(output);
+}
+
+export fn applyProcessStep(target: &Image, step: &ProcessStep, views: &NamedImage[], activeId: &string): Result<Image, string> {
+    let maskIndex = -1;
+    let output = applyStep(target, step, views, activeId, maskIndex)?;
     match &step.mask {
         mask: ViewMask => { finishMaskedEdit(target, output, views[maskIndex].image, mask)?; }, null => {},
     }

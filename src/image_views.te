@@ -1,5 +1,5 @@
 import {clone} from "std/memory";
-import {PixelPass, pixelPass, pointRecipe} from "./aperture/pixels";
+import {pixelMask, pointRecipe} from "./aperture/pixels";
 import {isFinite} from "std/math";
 import {codeUnitAt, slice} from "std/text";
 import {Image, rowsTopDown, sameSampling, validateImage} from "./image";
@@ -25,25 +25,19 @@ export fn imageViewIndex(views: &NamedImage[], id: &string): int {
     return -1;
 }
 
-// Use direct copies at both endpoints, including a missing sample or signed zero.
-// A missing mask value protects that pixel in either inversion state.
-export fn blendWithMask(before: &Image, after: &mut Image, mask: &Image, inverted: bool): Result<null, string> {
+fn validateMask(before: &Image, after: &Image, mask: &Image): Result<null, string> {
     validateImage(before)?;
     validateImage(after)?;
     validateImage(mask)?;
     if !sameSampling(before, after) { return Err("A masked edit must preserve the target's geometry and channels"); }
     if !maskCompatible(before, mask) { return Err("The mask must match the target dimensions and be monochrome or match its channels"); }
+    return Ok(null);
+}
+
+// Use direct copies at both endpoints, including a missing sample or signed zero.
+// A missing mask value protects that pixel in either inversion state.
+fn blendPixels(before: &Image, after: &mut Image, mask: &Image, inverted: bool, flipped: bool): Result<null, string> {
     const area = before.width * before.height;
-    const flipped = rowsTopDown(before) != rowsTopDown(mask);
-    if !flipped && !inverted && before.samples.length <= 33333333 && pointRecipe() == 4 {
-        let planes = clone(before.samples);
-        planes.pushAll(after.samples);
-        for (let c = 0; c < (mask.channels == 1 ? before.channels : 1); c += 1) { planes.pushAll(mask.samples); }
-        if pixelPass(PixelPass.Mask, planes, [0.0]) {
-            for (let i = 0; i < after.samples.length; i += 1) { after.samples[i] = planes[i]; }
-            return Ok(null);
-        }
-    }
     for (let c = 0; c < before.channels; c += 1) {
         const channelBase = c * area;
         const maskBase = mask.channels == 1 ? 0 : channelBase;
@@ -64,8 +58,33 @@ export fn blendWithMask(before: &Image, after: &mut Image, mask: &Image, inverte
     return Ok(null);
 }
 
+export fn blendWithMask(before: &Image, after: &mut Image, mask: &Image, inverted: bool): Result<null, string> {
+    validateMask(before, after, mask)?;
+    return blendPixels(before, after, mask, inverted, rowsTopDown(before) != rowsTopDown(mask));
+}
+
+export fn blendWorkingMask(before: &mut Image, after: &mut Image, mask: &mut Image, inverted: bool): Result<null, string> {
+    validateMask(before, after, mask)?;
+    const flipped = rowsTopDown(before) != rowsTopDown(mask);
+    const w = before.width;
+    const h = before.height;
+    if pointRecipe() == 4 && pixelMask(after.samples, before.samples, mask.samples, w, h, flipped, inverted) {
+        return Ok(null);
+    }
+    return blendPixels(before, after, mask, inverted, flipped);
+}
+
 export fn finishMaskedEdit(before: &Image, after: &mut Image, pixels: &Image, binding: &ViewMask): Result<null, string> {
     blendWithMask(before, after, pixels, binding.inverted)?;
+    return recordMask(after, binding);
+}
+
+export fn finishWorkingMask(before: &mut Image, after: &mut Image, pixels: &mut Image, binding: &ViewMask): Result<null, string> {
+    blendWorkingMask(before, after, pixels, binding.inverted)?;
+    return recordMask(after, binding);
+}
+
+fn recordMask(after: &mut Image, binding: &ViewMask): Result<null, string> {
     const note = (binding.inverted ? "YASIP inverted mask " : "YASIP mask ") + binding.id;
     for (let at = 0; at < note.length; at += 72) {
         after.cards.push("HISTORY " + slice(note, at, at + 72 < note.length ? at + 72 : note.length));

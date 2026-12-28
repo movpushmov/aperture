@@ -21,7 +21,7 @@ import {sampleBins} from "./tone-histogram";
 import {renderPreview} from "../tone";
 import {writePackedPreview} from "../packed_rgba";
 import {PreviewScale, displayLevels, displayScale} from "./preview_scale";
-import {NamedImage, blendWithMask} from "../image_views";
+import {NamedImage, blendWorkingMask} from "../image_views";
 import {Image} from "../image";
 import {combineImages} from "./composite";
 import {multiInput} from "./graph";
@@ -150,7 +150,7 @@ fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Resu
         }
         if views.length > 0 || !editToneFrame(small, draft)? {
             let modified = previewOperation(draft, small, views)?;
-            if views.length > 0 { blendWithMask(small, modified, views[0].image, false)?; }
+            if views.length > 0 { blendWorkingMask(small, modified, views[0].image, false)?; }
             small = modified;
         }
     }

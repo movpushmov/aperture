@@ -84,6 +84,10 @@ void gpu_shutdown(void) { planeA = nil; planeB = nil; }
 int gpu_blur(float *data, int w, int h, const double *weights, int length) {
     return blur_tiles(NULL, metalSubmit, data, w, h, weights, length);
 }
+int gpu_mask(uint64_t *edited, const uint64_t *original, const uint64_t *weights,
+             int count, int size, int w, int h, int flags) {
+    return mask_tiles(NULL, metalSubmit, edited, original, weights, count, size, w, h, flags);
+}
 int gpu_apply(int op, uint64_t *dest, int capacity, const uint64_t *source, int count,
               const double *params, int length) {
     return pixel_tiles(NULL, metalSubmit, op, dest, capacity, source, count, params, length);

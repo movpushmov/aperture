@@ -19,6 +19,14 @@ from graph_worker_bench import fan_out, write_frame
 
 
 def composite_graph(root, edge, kind):
+    if kind == "mask":
+        source = root / "sky.fits"
+        write_frame(source, edge, edge, channels=3)
+        graph = fan_out(source, 5)
+        graph["nodes"][1].update(kind="range-mask", title="Range", settings=dict(value=.52, radius=0.))
+        graph["nodes"][2]["command"] = "mask"
+        graph["edges"].append({"from": 3, "to": 4, "port": "mask"})
+        return graph
     ports = ["first", "second"] if kind == "mix" else ["r", "g", "b", "l"]
     operation = len(ports) + 1
     sources, edges = [], []
@@ -77,7 +85,7 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--edge", type=int, default=3072)
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--operation", choices=("tones", "mix", "lrgb-combine"), default="tones")
+    parser.add_argument("--operation", choices=("tones", "mix", "lrgb-combine", "mask"), default="tones")
     parser.add_argument("--auto", action="store_true", help="Use the automatic compute backend for both versions")
     options = parser.parse_args()
     if sys.platform not in ("darwin", "linux") or not 32 <= options.edge <= 5000 or not 1 <= options.runs <= 100:

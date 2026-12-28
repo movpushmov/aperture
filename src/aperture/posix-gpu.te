@@ -16,6 +16,7 @@ import {appContents} from "./resources";
 struct DeviceApi {
     mode: u64 = 0;
     run: u64 = 0;
+    mask: u64 = 0;
     finish: u64 = 0;
     setup: u64 = 0;
     status: u64 = 0;
@@ -27,6 +28,7 @@ fn functions(handle: u64): Result<DeviceApi, string> => Ok(new DeviceApi {
     mode: resolve(handle, "ap_point_mode")?, run: resolve(handle, "ap_apply")?,
     finish: resolve(handle, "ap_finish")?, setup: resolve(handle, "ap_configure")?,
     status: resolve(handle, "ap_gpu_status")?,
+    mask: match resolve(handle, "ap_mask") { Ok(pointer) => pointer, Err(_) => u64(0) },
 });
 
 fn loadDevice(): Result<DeviceApi, string> {
@@ -82,4 +84,14 @@ export unsafe fn dispatchPixels(op: int, values: Pointer, count: int, source: Po
     const addr = device().run;
     if addr == 0 { return 0; }
     return run(fromAddress(addr), op, values, count, source, length, params, size);
+}
+
+import native fn blend(address: Pointer, dest: Pointer, count: int, original: Pointer, length: int,
+    mask: Pointer, size: int, width: int, height: int, flags: int): int from "pointer";
+
+export unsafe fn dispatchMask(dest: Pointer, count: int, original: Pointer, length: int, mask: Pointer,
+    size: int, width: int, height: int, flags: int): int {
+    const addr = device().mask;
+    if addr == 0 { return 0; }
+    return blend(fromAddress(addr), dest, count, original, length, mask, size, width, height, flags);
 }

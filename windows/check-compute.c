@@ -267,6 +267,33 @@ static int check_color_curves(int gpu) {
     return 0;
 }
 
+int ap_mask(uint64_t *, int, const uint64_t *, int, const uint64_t *, int, int, int, int);
+static int check_masks(int gpu) {
+    uint64_t original[12], dest[12], saved[12];
+    uint64_t mono[] = {cell(1),cell(.25f),cell(NAN),cell(0)};
+    for (int i = 0; i < 12; ++i) {
+        original[i] = cell(i);
+        saved[i] = dest[i] = cell(2*i+8);
+    }
+    ap_configure(0, 2);
+    if (ap_mask(dest,12,original,12,mono,3,2,2,0) ||
+        ap_mask(dest,12,original,11,mono,4,2,2,1) ||
+        ap_mask(dest,12,original,12,mono,4,2,3,2) ||
+        ap_mask(dest,12,original,12,mono,4,2,2,4) ||
+        memcmp(dest,saved,sizeof dest)) return 47;
+    for (int flags = 0; flags < 4; ++flags) {
+        memcpy(dest,saved,sizeof dest);
+        if (ap_mask(dest,12,original,12,mono,4,2,2,flags) != (gpu ? 2 : 0)) return 48;
+        for (int i = 0; i < 12; ++i) {
+            float w = value(mono[i%4 ^ ((flags&1)*2)]);
+            w = !isfinite(w) ? 0 : flags&2 ? 1-w : w;
+            if (value(dest[i]) != (gpu ? i+w*(i+8) : value(saved[i]))) return 49;
+        }
+    }
+    printf("Masked edits, row order, inversion and invalid buffer lengths passed\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int status = ap_gpu_status(), gpu = status > 0;
     printf("Device: %s / %s (probe %d)\n", ap_gpu_name(),
@@ -285,6 +312,7 @@ int main(int argc, char **argv) {
     if (!err) err = check_levels(gpu);
     if (!err) err = check_extended(gpu);
     if (!err) err = check_color_curves(gpu);
+    if (!err) err = check_masks(gpu);
     ap_finish();
     if (!err && ap_compute_mode() != 0) return 13;
     return err;

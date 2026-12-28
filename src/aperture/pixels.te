@@ -14,10 +14,12 @@ export enum PixelPass {
 @cfg(os == "windows") {
     import native fn run(op: int, values: Pointer, count: int, source: Pointer, length: int, params: Pointer, size: int): int
         from "aperture_compute.dll" as "ap_apply";
+    import native fn blend(dest: Pointer, count: int, original: Pointer, length: int, mask: Pointer,
+        size: int, width: int, height: int, flags: int): int from "aperture_compute.dll" as "ap_mask";
     import native fn mode(): int from "aperture_compute.dll" as "ap_point_mode";
     export fn pointRecipe(): int => unsafe mode();
 } else {
-    import {pointRecipe as mode, dispatchPixels as run} from "./posix-gpu";
+    import {pointRecipe as mode, dispatchPixels as run, dispatchMask as blend} from "./posix-gpu";
     export fn pointRecipe(): int => mode();
 }
 
@@ -54,4 +56,20 @@ export fn pixelPair(op: int, values: &mut f32[], reference: &mut f32[], params: 
     const input = cells(reference, 0, n);
     if input == 0 { return false; }
     return dispatch(op, data, count, input, n, params);
+}
+
+// The native bridge reads only the borrowed original and mask. No concatenation,
+// per-channel replication or row reversal of an entire image is required.
+export fn pixelMask(edited: &mut f32[], original: &mut f32[], weights: &mut f32[],
+    width: int, height: int, flipped: bool, inverted: bool): bool {
+    const count = edited.length;
+    const length = original.length;
+    const size = weights.length;
+    const dest = cells(edited, 0, count);
+    const input = cells(original, 0, length);
+    const mask = cells(weights, 0, size);
+    if dest == 0 || input == 0 || mask == 0 { return false; }
+    const flags = (flipped ? 1 : 0) + (inverted ? 2 : 0);
+    return unsafe blend(unsafe fromAddress(dest), count, unsafe fromAddress(input), length,
+        unsafe fromAddress(mask), size, width, height, flags) == 2;
 }

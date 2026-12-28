@@ -135,17 +135,17 @@ async fn maskedEdits(lane: WorkerLane): Result<null, string> {
         if !read(frame, data => data.samples.length == 2 && data.samples[0] == f32(0.0) && data.samples[1] == f32(1.0)) {
             return Err("Wrong mask after device switch");
         }
-    }
-    const output = (await ownFuture(runRecipeInWindowWithViews(steps, clone(input), clone(views),
-        "Light", clone(lane), new ImageCompute {backend: 1})))?;
-    if output.steps.length != 2 || !read(output.image, image => image.samples[0] == f32(0.75) && image.samples[1] == f32(0.875)) {
-        return Err("Masked expression changed");
-    }
-    const mixed = (await ownFuture(maskWindowResult(clone(input), clone(output.image),
-        new ViewMask {id: "M", inverted: true}, views, "Light", lane)))?;
-    if !read(mixed, image => image.samples[0] == f32(0.125) && image.samples[1] == f32(0.5625)) ||
-        !read(input, image => image.samples[0] == f32(0.125) && image.samples[1] == f32(0.25)) {
-        return Err("Inverted mask or original pixels changed");
+        const output = (await ownFuture(runRecipeInWindowWithViews(clone(steps), clone(input), clone(views),
+            "Light", clone(lane), new ImageCompute {backend: i})))?;
+        if output.steps.length != 2 || !read(output.image, image => image.samples[0] == f32(0.75) && image.samples[1] == f32(0.875)) {
+            return Err("Masked expression changed");
+        }
+        const mixed = (await ownFuture(maskWindowResult(clone(input), clone(output.image),
+            new ViewMask {id: "M", inverted: true}, clone(views), "Light", clone(lane), new ImageCompute {backend: i})))?;
+        if !read(mixed, image => image.samples[0] == f32(0.125) && image.samples[1] == f32(0.5625)) ||
+            !read(input, image => image.samples[0] == f32(0.125) && image.samples[1] == f32(0.25)) {
+            return Err("Inverted mask or original pixels changed");
+        }
     }
     eprint("Named views and masks passed");
     return Ok(null);

@@ -9,7 +9,7 @@ import {fromUtf8, trim, toString} from "std/text";
 import {BatchArtifact, BatchCache, batchRecipeKey, mirrorArtifact, loadBatchArtifact, reusedBatchArtifact, storeWorkingImage} from "../batch_cache";
 import {batchJson, parseBatchJson} from "../batch_manifest";
 import {Image} from "../image";
-import {NamedImage, blendWithMask} from "../image_views";
+import {NamedImage, blendWorkingMask} from "../image_views";
 import {inspectBundle, parameterValue} from "../plugins/bundle";
 import {installedBundle} from "../plugins/catalog";
 import {runGroupPlugin, runNodeFile} from "../plugins/runner";
@@ -213,7 +213,7 @@ fn renderArtifact(node: &GraphNode, input: &BatchArtifact, mask: &BatchArtifact 
         null => {},
     };
     let output = node.kind == "plugin" ? pluginOutput(node, input, parameter)? : runOperation(node, image, views)?;
-    if views.length > 0 { blendWithMask(image, output, views[0].image, false)?; }
+    if views.length > 0 { blendWorkingMask(image, output, views[0].image, false)?; }
     return Ok(output);
 }
 

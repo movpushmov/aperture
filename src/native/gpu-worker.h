@@ -9,6 +9,7 @@
 int gpu_prepare(void);
 void gpu_shutdown(void);
 int gpu_blur(float *, int, int, const double *, int);
+int gpu_mask(uint64_t *, const uint64_t *, const uint64_t *, int, int, int, int, int);
 int gpu_apply(int, uint64_t *, int, const uint64_t *, int, const double *, int);
 static int cpu_blur(float *, int, int, const double *, int, int);
 
@@ -71,6 +72,20 @@ static int cell_blur(uint64_t *cells, int count, const double *p, int length) {
     }
     free(packed);
     return mode;
+}
+
+// Original and mask are borrowed only for this call. The destination is
+// committed after the last tile, so a failed dispatch can use the CPU path.
+API int ap_mask(uint64_t *dest, int count, const uint64_t *original, int length,
+                const uint64_t *weights, int size, int width, int height, int flags) {
+    if (!dest || !original || !weights || count < 1 || count > 100000000 || count != length ||
+        width < 1 || height < 1 || flags < 0 || flags > 3) return 0;
+    int64_t area = (int64_t)width * height;
+    if (area > count || (count != area && count != 3*area) || (size != area && size != count)) return 0;
+    if (ap_point_mode() != 4) return 0;
+    if (gpu_mask(dest, original, weights, count, size, width, height, flags)) return 2;
+    compute_mode = DEVICE_FAILED;
+    return 0;
 }
 
 API int ap_apply(int op, uint64_t *cells, int capacity, const uint64_t *source, int count,

@@ -322,6 +322,13 @@ int gpu_blur(float *data, int w, int h, const double *weights, int length) {
     return ok;
 }
 
+int gpu_mask(uint64_t *edited, const uint64_t *original, const uint64_t *weights,
+             int count, int size, int w, int h, int flags) {
+    lock_gpu();
+    int ok = active() && mask_tiles(&worker, submit, edited, original, weights, count, size, w, h, flags);
+    unlock_gpu();
+    return ok;
+}
 int gpu_apply(int op, uint64_t *dest, int capacity, const uint64_t *source, int count,
               const double *params, int length) {
     lock_gpu();

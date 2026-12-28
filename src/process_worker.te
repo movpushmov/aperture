@@ -13,10 +13,10 @@ import {parse} from "std/schema";
 import {configureWorker, finishWorker} from "./aperture/compute";
 import {loadFits, loadWorkerFits, saveFits, stageWorkerFits} from "./fits";
 import {Image} from "./image";
-import {LiveImage, ViewMask, finishMaskedEdit, validViewId} from "./image_views";
+import {LiveImage, ViewMask, finishWorkingMask, validViewId} from "./image_views";
 import {ProcessChoice, applyImageProcess, parseImageProcess, processByCommand, processViewIds} from "./processes";
 import {ProcessStep, RecipeStep, loadRecipe, resolveProcess, saveRecipe} from "./recipe";
-import {applyProcessStep} from "./bound_process";
+import {applyWorkingStep} from "./bound_process";
 import {loadBoundViews, parseViewOptions} from "./view_bindings";
 import {WorkerLane, dispatchJob} from "./aperture/live-worker";
 
@@ -163,7 +163,9 @@ fn processImage(arguments: &string[]): Result<null, string> {
     if arguments[0] == blendFlag {
         if arguments.length != 7 || !validViewId(arguments[5]) || (arguments[6] != "normal" && arguments[6] != "invert") { return Err("Invalid mask worker request"); }
         let result = loadFits(arguments[2])?;
-        finishMaskedEdit(loadFits(arguments[1])?, result, loadFits(arguments[3])?, new ViewMask {id: arguments[5], inverted: arguments[6] == "invert"})?;
+        let source = loadFits(arguments[1])?;
+        let mask = loadFits(arguments[3])?;
+        finishWorkingMask(source, result, mask, new ViewMask {id: arguments[5], inverted: arguments[6] == "invert"})?;
         return saveFits(arguments[4], result, AtomicWriteMode.CreateNew, parent(arguments[4])? ?? "");
     }
     if arguments[0] == boundFlag {
@@ -173,7 +175,9 @@ fn processImage(arguments: &string[]): Result<null, string> {
         if steps.length != 1 { return Err("Expected a single built-in process"); }
         match &steps[0] {
             RecipeStep.Process(step) => {
-                const result = applyProcessStep(loadFits(arguments[1])?, step, loadBoundViews(options.bindings)?, options.targetId)?;
+                let source = loadFits(arguments[1])?;
+                let views = loadBoundViews(options.bindings)?;
+                const result = applyWorkingStep(source, step, views, options.targetId)?;
                 return saveFits(arguments[2], result, AtomicWriteMode.CreateNew, parent(arguments[2])? ?? "");
             },
             RecipeStep.Plugin(_) => { return Err("Expected a built-in process"); },
