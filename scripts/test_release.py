@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 import zipfile
@@ -13,6 +14,19 @@ import release
 
 
 class SourceTests(TestCase):
+    def test_release_actions_use_consistent_full_commit_ids(self):
+        workflow = (release.root / '.github/workflows/release.yml').read_text(encoding='utf-8')
+        pins = {}
+        for line, text in enumerate(workflow.splitlines(), 1):
+            step = re.match(r'^\s*(?:-\s+)?uses:\s*(\S+)', text)
+            if not step or step[1].startswith('./'):
+                continue
+            action, _, revision = step[1].partition('@')
+            with self.subTest(line=line, action=action):
+                self.assertRegex(revision, r'^[0-9a-f]{40}$')
+                self.assertEqual(pins.setdefault(action, revision), revision)
+        self.assertIn('actions/upload-artifact', pins)
+
     def test_reject_local_paths_and_credentials(self):
         for data in [b'/' + b'Users/demo/Desktop/sample.fits',
                      ('C:' + '\\Users\\demo\\sample.fits').encode('utf-16le'),
