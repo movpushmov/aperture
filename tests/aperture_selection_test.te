@@ -132,3 +132,20 @@ test "Owned results are inseparable, removing one branch does not delete its con
     expect(graph.selected).toBe(0);
     validateGraph(graph)?;
 }
+
+import {placementDelta, boundsOf} from "../src/aperture/graph-selection";
+
+test "Keyboard duplication finds room for the whole branch while a free destination stays exact" {
+    const graph = sample()?;
+    const branch = copyFragment(graph, [1, 2])?;
+    const move = placementDelta(graph, graph.nodes.length, branch.graph, 0, 0.0, 0.0);
+    const copy = pasteFragment(graph, branch, move.x, move.y, true)?;
+    const added = boundsOf(copy.graph, graph.nodes.length);
+    const before = boundsOf(branch.graph, 0);
+    expect(crosses(added, before)).toBe(false);
+    expect(added.width).toBe(before.width);
+    expect(added.height).toBe(before.height);
+    const space = placementDelta(graph, graph.nodes.length, branch.graph, 0, -3400.0, 6100.0);
+    expect(space.x).toBe(-3400.0);
+    expect(space.y).toBe(6100.0);
+}

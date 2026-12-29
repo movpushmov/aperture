@@ -1,5 +1,5 @@
 import {tr} from "../localization";
-import {selectedIds, deleteSelection, duplicateSelection} from "./session";
+import {selectedIds, deleteSelection, duplicateNearby} from "./session";
 import {copyNodes, cutNodes} from "./clipboard";
 import {FrameLayout, fitRow, framedToolbar} from "../window_frame";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
@@ -451,7 +451,7 @@ fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
     }));
     rows.pushMove(menuItem(660129, tr("Дублировать"), w, () => {
         target.modal.value = "";
-        status(target, duplicateSelection(target, 44.0, 44.0));
+        status(target, duplicateNearby(target));
     }));
     rows.pushMove(menuItem(660130, tr("Удалить"), w, () => {
         target.modal.value = "";

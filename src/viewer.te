@@ -35,7 +35,7 @@ import {beginExchange, endExchange, nextDrop, pastePayload, copyNodes, cutNodes}
 import {decodeDrop, regularFiles} from "./aperture/transfer-paths";
 import {GraphPlacement, openGraphSources} from "./aperture/session";
 import {GraphKey, graphKey} from "./aperture/graph-keys";
-import {chooseNodes, deleteSelection, duplicateSelection, historyStep, moveSelection, selectedIds, selectAllNodes,
+import {chooseNodes, deleteSelection, duplicateNearby, historyStep, moveSelection, selectedIds, selectAllNodes,
     status} from "./aperture/session";
 import {flushWindowDrag, stopWindowDrag} from "./aperture/parameter-window";
 import {GraphMenu, GraphWorkspace, dismissGraphParameters, autosave, chooseSaveGraph, graphFrameInterval, newGraphWorkspace, openGraphProject, openGraphSource,
@@ -3071,7 +3071,7 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
                 cancelLink(s);
                 if key == GraphKey.SelectAll { selectAllNodes(s); }
                 else if key == GraphKey.Remove { deleteSelection(s); }
-                else if key == GraphKey.Duplicate { status(s, duplicateSelection(s, 44.0, 44.0)); }
+                else if key == GraphKey.Duplicate { status(s, duplicateNearby(s)); }
                 else if key == GraphKey.Undo || key == GraphKey.Redo { historyStep(s, key == GraphKey.Redo); }
                 else if key == GraphKey.Arrow {
                     const step = (event.flags & Modifier.Shift) != 0 ? 10.0 : 1.0;

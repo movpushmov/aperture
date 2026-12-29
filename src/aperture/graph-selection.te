@@ -1,6 +1,6 @@
 import { clone } from "std/memory";
 import { Map } from "std/maps";
-import { isFinite, max, min } from "std/math";
+import { absFloat, isFinite, max, min } from "std/math";
 import { UiPoint, UiRect } from "std/ui";
 import { tr } from "../localization";
 import {
@@ -179,12 +179,12 @@ export fn copyFragment(graph: &ProcessingGraph, ids: &int[]): Result<GraphFragme
     });
 }
 
-export fn fragmentCenter(part: &ProcessingGraph): UiPoint {
+export fn boundsOf(part: &ProcessingGraph, first: int): UiRect {
     let left = 100000.0;
     let top = 110000.0;
     let right = -100000.0;
     let bottom = -110000.0;
-    for (let i = 0; i < part.nodes.length; i += 1) {
+    for (let i = first; i < part.nodes.length; i += 1) {
         const n = &part.nodes[i];
         const half = cardHeightFor(n) * 0.5;
         left = min(left, n.x);
@@ -193,10 +193,62 @@ export fn fragmentCenter(part: &ProcessingGraph): UiPoint {
         bottom = max(bottom, n.y + cardHeight * 0.5 + half);
     }
 
-    return new UiPoint {
-        x: (left + right) * 0.5,
-        y: (top + bottom) * 0.5
-    };
+    return new UiRect {x: left, y: top, width: right - left, height: bottom - top};
+}
+
+export fn fragmentCenter(part: &ProcessingGraph): UiPoint {
+    const box = boundsOf(part, 0);
+    return new UiPoint {x: box.x + box.width * 0.5, y: box.y + box.height * 0.5};
+}
+
+// Keep a pasted branch together. Starting at the cursor (or at the
+// originals), find the nearest clear lane without shifting existing cards.
+// Each pass clears at least one obstacle along a single axis. Only the
+// completed paste runs this search, never pointer updates.
+fn clearLane(graph: &ProcessingGraph, limit: int, area: &UiRect, axis: int): float {
+    let offset = 0.0;
+    const gap = 30.0;
+    for (let pass = 0; pass <= limit; pass += 1) {
+        const previous = offset;
+        for (let i = 0; i < limit; i += 1) {
+            const node = &graph.nodes[i];
+            const h = cardHeightFor(node);
+            const top = node.y + (cardHeight - h) * 0.5;
+            const x = axis < 2 ? area.x : area.x + offset;
+            const y = axis < 2 ? area.y + offset : area.y;
+            if x >= node.x + cardWidth + gap - 0.001 || x + area.width <= node.x - gap + 0.001 ||
+                y >= top + h + gap - 0.001 || y + area.height <= top - gap + 0.001 { continue; }
+            if axis == 0 { offset = top + h + gap - area.y; }
+            else if axis == 1 { offset = top - area.height - gap - area.y; }
+            else if axis == 2 { offset = node.x + cardWidth + gap - area.x; }
+            else { offset = node.x - area.width - gap - area.x; }
+        }
+        if previous == offset { break; }
+    }
+    return offset;
+}
+
+export fn placementDelta(graph: &ProcessingGraph, limit: int, part: &ProcessingGraph,
+    first: int, dx: float, dy: float): UiPoint {
+    let area = boundsOf(part, first);
+    area.x += dx;
+    area.y += dy;
+    let best = new UiPoint {x: dx, y: dy};
+    let distance = 1000000.0;
+    for (let i = 0; i < 4; i += 1) {
+        const d = clearLane(graph, limit, area, i);
+        const x = area.x + (i < 2 ? 0.0 : d);
+        const y = area.y + (i < 2 ? d : 0.0);
+        if x < -90000.0 || x + area.width > 90000.0 + cardWidth || y < -90000.0 ||
+            y + area.height > 90000.0 + cardHeight { continue; }
+        if absFloat(d) < distance {
+            distance = absFloat(d);
+            best.x = dx + x - area.x;
+            best.y = dy + y - area.y;
+        }
+        if d == 0.0 { break; }
+    }
+    return best;
 }
 
 export struct PastedGraph {

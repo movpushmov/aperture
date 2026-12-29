@@ -3,7 +3,7 @@ import {tr} from "../localization";
 import {GraphEdit, GraphHistory, capturePositions, rememberEdit, takeEdit, returnEdit,
     replaceDocument, restorePositions, movedOffsets} from "./graph-history";
 import {GraphFragment, PastedGraph, SelectionMode, combineSelection, idSet, selectionIndices, nodeIds,
-    translation, translate, copyFragment, pasteFragment} from "./graph-selection";
+    translation, translate, boundsOf, placementDelta, copyFragment, pasteFragment} from "./graph-selection";
 import {PreviewNav} from "./preview-nav";
 import {ViewportPointer, newViewportPointer} from "../viewport_geometry";
 import {CanvasIndex, sourceRow} from "./canvas-index";
@@ -158,13 +158,13 @@ export struct GraphClipboard {
     ticket: string = "";
     fragment: GraphFragment | null = null;
     epoch: int = -1;
-    count: int = 0;
-    anchor: UiPoint | null = null;
 }
 
 export struct GraphPlacement {
     point: UiPoint;
     view: GraphNavigation;
+    width: float = 0.0;
+    height: float = 0.0;
 }
 
 export struct GraphWorkspace {
@@ -1618,6 +1618,31 @@ export fn insertFragment(session: &GraphWorkspace, part: &GraphFragment, dx: flo
     return Ok(null);
 }
 
+// Only pan as far as needed to reveal a pasted group. Leave a small
+// allowance for the floating rail and navigation strip at both edges.
+fn revealPlacement(placement: &GraphPlacement, bounds: &UiRect, dx: float, dy: float): GraphNavigation {
+    let nav = clone(placement.view);
+    if placement.width <= 0.0 || placement.height <= 0.0 || nav.zoom <= 0.0 { return nav; }
+    nav.zoom = max(0.06, min(nav.zoom, min(placement.width / bounds.width, placement.height / bounds.height)));
+    const w = placement.width * 0.5 / nav.zoom;
+    const h = placement.height * 0.5 / nav.zoom;
+    nav.centerX = max(bounds.x + dx + bounds.width - w, min(nav.centerX, bounds.x + dx + w));
+    nav.centerY = max(bounds.y + dy + bounds.height - h, min(nav.centerY, bounds.y + dy + h));
+    return nav;
+}
+
+export fn insertNearby(session: &GraphWorkspace, part: &GraphFragment, x: float, y: float,
+    sameGraph: bool, placement: &GraphPlacement | null): Result<null, string> {
+    const delta = fromGraph<UiPoint>(session, graph => placementDelta(graph, graph.nodes.length, part.graph, 0, x, y));
+    insertFragment(session, part, delta.x, delta.y, sameGraph)?;
+    session.nav.value = placement == null ? new GraphNavigation {} :
+        revealPlacement(placement, boundsOf(part.graph, 0), delta.x, delta.y);
+    return Ok(null);
+}
+
+export fn duplicateNearby(session: &GraphWorkspace): Result<null, string> =>
+    insertNearby(session, fragmentOfSelection(session)?, 0.0, 0.0, true, null);
+
 export fn duplicateSelection(session: &GraphWorkspace, dx: float, dy: float): Result<null, string> {
     const part = fragmentOfSelection(session)?;
     return insertFragment(session, part, dx, dy, true);
@@ -2193,10 +2218,12 @@ export fn installSources(session: &GraphWorkspace, inputs: &SourceInput[], compo
                 if graph.nodes[i].id != graph.selected { added.push(graph.nodes[i].id); }
             }
             added.push(graph.selected);
-            const delta = translation(graph, rows, at.point.x - cardWidth * 0.5 - graph.nodes[first].x,
+            const offset = placementDelta(graph, first, graph, first,
+                at.point.x - cardWidth * 0.5 - graph.nodes[first].x,
                 at.point.y - cardHeight * 0.5 - graph.nodes[first].y - 112.0 * float(inputs.length - 1));
+            const delta = translation(graph, rows, offset.x, offset.y);
             translate(graph, rows, delta);
-            session.nav.value = clone(at.view);
+            session.nav.value = revealPlacement(at, boundsOf(graph, first), 0.0, 0.0);
         } else { session.nav.value = new GraphNavigation {}; }
     }
     publishGraph(session, graph, true);

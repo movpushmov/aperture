@@ -1346,6 +1346,7 @@ export fn placementAt(session: &GraphWorkspace, x: float, y: float): GraphPlacem
     const middleX = canvas.x + canvas.width * 0.5 + centerInsetX;
     const middleY = canvas.y + canvas.height * 0.5 + centerInsetY;
     return new GraphPlacement {
+        width: max(40.0, canvas.width - 148.0), height: max(40.0, canvas.height - 112.0),
         point: new UiPoint {x: (x - view.originX) / view.scale, y: (y - view.originY) / view.scale},
         view: new GraphNavigation {zoom: view.scale, fold: view.fold, centerX: (middleX - view.originX) / view.scale,
             centerY: (middleY - view.originY) / view.scale}

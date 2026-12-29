@@ -1,16 +1,14 @@
 import {FileKind, metadata, canonicalize} from "std/fs";
 import {Map} from "std/maps";
-import {absFloat} from "std/math";
 import {clone, read, write} from "std/memory";
 import {TextBuilder, includes, slice, startsWith, toString} from "std/text";
 import {monotonicNanos} from "std/time";
-import {UiPoint} from "std/ui";
 import {tr} from "../localization";
 import {GraphNode, nodeLabel, ProcessingGraph, shownLane} from "./graph";
 import {GraphReport, graphResult} from "./evaluate";
 import {fragmentCenter, idSet} from "./graph-selection";
 import {GraphWorkspace, GraphClipboard, GraphPlacement, fragmentOfSelection, fromGraph,
-    insertFragment, selectedIds, deleteSelection} from "./session";
+    insertNearby, selectedIds, deleteSelection} from "./session";
 import {exchange, exchangeHandle, stopTransfer, startTransfer, pollTransfer, readTransfer,
     writeTransfer, readFiles, dragTransfer, transferLimit} from "./transfer-native";
 
@@ -123,11 +121,6 @@ export fn cutNodes(session: &GraphWorkspace): Result<null, string> {
     return Ok(null);
 }
 
-fn sameAnchor(old: &UiPoint | null, current: &UiPoint | null): bool {
-    if old == null || current == null { return old == null && current == null; }
-    return absFloat(old.x - current.x) < 1.0 && absFloat(old.y - current.y) < 1.0;
-}
-
 // Accept the graph marker only if we issued it. An unrelated instance or
 // an editor restart falls back to the native file/URI representation.
 export fn pasteTicket(session: &GraphWorkspace, ticket: &string, placement: &GraphPlacement | null): Result<bool, string> {
@@ -136,23 +129,12 @@ export fn pasteTicket(session: &GraphWorkspace, ticket: &string, placement: &Gra
     const part = clone(snapshot.fragment);
     if part == null { return Ok(false); }
     const same = snapshot.epoch == epoch(session);
-    const anchor = placement?.point;
-    const count = sameAnchor(snapshot.anchor, anchor) ? snapshot.count : 0;
     const center = fragmentCenter(part.graph);
-    let dx = 44.0;
-    let dy = 44.0;
-    if anchor != null {
-        dx = anchor.x - center.x;
-        dy = anchor.y - center.y;
-        if absFloat(dx) < 8.0 && absFloat(dy) < 8.0 { dx = 44.0; dy = 44.0; }
-    }
-    const step = float(count) * 44.0;
-    insertFragment(session, part, dx + step, dy + step, same)?;
-    if placement != null { session.nav.value = clone(placement.view); }
+    const dx = placement == null ? 0.0 : placement.point.x - center.x;
+    const dy = placement == null ? 0.0 : placement.point.y - center.y;
+    insertNearby(session, part, dx, dy, same, placement)?;
     const after = epoch(session);
     write(session.copied, state => {
-        state.anchor = clone(anchor);
-        state.count = count + 1;
         state.epoch = same ? after : -1;
     });
     return Ok(true);
