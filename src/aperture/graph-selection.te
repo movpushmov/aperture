@@ -1,0 +1,264 @@
+import { clone } from "std/memory";
+import { Map } from "std/maps";
+import { isFinite, max, min } from "std/math";
+import { UiPoint, UiRect } from "std/ui";
+import { tr } from "../localization";
+import {
+    GraphEdge,
+    ProcessingGraph,
+    blankGraph,
+    cardHeightFor,
+    maximumGraphNodes,
+    nextNodeId,
+    nodeIndex,
+    structuralSelection,
+    validateGraph
+} from "./graph";
+
+export enum SelectionMode {
+    Replace,
+    Extend,
+    Toggle,
+    Subtract
+}
+
+export fn containsId(items: &int[], id: int): bool {
+    for (let i = 0; i < items.length; i += 1) {
+        if items[i] == id {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+export fn idSet(ids: &int[]): Map<int, bool> {
+    let set = Map<int, bool>.make();
+    for (let i = 0; i < ids.length; i += 1) {
+        set.set(ids[i], true);
+    }
+
+    return set;
+}
+
+// Keep click order. The last surviving card is the inspector's primary item.
+export fn combineSelection(before: &int[], hits: &int[], mode: SelectionMode): int[] {
+    let result: int[] = [];
+    let seen = Map<int, bool>.make();
+    if mode != SelectionMode.Replace {
+        const touched = idSet(hits);
+        for (let i = 0; i < before.length; i += 1) {
+            const id = before[i];
+            if id <= 0 || seen.has(id) {
+                continue;
+            }
+
+            seen.set(id, true);
+            if mode == SelectionMode.Extend || !touched.has(id) {
+                result.push(id);
+            }
+        }
+    }
+
+    if mode != SelectionMode.Subtract {
+        for (let i = 0; i < hits.length; i += 1) {
+            const id = hits[i];
+            if id <= 0 || seen.has(id) {
+                continue;
+            }
+
+            seen.set(id, true);
+            result.push(id);
+        }
+    }
+
+    return result;
+}
+
+export fn nodeIds(graph: &ProcessingGraph): int[] {
+    let ids: int[] = [];
+    ids.reserve(graph.nodes.length);
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        ids.push(graph.nodes[i].id);
+    }
+
+    return ids;
+}
+
+export fn boxBetween(x: float, y: float, endX: float, endY: float): UiRect => new UiRect {
+    x: min(x, endX),
+    y: min(y, endY),
+    width: max(x, endX) - min(x, endX),
+    height: max(y, endY) - min(y, endY)
+};
+
+export fn crosses(area: &UiRect, card: &UiRect): bool => card.x <= area.x + area.width
+    && card.x + card.width >= area.x && card.y <= area.y + area.height
+    && card.y + card.height >= area.y;
+
+export fn selectionIndices(graph: &ProcessingGraph, ids: &int[]): int[] {
+    const selected = idSet(ids);
+    let indices: int[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if selected.has(graph.nodes[i].id) {
+            indices.push(i);
+        }
+    }
+
+    return indices;
+}
+
+// Clamp the common translation, not each card independently. The relative
+// arrangement must survive a drag against the document coordinate limits.
+export fn translation(graph: &ProcessingGraph, indices: &int[], x: float, y: float): UiPoint {
+    let dx = isFinite(x) ? x : 0.0;
+    let dy = isFinite(y) ? y : 0.0;
+    for (let i = 0; i < indices.length; i += 1) {
+        const n = &graph.nodes[indices[i]];
+        dx = min(max(0.0, 90000.0 - n.x), max(min(0.0, -90000.0 - n.x), dx));
+        dy = min(max(0.0, 90000.0 - n.y), max(min(0.0, -90000.0 - n.y), dy));
+    }
+
+    return new UiPoint {
+        x: dx,
+        y: dy
+    };
+}
+
+export fn translate(graph: &mut ProcessingGraph, indices: &int[], delta: &UiPoint) {
+    for (let i = 0; i < indices.length; i += 1) {
+        const n = &mut graph.nodes[indices[i]];
+        n.x += delta.x;
+        n.y += delta.y;
+    }
+}
+
+// External inputs can be reused only within the originating graph while
+// those IDs are still valid. Never infer a relationship from matching IDs in
+// a different project, and never redirect any existing consumer on paste.
+export struct GraphFragment {
+    graph: ProcessingGraph;
+    incoming: GraphEdge[] = [];
+}
+
+export fn copyFragment(graph: &ProcessingGraph, ids: &int[]): Result<GraphFragment, string> {
+    const selected = structuralSelection(graph, ids);
+    let part = blankGraph(graph.title);
+    let incoming: GraphEdge[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &graph.nodes[i];
+        if selected.has(n.id) {
+            part.nodes.pushMove(clone(n));
+        }
+    }
+
+    if part.nodes.length == 0 {
+        return Err(tr("Выберите ноды"));
+    }
+
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if !selected.has(edge.to) {
+            continue;
+        }
+
+        if selected.has(edge.from) {
+            part.edges.pushMove(clone(edge));
+        } else {
+            incoming.pushMove(clone(edge));
+        }
+    }
+
+    part.selected = selected.has(graph.selected) ? graph.selected : part.nodes[0].id;
+    validateGraph(part)?;
+    return Ok(new GraphFragment {
+        graph: part,
+        incoming: incoming
+    });
+}
+
+export fn fragmentCenter(part: &ProcessingGraph): UiPoint {
+    let left = 100000.0;
+    let top = 110000.0;
+    let right = -100000.0;
+    let bottom = -110000.0;
+    for (let i = 0; i < part.nodes.length; i += 1) {
+        const n = &part.nodes[i];
+        const half = cardHeightFor(n) * 0.5;
+        left = min(left, n.x);
+        right = max(right, n.x + 174.0);
+        top = min(top, n.y + 54.0 - half);
+        bottom = max(bottom, n.y + 54.0 + half);
+    }
+
+    return new UiPoint {
+        x: (left + right) * 0.5,
+        y: (top + bottom) * 0.5
+    };
+}
+
+export struct PastedGraph {
+    graph: ProcessingGraph;
+    ids: int[];
+}
+
+export fn pasteFragment(
+    before: &ProcessingGraph,
+    part: &GraphFragment,
+    dx: float,
+    dy: float,
+    sameGraph: bool
+): Result<PastedGraph, string> {
+    const body = &part.graph;
+    if body.nodes.length == 0 || !isFinite(dx) || !isFinite(dy) {
+        return Err(tr("Выберите ноды"));
+    }
+
+    const start = nextNodeId(before);
+    if before.nodes.length + body.nodes.length > maximumGraphNodes
+        || start + body.nodes.length - 1 > 1000000 {
+        return Err(tr("Слишком много нод или связей"));
+    }
+
+    let graph = clone(before);
+    let ids: int[] = [];
+    let renamed = Map<int, int>.make();
+    let indices: int[] = [];
+    for (let i = 0; i < body.nodes.length; i += 1) {
+        let copy = clone(body.nodes[i]);
+        const id = start + i;
+        renamed.set(copy.id, id);
+        copy.id = id;
+        indices.push(graph.nodes.length);
+        ids.push(id);
+        graph.nodes.pushMove(copy);
+    }
+
+    const movement = translation(graph, indices, dx, dy);
+    translate(graph, indices, movement);
+    for (let i = 0; i < body.edges.length; i += 1) {
+        let edge = clone(body.edges[i]);
+        edge.from = renamed.get(edge.from) ?? 0;
+        edge.to = renamed.get(edge.to) ?? 0;
+        graph.edges.pushMove(edge);
+    }
+
+    if sameGraph {
+        for (let i = 0; i < part.incoming.length; i += 1) {
+            let edge = clone(part.incoming[i]);
+            if nodeIndex(before, edge.from) < 0 {
+                continue;
+            }
+
+            edge.to = renamed.get(edge.to) ?? 0;
+            graph.edges.pushMove(edge);
+        }
+    }
+
+    graph.selected = renamed.get(body.selected) ?? start;
+    validateGraph(graph)?;
+    return Ok(new PastedGraph {
+        graph: graph,
+        ids: ids
+    });
+}

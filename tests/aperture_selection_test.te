@@ -1,0 +1,134 @@
+import { expect } from "std/testing";
+import { UiRect } from "std/ui";
+import {
+    blankGraph,
+    appendOperation,
+    connectGraph,
+    resultImage,
+    removeGraphNodes,
+    removeGraphNode,
+    validateGraph,
+    graphInput,
+    nodeIndex,
+    ProcessingGraph,
+    GraphNode,
+    NodeSettings
+} from "../src/aperture/graph";
+import {
+    SelectionMode,
+    combineSelection,
+    boxBetween,
+    crosses,
+    selectionIndices,
+    translation,
+    translate,
+    fragmentCenter,
+    copyFragment,
+    pasteFragment
+} from "../src/aperture/graph-selection";
+
+fn op(id: int, kind: string, x: float): GraphNode => new GraphNode {
+    id: id,
+    kind: kind,
+    title: kind,
+    settings: new NodeSettings {},
+    x: x
+};
+
+fn sample(): Result<ProcessingGraph, string> {
+    let graph = blankGraph("Branches");
+    const input = appendOperation(graph, op(1, "stretch", 0.0));
+    const stars = appendOperation(graph, op(3, "remove-stars", 470.0));
+    const frame = resultImage(graph, 3, 1);
+    appendOperation(graph, op(6, "apply-mask", 926.0));
+    appendOperation(graph, op(8, "curves", 485.0));
+    connectGraph(graph, input, 3, "image")?;
+    connectGraph(graph, input, 8, "image")?;
+    connectGraph(graph, stars, 6, "mask")?;
+    connectGraph(graph, frame, 6, "image")?;
+    graph.selected = 3;
+    validateGraph(graph)?;
+    return Ok(graph);
+}
+
+test "Marquee normalizes reverse drags and combines stable IDs once" {
+    const box = boxBetween(80.0, 30.0, 0.0, 10.0);
+    expect(crosses(box, new UiRect {
+        x: 75.0,
+        y: 28.0,
+        width: 10.0,
+        height: 10.0
+    })).toBe(true);
+    expect(crosses(box, new UiRect {
+        x: 81.0,
+        y: 20.0,
+        width: 10.0,
+        height: 10.0
+    })).toBe(false);
+    const previous = [9, 5, 2];
+    const hits = [5, 4, 4, 8];
+    const toggled = combineSelection(previous, hits, SelectionMode.Toggle);
+    expect(toggled.length).toBe(4);
+    expect(toggled[0]).toBe(9);
+    expect(toggled[1]).toBe(2);
+    expect(toggled[2]).toBe(4);
+    expect(toggled[3]).toBe(8);
+    expect(combineSelection(previous, hits, SelectionMode.Subtract).length).toBe(2);
+    expect(combineSelection(previous, hits, SelectionMode.Extend).length).toBe(5);
+    expect(combineSelection(previous, hits, SelectionMode.Replace).length).toBe(3);
+}
+
+test "Dragging a mixed selection clamps one delta and leaves wiring alone" {
+    let graph = sample()?;
+    const indices = selectionIndices(graph, [1, 6, 4]);
+    const delta = translation(graph, indices, 100000.0, -120000.0);
+    translate(graph, indices, delta);
+    expect(graph.nodes[5].x).toBe(90000.0);
+    expect(graph.nodes[5].x - graph.nodes[0].x).toBe(926.0);
+    expect(graph.nodes[3].y).toBe(-90000.0);
+    expect(graph.nodes[1].x).toBe(226.0);
+    validateGraph(graph)?;
+}
+
+test "Copy includes every fixed output, preserves mask ports and leaves consumers attached to the originals" {
+    const graph = sample()?;
+    const part = copyFragment(graph, [3, 4, 6])?;
+    expect(part.graph.nodes.length).toBe(5);
+    expect(part.incoming.length).toBe(1);
+    const center = fragmentCenter(part.graph);
+    expect(center.x > 470.0).toBe(true);
+    const duplicate = pasteFragment(graph, part, 52.0, 40.0, true)?;
+    expect(duplicate.ids.length).toBe(5);
+    expect(duplicate.graph.selected).toBe(10);
+    expect(resultImage(duplicate.graph, 10, 1)).toBe(12);
+    expect(graphInput(duplicate.graph, 13, "mask")).toBe(11);
+    expect(graphInput(duplicate.graph, 13, "image")).toBe(12);
+    expect(graphInput(duplicate.graph, 10, "image")).toBe(2);
+    expect(graphInput(duplicate.graph, 6, "mask")).toBe(4);
+    expect(graphInput(duplicate.graph, 8, "image")).toBe(2);
+    expect(duplicate.graph.nodes[9].x).toBe(522.0);
+    const other = pasteFragment(graph, part, 0.0, 0.0, false)?;
+    expect(graphInput(other.graph, 10, "image")).toBe(0);
+    validateGraph(other.graph)?;
+    expect(graph.nodes.length).toBe(9);
+    expect(copyFragment(graph, [])).toBeErr();
+}
+
+test "Owned results are inseparable, removing one branch does not delete its consumers or siblings" {
+    let graph = sample()?;
+    expect(removeGraphNode(graph, 5)).toBe(false);
+    const part = copyFragment(graph, [5])?;
+    expect(part.graph.nodes.length).toBe(3);
+    expect(removeGraphNodes(graph, [3, 4, 5, 3])).toBe(true);
+    expect(graph.nodes.length).toBe(6);
+    expect(graphInput(graph, 6, "image")).toBe(0);
+    expect(graphInput(graph, 6, "mask")).toBe(0);
+    expect(nodeIndex(graph, 8) >= 0).toBe(true);
+    expect(graphInput(graph, 8, "image")).toBe(2);
+    expect(removeGraphNodes(graph, [123])).toBe(false);
+    validateGraph(graph)?;
+    expect(removeGraphNodes(graph, [7, 2, 9])).toBe(true);
+    expect(graph.nodes.length).toBe(0);
+    expect(graph.selected).toBe(0);
+    validateGraph(graph)?;
+}

@@ -908,11 +908,40 @@ export fn connectGraph(graph: &mut ProcessingGraph, from: int, to: int, port: &s
 export fn removeGraphNode(graph: &mut ProcessingGraph, id: int): bool {
     const row = nodeIndex(graph, id);
     if row < 0 || graph.nodes[row].kind == "image" { return false; }
-    let removed = Map<int,bool>.make();
-    removed.set(id, true);
-    if !isImage(graph.nodes[row]) {
-        for (let k = 0; k < outputCount(graph.nodes[row]); k += 1) { removed.set(resultImage(graph, id, k), true); }
+    return removeGraphNodes(graph, [id]);
+}
+
+// A result is owned by one operation. Include that operation and all of its
+// outputs exactly once. Never follow a result to unrelated consumers.
+export fn structuralSelection(graph: &ProcessingGraph, ids: &int[]): Map<int, bool> {
+    let selected = Map<int, bool>.make();
+    for (let i = 0; i < ids.length; i += 1) { selected.set(ids[i], true); }
+    let operations = Map<int, bool>.make();
+    let derived = Map<int, bool>.make();
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &graph.nodes[i];
+        if !isImage(n) { operations.set(n.id, true); }
+        if n.kind == "image" && selected.has(n.id) { derived.set(n.id, true); }
     }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if derived.has(edge.to) { selected.set(edge.from, true); }
+    }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if operations.has(edge.from) && selected.has(edge.from) { selected.set(edge.to, true); }
+    }
+    return selected;
+}
+
+export fn removeGraphNodes(graph: &mut ProcessingGraph, ids: &int[]): bool {
+    if ids.length == 0 { return false; }
+    const removed = structuralSelection(graph, ids);
+    let present = false;
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if removed.has(graph.nodes[i].id) { present = true; break; }
+    }
+    if !present { return false; }
     let edges: GraphEdge[] = [];
     for (let i = 0; i < graph.edges.length; i += 1) {
         const edge = &graph.edges[i];
