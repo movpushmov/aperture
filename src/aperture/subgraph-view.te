@@ -4,16 +4,11 @@ import {accent,ink,purple,portTint} from "./appearance";
 import {translucent} from "./motion";
 import {iconPath} from "./widgets";
 import {Link} from "./wiring";
-import {GroupCard,GroupPin,groupRow} from "./subgraph-layout";
+import {GroupCard,GroupPin,groupRow,groupHeader} from "./subgraph-layout";
 import {dot,markSocket} from "./canvas-sockets";
 
-export fn groupHeader(area: &UiRect, scale: float, collapsed: bool): UiRect {
-    return new UiRect {x: area.x, y: area.y, width: area.width,
-        height: (collapsed ? 41.0 : 34.0) * scale};
-}
-
 export fn groupHeading(group: &GroupCard, area: &UiRect, scale: float, opacity: float, link: &Link) {
-    const header = groupHeader(area,scale,group.collapsed);
+    const header = groupHeader(area,scale,group);
     const x = header.x;
     const y = header.y + header.height * 0.5;
     const right = x + header.width;

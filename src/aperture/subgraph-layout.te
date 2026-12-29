@@ -24,6 +24,10 @@ export struct GroupCard {
     indices: int[];
     anchor: int;
     depth: int = 0;
+    headerLeft: float = 0.0;
+    headerRight: float = 0.0;
+    topShift: float = 0.0;
+    headerBelow: bool = false;
     inputs: GroupPin[] = [];
     outputs: GroupPin[] = [];
     bounds: UiRect;
@@ -130,11 +134,89 @@ fn union(a: &UiRect, b: &UiRect): UiRect {
 export fn nodeBounds(x: float, y: float, width: float, height: float): UiRect =>
     new UiRect {x: x + (cardWidth - width) * 0.5, y: y + (cardHeight - height) * 0.5, width: width, height: height};
 
-export fn frameBounds(content: &UiRect, depth: int): UiRect {
-    const pad = 16.0 * float(depth + 1);
-    const header = 35.0 * float(depth + 1);
+const headerSpace = 35.0;
+
+export fn frameBounds(content: &UiRect, depth: int, scale: float = 1.0): UiRect {
+    const pad = 16.0 * float(depth + 1) * scale;
+    const header = headerSpace * float(depth + 1) * scale;
     return new UiRect {x: content.x - pad, y: content.y - pad - header,
         width: content.width + 2.0 * pad, height: content.height + 2.0 * pad + header};
+}
+
+// Header placement is part of the cached scene. Use the same strip for
+// drawing, disclosure, dragging and the context menu at every zoom level.
+export fn groupHeader(area: &UiRect, scale: float, group: &GroupCard): UiRect {
+    const spare = max(0.0,area.width - 162.0 * scale);
+    const left = min(spare,group.headerLeft * scale);
+    const right = min(spare - left,group.headerRight * scale);
+    const y = group.headerBelow ? area.y + area.height - headerSpace * scale : area.y;
+    return new UiRect {x: area.x + left, y: y, width: area.width - left - right,
+        height: (group.collapsed ? 41.0 : 34.0) * scale};
+}
+
+export fn adjustFrame(area: &mut UiRect, group: &GroupCard, scale: float) {
+    area.y += group.topShift * scale;
+    area.height += ((group.headerBelow ? headerSpace : 0.0) - group.topShift) * scale;
+}
+
+// Find a clear span between projected cards, including already placed
+// headers of child frames. Most frames have room across the entire top.
+fn headerRoom(frame: &UiRect, y: float, occupied: &UiRect[]): UiRect {
+    let cursor = frame.x;
+    const right = frame.x + frame.width;
+    let best = new UiRect {x: cursor, y: y, width: 0.0, height: 34.0};
+    for (let pass = 0; pass <= occupied.length && cursor < right; pass += 1) {
+        let end = right;
+        let next = right;
+        for (let i = 0; i < occupied.length; i += 1) {
+            const b = &occupied[i];
+            if b.y >= y + 40.0 || b.y + b.height + 6.0 <= y || b.x + b.width + 6.0 <= cursor { continue; }
+            if b.x - 6.0 < end { end = b.x - 6.0; next = b.x + b.width + 6.0; }
+        }
+        if end - cursor > best.width { best.x = cursor; best.width = end - cursor; }
+        if right - next <= best.width { break; }
+        cursor = next;
+    }
+    return best;
+}
+
+fn placeHeader(group: &mut GroupCard, occupied: &UiRect[]) {
+    const frame = clone(group.bounds);
+    let room = headerRoom(frame,frame.y,occupied);
+    if room.width < frame.width {
+        // Close rows often leave room beside the first image, but not
+        // above it. Keep the frame inside that gap when the title fits.
+        const inner = headerRoom(frame,frame.y + headerSpace,occupied);
+        if inner.width >= 190.0 || inner.width > room.width {
+            room = clone(inner);
+            group.topShift = headerSpace;
+        }
+        if room.width < 162.0 {
+            const lower = headerRoom(frame,frame.y + frame.height,occupied);
+            if lower.width >= 162.0 {
+                room = clone(lower);
+                group.topShift = headerSpace;
+                group.headerBelow = true;
+            } else {
+                // A blocked top and bottom still need a reachable handle.
+                let y = frame.y;
+                for (let pass = 0; pass < occupied.length && room.width < 162.0; pass += 1) {
+                    for (let i = 0; i < occupied.length; i += 1) {
+                        const b = &occupied[i];
+                        if b.x + b.width + 6.0 <= frame.x || b.x - 6.0 >= frame.x + frame.width { continue; }
+                        if b.y < y + 40.0 && b.y + b.height + 6.0 > y { y = b.y - 41.0; }
+                    }
+                    room = headerRoom(frame,y,occupied);
+                }
+                group.topShift = y - frame.y;
+            }
+        }
+    }
+    group.headerLeft = room.x - frame.x;
+    group.headerRight = max(0.0,frame.x + frame.width - room.x - room.width);
+    let adjusted = clone(frame);
+    adjustFrame(adjusted,group,1.0);
+    group.bounds = adjusted;
 }
 
 export fn layoutForGroups(graph: &ProcessingGraph, groups: &Subgraph[]): GroupLayout {
@@ -187,6 +269,11 @@ export fn layoutForGroups(graph: &ProcessingGraph, groups: &Subgraph[]): GroupLa
             for (let j = 0; j < rows.length; j += 1) { depth[rows[j]] = level + 1; }
         }
         layout.cards.pushMove(card);
+    }
+    for (let i = 0; i < layout.cards.length; i += 1) {
+        if layout.cards[i].collapsed { continue; }
+        placeHeader(layout.cards[i],positions);
+        positions.pushMove(groupHeader(layout.cards[i].bounds,1.0,layout.cards[i]));
     }
     return layout;
 }

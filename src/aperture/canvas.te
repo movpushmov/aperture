@@ -24,9 +24,9 @@ import {Socket, Link, linkEdge, linkProblem, portX, portY, sameSocket, socketAt,
 import {sourceDisplay} from "./sources";
 import {SubgraphAction, visibleSelection} from "./subgraphs";
 import {dot,port,markSocket} from "./canvas-sockets";
-import {groupHeader,groupHeading,drawGroupCard} from "./subgraph-view";
+import {groupHeading,drawGroupCard} from "./subgraph-view";
 import {GroupCard, GroupLayout, groupLayout, groupPortY, groupSocketAt, hiddenMember,
-    insideGroup, ownerAt, projectedBounds} from "./subgraph-layout";
+    insideGroup, ownerAt, projectedBounds, groupHeader, frameBounds, adjustFrame} from "./subgraph-layout";
 import {changeSubgraph} from "./session";
 import {resultImage, expandedCard, inputPorts, stackRows, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, namedInputs, requiresMask, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
 import {cameraMoving, CameraPose, FoldOffset, focusLayout, focusMember, projectFocus, projectRows, advanceCamera, edgeAppearance, nodeAppearance, updateGraphAppearance} from "./graph_motion";
@@ -749,9 +749,10 @@ fn screenGroup(group: &GroupCard, view: &ViewGeometry, scene: &CanvasScene): UiR
         x = min(x,b.x); y = min(y,b.y);
         right = max(right,b.x + b.width); bottom = max(bottom,b.y + b.height);
     }
-    const gap = float(1 + group.depth) * view.scale;
-    return new UiRect {x: x - 16.0 * gap, y: y - 51.0 * gap, width: right - x + 32.0 * gap,
-        height: bottom - y + 67.0 * gap};
+    const content = new UiRect {x: x, y: y, width: right - x, height: bottom - y};
+    let frame = frameBounds(content,group.depth,view.scale);
+    adjustFrame(frame,group,view.scale);
+    return frame;
 }
 
 fn groupFrames(view: &ViewGeometry, scene: &CanvasScene, copying: bool, link: &Link) {
@@ -1253,7 +1254,7 @@ fn findTarget(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], ev
     if start.id == 0 && scene != null {
         for (let i = 0; i < scene.groups.cards.length; i += 1) {
             const group = &scene.groups.cards[i];
-            const heading = groupHeader(screenGroup(group,view,scene),view.scale,group.collapsed);
+            const heading = groupHeader(screenGroup(group,view,scene),view.scale,group);
             if !includes(heading,event.x,event.y) { continue; }
             const more = event.x >= heading.x + heading.width - 32.0 * view.scale;
             if more || event.x <= heading.x + 36.0 * view.scale {
@@ -1421,7 +1422,7 @@ fn hitSection(graph: &ProcessingGraph, scene: &CanvasScene, view: &ViewGeometry,
     for (let i = 0; i < scene.groups.cards.length; i += 1) {
         const group = &scene.groups.cards[i];
         const box = screenGroup(group,view,scene);
-        const heading = groupHeader(box,view.scale,group.collapsed);
+        const heading = groupHeader(box,view.scale,group);
         const header = includes(heading,event.x,event.y);
         if !header && !(group.collapsed && includes(box,event.x,event.y)) { continue; }
         let members: int[] = [];

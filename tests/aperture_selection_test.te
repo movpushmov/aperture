@@ -323,7 +323,47 @@ test "An externally used intermediate image is still a pin when another consumer
 }
 
 import {cardWidth, cardHeightFor} from "../src/aperture/graph";
-import {nodeBounds} from "../src/aperture/subgraph-layout";
+import {nodeBounds,groupHeader} from "../src/aperture/subgraph-layout";
+
+test "The expanded stars header and its menu fit beside two adjacent output images" {
+    let graph = blankGraph("Parallel");
+    appendOperation(graph,op(1,"stretch",762.0));
+    graph.nodes[0].y = -336.0;
+    graph.nodes[1].y = -336.0;
+    appendOperation(graph,op(3,"remove-stars",762.0));
+    graph.selected = 3;
+    graph.subgraphs = clone(editSubgraphs(graph,[3,4],SubgraphAction.Group)?.groups);
+    graph.subgraphs = clone(editSubgraphs(graph,[3],SubgraphAction.Expand)?.groups);
+    const layout = groupLayout(graph);
+    const group = &layout.cards[0];
+    const header = groupHeader(group.bounds,1.0,group);
+    expect(header.width >= 190.0 && header.width < group.bounds.width).toBe(true);
+    expect(header.y == group.bounds.y).toBe(true);
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &graph.nodes[i];
+        expect(crosses(header,nodeBounds(n.x,n.y,cardWidth,cardHeightFor(n)))).toBe(false);
+    }
+}
+
+test "When the entire top is blocked the group header is accessible below the members" {
+    let graph = blankGraph("Packed");
+    appendOperation(graph,op(1,"stretch",0.0));
+    appendOperation(graph,op(3,"curves",0.0));
+    graph.nodes[0].y = -155.0;
+    graph.nodes[1].y = -224.0;
+    graph.selected = 3;
+    graph.subgraphs = clone(editSubgraphs(graph,[3,4],SubgraphAction.Group)?.groups);
+    graph.subgraphs = clone(editSubgraphs(graph,[3],SubgraphAction.Expand)?.groups);
+    const layout = groupLayout(graph);
+    const group = &layout.cards[0];
+    const header = groupHeader(group.bounds,1.0,group);
+    expect(group.headerBelow).toBe(true);
+    expect(header.y > 153.0).toBe(true);
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &graph.nodes[i];
+        expect(crosses(header,nodeBounds(n.x,n.y,cardWidth,cardHeightFor(n)))).toBe(false);
+    }
+}
 
 test "Grouping the outside branches avoids the visible center branch without moving any members" {
     let graph = blankGraph("Parallel");
