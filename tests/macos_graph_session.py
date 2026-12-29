@@ -57,21 +57,15 @@ def exercise(bundle, folder, screenshots, branches=None):
                  edges=[{'from': 1, 'to': 2}, {'from': 2, 'to': 3}])
     title = 'Selection'
     if branches:
-        from graph_cache_check import branch_graph
+        from graph_cache_check import branch_graph, nested_branches
         graph, _ = branch_graph(folder)
-        english = branches == 'en'
+        nested_branches(graph, branches)
         (home / 'preferences.json').write_text(json.dumps(dict(language=branches)), encoding='utf8')
         for item in graph['nodes']:
             if item['kind'] == 'source':
                 path = Path(item['path'])
                 originals[path] = hashlib.sha256(path.read_bytes()).hexdigest()
         title = 'RGB'
-        graph.update(title='Three branches' if english else 'Три ветки', selected=10, subgraphs=[
-            dict(id=1, title='RGB channels' if english else 'Сборка RGB', members=[4, 5], collapsed=True),
-            dict(id=2, title='Stars and sky' if english else 'Звёзды и фон', members=[8, 9, 10], collapsed=True),
-            dict(id=3, title='Processing' if english else 'Обработка',
-                 members=[6, 7, 8, 9, 10, 11, 12], collapsed=False),
-        ])
     project = folder / 'session.aperture-project'
     project.write_text(json.dumps(dict(version=2, title=title, graphs=[graph])), encoding='utf8')
     env = dict(os.environ, APERTURE_TRANSFER_FIXTURE=str(folder), APERTURE_HOME=str(home),

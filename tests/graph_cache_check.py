@@ -1,6 +1,6 @@
 """Exercise the bundled cache and preview workers, including damaged objects.
 
-python3 tests/graph_cache_check.py path/to/aperture-cli [--compare previous-cli]
+python3 tests/graph_cache_check.py path/to/Aperture [--compare previous] [--project-cli path/to/aperture-cli]
 Both executables run on the same deterministic input with separate caches.
 """
 
@@ -17,9 +17,59 @@ from zipfile import ZipFile
 from graph_worker_bench import fan_out, write_frame
 
 
+BRANCHES = Path(__file__).resolve().parents[1] / 'examples' / 'Aperture-Branches.aproj'
+
+
+def nested_branches(graph, language='ru'):
+    english = language == 'en'
+    graph.update(title='Three branches' if english else 'Три ветки', selected=10, subgraphs=[
+        dict(id=1, title='RGB channels' if english else 'Сборка RGB', members=[4, 5], collapsed=True),
+        dict(id=2, title='Stars and sky' if english else 'Звёзды и фон', members=[8, 9, 10], collapsed=True),
+        dict(id=3, title='Processing' if english else 'Обработка',
+             members=[6, 7, 8, 9, 10, 11, 12], collapsed=False),
+    ])
+
+
+def check_archive(cli, folder, save_example):
+    # Keep source names relative and exercise the actual portable project reader.
+    demo = folder / 'Aperture-Subgraphs.aproj'
+    with ZipFile(BRANCHES) as source, ZipFile(demo, 'x') as archive:
+        project = json.loads(source.read('project.json'))
+        project['title'] = 'RGB'
+        graph = project['graphs'][0]
+        nested_branches(graph)
+        for node in graph['nodes']:
+            if node['kind'] == 'source':
+                name = node['path']
+                if Path(name).name != name:
+                    raise ValueError('Expected a local archive member')
+                archive.writestr(name, source.read(name))
+        archive.writestr('project.json', json.dumps(project, ensure_ascii=False, separators=(',', ':')))
+    home = folder / 'portable-home'
+    home.mkdir()
+    env = dict(os.environ, APERTURE_HOME=str(home), APERTURE_NODE_DIR=str(home / 'nodes'),
+               YASIP_PLUGIN_DIR=str(home / 'plugins'))
+    for path in (BRANCHES, demo):
+        subprocess.run([cli, 'graph', 'validate', path], env=env, check=True, stdout=subprocess.PIPE, timeout=30)
+    # The RGB result, histogram, both star outputs and denoised branch
+    # must all be byte-identical even with independent cold caches.
+    for node in (5, 7, 9, 10, 12):
+        outputs = []
+        for path in (BRANCHES, demo):
+            target = folder / f'{path.stem}-{node}.fits'
+            subprocess.run([cli, 'graph', 'run', path, target, f'--node={node}'], env=env,
+                           check=True, stdout=subprocess.PIPE, timeout=90)
+            outputs.append(target.read_bytes())
+        if not outputs[0] or outputs[0] != outputs[1]:
+            raise ValueError(f'Different packed project output for image {node}')
+    if save_example is not None:
+        with save_example.open('xb') as output:
+            output.write(demo.read_bytes())
+    print('Nested portable project and 5 identical FITS outputs passed')
+
+
 def branch_graph(folder):
-    project = Path(__file__).resolve().parents[1] / 'examples' / 'Aperture-Branches.aproj'
-    with ZipFile(project) as archive:
+    with ZipFile(BRANCHES) as archive:
         graph = json.loads(archive.read('project.json'))['graphs'][0]
         for node in graph['nodes']:
             if node['kind'] == 'source':
@@ -154,9 +204,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
     parser.add_argument('--compare', type=Path)
+    parser.add_argument('--project-cli', type=Path, help='Check a packed project using the standalone CLI')
+    parser.add_argument('--save-example', type=Path, help='Save the verified .aproj to a new file')
     args = parser.parse_args()
+    if args.save_example and not args.project_cli:
+        parser.error('--save-example requires --project-cli')
     with tempfile.TemporaryDirectory(prefix='aperture-check-') as tmp:
         folder = Path(tmp).resolve()
+        if args.project_cli:
+            check_archive(args.project_cli.resolve(strict=True), folder, args.save_example)
         for label, prepare in [('branches', branch_graph), ('float32', float_graph), ('snr', stack_graph)]:
             graph, previews = prepare(folder)
             result = exercise(args.executable.resolve(strict=True), folder / label, graph, previews)

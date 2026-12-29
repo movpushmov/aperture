@@ -129,7 +129,7 @@ static void drive(NSView *view, NSString *folder) {
     NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
     SEL begin = @selector(beginDraggingSessionWithItems:event:source:);
     assert(class_addMethod(view.class,begin,(IMP)captureDrag,method_getTypeEncoding(class_getInstanceMethod(NSView.class,begin))));
-    __block NSInteger step = -24;
+    __block NSInteger step = -30;
     __block NSInteger need = 3;
     __block NSTimeInterval changed = start;
     __block BOOL sent = NO;
@@ -174,16 +174,45 @@ static void drive(NSView *view, NSString *folder) {
         const CGFloat entrance = graphX + 49.5, source = graphX - 124.5;
         const CGFloat imageY = y + 18.0, socketY = imageY + 6.0;
         switch (step) {
-            case -24:
+            case -30:
                 mouse(view,NSEventTypeLeftMouseDown,graphX,imageY,shift);
                 mouse(view,NSEventTypeLeftMouseUp,graphX,imageY,shift);
                 break;
-            case -23:
+            case -29:
                 key(window,@"g",5,cmd);
                 break;
-            case -22:
+            case -28:
+                // Open the ellipsis on the collapsed card, then choose Rename.
+                mouse(view,NSEventTypeLeftMouseDown,entrance+228,imageY-32,0);
+                mouse(view,NSEventTypeLeftMouseUp,entrance+228,imageY-32,0);
+                break;
+            case -27:
                 snapshot(view,folder,step);
+                mouse(view,NSEventTypeLeftMouseDown,entrance+300,imageY+30,0);
+                mouse(view,NSEventTypeLeftMouseUp,entrance+300,imageY+30,0);
+                break;
+            case -26:
+                snapshot(view,folder,step);
+                mouse(view,NSEventTypeLeftMouseDown,NSWidth(view.bounds)/2.0,y+6,0);
+                mouse(view,NSEventTypeLeftMouseUp,NSWidth(view.bounds)/2.0,y+6,0);
+                break;
+            case -25:
+                key(window,@"a",0,cmd);
+                key(window,@"s",1,0);
+                key(window,@"k",40,0);
+                key(window,@"y",16,0);
+                break;
+            case -24:
+                snapshot(view,folder,step);
+                key(window,@"\r",36,0);
+                break;
+            case -23:
                 key(window,@"s",1,cmd);
+                break;
+            case -22:
+                assert(groups.count==1 && [groups[0][@"title"] isEqualToString:@"sky"]);
+                snapshot(view,folder,step);
+                // No move or primary click to re-focus the canvas before disconnecting.
                 break;
             case -21:
                 assert(groups.count==1 && [groups[0][@"members"] count]==2 && [groups[0][@"collapsed"] boolValue]);
@@ -195,7 +224,13 @@ static void drive(NSView *view, NSString *folder) {
                 key(window,@"s",1,cmd);
                 break;
             case -19:
-                assert([saved[@"graphs"][0][@"edges"] count]==1);
+                if ([saved[@"graphs"][0][@"edges"] count] != 1) {
+                    fprintf(stderr,"PROBE ERROR right-click did not disconnect the group input\n");
+                    snapshot(view,folder,step);
+                    [timer invalidate];
+                    [window performClose:nil];
+                    return;
+                }
                 mouse(view,NSEventTypeLeftMouseDown,source,imageY,0);
                 mouse(view,NSEventTypeLeftMouseDragged,entrance,socketY,0);
                 mouse(view,NSEventTypeLeftMouseUp,entrance,socketY,0);
