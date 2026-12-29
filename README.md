@@ -68,6 +68,21 @@ If `Aperture.exe` is missing, close the editor and run the current Windows EXE i
 - **Branch and compare.** Split stars from the background, process each result independently and keep the original frame in the project.
 - **Reuse your work.** Save an `.aproj` project or run a selected graph output from the command line. The [processing guide](docs/processing.ru.md) covers FITS, XISF, PixelMath, color, masks and batch integration.
 
+## Working on the canvas
+
+Drop FITS or XISF files onto the canvas, or copy several files in a file manager and press **⌘V**. On Windows and Linux, use **Ctrl** for **⌘** and **Alt** for **Option**.
+
+| Action | Gesture |
+| --- | --- |
+| Select nodes | Drag a rectangle or click with **Shift** or **⌘**. **⌘A** selects all |
+| Add to or subtract from the selection | Drag a rectangle with **Shift** to add or **Option** to subtract |
+| Move or duplicate | Drag any selected node. Hold **Option** to drag a copy |
+| Pan the canvas | Hold **Space** and drag |
+| Cut, copy, paste | **⌘X**, **⌘C**, **⌘V**. Right-click the canvas to paste at a specific spot |
+| Delete, undo, redo | **Delete** or **Backspace**, **⌘Z**, **⌘⇧Z** |
+
+Pasting in the graph restores nodes, settings and connections. Paste into a file manager to get the source files and any available FITS results. You can also drag them out of the window. Right-click the canvas and choose **Graph controls** for all shortcuts.
+
 ## Write your own nodes
 
 The editor compiles Teyra to WebAssembly offline. The compiler, standard library and WASM tooling ship with all three builds. Try the [gain example](examples/teyra-gain/gain.te).
