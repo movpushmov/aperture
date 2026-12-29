@@ -2072,5 +2072,28 @@ fn addBundledExtensions(messages: &mut Map<string, string>) {
     messages.set("Выберите локальные файлы или скопируйте ноды графа", "Select local files or copy graph nodes");
     messages.set("Файл недоступен", "File unavailable");
     messages.set("Закройте диалог перед добавлением файлов", "Close the dialog before adding files");
+    messages.set("Вставить", "Paste");
+    messages.set("Вставить файлы", "Paste files");
+    messages.set("Выделить всё", "Select all");
+    messages.set("Управление графом", "Graph controls");
+    messages.set("Выбрать несколько нод", "Select multiple nodes");
+    messages.set("Shift + клик", "Shift + click");
+    messages.set("Выделить область", "Select an area");
+    messages.set("Рамка мышью", "Drag on the canvas");
+    messages.set("Добавить к выделению", "Add to selection");
+    messages.set("Shift + рамка", "Shift + drag a box");
+    messages.set("Убрать из выделения", "Subtract from selection");
+    messages.set(" + рамка", " + drag a box");
+    messages.set("Снять выделение", "Deselect");
+    messages.set("Переместить холст", "Pan the canvas");
+    messages.set("Пробел + мышь", "Space + drag");
+    messages.set("Сдвинуть на 1 или 10 пикселей", "Nudge by 1 or 10 pixels");
+    messages.set("Стрелки / Shift + стрелки", "Arrows / Shift + arrows");
+    messages.set("Перетащить копию", "Drag a copy");
+    messages.set(" + мышь", " + drag");
+    messages.set("Отменить / повторить", "Undo / redo");
+    messages.set("Копировать / вставить", "Copy / paste");
+    messages.set("Только файлы", "Files only");
+    messages.set("Перетащите файлы на холст. Чтобы забрать кадр, потяните ноду за край окна или перетащите превью при масштабе «Вписать».", "Drop files onto the canvas. To take a frame out, drag a node outside the window or drag its preview at Fit zoom.");
     messages.set("Коэффициент", "Factor");
 }

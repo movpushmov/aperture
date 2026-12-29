@@ -33,7 +33,8 @@ import {apertureName, projectExtension} from "./aperture/graph";
 import {cancelGraphDrag, cancelLink, placementAt, pastePlacement} from "./aperture/canvas";
 import {beginExchange, endExchange, nextDrop, pastePayload, copyNodes, cutNodes} from "./aperture/clipboard";
 import {decodeDrop, regularFiles} from "./aperture/transfer-paths";
-import {GraphPlacement, openGraphSources} from "./aperture/session";
+import {GraphPlacement} from "./aperture/session";
+import {acceptGraphPaths} from "./aperture/files_view";
 import {GraphKey, graphKey} from "./aperture/graph-keys";
 import {chooseNodes, deleteSelection, duplicateNearby, historyStep, moveSelection, selectedIds, selectAllNodes,
     status} from "./aperture/session";
@@ -2877,21 +2878,7 @@ fn acceptTransfer(viewer: &Viewer, payload: &string, at: &GraphPlacement | null)
         openNextFiles(viewer);
         return Ok(null);
     }
-    const s = &viewer.graph;
-    if paths.length == 1 {
-        const path = paths[0];
-        const suffix = toLowerCase(path);
-        if isExtension(suffix) || endsWith(suffix, ".apack") || endsWith(suffix, ".aperture-node") {
-            // Dropping a package never grants trust or runs an installer.
-            reviewDelivery(s, loadDelivery(path)?);
-            return Ok(null);
-        }
-        if endsWith(suffix, ".agraph") { return openTemplate(s, path); }
-        if endsWith(suffix, projectExtension) || endsWith(suffix, ".aproj") || endsWith(suffix, ".zip") {
-            return openGraphProject(s, path);
-        }
-    }
-    return openGraphSources(s, paths, false, 0, [], clone(at));
+    return acceptGraphPaths(viewer.graph, paths, at);
 }
 
 fn pasteTransfer(viewer: &Viewer, filesOnly: bool): Result<null, string> {

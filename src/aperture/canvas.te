@@ -1450,12 +1450,22 @@ export fn cancelGraphDrag(session: &GraphWorkspace): bool {
     return true;
 }
 
+export fn canvasMenu(session: &GraphWorkspace, event: &Event): bool {
+    if event.kind != EventKind.PointerUp || event.code == 2 || !contextPress(event) { return false; }
+    cancelLink(session);
+    session.studio.menuX.value = event.x;
+    session.studio.menuY.value = event.y;
+    session.notice.value = "";
+    session.modal.value = "canvas-menu";
+    return true;
+}
+
 fn panPress(session: &GraphWorkspace, event: &Event): bool =>
     event.code == 2 || (event.code == 0 && read(session.spaceHeld, held => held));
 
 fn beginBackground(session: &GraphWorkspace, event: &Event) {
     cancelLink(session);
-    const pan = panPress(session, event) || event.code != 0;
+    const pan = panPress(session, event) || contextPress(event);
     const mode = selectionMode(event.flags, true);
     write(session.drag, drag => { drag = new GraphDrag {mode: pan ? "pan" : "box", selectionMode: mode,
         startX: event.x, startY: event.y, x: event.x, y: event.y}; });
@@ -1566,6 +1576,7 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
     }
     if event.kind == EventKind.PointerUp {
         write(session.drag, drag => { drag = new GraphDrag {}; });
+        if !movement.active && movement.mode == "pan" && canvasMenu(session, event) { return true; }
         if !movement.active && event.code == 0 {
             if movement.mode == "node" && movement.copy {
                 extendSelection(session, [movement.id], SelectionMode.Subtract);

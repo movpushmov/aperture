@@ -1,6 +1,11 @@
 import {tr} from "../localization";
 import {selectedIds, deleteSelection, duplicateNearby} from "./session";
-import {copyNodes, cutNodes} from "./clipboard";
+import {copyNodes, cutNodes, pastePayload} from "./clipboard";
+import {regularFiles} from "./transfer-paths";
+import {GraphPlacement, selectAllNodes, openGraphProject, openGraphSources, reviewDelivery} from "./session";
+import {isExtension, loadDelivery} from "./packages";
+import {endsWith, toLowerCase} from "std/text";
+import {placementAt} from "./canvas";
 import {FrameLayout, fitRow, framedToolbar} from "../window_frame";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {resetEditor} from "std/ui/forms";
@@ -391,6 +396,97 @@ fn targetProject(s: &GraphWorkspace, w: float): Node {
         children: [choice], content: options}).render());
 }
 
+export fn acceptGraphPaths(s: &GraphWorkspace, paths: &string[], at: &GraphPlacement | null): Result<null, string> {
+    if paths.length == 1 {
+        const path = paths[0];
+        const suffix = toLowerCase(path);
+        if isExtension(suffix) || endsWith(suffix, ".apack") || endsWith(suffix, ".aperture-node") {
+            // Dropping a package opens the same review as selecting it from disk.
+            reviewDelivery(s, loadDelivery(path)?);
+            return Ok(null);
+        }
+        if endsWith(suffix, ".agraph") { return openTemplate(s, path); }
+        if endsWith(suffix, projectExtension) || endsWith(suffix, ".aproj") || endsWith(suffix, ".zip") {
+            return openGraphProject(s, path);
+        }
+    }
+    return openGraphSources(s, paths, false, 0, [], clone(at));
+}
+
+fn pasteAtMenu(s: &GraphWorkspace, onlyFiles: bool): Result<null, string> {
+    s.modal.value = "";
+    const at = placementAt(s, s.studio.menuX.peek(), s.studio.menuY.peek());
+    const payload = pastePayload(s, onlyFiles, at)?;
+    if payload == "" { return Ok(null); }
+    return acceptGraphPaths(s, regularFiles(payload)?, at);
+}
+
+fn canvasActions(s: &GraphWorkspace, w: float): Node[] {
+    const target = clone(s);
+    let rows = [
+        menuItem(660140, tr("Вставить"), w, () => status(target, pasteAtMenu(target, false))),
+        menuItem(660141, tr("Вставить файлы"), w, () => status(target, pasteAtMenu(target, true))),
+        menuItem(660142, tr("Добавить исходники FITS/XISF…"), w, () => {
+            target.modal.value = "";
+            chooseGraphSource(target, false);
+        }),
+    ];
+    if fromGraph<bool>(s, graph => graph.nodes.length > 0) {
+        rows.pushMove(menuItem(660143, tr("Выделить всё"), w, () => {
+            target.modal.value = "";
+            selectAllNodes(target);
+        }));
+    }
+    rows.pushMove(rule(w));
+    rows.pushMove(menuItem(660144, tr("Управление графом"), w, () => { target.modal.value = "shortcuts"; }));
+    return rows;
+}
+
+@cfg(os == "macos") {
+    const commandKey = "Cmd";
+    const altKey = "Option";
+} else {
+    const commandKey = "Ctrl";
+    const altKey = "Alt";
+}
+
+fn shortcutRow(label: &string, keys: &string, width: float): Node {
+    const column = min(176.0, width * 0.44);
+    return (new Row {width: width, gap: 10.0, align: Align.Center, children: [
+        (new Text {value: label, width: width - column - 10.0, size: 13.0, maxLines: 2, color: ink}).render(),
+        (new Text {value: keys, width: column, size: 12.5, maxLines: 2, color: accent, align: Align.End}).render(),
+    ]}).render();
+}
+
+fn graphHelp(s: &GraphWorkspace, w: float, height: float): Node[] {
+    const target = clone(s);
+    const mw = w - 14.0;
+    const rows = [
+        shortcutRow(tr("Выбрать несколько нод"), tr("Shift + клик"), mw),
+        shortcutRow(tr("Выделить область"), tr("Рамка мышью"), mw),
+        shortcutRow(tr("Добавить к выделению"), tr("Shift + рамка"), mw),
+        shortcutRow(tr("Убрать из выделения"), altKey + tr(" + рамка"), mw),
+        shortcutRow(tr("Выделить всё"), commandKey + " + A", mw),
+        shortcutRow(tr("Снять выделение"), "Esc", mw),
+        rule(mw),
+        shortcutRow(tr("Переместить холст"), tr("Пробел + мышь"), mw),
+        shortcutRow(tr("Сдвинуть на 1 или 10 пикселей"), tr("Стрелки / Shift + стрелки"), mw),
+        shortcutRow(tr("Перетащить копию"), altKey + tr(" + мышь"), mw),
+        shortcutRow(tr("Дублировать"), commandKey + " + D", mw),
+        shortcutRow(tr("Удалить"), "Delete / Backspace", mw),
+        shortcutRow(tr("Отменить / повторить"), commandKey + " + Z / " + commandKey + " + Shift + Z", mw),
+        rule(mw),
+        shortcutRow(tr("Копировать / вставить"), commandKey + " + C / V", mw),
+        shortcutRow(tr("Вырезать"), commandKey + " + X", mw),
+        shortcutRow(tr("Только файлы"), commandKey + " + Shift + C / V", mw),
+        caption(tr("Перетащите файлы на холст. Чтобы забрать кадр, потяните ноду за край окна или перетащите превью при масштабе «Вписать»."), 12.5, secondary, false, 5)
+    ];
+    const listHeight = min(502.0, max(80.0, height));
+    return [caption(tr("Управление графом"), 17.0, ink, true),
+        (new Scroll {key: 660145, width: w, height: listHeight, gap: 10.0, padding: 0.0, children: rows}).render(),
+        bar([spacer(), action(660146, tr("Закрыть"), 100.0, () => { target.modal.value = ""; })])];
+}
+
 fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
     const target = clone(s);
     const selected = fileSelection(s, false);
@@ -628,6 +724,8 @@ fn graphExportFields(rows: &mut Node[], s: &GraphWorkspace, w: float, graph: &Fi
 export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale: float = 1.0,
     formHeight: float = 0.0, spacing: float = 16.0): Node[] {
     if kind == "selection" || kind == "result" { return graphSelectionMenu(s, kind, available); }
+    if kind == "canvas-menu" { return canvasActions(s, available); }
+    if kind == "shortcuts" { return graphHelp(s, available, formHeight); }
     const target = clone(s);
     const dismiss = () => {
         cancelTask(target.exportTask);

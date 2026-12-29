@@ -1059,3 +1059,29 @@ test "File drop keeps its graph position through channel choice, adds a group, a
     expect(activeGraph(s).nodes.length).toBe(4);
     expect(regularFiles("F" + transfer.paths)).toBeOk();
 }
+
+test "A secondary canvas click opens Paste at the pointer; dragging instead pans without showing a menu" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    selectAllNodes(s);
+    const before = s.book.revision.peek();
+    let event = input(EventKind.PointerDown, 105.0, 156.0);
+    event.code = 1;
+    handleGraph(s, s.pointer, event, pickCanvas());
+    event.kind = EventKind.PointerUp;
+    handleGraph(s, s.pointer, event, pickCanvas());
+    expect(s.modal.peek()).toBe("canvas-menu");
+    expect(s.studio.menuX.peek()).toBe(105.0);
+    expect(selectedIds(s).length).toBe(4);
+    s.modal.value = "";
+    event.kind = EventKind.PointerDown;
+    handleGraph(s, s.pointer, event, pickCanvas());
+    event.x += 32.0;
+    event.kind = EventKind.PointerMove;
+    handleGraph(s, s.pointer, event, pickCanvas());
+    event.kind = EventKind.PointerUp;
+    handleGraph(s, s.pointer, event, pickCanvas());
+    expect(s.modal.peek()).toBe("");
+    expect(s.book.revision.peek()).toBe(before);
+    expect(selectedIds(s).length).toBe(4);
+}

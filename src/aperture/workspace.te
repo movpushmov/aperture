@@ -22,7 +22,7 @@ import {BatchArtifact} from "../batch_cache";
 import {builtInProcesses} from "../processes";
 import {ViewportPointer} from "../viewport_geometry";
 import {portTint, header, raised, sheet, accent, amber, blue, fault, field, green, ink, muted, outline, paper, secondary, surface, tint} from "./appearance";
-import {trackGraphSockets, grid, dropFeedback, changeGraphZoom, navigateGraph, graphCanvas, nodeSummary, zoomLabel} from "./canvas";
+import {trackGraphSockets, grid, dropFeedback, canvasMenu, changeGraphZoom, navigateGraph, graphCanvas, nodeSummary, zoomLabel} from "./canvas";
 import {ToolDemo, toolDemoHeight, toolDemoView} from "./demo";
 import {openNameSheet, shownResult} from "./session";
 import {inputChoices, socketName} from "./wiring";
@@ -155,7 +155,7 @@ fn command(key: u64, label: &string, width: float, session: &GraphWorkspace, per
     const symbol = iconPath(key == 610003 || key == 610456 ? "save" : key == 610460 ? "package" :
         key == 610461 || key == 610010 ? "layout" : key == 610462 || key == 610002 ? "folder" :
         key == 610464 ? "load" : key == 610007 ? "copy" : key == 610004 ? "plugin" :
-        key == 610008 ? "cache" : key == 610011 ? "custom" : "source");
+        key == 610008 ? "cache" : key == 610011 ? "custom" : key == 610490 ? "layout" : "source");
     return (new Button {key: key, value: label, height: 31.0, width: width, padding: 0.0, radius: 7.0,
         background: u32(0), color: ink, onClick: () => { menu.value = GraphMenu.Closed; perform(); },
         drawContent: c => {
@@ -184,7 +184,7 @@ fn commandList(session: &GraphWorkspace, host: &GraphHost, width: float, height:
     const openPath = path;
     const editor = clone(host.editor);
     const more = session.menu.value == GraphMenu.More;
-    const menuHeight: float = min(more ? 366.0 : 340.0, max(40.0, height - 24.0));
+    const menuHeight: float = min(more ? 402.0 : 340.0, max(40.0, height - 24.0));
     return (new Scroll {key: more ? u64(610021) : u64(610013), width: width, height: menuHeight,
         gap: 5.0, padding: 0.0, children: more ? [
             menuItem(610019, tr("‹    Файл"), width, () => { target.menu.value = GraphMenu.Commands; }), rule(width),
@@ -201,6 +201,10 @@ fn commandList(session: &GraphWorkspace, host: &GraphHost, width: float, height:
                 command(610005, tr("Редактор кадра"), width, session, () => editor(openPath)),
                 command(610006, tr("Пакетная обработка…"), width, session, clone(host.batch)),
                 command(610004, tr("Плагины…"), width, session, () => preferences(target, 4)),
+                command(610490, tr("Управление графом"), width, session, () => {
+                    target.notice.value = "";
+                    target.modal.value = "shortcuts";
+                }),
             ]),
         ] : [
             command(610002, tr("Добавить исходники FITS/XISF…"), width, session, () => chooseGraphSource(target, false, 0)),
@@ -439,6 +443,7 @@ fn emptyCanvas(session: &GraphWorkspace, width: float, height: float): Node {
     const style = session.studio.prefs.value.grid;
     const hover = session.dropHover.value;
     return (new Custom {key: 610137, label: tr("Холст"), width: width, height: height,
+        handle: (event, canvas) => canvasMenu(target, event),
         drawResult: canvas => withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => {
             grid(canvas, style, clone(target.dots));
             if hover { dropFeedback(canvas); }
@@ -872,7 +877,7 @@ fn toolTooltip(session: &GraphWorkspace, hover: &GraphToolHover, width: float): 
 
 fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string, toolbarHeight: float): Node {
     const library = modal == "library";
-    if library || modal == "selection" || modal == "result" {
+    if library || modal == "selection" || modal == "result" || modal == "canvas-menu" {
         const target = clone(session);
         const cardWidth = min(size.width - 24.0, library ? 288.0 : modal == "result" ? 220.0 : 264.0);
         const pad = library ? 14.0 : 8.0;
@@ -881,7 +886,7 @@ fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string, 
         if library && session.notice.value != "" { items.pushMove(caption(session.notice.value, 12.0, accent, false, 3)); }
         if !library && float(items.length) * 32.0 + 40.0 > size.height {
             const menuHeight = max(60.0, size.height - pad * 2.0 - 28.0);
-            items = [(new Scroll {key: 660131, width: usable, height: menuHeight,
+            items = [(new Scroll {key: 660132, width: usable, height: menuHeight,
                 padding: 0.0, gap: 4.0, children: items}).render()];
         }
         const card = (new Column {width: cardWidth, gap: library ? 9.0 : 4.0, radius: 16.0, padding: pad,
