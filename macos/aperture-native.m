@@ -12,6 +12,7 @@
 #include "../src/native/gpu-tiles.h"
 #include "../src/native/posix-blur.h"
 #include "aperture-shader.h"
+#include "transfer.inc"
 
 static _Atomic BOOL englishUI;
 static id<MTLDevice> device;
