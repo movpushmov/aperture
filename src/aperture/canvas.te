@@ -1,5 +1,6 @@
 import {tr} from "../localization";
-import {SelectionMode, containsId, selectionIndices, boxBetween, crosses} from "./graph-selection";
+import {Subgraph} from "./graph";
+import {SelectionMode, containsId, idSet, selectionIndices, boxBetween, crosses} from "./graph-selection";
 import {GraphPlacement, chooseNodes, extendSelection, selectedIds, duplicateSelection, moveSelection, status} from "./session";
 import {dragFiles} from "./clipboard";
 import {nodeLabel, stepUsesAmount, transformTitle, structuralSelection} from "./graph";
@@ -21,6 +22,10 @@ import {portTint, activeWire, accent, amber, fault, field, green, ink, muted, ou
 import {iconPath, roundPhoto} from "./widgets";
 import {Socket, Link, linkEdge, linkProblem, portX, portY, sameSocket, socketAt, socketName} from "./wiring";
 import {sourceDisplay} from "./sources";
+import {SubgraphAction, visibleSelection} from "./subgraphs";
+import {GroupCard, GroupLayout, GroupPin, groupLayout, groupPortY, groupRow, groupSocketAt, hiddenMember,
+    insideGroup, ownerAt, projectedBounds} from "./subgraph-layout";
+import {changeSubgraph} from "./session";
 import {resultImage, expandedCard, inputPorts, stackRows, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, namedInputs, requiresMask, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
 import {cameraMoving, CameraPose, FoldOffset, focusLayout, focusMember, projectFocus, projectRows, advanceCamera, edgeAppearance, nodeAppearance, updateGraphAppearance} from "./graph_motion";
 import {elapsedMillis, nodeSelectMillis, processingWave, smoothStep, translucent} from "./motion";
@@ -41,7 +46,11 @@ struct ViewGeometry {
     bounds: UiRect;
 }
 
-fn graphBounds(graph: &ProcessingGraph): UiRect {
+fn graphBounds(graph: &ProcessingGraph, projectGroups: bool = true): UiRect {
+    if projectGroups && graph.subgraphs != null {
+        const groups = groupLayout(graph);
+        if groups.cards.length > 0 { return projectedBounds(graph,groups); }
+    }
     if graph.nodes.length == 0 { return new UiRect {x: 0.0, y: 0.0, width: cardWidth, height: cardHeight}; }
     let left = graph.nodes[0].x;
     let top = graph.nodes[0].y + 99.0 - 0.5 * cardHeightFor(graph.nodes[0]);
@@ -58,7 +67,7 @@ fn graphBounds(graph: &ProcessingGraph): UiRect {
 }
 
 fn targetLayout(session: &GraphWorkspace, graph: &mut ProcessingGraph, nav: &GraphNavigation, width: float, height: float): float {
-    if nav.fold == 0.0 { return 0.0; }
+    if nav.fold == 0.0 || graph.subgraphs != null { return 0.0; }
     const requested = nav.fold < 0.0 ? 1.0 : nav.fold;
     if nav.fold < 0.0 {
         if width >= 808.0 || height < 475.0 { return 0.0; }
@@ -71,7 +80,7 @@ fn targetLayout(session: &GraphWorkspace, graph: &mut ProcessingGraph, nav: &Gra
     return projectRows(graph, requested, session.foldOffsets.value) ? requested : 0.0;
 }
 
-fn cameraTarget(graph: &ProcessingGraph, nav: &GraphNavigation, picture: &UiRect, width: float, height: float, fold: float): CameraPose {
+fn cameraTarget(session: &GraphWorkspace, graph: &ProcessingGraph, nav: &GraphNavigation, picture: &UiRect, width: float, height: float, fold: float): CameraPose {
     const innerWidth = min(fold > 0.0 ? 544.0 : 1180.0, max(1.0, width - min(128.0, width * 0.18)));
     const innerHeight = max(1.0, height - 192.0);
     const automatic = min(1.0, min(innerWidth / (picture.width + 16.0), innerHeight / (picture.height + 88.0)));
@@ -81,6 +90,26 @@ fn cameraTarget(graph: &ProcessingGraph, nav: &GraphNavigation, picture: &UiRect
     let y = manual ? nav.centerY : picture.y + picture.height * 0.5;
     const focused = nav.focus ? nodeIndex(graph, graph.selected) : -1;
     if focused >= 0 { x = graph.nodes[focused].x + cardWidth * 0.5; y = graph.nodes[focused].y + cardHeight * 0.5; }
+    if focused >= 0 && graph.subgraphs != null {
+        // Center the visible card, not the hidden operation. Retain all
+        // neighbors in their original positions rather than projecting a
+        // focus star whose paths would split the group.
+        const layout = session.layoutRevision.peek();
+        const anchor = read(session.scene, scene =>
+            scene.layoutRevision == layout && focused < scene.boxes.length ? clone(scene.boxes[focused]) :
+                new UiRect {x:0.0, y:0.0, width:0.0, height:0.0});
+        if anchor.width > 0.0 { x = anchor.x + cardWidth * 0.5; y = anchor.y + cardHeight * 0.5; }
+        else {
+            const groups = groupLayout(graph);
+            const owner = ownerAt(groups,focused);
+            if owner >= 0 {
+                const frame = &groups.cards[owner].bounds;
+                x = frame.x + frame.width * 0.5;
+                y = frame.y + frame.height * 0.5;
+            }
+        }
+        return new CameraPose {zoom: scale, x: -x * scale, y: -y * scale, fold: 0.0};
+    }
     return new CameraPose {focusId: focused < 0 ? 0 : graph.selected, focus: focused < 0 ? 0.0 : 1.0, zoom: scale, x: -x * scale, y: -y * scale, fold: fold};
 }
 
@@ -91,38 +120,38 @@ fn geometry(pose: &CameraPose, bounds: &UiRect, canvas: &Canvas): ViewGeometry =
 fn presentedCamera(session: &GraphWorkspace, graph: &mut ProcessingGraph, canvas: &Canvas): ViewGeometry {
     const shown = read(session.camera, motion => clone(motion.shown));
     if shown != null {
-        if shown.fold > 0.0 { projectRows(graph, shown.fold, session.foldOffsets.value); }
+        if shown.fold > 0.0 && graph.subgraphs == null { projectRows(graph, shown.fold, session.foldOffsets.value); }
         const bounds = graphBounds(graph);
-        projectFocus(graph, shown.focusId, shown.focus);
+        if graph.subgraphs == null { projectFocus(graph, shown.focusId, shown.focus); }
         return geometry(shown, bounds, canvas);
     }
     const nav = session.nav.peek();
     const fold = targetLayout(session, graph, nav, canvas.width, canvas.height);
     const bounds = graphBounds(graph);
-    const target = cameraTarget(graph, nav, bounds, canvas.width, canvas.height, fold);
+    const target = cameraTarget(session, graph, nav, bounds, canvas.width, canvas.height, fold);
     projectFocus(graph, target.focusId, target.focus);
     return geometry(target, bounds, canvas);
 }
 
 struct ZoomGeometry {target: CameraPose; fit: float;}
 
-fn zoomGeometry(graph: &ProcessingGraph, nav: &GraphNavigation, bounds: &UiRect, width: float, height: float,
+fn zoomGeometry(session: &GraphWorkspace, graph: &ProcessingGraph, nav: &GraphNavigation, bounds: &UiRect, width: float, height: float,
     fold: float): ZoomGeometry {
-    const target = cameraTarget(graph, nav, bounds, width, height, fold);
-    const fit = cameraTarget(graph, new GraphNavigation {}, bounds, width, height, fold);
+    const target = cameraTarget(session, graph, nav, bounds, width, height, fold);
+    const fit = cameraTarget(session, graph, new GraphNavigation {}, bounds, width, height, fold);
     return new ZoomGeometry {target: target, fit: fit.zoom};
 }
 
 fn graphZoom(session: &GraphWorkspace, nav: &GraphNavigation, width: float, height: float): ZoomGeometry {
     return fromGraph<ZoomGeometry>(session, graph => {
         const folding = nav.fold > 0.0 || (nav.fold < 0.0 && width < 808.0 && height >= 475.0);
-        if folding && graph.nodes.length >= 4 && graph.nodes.length <= 9 {
+        if folding && graph.subgraphs == null && graph.nodes.length >= 4 && graph.nodes.length <= 9 {
             let rows = clone(graph);
             const fold = targetLayout(session, rows, nav, width, height);
-            return zoomGeometry(rows, nav, graphBounds(rows), width, height, fold);
+            return zoomGeometry(session, rows, nav, graphBounds(rows), width, height, fold);
         }
         const bounds = cachedBounds(session, session.layoutRevision.peek()) ?? graphBounds(graph);
-        return zoomGeometry(graph, nav, bounds, width, height, 0.0);
+        return zoomGeometry(session, graph, nav, bounds, width, height, 0.0);
     });
 }
 
@@ -418,7 +447,9 @@ fn drawLink(graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, scene
         if at < 0 { return; }
         const anchor = &graph.nodes[at];
         const first = screenCard(scene, at, view);
-        const firstY = portY(anchor, link.start.lane, link.start.port);
+        const startGroup = ownerAt(scene.groups,at);
+        const firstY = startGroup < 0 ? portY(anchor, link.start.lane, link.start.port) :
+            groupPortY(scene.groups.cards[startGroup],link.start);
         const forward = link.start.port == "";
         const end = link.hot.id == link.start.id ? -1 : nodeIndex(graph, link.hot.id);
         let last = new UiRect {x: link.x, y: link.y, width: 0.0, height: 0.0};
@@ -428,7 +459,9 @@ fn drawLink(graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, scene
         if end >= 0 {
             const destination = &graph.nodes[end];
             last = screenCard(scene, end, view);
-            lastY = portY(destination, link.hot.lane, link.hot.port);
+            const endGroup = ownerAt(scene.groups,end);
+            lastY = endGroup < 0 ? portY(destination, link.hot.lane, link.hot.port) :
+                groupPortY(scene.groups.cards[endGroup],link.hot);
             flipped = reverse[end];
             const input = forward ? clone(link.hot) : clone(link.start);
             color = link.error != "" ? fault : green;
@@ -608,14 +641,14 @@ fn paintMap(graph: &ProcessingGraph, scene: &CanvasScene, bounds: &UiRect,
     now: u64, reduced: bool, box: &UiRect, scale: float, x: float, y: float) {
     const index = &scene.index;
     const appearance = &scene.appearance;
-    const movingCards = scene.dragIndex >= 0;
+    const movingCards = scene.dragIndex >= 0 || scene.groups.cards.length > 0;
     rect(box.x, box.y, box.width, box.height, 14.0, u32(0xff191a1e));
     strokeRect(box.x, box.y, box.width, box.height, 14.0, 1.0, outline);
     for (let i = 0; i < graph.edges.length; i += 1) {
         const edge = &graph.edges[i];
         const start = index.sources[i];
         const end = index.targets[i];
-        if start < 0 || end < 0 { continue; }
+        if start < 0 || end < 0 || insideGroup(scene.groups,start,end) { continue; }
         const a = &graph.nodes[start];
         const b = &graph.nodes[end];
         const ax = x + ((movingCards ? scene.boxes[start].x : a.x) + cardWidth - bounds.x) * scale;
@@ -634,6 +667,14 @@ fn paintMap(graph: &ProcessingGraph, scene: &CanvasScene, bounds: &UiRect,
     }
     for (let i = 0; i < graph.nodes.length; i += 1) {
         const node = &graph.nodes[i];
+        if hiddenMember(scene.groups,i) { continue; }
+        if ownerAt(scene.groups,i) >= 0 {
+            const b = &scene.boxes[i];
+            rect(x + (b.x + (cardWidth - b.width) * 0.5 - bounds.x) * scale,
+                y + (b.y + (cardHeight - b.height) * 0.5 - bounds.y) * scale,
+                max(1.0,b.width * scale),max(1.0,b.height * scale),2.0,purple);
+            continue;
+        }
         const color = isImage(node) ? accent : u32(0xffed7984);
         const opacity = reduced ? 1.0 : nodeAppearance(appearance, node.id, now);
         const left = movingCards ? scene.boxes[i].x : node.x;
@@ -699,9 +740,112 @@ fn rangeLabel(canvas: &Canvas, bounds: &UiRect, view: &ViewGeometry, graph: &Pro
     return null;
 }
 
+fn screenGroup(group: &GroupCard, view: &ViewGeometry, scene: &CanvasScene): UiRect {
+    if group.collapsed { return screenCard(scene,group.anchor,view); }
+    if scene.dragIndex < 0 {
+        const b = &group.bounds;
+        return new UiRect {x: view.originX + b.x * view.scale, y: view.originY + b.y * view.scale,
+            width: b.width * view.scale, height: b.height * view.scale};
+    }
+    const first = screenCard(scene,group.indices[0],view);
+    let x = first.x;
+    let y = first.y;
+    let right = first.x + first.width;
+    let bottom = first.y + first.height;
+    for (let i = 1; i < group.indices.length; i += 1) {
+        const b = screenCard(scene,group.indices[i],view);
+        x = min(x,b.x); y = min(y,b.y);
+        right = max(right,b.x + b.width); bottom = max(bottom,b.y + b.height);
+    }
+    const gap = float(1 + group.depth) * view.scale;
+    return new UiRect {x: x - 16.0 * gap, y: y - 51.0 * gap, width: right - x + 32.0 * gap,
+        height: bottom - y + 67.0 * gap};
+}
+
+fn groupHeader(area: &UiRect, scale: float, collapsed: bool): UiRect {
+    return new UiRect {x: area.x, y: area.y, width: collapsed ? area.width : min(area.width,282.0 * scale),
+        height: (collapsed ? 41.0 : 34.0) * scale};
+}
+
+fn groupHeading(group: &GroupCard, area: &UiRect, scale: float, opacity: float) {
+    const header = groupHeader(area,scale,group.collapsed);
+    const x = header.x;
+    const y = header.y + header.height * 0.5;
+    const right = x + header.width;
+    const tint = translucent(u32(0xffc4b2f7),opacity);
+    const text = translucent(ink,opacity);
+    const count = toString(group.indices.length);
+    const chip = (count.length > 2 ? 35.0 : 29.0) * scale;
+    if scale < 0.28 {
+        rect(x + 12.0 * scale,y - 2.0 * scale,header.width * 0.51,4.0 * scale,2.0,tint);
+        return;
+    }
+    rect(x + 9.0 * scale,y - 11.0 * scale,22.0 * scale,22.0 * scale,6.0 * scale,translucent(u32(0xff44375e),opacity));
+    path(iconPath(group.collapsed ? "right" : "down"),x + 9.2 * scale,y - 10.8 * scale,0.90 * scale,u32(0),tint,1.75);
+    const available = header.width - 82.0 * scale - chip;
+    styledText(group.title,x + 40.0 * scale,y - 9.0 * scale,available,14.5 * scale,text,1,1);
+    const tagX = right - 35.0 * scale - chip;
+    rect(tagX,y - 9.5 * scale,chip,19.0 * scale,6.0 * scale,translucent(u32(0xff3b334e),opacity));
+    styledText(count,tagX,y - 7.2 * scale,chip,12.0 * scale,tint,0,1,Align.Center);
+    path(iconPath("more"),right - 28.0 * scale,y - 10.0 * scale,0.84 * scale,u32(0),tint,2.1);
+}
+
+fn groupFrames(view: &ViewGeometry, scene: &CanvasScene, copying: bool) {
+    for (let i = scene.groups.cards.length - 1; i >= 0; i -= 1) {
+        const group = &scene.groups.cards[i];
+        if group.collapsed { continue; }
+        if copying {
+            let complete = true;
+            for (let j = 0; j < group.indices.length; j += 1) {
+                if !scene.copied[group.indices[j]] { complete = false; break; }
+            }
+            if !complete { continue; }
+        }
+        const area = screenGroup(group,view,scene);
+        const scale = view.scale;
+        const selected = scene.groupId == group.id;
+        const alpha = copying ? 0.50 : 1.0;
+        const color = selected ? u32(0xffab91ea) : u32(0xff665580);
+        rect(area.x,area.y,area.width,area.height,18.0 * scale,translucent(u32(0xff8360b8),alpha * (selected ? 0.092 : 0.05)));
+        strokeRect(area.x,area.y,area.width,area.height,18.0 * scale,selected ? 1.6 : 1.0,translucent(color,alpha));
+        groupHeading(group,area,scale,alpha);
+    }
+}
+
+fn groupPins(pins: &GroupPin[], group: &GroupCard, link: &Link, area: &UiRect, scale: float,
+    opacity: float, output: bool) {
+    const x = output ? area.x + area.width : area.x;
+    const single = group.inputs.length == 0 || group.outputs.length == 0;
+    const width = (single ? area.width - 32.0 * scale : area.width * 0.5 - 21.0 * scale);
+    const left = output ? x - width - 15.0 * scale : x + 15.0 * scale;
+    for (let i = 0; i < pins.length; i += 1) {
+        const pin = &pins[i];
+        const y = area.y + groupRow(group,i) * area.height;
+        const tint = pin.mask ? purple : output ? accent : portTint(pin.socket.port);
+        if scale >= 0.36 {
+            styledText(pin.label,left,y - 7.8 * scale,width,13.0 * scale,translucent(pin.mask ? purple : ink,opacity),
+                0,1,output ? Align.End : Align.Start);
+        }
+        markSocket(pin.socket,link,x,y,tint,opacity,pin.mask,!output && !pin.connected);
+    }
+}
+
+fn drawGroupCard(group: &GroupCard, area: &UiRect, link: &Link, scale: float, opacity: float, selected: bool) {
+    const radius = 15.0 * scale;
+    const border = selected ? u32(0xffc4a8ff) : u32(0xff8571af);
+    const fill = selected ? u32(0xff312840) : u32(0xff25212f);
+    rect(area.x + 6.0 * scale,area.y + 7.0 * scale,area.width - 12.0 * scale,area.height,radius,translucent(u32(0xff514365),opacity));
+    rect(area.x,area.y,area.width,area.height,radius,translucent(fill,opacity));
+    strokeRect(area.x,area.y,area.width,area.height,radius,selected ? 1.8 : 1.0,translucent(border,opacity));
+    groupHeading(group,area,scale,opacity);
+    rect(area.x + 12.0 * scale,area.y + 40.0 * scale,area.width - 24.0 * scale,1.0,0.0,translucent(border,0.28 * opacity));
+    groupPins(group.inputs,group,link,area,scale,opacity,false);
+    groupPins(group.outputs,group,link,area,scale,opacity,true);
+}
+
 fn paintRange(view: &ViewGeometry, graph: &ProcessingGraph, scene: &CanvasScene, canvas: &Canvas): UiRect | null {
     const items = &scene.branch;
-    if items.length < 2 { return null; }
+    if items.length < 2 || scene.groupId != 0 { return null; }
     const bounds = rangeBox(view, graph, items, scene);
     if bounds.x + bounds.width < canvas.x || bounds.y + bounds.height < canvas.y ||
         bounds.x > canvas.x + canvas.width || bounds.y > canvas.y + canvas.height { return null; }
@@ -746,10 +890,10 @@ fn drawGraph(session: &GraphWorkspace, canvas: &Canvas, behindSheet: bool = fals
     return fromGraph<Result<null, string>>(session, graph => {
         // Only a short folded chain needs a temporary layout. Large graphs
         // and focused/dragged cards use the original document by reference.
-        if folding && graph.nodes.length >= 4 && graph.nodes.length <= 9 {
+        if folding && graph.subgraphs == null && graph.nodes.length >= 4 && graph.nodes.length <= 9 {
             let rows = clone(graph);
             const fold = targetLayout(session, rows, nav, canvas.width, canvas.height);
-            const target = cameraTarget(rows, nav, graphBounds(rows), canvas.width, canvas.height, fold);
+            const target = cameraTarget(session, rows, nav, graphBounds(rows), canvas.width, canvas.height, fold);
             const pose = write(session.camera, current => advanceCamera(current, target, now, snap));
             if pose.fold != fold {
                 rows = clone(graph);
@@ -758,7 +902,7 @@ fn drawGraph(session: &GraphWorkspace, canvas: &Canvas, behindSheet: bool = fals
             return paintGraph(session, canvas, rows, drag, pose, geometry(pose, graphBounds(rows), canvas), prefs, still, now);
         }
         const bounds = cachedBounds(session, revision) ?? graphBounds(graph);
-        const target = cameraTarget(graph, nav, bounds, canvas.width, canvas.height, 0.0);
+        const target = cameraTarget(session, graph, nav, bounds, canvas.width, canvas.height, 0.0);
         const pose = write(session.camera, current => advanceCamera(current, target, now, snap));
         return paintGraph(session, canvas, graph, drag, pose, geometry(pose, bounds, canvas), prefs, still, now);
     });
@@ -826,7 +970,7 @@ fn cachedBounds(session: &GraphWorkspace, revision: u64): UiRect | null =>
     fn endZoomTiles() {}
 }
 
-fn wireLayout(graph: &ProcessingGraph, index: &CanvasIndex): SceneWire[] {
+fn wireLayout(graph: &ProcessingGraph, index: &CanvasIndex, groups: &GroupLayout): SceneWire[] {
     let wires: SceneWire[] = [];
     wires.reserve(graph.edges.length);
     for (let i = 0; i < graph.edges.length; i += 1) {
@@ -835,9 +979,14 @@ fn wireLayout(graph: &ProcessingGraph, index: &CanvasIndex): SceneWire[] {
         const end = index.targets[i];
         if source < 0 || end < 0 { wires.pushMove(new SceneWire {}); continue; }
         const target = &graph.nodes[end];
+        const fromGroup = ownerAt(groups,source);
+        const toGroup = ownerAt(groups,end);
+        if fromGroup >= 0 && fromGroup == toGroup { wires.pushMove(new SceneWire {}); continue; }
         wires.pushMove(new SceneWire {
-            fromY: portY(graph.nodes[source], edgeOutput(edge), ""),
-            toY: portY(target, edgeInput(edge), edge.port),
+            fromY: fromGroup < 0 ? portY(graph.nodes[source], edgeOutput(edge), "") :
+                groupPortY(groups.cards[fromGroup],new Socket {id: edge.from, lane: edgeOutput(edge)}),
+            toY: toGroup < 0 ? portY(target, edgeInput(edge), edge.port) :
+                groupPortY(groups.cards[toGroup],new Socket {id: edge.to, lane: edgeInput(edge), port: clone(edge.port)}),
             tint: namedInputs(target.kind) ? portTint(edge.port) : u32(0),
             mask: edge.port == "mask" || (target.kind == "image" && producesMask(target))
         });
@@ -853,7 +1002,8 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
         const layout = session.layoutRevision.peek();
         if scene.layoutRevision != layout {
             updateCanvasIndex(scene.index, graph, highlighted);
-            scene.wires = wireLayout(graph, scene.index);
+            scene.groups = groupLayout(graph);
+            scene.wires = wireLayout(graph, scene.index,scene.groups);
             scene.sourceCount = 0;
             for (let i = 0; i < graph.nodes.length; i += 1) {
                 if graph.nodes[i].kind == "source" { scene.sourceCount += 1; }
@@ -866,6 +1016,13 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
         const selected = session.selection.peek();
         scene.explicitSelection = selected != null;
         scene.branch = selected == null ? selectedBranch(graph, session.studio.rangeStart.peek()) : selectionIndices(graph, selected);
+        if selected == null && scene.groups.cards.length > 0 && graph.selected != 0 {
+            const owner = ownerAt(scene.groups,nodeIndex(graph,graph.selected));
+            if owner >= 0 {
+                scene.branch = clone(scene.groups.cards[owner].indices);
+                scene.explicitSelection = true;
+            }
+        }
         const previews = session.previews.peek();
         // Read only what is displayed, leaving artifact paths and detailed
         // worker diagnostics in the report store.
@@ -891,6 +1048,16 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
             return cards;
         }) { Ok(value) => value, Err(error) => { panic(error); }, };
         for (let i = 0; i < scene.branch.length; i += 1) { scene.cards[scene.branch[i]].inRange = true; }
+        scene.groupId = 0;
+        for (let i = 0; i < scene.groups.cards.length; i += 1) {
+            const group = &scene.groups.cards[i];
+            if group.indices.length != scene.branch.length { continue; }
+            let exact = true;
+            for (let j = 0; j < group.indices.length; j += 1) {
+                if !scene.cards[group.indices[j]].inRange { exact = false; break; }
+            }
+            if exact { scene.groupId = group.id; break; }
+        }
         scene.copied = [];
         scene.revision = revision;
     }
@@ -898,7 +1065,7 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
     // minimap intact, and only resolve the operation's owned outputs once.
     if drag.active && drag.copy && scene.copied.length == 0 {
         const selected = session.selection.peek();
-        const ids = structuralSelection(graph, selected == null ? [drag.id] : selected);
+        const ids = structuralSelection(graph, selected == null ? visibleSelection(graph,[drag.id]) : selected);
         scene.copied.reserve(graph.nodes.length);
         for (let i = 0; i < graph.nodes.length; i += 1) { scene.copied.push(ids.has(graph.nodes[i].id)); }
     }
@@ -959,7 +1126,28 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
         scene.boxes[scene.dragIndex].x = drag.x;
         scene.boxes[scene.dragIndex].y = drag.y;
     }
+    projectGroupBoxes(scene,drag);
     scene.reverse = reversedPorts(graph, scene.index, scene.boxes);
+    for (let i = 0; i < scene.groups.owners.length; i += 1) {
+        if scene.groups.owners[i] >= 0 { scene.reverse[i] = false; }
+    }
+}
+
+// Keep the fast, index-based wire renderer. All hidden members share the
+// same visible rectangle, but still have distinct endpoint IDs and slots.
+fn projectGroupBoxes(scene: &mut CanvasScene, drag: &GraphDrag) {
+    for (let i = 0; i < scene.groups.cards.length; i += 1) {
+        const group = &scene.groups.cards[i];
+        if !group.collapsed { continue; }
+        const b = &group.bounds;
+        const moving = scene.dragIndex >= 0 && scene.cards[group.anchor].inRange;
+        const x = b.x + (b.width - cardWidth) * 0.5 + (moving ? drag.dx : 0.0);
+        const y = b.y + (b.height - cardHeight) * 0.5 + (moving ? drag.dy : 0.0);
+        for (let j = 0; j < group.indices.length; j += 1) {
+            const row = group.indices[j];
+            scene.boxes[row] = new UiRect {x: x, y: y, width: b.width, height: b.height};
+        }
+    }
 }
 
 fn screenCard(scene: &CanvasScene, i: int, view: &ViewGeometry): UiRect {
@@ -1037,6 +1225,7 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
     let offset = clone(view);
     offset.originX += dx;
     offset.originY += dy;
+    groupFrames(offset,scene,copying);
     const results = new CanvasResults {
         moving: moving,
         sourceCount: scene.sourceCount,
@@ -1051,7 +1240,7 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
         const edge = &graph.edges[i];
         const source = index.sources[i];
         const end = index.targets[i];
-        if source < 0 || end < 0 || (copying && !scene.copied[end]) { continue; }
+        if source < 0 || end < 0 || (copying && !scene.copied[end]) || insideGroup(scene.groups,source,end) { continue; }
         const visible = copying || pose.focusId == 0 || edge.from == pose.focusId || edge.to == pose.focusId;
         if !visible && pose.focus >= 1.0 { continue; }
         const from = copying && !scene.copied[source] ? screenCard(scene, source, view) : screenCard(scene, source, offset);
@@ -1073,11 +1262,16 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
             (copying ? 0.64 : visible ? 1.0 : 1.0 - pose.focus) * (replacing ? 0.25 : 1.0), layout.tint);
     }
     for (let i = 0; i < graph.nodes.length; i += 1) {
-        if copying && !scene.copied[i] { continue; }
+        if (copying && !scene.copied[i]) || hiddenMember(scene.groups,i) { continue; }
         const node = &graph.nodes[i];
         const area = screenCard(scene, i, offset);
         if area.x + area.width < canvas.x || area.x > canvas.x + canvas.width ||
             area.y + area.height < canvas.y || area.y > canvas.y + canvas.height { continue; }
+        const owner = ownerAt(scene.groups,i);
+        if owner >= 0 {
+            drawGroupCard(scene.groups.cards[owner],area,link,view.scale,copying ? 0.72 : 1.0,copying || scene.cards[i].inRange);
+            continue;
+        }
         const visible = pose.focusId == 0 || scene.focus.visible[i];
         const opacity = copying ? 0.72 : (reduced ? 1.0 : nodeAppearance(appearance, node.id, now)) * (visible ? 1.0 : 1.0 - pose.focus);
         if opacity > 0.0 { drawCard(canvas, results, scene, i, area, node, graph, compare, link, copying || scene.cards[i].inRange, view.scale, glow, pulse, opacity, index.used[i], reverse[i]); }
@@ -1104,14 +1298,42 @@ fn drawTransformHint(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasSce
 
 struct PointerTarget {socket: Socket = new Socket {}; hintId: int = 0;}
 
+// A click can arrive between a command and its first repaint. Use the
+// same projection as the renderer instead of targeting invisible cards.
+fn pendingScene(graph: &ProcessingGraph, index: CanvasIndex): CanvasScene {
+    let scene = new CanvasScene {index: index, groups: groupLayout(graph), focus: focusLayout(graph,0)};
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &graph.nodes[i];
+        scene.boxes.pushMove(new UiRect {x: n.x, y: n.y,
+            width: isImage(n) ? cardWidth - 6.0 : cardWidth, height: cardHeightFor(n)});
+    }
+    projectGroupBoxes(scene,new GraphDrag {});
+    scene.reverse = reversedPorts(graph,scene.index,scene.boxes);
+    for (let i = 0; i < scene.groups.owners.length; i += 1) {
+        if scene.groups.owners[i] >= 0 { scene.reverse[i] = false; }
+    }
+    return scene;
+}
+
 fn findTarget(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event, start: &Socket,
     scene: &CanvasScene | null): PointerTarget {
     for (let i = graph.nodes.length - 1; i >= 0; i -= 1) {
         const node = &graph.nodes[i];
+        if scene != null && hiddenMember(scene.groups,i) { continue; }
         const area = scene == null ? card(view, node) : screenCard(scene, i, view);
         if event.x < area.x - 16.0 || event.x > area.x + area.width + 16.0 ||
             event.y < area.y - 16.0 || event.y > area.y + area.height + 16.0 { continue; }
         if view.focusId != 0 && !(scene != null ? scene.focus.visible[i] : focusMember(graph, view.focusId, node.id)) { continue; }
+        if scene != null {
+            const owner = ownerAt(scene.groups,i);
+            if owner >= 0 {
+                if start.id != 0 && ownerAt(scene.groups,nodeIndex(graph,start.id)) == owner { return new PointerTarget {}; }
+                const pin = groupSocketAt(graph,scene.groups.cards[owner],area,event.x,event.y,start);
+                if pin.id != 0 { return new PointerTarget {socket: pin}; }
+                if includes(area,event.x,event.y) { break; }
+                continue;
+            }
+        }
         const site = socketAt(graph, node, area, reverse[i], event.x, event.y, start);
         if site.id != 0 { return new PointerTarget {socket: site}; }
         if includes(area, event.x, event.y) {
@@ -1168,6 +1390,10 @@ fn presentedTarget(session: &GraphWorkspace, event: &Event, canvas: &Canvas, sta
     const view = presentedCamera(session, graph, canvas);
     let index = new CanvasIndex {};
     updateCanvasIndex(index, graph, 0);
+    if graph.subgraphs != null {
+        const scene = pendingScene(graph,index);
+        return findTarget(graph,view,scene.reverse,event,start,scene);
+    }
     return findTarget(graph, view, reversedPorts(graph, index, null), event, start, null);
 }
 
@@ -1233,7 +1459,92 @@ struct CardHit {
     anchorX: float = 0.0;
     anchorY: float = 0.0;
 }
-enum GraphHit {Map(GraphNavigation), Port(Socket), Selection(UiPoint), Problem(string), Card(CardHit), Background}
+struct GroupHit {
+    id: int;
+    members: int[];
+    disclosure: bool;
+    menu: bool;
+}
+
+fn hitSection(graph: &ProcessingGraph, scene: &CanvasScene, view: &ViewGeometry, event: &Event): GroupHit | null {
+    // Expanded frames sit below the wires. Only their headers are
+    // interactive, so gaps between members still support marquee and pan.
+    for (let i = 0; i < scene.groups.cards.length; i += 1) {
+        const group = &scene.groups.cards[i];
+        const box = screenGroup(group,view,scene);
+        const heading = groupHeader(box,view.scale,group.collapsed);
+        const header = includes(heading,event.x,event.y);
+        if !header && !(group.collapsed && includes(box,event.x,event.y)) { continue; }
+        let members: int[] = [];
+        let primary = 0;
+        for (let j = 0; j < group.indices.length; j += 1) {
+            const id = graph.nodes[group.indices[j]].id;
+            if id == graph.selected { primary = id; } else { members.push(id); }
+        }
+        if primary != 0 { members.push(primary); }
+        return new GroupHit {id: group.id, members: members,
+            disclosure: header && event.x < heading.x + 36.0 * view.scale,
+            menu: header && event.x > heading.x + heading.width - 32.0 * view.scale};
+    }
+    return null;
+}
+
+fn pressSection(session: &GraphWorkspace, group: &GroupHit, event: &Event) {
+    const contextual = contextPress(event);
+    const option = !contextual && (event.flags & Modifier.Alt) != 0;
+    const now = monotonicNanos();
+    const twice = session.studio.lastCard.peek() == -group.id &&
+        elapsedMillis(session.studio.lastClick.peek(),now) < 380.0;
+    session.studio.lastCard.value = 0;
+    if !contextual && !option && selectionMode(event.flags,false) == SelectionMode.Toggle {
+        extendSelection(session,group.members,SelectionMode.Toggle);
+        requestRedraw();
+        return;
+    }
+    const chosen = selectedIds(session);
+    let complete = chosen.length >= group.members.length;
+    if complete {
+        const picked = idSet(chosen);
+        for (let i = 0; i < group.members.length; i += 1) {
+            if !picked.has(group.members[i]) { complete = false; break; }
+        }
+    }
+    if contextual || (!option && group.menu) {
+        if !complete || group.menu { chooseNodes(session,group.members); }
+        session.studio.menuX.value = event.x;
+        session.studio.menuY.value = event.y + 8.0;
+        session.modal.value = "selection";
+        return;
+    }
+    if !option && (group.disclosure || twice) {
+        status(session,changeSubgraph(session,SubgraphAction.Toggle,group.id));
+        requestRedraw();
+        return;
+    }
+    if !complete && !option { chooseNodes(session,group.members); }
+    const id = group.members[group.members.length - 1];
+    const groupId = group.id;
+    write(session.drag, drag => {
+        drag = new GraphDrag {mode: "node", id: id, groupId: groupId,
+            startX: event.x, startY: event.y, copy: option};
+    });
+}
+
+// Resolve membership only at the beginning/end of a gesture. Pointer
+// moves keep a scalar group ID, including an Option-drag of a frame.
+fn sectionIds(graph: &ProcessingGraph, id: int): int[] {
+    match &graph.subgraphs {
+        groups: Subgraph[] => {
+            for (let i = 0; i < groups.length; i += 1) {
+                if groups[i].id == id { return clone(groups[i].members); }
+            }
+        },
+        null => {},
+    };
+    return [];
+}
+
+enum GraphHit {Map(GraphNavigation), Port(Socket), Selection(UiPoint), Problem(string), Card(CardHit), Section(GroupHit), Background}
 
 fn hitGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, event: &Event,
     reverse: &bool[], scene: &CanvasScene | null): GraphHit {
@@ -1247,10 +1558,14 @@ fn hitGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeomet
     const link = session.link.value;
     const target = findTarget(graph, view, reverse, event, link.start, scene);
     if link.start.id != 0 || target.socket.id != 0 { return GraphHit.Port(clone(target.socket)); }
+    if scene != null && scene.groups.cards.length > 0 {
+        const section = hitSection(graph,scene,view,event);
+        if section != null { return GraphHit.Section(section); }
+    }
     const first = session.studio.rangeStart.value;
     const picked = session.selection.peek();
     const branch = picked == null ? selectedBranch(graph, first) : selectionIndices(graph, picked);
-    if branch.length > 1 {
+    if branch.length > 1 && (scene == null || scene.groupId == 0) {
         const label = rangeLabel(canvas, rangeBox(view, graph, branch, scene), view, graph, scene);
         if label != null && includes(label, event.x, event.y) { return GraphHit.Selection(new UiPoint {x: label.x, y: label.y + label.height}); }
     }
@@ -1258,6 +1573,7 @@ fn hitGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeomet
     const now = monotonicNanos();
     for (let i = graph.nodes.length - 1; i >= 0; i -= 1) {
         const node = &graph.nodes[i];
+        if scene != null && ownerAt(scene.groups,i) >= 0 { continue; }
         const box = scene == null ? card(view, node) : screenCard(scene, i, view);
         if !includes(box, event.x, event.y) { continue; }
         if view.focusId != 0 && !(scene != null ? scene.focus.visible[i] : focusMember(graph, view.focusId, node.id)) { continue; }
@@ -1361,6 +1677,7 @@ fn clickGraph(session: &GraphWorkspace, event: &Event, hit: GraphHit): bool {
         },
         GraphHit.Problem(reason) => { cancelLink(session); session.notice.value = reason; },
         GraphHit.Card(card) => { cancelLink(session); pressCard(session, card, event); },
+        GraphHit.Section(group) => { cancelLink(session); pressSection(session,group,event); },
         GraphHit.Background => beginBackground(session, event),
     }
     return true;
@@ -1437,7 +1754,7 @@ fn paintMarquee(drag: &GraphDrag, view: &ViewGeometry, scene: &CanvasScene) {
     rect(area.x, area.y, area.width, area.height, 3.0, u32(0x234480f4));
     strokeRect(area.x, area.y, area.width, area.height, 3.0, 1.25, accent);
     for (let i = 0; i < scene.boxes.length; i += 1) {
-        if view.focusId != 0 && !scene.focus.visible[i] { continue; }
+        if hiddenMember(scene.groups,i) || (view.focusId != 0 && !scene.focus.visible[i]) { continue; }
         const box = screenCard(scene, i, view);
         if !crosses(area, box) { continue; }
         const remove = drag.selectionMode == SelectionMode.Subtract ||
@@ -1465,6 +1782,15 @@ fn marqueeHits(session: &GraphWorkspace, canvas: &Canvas, drag: &GraphDrag): int
     let graph = activeGraph(session);
     const view = presentedCamera(session, graph, canvas);
     let ids: int[] = [];
+    if graph.subgraphs != null {
+        let index = new CanvasIndex {};
+        updateCanvasIndex(index,graph,0);
+        const scene = pendingScene(graph,index);
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            if crosses(area,screenCard(scene,i,view)) { ids.push(graph.nodes[i].id); }
+        }
+        return ids;
+    }
     for (let i = 0; i < graph.nodes.length; i += 1) {
         const n = &graph.nodes[i];
         if view.focusId != 0 && !focusMember(graph, view.focusId, n.id) { continue; }
@@ -1559,6 +1885,10 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
         const view = presentedCamera(session, graph, canvas);
         let index = new CanvasIndex {};
         updateCanvasIndex(index, graph, 0);
+        if graph.subgraphs != null {
+            const scene = pendingScene(graph,index);
+            return clickGraph(session,event,hitGraph(session,graph,view,canvas,event,scene.reverse,scene));
+        }
         return clickGraph(session, event, hitGraph(session, graph, view, canvas, event, reversedPorts(graph, index, null), null));
     }
     if event.kind != EventKind.PointerMove && event.kind != EventKind.PointerUp { return false; }
@@ -1585,7 +1915,16 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
         const middleY = canvas.y + canvas.height * 0.5 + centerInsetY;
         let nav = session.nav.peek();
         if !movement.active {
-            if movement.copy && !containsId(selectedIds(session), movement.id) { selectGraphNode(session, movement.id); }
+            if movement.copy {
+                const selected = selectedIds(session);
+                if movement.groupId != 0 {
+                    const members = fromGraph<int[]>(session,graph => sectionIds(graph,movement.groupId));
+                    const picked = idSet(selected);
+                    for (let i = 0; i < members.length; i += 1) {
+                        if !picked.has(members[i]) { chooseNodes(session,members); break; }
+                    }
+                } else if !containsId(selected,movement.id) { selectGraphNode(session,movement.id); }
+            }
             const view = pointerView(session, canvas);
             nav = new GraphNavigation {zoom: view.scale, fold: view.fold, centerX: (middleX - view.originX) / view.scale,
                 centerY: (middleY - view.originY) / view.scale};
@@ -1622,6 +1961,16 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
         write(session.drag, drag => { drag = new GraphDrag {}; });
         if !movement.active && movement.mode == "pan" && canvasMenu(session, event) { return true; }
         if !movement.active && event.code == 0 {
+            if movement.groupId > 0 {
+                const members = fromGraph<int[]>(session,graph => sectionIds(graph,movement.groupId));
+                if movement.copy { extendSelection(session,members,SelectionMode.Subtract); }
+                else {
+                    if selectedIds(session).length != members.length { chooseNodes(session,members); }
+                    session.studio.lastCard.value = -movement.groupId;
+                    session.studio.lastClick.value = monotonicNanos();
+                }
+                return true;
+            }
             if movement.mode == "node" && movement.copy {
                 extendSelection(session, [movement.id], SelectionMode.Subtract);
                 return true;
@@ -1699,7 +2048,7 @@ export fn prepareDiagram(graph: ProcessingGraph): Shared<Diagram> {
     let index = new CanvasIndex {};
     updateCanvasIndex(index, graph, 0);
     const reverse = reversedPorts(graph, index, null);
-    const bounds = graphBounds(graph);
+    const bounds = graphBounds(graph,false);
     return share(new Diagram {graph: graph, bounds: bounds, index: index, reverse: reverse});
 }
 

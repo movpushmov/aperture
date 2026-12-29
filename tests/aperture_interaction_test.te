@@ -1124,3 +1124,127 @@ test "Grouping, renaming, moving, folding and ungrouping undo independently with
     expect(read(s.topology, value => value)).toBe(topology);
     expect(s.currentTask.peek() == null).toBe(true);
 }
+
+fn sectionBox(s: &GraphWorkspace, index: int): UiRect {
+    let area = read(s.scene,scene => clone(scene.groups.cards[index].bounds));
+    const nav = s.nav.peek();
+    area.x = 482.0 + (area.x - nav.centerX) * nav.zoom;
+    area.y = 342.0 + (area.y - nav.centerY) * nav.zoom;
+    area.width *= nav.zoom;
+    area.height *= nav.zoom;
+    return area;
+}
+
+test "A collapsed branch is one hit target and a disclosure opens it in place with an editable frame" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    const canvas = pickCanvas();
+    const ui = graphCanvas(s,s.pointer,canvas.width,canvas.height);
+    chooseNodes(s,[1,2]);
+    changeSubgraph(s,SubgraphAction.Group)?;
+    paint(ui,canvas)?;
+    expect(read(s.scene,scene => scene.groups.cards.length)).toBe(1);
+    expect(read(s.scene,scene => scene.groupId)).toBe(1);
+    const area = sectionBox(s,0);
+    expect(read(s.scene,scene => scene.boxes[0].x == scene.boxes[1].x)).toBe(true);
+    expect(read(s.scene,scene => scene.wires[2].fromY * scene.boxes[1].height == 59.0)).toBe(true);
+    chooseNodes(s,[]);
+    clickAt(s,area.x + 80.0,area.y + 23.0);
+    expect(selectedIds(s).length).toBe(2);
+    expect(s.panel.node.peek()).toBe(0);
+    clickAt(s,area.x + 20.0,area.y + 19.0);
+    paint(ui,canvas)?;
+    expect(read(s.scene,scene => scene.groups.cards[0].collapsed)).toBe(false);
+    expect(read(s.scene,scene => scene.boxes[0].x == scene.boxes[1].x)).toBe(false);
+    const frame = sectionBox(s,0);
+    clickAt(s,frame.x + 20.0,frame.y + 17.0);
+    paint(ui,canvas)?;
+    expect(read(s.scene,scene => scene.groups.cards[0].collapsed)).toBe(true);
+    clickAt(s,area.x + area.width - 16.0,area.y + 20.0);
+    expect(s.modal.peek()).toBe("selection");
+    s.modal.value = "";
+    clickAt(s,area.x + 102.0,area.y + 26.0,Modifier.Shift);
+    expect(selectedIds(s).length).toBe(0);
+    pointerStep(s,EventKind.PointerDown,area.x - 28.0,area.y - 24.0);
+    pointerStep(s,EventKind.PointerUp,area.x + 8.0,area.y + 8.0);
+    expect(selectedIds(s).length).toBe(2);
+    validateGraph(activeGraph(s))?;
+}
+
+test "Dragging a collapsed group moves its real members and ghost copy once and leaves outside nodes in place" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    const canvas = pickCanvas();
+    const ui = graphCanvas(s,s.pointer,canvas.width,canvas.height);
+    chooseNodes(s,[1,2]);
+    changeSubgraph(s,SubgraphAction.Group)?;
+    paint(ui,canvas)?;
+    const b = sectionBox(s,0);
+    const x = b.x + 80.0;
+    const y = b.y + 26.0;
+    const initial = read(s.scene,scene => scene.boxes[1].x);
+    pointerStep(s,EventKind.PointerDown,x,y);
+    pointerStep(s,EventKind.PointerMove,x - 36.0,y + 9.0);
+    paint(ui,canvas)?;
+    expect(read(s.scene,scene => scene.boxes[0].x)).toBe(initial - 36.0);
+    pointerStep(s,EventKind.PointerMove,x - 70.0,y + 14.0);
+    paint(ui,canvas)?;
+    expect(read(s.scene,scene => scene.boxes[1].x)).toBe(initial - 70.0);
+    pointerStep(s,EventKind.PointerUp,x - 70.0,y + 14.0);
+    expect(activeGraph(s).nodes[0].x).toBe(-70.0);
+    expect(activeGraph(s).nodes[1].x).toBe(156.0);
+    expect(activeGraph(s).nodes[2].x).toBe(0.0);
+    expect(historyStep(s,false)).toBe(true);
+    paint(ui,canvas)?;
+    pointerStep(s,EventKind.PointerDown,x,y,Modifier.Alt);
+    pointerStep(s,EventKind.PointerMove,x - 302.0,y - 150.0,Modifier.Alt);
+    paint(ui,canvas)?;
+    expect(read(s.scene,scene => scene.boxes[0].x)).toBe(initial);
+    pointerStep(s,EventKind.PointerUp,x - 302.0,y - 150.0,Modifier.Alt);
+    paint(ui,canvas)?;
+    expect(read(s.scene,scene => scene.groups.cards.length)).toBe(2);
+    expect(activeGraph(s).nodes.length).toBe(6);
+    expect(graphInput(activeGraph(s),3,"image")).toBe(2);
+    expect(historyStep(s,false)).toBe(true);
+    expect(activeGraph(s).nodes.length).toBe(4);
+}
+
+test "Boundary pins handle disconnection and rewiring between two collapsed groups, rejecting a return cycle" {
+    const s = pickScene()?;
+    // Pan so the second output is above the minimap.
+    s.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0, centerY: 128.0};
+    defer { stopGraphWorkspace(s); }
+    const canvas = pickCanvas();
+    const ui = graphCanvas(s,s.pointer,canvas.width,canvas.height);
+    chooseNodes(s,[1,2]);
+    changeSubgraph(s,SubgraphAction.Group)?;
+    chooseNodes(s,[3,4]);
+    changeSubgraph(s,SubgraphAction.Group)?;
+    paint(ui,canvas)?;
+    const a = sectionBox(s,0);
+    const b = sectionBox(s,1);
+    let right = input(EventKind.PointerDown,b.x,b.y + 59.0);
+    right.code = 1;
+    handleGraph(s,s.pointer,right,canvas);
+    right.kind = EventKind.PointerUp;
+    handleGraph(s,s.pointer,right,canvas);
+    expect(graphInput(activeGraph(s),3,"image")).toBe(0);
+    // Click again before repaint. The stale hidden node must not win.
+    pointerStep(s,EventKind.PointerDown,a.x + a.width,a.y + 59.0);
+    expect(s.link.peek().start.id).toBe(2);
+    pointerStep(s,EventKind.PointerMove,b.x,b.y + 59.0);
+    expect(s.link.peek().hot.id).toBe(3);
+    expect(s.link.peek().hot.port).toBe("image");
+    paint(ui,canvas)?;
+    pointerStep(s,EventKind.PointerUp,b.x,b.y + 59.0);
+    expect(graphInput(activeGraph(s),3,"image")).toBe(2);
+    paint(ui,canvas)?;
+    pointerStep(s,EventKind.PointerDown,b.x + b.width,b.y + 59.0);
+    expect(s.link.peek().start.id).toBe(4);
+    pointerStep(s,EventKind.PointerMove,a.x,a.y + 59.0);
+    expect(s.link.peek().hot.id).toBe(1);
+    expect(s.link.peek().error != "").toBe(true);
+    pointerStep(s,EventKind.PointerUp,a.x,a.y + 59.0);
+    expect(graphInput(activeGraph(s),1,"image")).toBe(0);
+    validateGraph(activeGraph(s))?;
+}

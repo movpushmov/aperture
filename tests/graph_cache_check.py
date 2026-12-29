@@ -71,7 +71,7 @@ def stack_graph(folder, width=384, height=256):
     return graph, [('stack', 5, {}), ('stack-draft', 1, dict(draft=stack, inputs=[1, 3, 2]))]
 
 
-def exercise(exe, folder, graph, previews):
+def exercise(exe, folder, graph, previews, *, check_groups=True):
     folder.mkdir()
     home = str(folder)
     env = dict(os.environ, APERTURE_HOME=home, HOME=home, TMPDIR=home + os.sep, TEMP=home, TMP=home)
@@ -94,8 +94,8 @@ def exercise(exe, folder, graph, previews):
         report = json.loads(progress.read_text(encoding='utf-8'))
         if not report['complete'] or report['failed'] or report['finished'] != len(expected):
             raise ValueError(f'Incomplete graph on {label}')
-        if label == 'warm' and report['reused'] != len(expected):
-            raise ValueError('Missing warm cache entries')
+        if label in ('warm', 'collapsed', 'expanded') and report['reused'] != len(expected):
+            raise ValueError(f'Missing {label} cache entries')
         found = {}
         for row in report['results']:
             item = row['artifact']
@@ -113,6 +113,15 @@ def exercise(exe, folder, graph, previews):
     initial, objects = evaluate('cold')
     if evaluate('warm')[0] != initial:
         raise ValueError('Cached results differ from first run')
+    if check_groups:
+        members = [node['id'] for node in graph['nodes']]
+        group = dict(id=1, title='Звёзды и фон', members=members, collapsed=True)
+        graph = dict(graph, subgraphs=[group])
+        if evaluate('collapsed')[0] != initial:
+            raise ValueError('Collapsing a subgraph changed an artifact')
+        group.update(title='Stars and background', collapsed=False)
+        if evaluate('expanded')[0] != initial:
+            raise ValueError('Expanding a subgraph changed an artifact')
     images = {}
     for name, num, options in previews:
         meta, pixels = folder / (name + '.json'), folder / (name + '.rgba')
@@ -152,7 +161,8 @@ def main():
             graph, previews = prepare(folder)
             result = exercise(args.executable.resolve(strict=True), folder / label, graph, previews)
             if args.compare:
-                control = exercise(args.compare.resolve(strict=True), folder / (label + '-ref'), graph, previews)
+                control = exercise(args.compare.resolve(strict=True), folder / (label + '-ref'), graph, previews,
+                                   check_groups=False)
                 if control != result:
                     raise ValueError(f'Different outputs or preview data for {label}')
             print(label, len(result[0]), 'outputs,', len(result[1]), 'previews and cache recovery passed')

@@ -65,7 +65,7 @@ def exercise(bundle, folder, screenshots):
     try:
         with log.open('w') as stream:
             result = subprocess.run([str(mac / 'Aperture'), str(project)], cwd=folder, env=env,
-                                    stdout=stream, stderr=stream, timeout=65, text=True)
+                                    stdout=stream, stderr=stream, timeout=95, text=True)
     finally:
         trace = log.read_text(errors='replace')
         print(trace[-1800:])
@@ -77,9 +77,10 @@ def exercise(bundle, folder, screenshots):
     assert 'PROBE PASS' in trace, 'the native window did not finish all steps'
     final = json.loads(project.read_text(encoding='utf8'))['graphs'][0]
     assert len(final['nodes']) == len({node['id'] for node in final['nodes']}) == 6
-    assert [(e['from'], e['to']) for e in final['edges']] == [(1, 2), (2, 3)]
+    assert not final.get('subgraphs')
+    assert sorted((e['from'], e['to']) for e in final['edges']) == [(1, 2), (2, 3)]
     assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in originals.items())
-    print('Window, keyboard, graph, clipboard, drop, persisted links and untouched originals: OK')
+    print('Window, keyboard, subgraphs, clipboard, drop, persisted links and untouched originals OK')
 
 
 if __name__ == '__main__':

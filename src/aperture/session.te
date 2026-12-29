@@ -126,6 +126,7 @@ export struct CanvasScene {
     layoutRevision: u64 = 0;
     wires: SceneWire[] = [];
     groups: GroupLayout = new GroupLayout {};
+    groupId: int = 0;
     appearance: GraphAppearance = new GraphAppearance {};
     revision: u64 = 0;
     index: CanvasIndex = new CanvasIndex {};

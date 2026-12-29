@@ -69,7 +69,7 @@ static void drive(NSView *view, NSString *folder) {
     NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
     SEL begin = @selector(beginDraggingSessionWithItems:event:source:);
     assert(class_addMethod(view.class,begin,(IMP)captureDrag,method_getTypeEncoding(class_getInstanceMethod(NSView.class,begin))));
-    __block NSInteger step = -14;
+    __block NSInteger step = -24;
     __block NSInteger need = 3;
     __block NSTimeInterval changed = start;
     __block BOOL sent = NO;
@@ -85,6 +85,8 @@ static void drive(NSView *view, NSString *folder) {
         NSData *data = [NSData dataWithContentsOfFile:path];
         NSDictionary *saved = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSArray *nodes = saved[@"graphs"][0][@"nodes"];
+        id rawGroups = saved[@"graphs"][0][@"subgraphs"];
+        NSArray *groups = [rawGroups isKindOfClass:NSArray.class] ? rawGroups : @[];
         if (now - changed > 14.0) {
             fprintf(stderr,"PROBE ERROR stage %ld expected %ld nodes, found %lu\n",step,need,(unsigned long)nodes.count);
             snapshot(view,folder,step+100);
@@ -105,7 +107,58 @@ static void drive(NSView *view, NSString *folder) {
         NSString *ticket = nil;
         const CGFloat x = NSWidth(view.bounds) * 0.36, y = NSHeight(view.bounds) * 0.50;
         const NSEventModifierFlags alt = NSEventModifierFlagOption;
+        // Baseline is the default 1440 × 900 graph viewport. Once Hist
+        // and its result are collapsed, the remaining source and group
+        // span 591 world units. Both stay at actual size.
+        const CGFloat graphX = NSWidth(view.bounds) / 2.0 - 183.0;
+        const CGFloat entrance = graphX + 49.5, source = graphX - 124.5;
+        const CGFloat imageY = y + 18.0, socketY = imageY + 6.0;
         switch (step) {
+            case -24:
+                mouse(view,NSEventTypeLeftMouseDown,graphX,imageY,shift);
+                mouse(view,NSEventTypeLeftMouseUp,graphX,imageY,shift);
+                break;
+            case -23:
+                key(window,@"g",5,cmd);
+                break;
+            case -22:
+                snapshot(view,folder,step);
+                key(window,@"s",1,cmd);
+                break;
+            case -21:
+                assert(groups.count==1 && [groups[0][@"members"] count]==2 && [groups[0][@"collapsed"] boolValue]);
+                mouse(view,NSEventTypeRightMouseDown,entrance,socketY,0);
+                mouse(view,NSEventTypeRightMouseUp,entrance,socketY,0);
+                break;
+            case -20:
+                snapshot(view,folder,step);
+                key(window,@"s",1,cmd);
+                break;
+            case -19:
+                assert([saved[@"graphs"][0][@"edges"] count]==1);
+                mouse(view,NSEventTypeLeftMouseDown,source,imageY,0);
+                mouse(view,NSEventTypeLeftMouseDragged,entrance,socketY,0);
+                mouse(view,NSEventTypeLeftMouseUp,entrance,socketY,0);
+                break;
+            case -18:
+                snapshot(view,folder,step);
+                key(window,@"s",1,cmd);
+                break;
+            case -17:
+                assert([saved[@"graphs"][0][@"edges"] count]==2);
+                for (int n = 0; n < 2; n++) {
+                    mouse(view,NSEventTypeLeftMouseDown,entrance+94,imageY-32,0);
+                    mouse(view,NSEventTypeLeftMouseUp,entrance+94,imageY-32,0);
+                }
+                break;
+            case -16:
+                snapshot(view,folder,step);
+                key(window,@"s",1,cmd);
+                break;
+            case -15:
+                assert(groups.count==1 && ![groups[0][@"collapsed"] boolValue]);
+                key(window,@"g",5,cmd|shift);
+                break;
             case -14:
                 // Sweep across all three cards, starting and ending in empty space.
                 mouse(view,NSEventTypeLeftMouseDown,104,y-158,0);
@@ -266,6 +319,49 @@ static void drive(NSView *view, NSString *folder) {
                 break;
             }
             case 14:
+                assert(!groups.count);
+                key(window,@"a",0,cmd);
+                key(window,@"g",5,cmd);
+                break;
+            case 15:
+                if (!groups.count) return;
+                assert(groups.count==1 && [groups[0][@"members"] count]==6 && [groups[0][@"collapsed"] boolValue]);
+                snapshot(view,folder,step);
+                key(window,@"c",8,cmd);
+                key(window,@"v",9,cmd);
+                need = 12;
+                break;
+            case 16: {
+                assert(groups.count==2 && [groups[1][@"members"] count]==6);
+                assert(![groups[0][@"id"] isEqual:groups[1][@"id"]]);
+                NSSet *existing = [NSSet setWithArray:groups[0][@"members"]];
+                assert(![existing intersectsSet:[NSSet setWithArray:groups[1][@"members"]]]);
+                snapshot(view,folder,step);
+                key(window,@"z",6,cmd);
+                need = 6;
+                break;
+            }
+            case 17:
+                assert(groups.count==1 && [groups[0][@"collapsed"] boolValue]);
+                key(window,@"g",5,cmd);
+                break;
+            case 18:
+                if ([groups[0][@"collapsed"] boolValue]) return;
+                assert([groups[0][@"members"] count]==6);
+                snapshot(view,folder,step);
+                key(window,@"g",5,cmd|shift);
+                break;
+            case 19:
+                if (groups.count) return;
+                key(window,@"z",6,cmd);
+                break;
+            case 20:
+                if (!groups.count) return;
+                assert(![groups[0][@"collapsed"] boolValue]);
+                key(window,@"z",6,cmd|shift);
+                break;
+            case 21:
+                if (groups.count) return;
                 fprintf(stderr,"PROBE PASS\n");
                 [timer invalidate];
                 [window performClose:nil];

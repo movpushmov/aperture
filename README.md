@@ -77,9 +77,13 @@ Drop FITS or XISF files onto the canvas, or copy several files in a file manager
 | Select nodes | Drag a rectangle or click with **Shift** or **⌘**. **⌘A** selects all |
 | Add to or subtract from the selection | Drag a rectangle with **Shift** to add or **Option** to subtract |
 | Move or duplicate | Drag any selected node. Hold **Option** to drag a copy |
+| Group, expand or collapse | **⌘G**. Use **⌘⇧G** to ungroup |
 | Pan the canvas | Hold **Space** and drag |
 | Cut, copy, paste | **⌘X**, **⌘C**, **⌘V**. Right-click the canvas to paste at a specific spot |
+| Copy the preview as a picture | **⌘⌥C**. Paste a screenshot on the canvas with **⌘V** |
 | Delete, undo, redo | **Delete** or **Backspace**, **⌘Z**, **⌘⇧Z** |
+
+Select a branch and press **⌘G**. Its external inputs and outputs stay available on the subgraph card. Double-click to expand it in place. Use the **···** menu to rename or ungroup it.
 
 Pasting in the graph restores nodes, settings and connections. Paste into a file manager to get the source files and any available FITS results. You can also drag them out of the window. Right-click the canvas and choose **Graph controls** for all shortcuts.
 
