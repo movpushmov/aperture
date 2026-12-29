@@ -1,4 +1,30 @@
-import { Event, EventKind, Modifier } from "std/ui";
+import { Event, EventKind, Modifier, UiRenderer } from "std/ui";
+import { clone, read, write, replace } from "std/memory";
+
+// AppKit only changes keyboard focus on primary clicks. A secondary press
+// after editing a name may arrive with no key or the previous focus key.
+// Resolve the canvas once at press time and keep a pan captured to release.
+export fn dispatchGraphPointer(renderer: &UiRenderer, event: &Event, capture: &Shared<u64>,
+    available: bool): Result<int,string> {
+    let key = u64(0);
+    if event.kind == EventKind.PointerDown {
+        if available && (event.code == 1 || event.code == 2) {
+            const hit = renderer.pointerCaptureAt(event.x,event.y);
+            if hit == 610100 || hit == 610137 { key = hit; }
+        }
+        write(capture, held => { held = key; });
+    } else if event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel ||
+        (event.kind == EventKind.Focus && event.key == 0 && event.code == 0) {
+        const held = write(capture, value => replace(value,u64(0)));
+        if event.kind != EventKind.Focus { key = held; }
+    } else if event.kind == EventKind.PointerMove && event.key != 610100 {
+        key = read(capture, held => held);
+    }
+    if key == 0 || event.key == key { return renderer.dispatch(event); }
+    let target = clone(event);
+    target.key = key;
+    return renderer.dispatch(target);
+}
 
 export enum GraphKey {
     None,

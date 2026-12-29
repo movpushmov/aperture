@@ -1060,6 +1060,44 @@ test "File drop keeps its graph position through channel choice, adds a group, a
     expect(regularFiles("F" + transfer.paths)).toBeOk();
 }
 
+import {dispatchGraphPointer} from "../src/aperture/graph-keys";
+import {UiRenderInput,withUiRenderInput} from "std/ui";
+
+test "A secondary press uses the canvas under the pointer even after a name field lost focus" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    const renderer = prepareUiRenderer(new WindowSize {width:900.0,height:700.0}, size =>
+        graphCanvas(s,s.pointer,size.width,size.height), () => true)?;
+    defer { const _ = renderer.close(); }
+    const capture = share(u64(0));
+    const fields = share(new UiRenderInput {
+        region: (_key,_label,_value,_x,_y,_w,_h,_cx,_cy,_ch) => true,
+        layout: (_key,_x,_y,_w,_size,_color) => true,
+        caret: (_value,_w,_size,_color,_start,_end,_trailing) => new UiRect {x:0.0,y:0.0,width:0.0,height:0.0},
+        selection: (_value,_x,_y,_w,_size,_color,_sel,_start,_end) => true,
+        accessible: (_key,_value,_bounds,_anchor,_focus) => true});
+    withUiRenderInput(canvasBackend(),canvasDrawing(),fields,() =>
+        renderer.dispatch(input(EventKind.Draw,0.0,0.0)))?;
+    for (let i = 0; i < 2; i += 1) {
+        let event = input(EventKind.PointerDown,105.0,156.0);
+        event.key = i == 0 ? u64(0) : u64(660154);
+        event.code = 1;
+        dispatchGraphPointer(renderer,event,capture,true)?;
+        expect(read(capture,value => value)).toBe(u64(610100));
+        event.kind = EventKind.PointerUp;
+        dispatchGraphPointer(renderer,event,capture,false)?;
+        expect(read(capture,value => value)).toBe(u64(0));
+        expect(s.modal.peek()).toBe("canvas-menu");
+        s.modal.value = "";
+    }
+    let blocked = input(EventKind.PointerDown,105.0,156.0);
+    blocked.key = 0;
+    blocked.code = 1;
+    dispatchGraphPointer(renderer,blocked,capture,false)?;
+    expect(read(capture,value => value)).toBe(u64(0));
+    expect(read(s.drag,drag => drag.mode)).toBe("");
+}
+
 test "A secondary canvas click opens Paste at the pointer; dragging instead pans without showing a menu" {
     const s = pickScene()?;
     defer { stopGraphWorkspace(s); }

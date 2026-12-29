@@ -37,7 +37,7 @@ import {beginExchange, endExchange, nextDrop, pastePayload, copyNodes, cutNodes}
 import {decodeDrop, regularFiles} from "./aperture/transfer-paths";
 import {GraphPlacement} from "./aperture/session";
 import {acceptGraphPaths} from "./aperture/files_view";
-import {GraphKey, graphKey} from "./aperture/graph-keys";
+import {GraphKey, graphKey, dispatchGraphPointer} from "./aperture/graph-keys";
 import {copyPreview} from "./aperture/clipboard";
 import {chooseNodes, deleteSelection, duplicateNearby, historyStep, moveSelection, selectedIds, selectAllNodes,
     status} from "./aperture/session";
@@ -2921,16 +2921,21 @@ fn acceptDrop(viewer: &Viewer, message: &string): Result<null, string> {
     return acceptTransfer(viewer, drop.payload, at);
 }
 
+fn workspaceAvailable(viewer: &Viewer, graph: bool): bool {
+    const s = &viewer.graph;
+    return (!graph || (s.modal.peek() == "" && s.studio.page.peek() == "" &&
+        s.menu.peek() == GraphMenu.Closed && s.studio.dropdown.peek() == 0)) &&
+        !hasPanel<FramePicker>(viewer.framePicker) && !hasPanel<StackForm>(viewer.stackForm) &&
+        !viewer.batch.visible.peek() && !viewer.documentsVisible.peek() && !pluginsVisible(viewer) &&
+        !processesVisible(viewer) && !viewer.historyVisible.peek();
+}
+
 fn pollDrop(viewer: &Viewer): bool {
     const s = &viewer.graph;
     const message = nextDrop(s);
     if message == "" { return false; }
     const graph = viewer.graphVisible.peek();
-    const free = (!graph || (s.modal.peek() == "" && s.studio.page.peek() == "" &&
-        s.menu.peek() == GraphMenu.Closed && s.studio.dropdown.peek() == 0)) &&
-        !hasPanel<FramePicker>(viewer.framePicker) && !hasPanel<StackForm>(viewer.stackForm) &&
-        !viewer.batch.visible.peek() && !viewer.documentsVisible.peek() && !pluginsVisible(viewer) &&
-        !processesVisible(viewer) && !viewer.historyVisible.peek();
+    const free = workspaceAvailable(viewer,graph);
     s.dropHover.value = free && graph && message == "H";
     if message == "H" || message == "L" { return true; }
     if !free {
@@ -2961,6 +2966,7 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     const failure = store<string | null>(null);
     const appliedLanguage = store(-1);
     const pointerPressed = share(false);
+    const secondaryCanvas = share(u64(0));
     watchWindowCreation(true);
     defer { endExchange(viewer.graph); watchWindowCreation(false); }
     const result = window(tr(apertureName), width, height, event => {
@@ -3126,7 +3132,9 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
                 return 1;
             }
         }
-        return match renderer.dispatch(event) {
+        const secondary = event.kind == EventKind.PointerDown && event.code != 0 &&
+            viewer.graphVisible.peek() && workspaceAvailable(viewer,true);
+        return match dispatchGraphPointer(renderer,event,secondaryCanvas,secondary) {
             Ok(code) => {
                 if event.kind == EventKind.Draw && viewer.graphVisible.value { checkDraft(viewer.graph); }
                 if event.kind == EventKind.Draw {

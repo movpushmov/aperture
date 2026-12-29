@@ -445,7 +445,7 @@ fn emptyCanvas(session: &GraphWorkspace, width: float, height: float): Node {
     const target = clone(session);
     const style = session.studio.prefs.value.grid;
     const hover = session.dropHover.value;
-    return (new Custom {key: 610137, label: tr("Холст"), width: width, height: height,
+    return (new Custom {key: 610137, label: tr("Холст"), width: width, height: height, capturePointer: true,
         handle: (event, canvas) => canvasMenu(target, event),
         drawResult: canvas => withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => {
             grid(canvas, style, clone(target.dots));
