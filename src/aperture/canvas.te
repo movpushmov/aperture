@@ -674,16 +674,37 @@ fn rangeBox(view: &ViewGeometry, graph: &ProcessingGraph, items: &int[], scene: 
         height: bottom - top + 2.0 * margin};
 }
 
-fn rangeLabel(canvas: &Canvas, bounds: &UiRect): UiRect =>
-    new UiRect {x: max(canvas.x + 4.0, min(canvas.x + canvas.width - 108.0, bounds.x + 6.0)),
-        y: max(canvas.y + 4.0, min(canvas.y + canvas.height - 30.0, bounds.y - 32.0)), width: 104.0, height: 28.0};
+// The counter is also a menu target. Use the same obstacle-aware placement
+// for hit testing and rendering so it cannot hide beneath another branch.
+fn rangeLabel(canvas: &Canvas, bounds: &UiRect, view: &ViewGeometry, graph: &ProcessingGraph,
+    scene: &CanvasScene | null): UiRect | null {
+    if bounds.x + bounds.width < canvas.x || bounds.y + bounds.height < canvas.y ||
+        bounds.x > canvas.x + canvas.width || bounds.y > canvas.y + canvas.height { return null; }
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+        const column = attempt % 3;
+        const x = column == 0 ? bounds.x + 6.0 : column == 1 ? bounds.x + (bounds.width - 104.0) * 0.5 :
+            bounds.x + bounds.width - 110.0;
+        const y = attempt < 3 ? bounds.y - 34.0 : bounds.y + bounds.height + 6.0;
+        const candidate = new UiRect {x: max(canvas.x + 4.0, min(canvas.x + canvas.width - 108.0, x)),
+            y: max(canvas.y + 4.0, min(canvas.y + canvas.height - 32.0, y)), width: 104.0, height: 28.0};
+        let clear = true;
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            const target = scene == null ? card(view, graph.nodes[i]) : screenCard(scene, i, view);
+            if crosses(candidate, target) { clear = false; break; }
+        }
+        if clear { return candidate; }
+    }
+    // With all space occupied, leave card sockets reachable. The same
+    // commands are available by secondary click on any selected card.
+    return null;
+}
 
-fn paintRange(view: &ViewGeometry, graph: &ProcessingGraph, scene: &CanvasScene, canvas: &Canvas) {
+fn paintRange(view: &ViewGeometry, graph: &ProcessingGraph, scene: &CanvasScene, canvas: &Canvas): UiRect | null {
     const items = &scene.branch;
-    if items.length < 2 { return; }
+    if items.length < 2 { return null; }
     const bounds = rangeBox(view, graph, items, scene);
     if bounds.x + bounds.width < canvas.x || bounds.y + bounds.height < canvas.y ||
-        bounds.x > canvas.x + canvas.width || bounds.y > canvas.y + canvas.height { return; }
+        bounds.x > canvas.x + canvas.width || bounds.y > canvas.y + canvas.height { return null; }
     // Parallel branches and wrapped chains must never look like part of a group.
     let isolated = true;
     for (let i = 0; i < graph.nodes.length; i += 1) {
@@ -696,12 +717,16 @@ fn paintRange(view: &ViewGeometry, graph: &ProcessingGraph, scene: &CanvasScene,
         rect(bounds.x, bounds.y, bounds.width, bounds.height, 20.0, 0x102966ca);
         strokeRect(bounds.x, bounds.y, bounds.width, bounds.height, 20.0, 1.0, 0x9987b5fd);
     }
-    const size = items.length;
+    return rangeLabel(canvas, bounds, view, graph, scene);
+}
+
+fn paintRangeMenu(size: int, label: &UiRect) {
     const digit = size % 10;
     const suffix = size % 100 >= 11 && size % 100 <= 14 ? tr(" нод") :
         digit == 1 ? tr(" нода") : digit >= 2 && digit <= 4 ? tr(" ноды") : tr(" нод");
-    const label = rangeLabel(canvas, bounds);
-    styledText(toString(size) + suffix + "   ···", label.x + 2.0, label.y + 4.0, label.width - 4.0, 13.0, accent, 0, 1);
+    rect(label.x, label.y, label.width, label.height, 9.0, 0xff1d2c42);
+    strokeRect(label.x, label.y, label.width, label.height, 9.0, 1.0, 0x5587b5fd);
+    styledText(toString(size) + suffix + "   ···", label.x + 6.0, label.y + 6.0, label.width - 12.0, 13.0, accent, 1, 1);
 }
 
 fn drawGraph(session: &GraphWorkspace, canvas: &Canvas, behindSheet: bool = false): Result<null, string> {
@@ -966,7 +991,7 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
     }
     return readWith(session.scene, graph, (scene, data) => {
         grid(canvas, prefs.grid, clone(session.dots));
-        paintRange(view, data, scene, canvas);
+        const counter = paintRange(view, data, scene, canvas);
         const moving = beginZoomTiles(session, view);
         // Only rigid, fully settled content can be reprojected. Draw dynamic
         // overlays, the minimap and grid at the live camera position.
@@ -990,6 +1015,7 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
                 drag.dx * view.scale, drag.dy * view.scale);
         }
         if moving { endZoomTiles(); }
+        if counter != null && !dragging { paintRangeMenu(scene.branch.length, counter); }
         paintMarquee(drag, view, scene);
         if link.hintId != 0 && prefs.hints && !moving && !dragging && session.modal.peek() == "" {
             drawTransformHint(canvas, data, scene, view, link.hintId);
@@ -1225,8 +1251,8 @@ fn hitGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeomet
     const picked = session.selection.peek();
     const branch = picked == null ? selectedBranch(graph, first) : selectionIndices(graph, picked);
     if branch.length > 1 {
-        const label = rangeLabel(canvas, rangeBox(view, graph, branch, scene));
-        if includes(label, event.x, event.y) { return GraphHit.Selection(new UiPoint {x: label.x, y: label.y + label.height}); }
+        const label = rangeLabel(canvas, rangeBox(view, graph, branch, scene), view, graph, scene);
+        if label != null && includes(label, event.x, event.y) { return GraphHit.Selection(new UiPoint {x: label.x, y: label.y + label.height}); }
     }
     const reduced = session.reducedMotion.value || !session.studio.prefs.value.motion;
     const now = monotonicNanos();

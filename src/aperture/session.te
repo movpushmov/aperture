@@ -43,7 +43,7 @@ import {supportsImage} from "../plugins/admission";
 import {PluginInfo, listPlugins} from "../plugins/catalog";
 import {ToolDemo, makeToolDemo} from "./demo";
 import {GraphReport, GraphResult, graphResult, mergeGraphReports, retainedAfterEdits, retainedResults} from "./evaluate";
-import {SourceInput, SourceScan, scanSources, orderChannels, canStack, suggestedComposition, withSources} from "./sources";
+import {SourceInput, SourceScan, scanSources, cachedFrame, orderChannels, canStack, suggestedComposition, withSources} from "./sources";
 import {Socket, Link} from "./wiring";
 import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeight, cardWidth, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
     ProcessingGraph, arrangeGraph, blankGraph, blankProject, connectGraph, disconnectGraph, graphInput, groupMembers, parameterValues, stepSettings,
@@ -2266,17 +2266,19 @@ export fn openGraphSources(session: &GraphWorkspace, paths: &string[], transfer:
     // Opening a few RGB channels is cheaper than starting a new process.
     // Relative paths must be interpreted in the caller's working directory.
     let background = paths.length >= 32;
+    for (let i = 0; !background && i < paths.length; i += 1) { background = cachedFrame(paths[i]); }
     for (let i = 0; background && i < paths.length; i += 1) { background = isFullyQualified(paths[i])?; }
     if background {
         session.notice.value = "";
         session.modal.value = "scan-sources";
-        session.sourceTask.value = scanInBackground(clone(session), clone(paths), previous, session.layoutRevision.peek());
+        session.sourceTask.value = scanInBackground(clone(session), clone(paths), previous, session.layoutRevision.peek(), transfer, replaceId);
         return Ok(null);
     }
     return finishSelection(session, paths, transfer, replaceId, previous, scanSources(paths)?);
 }
 
-async fn scanInBackground(session: GraphWorkspace, paths: string[], previous: SourceInput[], revision: u64): null {
+async fn scanInBackground(session: GraphWorkspace, paths: string[], previous: SourceInput[], revision: u64,
+    transfer: bool, replaceId: int): null {
     await sleep(1);
     const result = await ownFuture(sourcesInWorker(clone(session.workers.preview), clone(paths)));
     reportFailure(session.sourceTask.set(null));
@@ -2288,7 +2290,7 @@ async fn scanInBackground(session: GraphWorkspace, paths: string[], previous: So
         return null;
     }
     const applied = match result {
-        Ok(scan) => finishSelection(session, paths, false, 0, previous, scan),
+        Ok(scan) => finishSelection(session, paths, transfer, replaceId, previous, scan),
         Err(reason) => Err(reason),
     };
     match applied {

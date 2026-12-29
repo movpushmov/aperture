@@ -74,3 +74,31 @@ test "No remote URL, malformed escape, extra records, directory or relative path
     expect(limit.length).toBe(512);
     expect(decodePaths(many + "\n" + root + "a")).toBeErr();
 }
+
+import {canonicalize} from "std/fs";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {join} from "std/path";
+import {Image} from "../src/image";
+import {loadFits} from "../src/fits";
+import {openBatchCache, storeBatchImage, batchDigest, verifiedBatchOutput} from "../src/batch_cache";
+import {scanSources, cachedFrame} from "../src/aperture/sources";
+
+test "Pasting a ready result as a source survives cache eviction and preserves the float samples" {
+    const home = createDirectory(new TempOptions {prefix: "aperture-source-test-"})?;
+    defer { const _ = home.cleanup(); }
+    const root = canonicalize(home.path())?;
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-result-test-"})?;
+    const cache = openBatchCache(canonicalize(tmp.path())?)?;
+    const image = new Image {width: 3, height: 1, channels: 1, samples: [f32(-0.25), f32(0.125), f32(1.5)], cards: []};
+    const out = storeBatchImage(cache, batchDigest("transfer")?, image)?;
+    expect(cachedFrame(out.path)).toBe(true);
+    expect(cachedFrame(join(root, out.sha256 + ".fits")?)).toBe(false);
+    const retained = scanSources([out.path], root)?.inputs[0].path;
+    expect(retained).toBe(join(join(root, "Frames")?, out.sha256 + ".fits")?);
+    expect(scanSources([out.path], root)?.inputs[0].path).toBe(retained);
+    tmp.cleanup()?;
+    expect(verifiedBatchOutput(retained, out.sha256, out.bytes)).toBe(true);
+    const pixels = loadFits(retained)?;
+    expect(pixels.samples[0]).toBe(f32(-0.25));
+    expect(pixels.samples[2]).toBe(f32(1.5));
+}

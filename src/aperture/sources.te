@@ -1,9 +1,12 @@
 import {tr} from "../localization";
 import {absFloat, max, min} from "std/math";
 import {clone} from "std/memory";
-import {fileName} from "std/path";
+import {fileName, join, parent} from "std/path";
+import {FileKind, metadata} from "std/fs";
+import {AtomicWriteMode, copyFileAtomic} from "std/fs/atomic";
+import {dataRoot} from "./studio_state";
 import {endsWith, slice, replaceAll, split, toLowerCase, toString} from "std/text";
-import {digestName} from "../batch_cache";
+import {batchSubdirectory, digestName, verifiedBatchOutput} from "../batch_cache";
 import {AstroFrame, astroSource} from "../formats";
 import {appendOperation, GraphEdge, GraphNode, ProcessingGraph, cardHeightFor, imagePorts, maximumGraphNodes,
     newSourceNode, nextNodeId, nodeIndex, toolDefaults, toolName, validateGraph} from "./graph";
@@ -12,14 +15,44 @@ export struct SourceInput {path: string; frame: AstroFrame;}
 
 export struct SourceScan {inputs: SourceInput[]; path: string = ""; choices: AstroFrame[];}
 
+// File-only paste can turn one of our own computed outputs into an
+// independent source. Both the session and on-disk caches are evictable.
+// Only claim paths in the actual cache layout, never ordinary user FITS.
+export fn cachedFrame(path: &string): bool {
+    const leaf = sourceName(path);
+    if leaf.length != 69 || !endsWith(leaf, ".fits") || !digestName(slice(leaf, 0, 64)) { return false; }
+    const directory = match parent(path) { Ok(name) => name ?? "", Err(_) => "" };
+    const folder = replaceAll(directory, "\\", "/");
+    return endsWith(folder, "/.yasip-batch-cache/objects");
+}
+
+fn keepFrame(path: &string, home: &string): Result<string, string> {
+    const leaf = fileName(path)? ?? "";
+    const hash = slice(leaf, 0, 64);
+    const entry = metadata(path)?;
+    if entry == null || entry.kind != FileKind.File || entry.size <= 0 ||
+        !verifiedBatchOutput(path, hash, int(entry.size)) { return Err(tr("Сохранённый исходник изменился")); }
+    const frames = batchSubdirectory(home, "Frames")?;
+    const target = join(frames, leaf)?;
+    if metadata(target)? == null {
+        match copyFileAtomic(target, path, int(entry.size), AtomicWriteMode.CreateNew) {
+            Ok(_) => {},
+            Err(reason) => { if metadata(target)? == null { return Err(reason); } },
+        }
+    }
+    if !verifiedBatchOutput(target, hash, int(entry.size)) { return Err(tr("Сохранённый исходник изменился")); }
+    return Ok(target);
+}
+
 // Stop at the first ambiguous file. Later paths remain unread until the
 // user chooses a physical FITS HDU or XISF image, or cancels the selection.
-export fn scanSources(paths: &string[]): Result<SourceScan, string> {
+export fn scanSources(paths: &string[], storage: string = ""): Result<SourceScan, string> {
     if paths.length > maximumGraphNodes { return Err(tr("Слишком много кадров")); }
     let inputs: SourceInput[] = [];
     inputs.reserve(paths.length);
     for (let i = 0; i < paths.length; i += 1) {
-        const source = astroSource(paths[i])?;
+        const path = cachedFrame(paths[i]) ? keepFrame(paths[i], storage == "" ? dataRoot()? : storage)? : paths[i];
+        const source = astroSource(path)?;
         const frames = source.images()?;
         if frames.length == 0 { return Err(tr("Нет доступных кадров в ") + sourceName(source.path)); }
         if frames.length > 1 { return Ok(new SourceScan {inputs: inputs, path: source.path, choices: frames}); }

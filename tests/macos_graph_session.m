@@ -92,10 +92,10 @@ static void drive(NSView *view, NSString *folder) {
             [window performClose:nil];
             return;
         }
-        if (!sent && step > 0) {
+        if ((!sent || (step == 10 && (NSInteger)nodes.count != need)) && step > 0) {
             key(window, @"s", 1, cmd);
+            if (!sent) changed = now;
             sent = YES;
-            changed = now;
             return;
         }
         if ((NSInteger)nodes.count != need) return;
@@ -174,9 +174,12 @@ static void drive(NSView *view, NSString *folder) {
                 break;
             case -1:
                 snapshot(view,folder,step);
-                key(window,@"\x1b",53,0);
+                mouse(view,NSEventTypeLeftMouseDown,270,301,0);
+                mouse(view,NSEventTypeLeftMouseUp,270,301,0);
                 break;
             case 0:
+                snapshot(view,folder,step);
+                key(window,@"\x1b",53,0);
                 key(window, @"a", 0, cmd);
                 key(window, @"c", 8, cmd);
                 ticket = apReadPasteboard(testBoard,YES);
@@ -218,7 +221,31 @@ static void drive(NSView *view, NSString *folder) {
                 break;
             case 7: key(window, @"x", 7, cmd); need = 5; break;
             case 8: key(window, @"v", 9, cmd); need = 6; break;
-            case 9:
+            case 9: {
+                key(window,@"a",0,cmd);
+                key(window,@"c",8,cmd|shift);
+                assert([apReadPasteboard(testBoard,YES) hasPrefix:@"F"]);
+                NSArray<NSURL *> *urls = [testBoard readObjectsForClasses:@[NSURL.class]
+                    options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+                // Four distinct files despite two nodes referring to Blue,
+                // and an operation and its result sharing the same artifact.
+                assert(urls.count == 4);
+                NSString *result = nil;
+                for (NSURL *url in urls) if ([url.path containsString:@"/.yasip-batch-cache/objects/"]) result = url.path;
+                assert(result && apWritePasteboard(testBoard,result,@"",@""));
+                key(window,@"v",9,cmd);
+                need = 7;
+                break;
+            }
+            case 10: {
+                NSString *retained = nodes.lastObject[@"path"];
+                assert([retained containsString:@"/Frames/"] && ![retained containsString:@".yasip-batch-cache"]);
+                assert([[NSFileManager defaultManager] fileExistsAtPath:retained]);
+                key(window,@"z",6,cmd);
+                need = 6;
+                break;
+            }
+            case 11:
                 fprintf(stderr,"PROBE PASS\n");
                 [timer invalidate];
                 [window performClose:nil];
