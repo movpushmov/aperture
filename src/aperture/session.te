@@ -50,6 +50,9 @@ import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCou
     maskResult, producesMask, requiresMask, defaultExposedStep, stepLabel, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
     removeGraphNodes, structuralSelection, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
 import {FoldOffset, FocusLayout, CameraMotion, GraphAppearance, cameraMoving} from "./graph_motion";
+import {Subgraph} from "./graph";
+import {SubgraphAction, SubgraphEdit, editSubgraphs, visibleSelection} from "./subgraphs";
+import {GroupLayout} from "./subgraph-layout";
 import {suggestedImageName} from "./image_export";
 import {readProject} from "./documents";
 import {Studio, newStudio, persist} from "./studio_state";
@@ -88,7 +91,7 @@ export fn ProjectBook.set_value(self: &Self, next: GraphBook) {
 
 export struct GraphNavigation {zoom: float = 0.0; centerX: float = 0.0; centerY: float = 0.0; focus: bool = false; fold: float = -1.0;}
 export struct GraphCompare {a: int = 0; b: int = 0; mode: string = "off";}
-export struct GraphDrag {mode: string = ""; id: int = 0; startX: float = 0.0; startY: float = 0.0; anchorX: float = 0.0; anchorY: float = 0.0;
+export struct GraphDrag {mode: string = ""; id: int = 0; groupId: int = 0; startX: float = 0.0; startY: float = 0.0; anchorX: float = 0.0; anchorY: float = 0.0;
     active: bool = false; x: float = 0.0; y: float = 0.0;
     selectionMode: SelectionMode = SelectionMode.Replace;
     copy: bool = false;
@@ -122,6 +125,7 @@ export struct SceneWire {
 export struct CanvasScene {
     layoutRevision: u64 = 0;
     wires: SceneWire[] = [];
+    groups: GroupLayout = new GroupLayout {};
     appearance: GraphAppearance = new GraphAppearance {};
     revision: u64 = 0;
     index: CanvasIndex = new CanvasIndex {};
@@ -1500,11 +1504,12 @@ fn inputsChanged(session: &GraphWorkspace, id: int) {
 export fn selectedIds(session: &GraphWorkspace): int[] {
     const ids = session.selection.peek();
     if ids != null { return ids; }
-    const primary = fromGraph<int>(session, graph => graph.selected);
-    return primary > 0 ? [primary] : [];
+    return fromGraph<int[]>(session, graph => graph.selected > 0 ?
+        visibleSelection(graph,[graph.selected]) : []);
 }
 
-export fn chooseNodes(session: &GraphWorkspace, ids: &int[], branch: int = 0) {
+export fn chooseNodes(session: &GraphWorkspace, selection: &int[], branch: int = 0) {
+    const ids = fromGraph<int[]>(session, graph => visibleSelection(graph,selection));
     const count = ids.length;
     if count > 0 { selectGraphNode(session, ids[count - 1]); }
     if count != 1 { dismissGraphParameters(session); }
@@ -1520,8 +1525,33 @@ export fn selectAllNodes(session: &GraphWorkspace) {
 }
 
 export fn extendSelection(session: &GraphWorkspace, hits: &int[], mode: SelectionMode) {
-    const ids = combineSelection(selectedIds(session), hits, mode);
+    const expanded = fromGraph<int[]>(session, graph => visibleSelection(graph,hits));
+    const ids = combineSelection(selectedIds(session), expanded, mode);
     chooseNodes(session, ids);
+}
+
+// Changing the view of a branch has its own small undo record. A running
+// operation may finish normally and retain its original cache key.
+export fn changeSubgraph(session: &GraphWorkspace, action: SubgraphAction,
+    groupId: int = 0, name: string = ""): Result<null,string> {
+    if pendingParameters(session) { return Err(tr("Сначала примените параметры или закройте окно")); }
+    const selected = selectedIds(session);
+    const change = fromGraph<Result<SubgraphEdit,string>>(session,
+        graph => editSubgraphs(graph,selected,action,groupId,name))?;
+    let previous = currentEdit(session);
+    previous.subgraphs = fromGraph<Subgraph[]>(session, graph => clone(graph.subgraphs) ?? []);
+    rememberEdit(session.edits,previous);
+    session.book.mutate(book => {
+        const tab = &mut book.projects[book.active];
+        const index = tab.project.active;
+        tab.project.graphs[index].subgraphs = change.groups.length > 0 ? clone(change.groups) : null;
+        tab.dirty = true;
+    });
+    session.link.value = new Link {};
+    write(session.drag, drag => { drag = new GraphDrag {}; });
+    session.notice.value = "";
+    chooseNodes(session,change.ids);
+    return Ok(null);
 }
 
 // One history record and one book change per release, independent of the
@@ -1579,6 +1609,11 @@ export fn historyStep(session: &GraphWorkspace, redo: bool): bool {
         const snapshot = clone(step.graph);
         if snapshot != null { inverse.graph = replaceDocument(graph, snapshot); }
         else {
+            const groups = clone(step.subgraphs);
+            if groups != null {
+                inverse.subgraphs = clone(graph.subgraphs) ?? [];
+                graph.subgraphs = groups.length == 0 ? null : clone(groups);
+            }
             inverse.positions = restorePositions(graph, step.positions);
             graph.selected = step.primary;
         }

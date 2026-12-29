@@ -1,5 +1,7 @@
 import {tr} from "../localization";
-import {selectedIds, deleteSelection, duplicateNearby} from "./session";
+import {selectedIds, deleteSelection, duplicateNearby, changeSubgraph} from "./session";
+import {Subgraph} from "./graph";
+import {SubgraphAction, subgraphFor} from "./subgraphs";
 import {copyNodes, copyPreview, cutNodes, pastePayload} from "./clipboard";
 import {regularFiles} from "./transfer-paths";
 import {GraphPlacement, selectAllNodes, openGraphProject, openGraphSources, reviewDelivery} from "./session";
@@ -475,6 +477,9 @@ fn graphHelp(s: &GraphWorkspace, w: float, height: float): Node[] {
         shortcutRow(tr("Сдвинуть на 1 или 10 пикселей"), tr("Стрелки / Shift + стрелки"), mw),
         shortcutRow(tr("Перетащить копию"), altKey + tr(" + мышь"), mw),
         shortcutRow(tr("Дублировать"), commandKey + " + D", mw),
+        shortcutRow(tr("Создать или свернуть подграф"), commandKey + " + G", mw),
+        shortcutRow(tr("Раскрыть подграф"), tr("Двойной клик или стрелка"), mw),
+        shortcutRow(tr("Разгруппировать"), commandKey + " + Shift + G", mw),
         shortcutRow(tr("Удалить"), "Delete / Backspace", mw),
         shortcutRow(tr("Отменить / повторить"), commandKey + " + Z / " + commandKey + " + Shift + Z", mw),
         rule(mw),
@@ -494,7 +499,8 @@ fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
     const target = clone(s);
     const selected = fileSelection(s, false);
     const id = selected.id;
-    const multiple = selectedIds(s).length > 1;
+    const ids = selectedIds(s);
+    const multiple = ids.length > 1;
     const count = kind == "selection" && (!multiple || s.studio.rangeStart.peek() != 0) ?
         match selectionSteps(s) { Ok(steps) => steps.length, Err(_) => 0 } : 0;
     let rows: Node[] = multiple ? [] : [
@@ -533,6 +539,31 @@ fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
         if !multiple {
             rows.pushMove(menuItem(660004, tr("Точка сравнения A"), w, () => { target.modal.value = ""; assignCompare(target, id, true); }));
             rows.pushMove(menuItem(660005, tr("Точка сравнения B"), w, () => { target.modal.value = ""; assignCompare(target, id, false); }));
+        }
+    }
+    if kind == "selection" && multiple {
+        const group = fromGraph<Subgraph | null>(s, graph => subgraphFor(graph,ids));
+        if rows.length > 0 { rows.pushMove(rule(w)); }
+        if group != null {
+            const title = clone(group.title);
+            const groupId = group.id;
+            rows.pushMove(menuItem(660150, group.collapsed ? tr("Раскрыть подграф") : tr("Свернуть подграф"), w, () => {
+                target.modal.value = "";
+                status(target,changeSubgraph(target,SubgraphAction.Toggle,groupId));
+            }));
+            rows.pushMove(menuItem(660151,tr("Переименовать…"),w,() => {
+                resetEditor(target.projectName,title);
+                openNameSheet(target,"rename-subgraph");
+            }));
+            rows.pushMove(menuItem(660152,tr("Разгруппировать"),w,() => {
+                target.modal.value = "";
+                status(target,changeSubgraph(target,SubgraphAction.Ungroup,groupId));
+            }));
+        } else {
+            rows.pushMove(menuItem(660153,tr("Создать подграф"),w,() => {
+                target.modal.value = "";
+                status(target,changeSubgraph(target,SubgraphAction.Group));
+            }));
         }
     }
     if rows.length > 0 { rows.pushMove(rule(w)); }

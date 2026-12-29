@@ -2110,5 +2110,13 @@ fn addBundledExtensions(messages: &mut Map<string, string>) {
     messages.set("Подграф", "Subgraph");
     messages.set("Выберите подграф", "Select a subgraph");
     messages.set("Укажите название подграфа", "Enter a subgraph name");
+    messages.set("Создать или свернуть подграф", "Group or toggle a subgraph");
+    messages.set("Двойной клик или стрелка", "Double-click or chevron");
+    messages.set("Разгруппировать", "Ungroup");
+    messages.set("Создать подграф", "Create subgraph");
+    messages.set("Раскрыть подграф", "Expand subgraph");
+    messages.set("Свернуть подграф", "Collapse subgraph");
+    messages.set("Переименовать…", "Rename…");
+    messages.set("Переименовать подграф", "Rename subgraph");
     messages.set("Коэффициент", "Factor");
 }

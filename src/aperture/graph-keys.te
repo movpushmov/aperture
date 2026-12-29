@@ -13,6 +13,8 @@ export enum GraphKey {
     Paste,
     PasteFiles,
     Duplicate,
+    Group,
+    Ungroup,
     Arrow,
     Undo,
     Redo
@@ -40,6 +42,8 @@ export fn graphKey(e: &Event, primary: int): GraphKey {
     }
 
     if mods == primary {
+        if e.code == 71 { return GraphKey.Group; }
+
         if e.code == 65 {
             return GraphKey.SelectAll;
         }
@@ -72,6 +76,8 @@ export fn graphKey(e: &Event, primary: int): GraphKey {
     if mods == (primary | Modifier.Alt) && e.code == 67 { return GraphKey.CopyPreview; }
 
     if mods == (primary | Modifier.Shift) {
+        if e.code == 71 { return GraphKey.Ungroup; }
+
         if e.code == 90 {
             return GraphKey.Redo;
         }

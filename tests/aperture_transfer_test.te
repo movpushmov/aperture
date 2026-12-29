@@ -12,8 +12,8 @@ test "Graph accelerators use platform keys, protect text input and ignore compos
     const platforms = [Modifier.Control, Modifier.Meta];
     for (let i = 0; i < platforms.length; i += 1) {
         const p = platforms[i];
-        const codes = [65, 67, 86, 88, 68, 90];
-        const keys = [GraphKey.SelectAll, GraphKey.Copy, GraphKey.Paste, GraphKey.Cut, GraphKey.Duplicate, GraphKey.Undo];
+        const codes = [65, 67, 86, 88, 68, 90, 71];
+        const keys = [GraphKey.SelectAll, GraphKey.Copy, GraphKey.Paste, GraphKey.Cut, GraphKey.Duplicate, GraphKey.Undo, GraphKey.Group];
         for (let j = 0; j < codes.length; j += 1) {
             expect(graphKey(key(codes[j], p), p) == keys[j]).toBe(true);
             expect(graphKey(key(codes[j], p, 627707), p) == GraphKey.None).toBe(true);
@@ -22,6 +22,8 @@ test "Graph accelerators use platform keys, protect text input and ignore compos
         expect(graphKey(key(86, p, 610137), p) == GraphKey.Paste).toBe(true);
         expect(graphKey(key(86, p | Modifier.Shift, 0), p) == GraphKey.PasteFiles).toBe(true);
         expect(graphKey(key(67, p | Modifier.Shift), p) == GraphKey.CopyFiles).toBe(true);
+        expect(graphKey(key(71, p | Modifier.Shift), p) == GraphKey.Ungroup).toBe(true);
+        expect(graphKey(key(67, p | Modifier.Alt), p) == GraphKey.CopyPreview).toBe(true);
         expect(graphKey(key(65, p | Modifier.Shift), p) == GraphKey.Stretch).toBe(true);
         expect(graphKey(key(90, p | Modifier.Shift), p) == GraphKey.Redo).toBe(true);
         expect(graphKey(key(46, 0), p) == GraphKey.Remove).toBe(true);

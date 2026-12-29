@@ -1085,3 +1085,42 @@ test "A secondary canvas click opens Paste at the pointer; dragging instead pans
     expect(s.book.revision.peek()).toBe(before);
     expect(selectedIds(s).length).toBe(4);
 }
+
+import {changeSubgraph} from "../src/aperture/session";
+import {subgraphFor, SubgraphAction} from "../src/aperture/subgraphs";
+
+test "Grouping, renaming, moving, folding and ungrouping undo independently without invalidating pixels" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    const runs = s.revision.peek();
+    const topology = read(s.topology, value => value);
+    chooseNodes(s,[2,1]);
+    changeSubgraph(s,SubgraphAction.Group)?;
+    expect(selectedIds(s).length).toBe(2);
+    expect(subgraphFor(activeGraph(s),[1,2])?.collapsed ?? false).toBe(true);
+    changeSubgraph(s,SubgraphAction.Rename,1,"Lights")?;
+    moveSelection(s,selectedIds(s),10.0,-8.0);
+    expect(activeGraph(s).nodes[0].x).toBe(10.0);
+    changeSubgraph(s,SubgraphAction.Group)?;
+    expect(subgraphFor(activeGraph(s),[1,2])?.collapsed ?? true).toBe(false);
+    changeSubgraph(s,SubgraphAction.Ungroup)?;
+    expect(activeGraph(s).subgraphs == null).toBe(true);
+    expect(historyStep(s,false)).toBe(true);
+    expect(subgraphFor(activeGraph(s),[1,2])?.title ?? "").toBe("Lights");
+    expect(historyStep(s,false)).toBe(true);
+    expect(subgraphFor(activeGraph(s),[1,2])?.collapsed ?? false).toBe(true);
+    expect(historyStep(s,false)).toBe(true);
+    expect(activeGraph(s).nodes[0].x).toBe(0.0);
+    expect(historyStep(s,false)).toBe(true);
+    expect((subgraphFor(activeGraph(s),[1,2])?.title ?? "") == "Lights").toBe(false);
+    expect(historyStep(s,false)).toBe(true);
+    expect(activeGraph(s).subgraphs == null).toBe(true);
+    expect(historyStep(s,false)).toBe(false);
+    for (let i = 0; i < 5; i += 1) { expect(historyStep(s,true)).toBe(true); }
+    expect(activeGraph(s).subgraphs == null).toBe(true);
+    expect(activeGraph(s).nodes[1].x).toBe(236.0);
+    expect(graphInput(activeGraph(s),3,"image")).toBe(2);
+    expect(s.revision.peek()).toBe(runs);
+    expect(read(s.topology, value => value)).toBe(topology);
+    expect(s.currentTask.peek() == null).toBe(true);
+}

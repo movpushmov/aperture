@@ -31,6 +31,8 @@ import {WindowRestore, applyWindowPatch, reducedWindowMotion, restoreWindow} fro
 import {FrameLayout, WindowFrame, fitRow, framedToolbar, startWindowFrame, watchWindowCreation} from "./window_frame";
 import {apertureName, projectExtension} from "./aperture/graph";
 import {cancelGraphDrag, cancelLink, placementAt, pastePlacement} from "./aperture/canvas";
+import {SubgraphAction} from "./aperture/subgraphs";
+import {changeSubgraph} from "./aperture/session";
 import {beginExchange, endExchange, nextDrop, pastePayload, copyNodes, cutNodes} from "./aperture/clipboard";
 import {decodeDrop, regularFiles} from "./aperture/transfer-paths";
 import {GraphPlacement} from "./aperture/session";
@@ -3061,6 +3063,8 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
                 cancelLink(s);
                 if key == GraphKey.SelectAll { selectAllNodes(s); }
                 else if key == GraphKey.Remove { deleteSelection(s); }
+                else if key == GraphKey.Group { status(s,changeSubgraph(s,SubgraphAction.Group)); }
+                else if key == GraphKey.Ungroup { status(s,changeSubgraph(s,SubgraphAction.Ungroup)); }
                 else if key == GraphKey.Duplicate { status(s, duplicateNearby(s)); }
                 else if key == GraphKey.Undo || key == GraphKey.Redo { historyStep(s, key == GraphKey.Redo); }
                 else if key == GraphKey.Arrow {

@@ -2,6 +2,8 @@ import {beginPanelResize, queuePanelResize, finishPanelResize} from "./studio_st
 import {FrameLayout, fitRow, framedToolbar, toolbarHeightFor} from "../window_frame";
 import {extensionLabel, tr} from "../localization";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
+import {changeSubgraph} from "./session";
+import {SubgraphAction} from "./subgraphs";
 import {resetEditor} from "std/ui/forms";
 import {signalTools} from "./signal_tools";
 import {fileDialog, importGraph, openShelf, shelfView, startFile} from "./files_view";
@@ -514,6 +516,18 @@ fn dialogActions(session: &GraphWorkspace, children: Node[]): Node {
 fn scrollDialog(key: u64, width: float, height: float, children: Node[]): Node =>
     (new Scroll {key: key, width: width, height: height, gap: 5.0, padding: 0.0, children: children}).render();
 
+fn renameSubgraphDialog(session: &GraphWorkspace, width: float): Node[] {
+    const target = clone(session);
+    return [caption(tr("Переименовать подграф"), 19.0, ink, true),
+        fieldEditor(660154, tr("Название"), session.projectName, width, tr("Подграф")),
+        dialogActions(session, [action(660155, tr("Сохранить"), 110.0, () => {
+            match changeSubgraph(target,SubgraphAction.Rename,0,target.projectName.value.text()) {
+                Ok(_) => { target.modal.value = ""; },
+                Err(reason) => { target.notice.value = reason; },
+            };
+        }, true)])];
+}
+
 fn newProjectDialog(session: &GraphWorkspace, width: float): Node[] {
     const target = clone(session);
     return [caption(tr("Новый проект"), 19.0, ink, true),
@@ -900,7 +914,7 @@ fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string, 
     const ideal = match modal {
         "export-image" => 800.0, "export-node" => 514.0, "export-graph" => 514.0, "import-graph" => 514.0,
         "apply-graph" => 514.0, "save-project" => 452.0, "export-project" => 480.0, "transfer" => 420.0,
-        "new-project" => 360.0, "code" => 540.0, "git" => 540.0, "install" => 452.0, "pack" => 540.0,
+        "new-project" => 360.0, "rename-subgraph" => 368.0, "code" => 540.0, "git" => 540.0, "install" => 452.0, "pack" => 540.0,
         _ => 472.0,
     };
     const width = min(max(235.0, size.width - 40.0), ideal);
@@ -913,6 +927,7 @@ fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string, 
         (notice == "" ? 0.0 : spacing + 51.0));
     let body: Node[] = match modal {
         "new-project" => newProjectDialog(session, inside),
+        "rename-subgraph" => renameSubgraphDialog(session, inside),
         "graphs" => graphList(session, size, inside),
         "nodes" => nodesList(session, size, inside),
         "code" => authoring(session, inside, false),

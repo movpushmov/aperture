@@ -6,13 +6,16 @@ import {
 } from "std/memory";
 import { Map } from "std/maps";
 import { UiPoint } from "std/ui";
-import { ProcessingGraph, blankGraph } from "./graph";
+import { ProcessingGraph, Subgraph, blankGraph } from "./graph";
 import { FoldOffset } from "./graph_motion";
 
 // A layout edit keeps only the changed coordinates. Structural edits move the
 // old graph into history instead of copying the project or any pixel buffers.
 export struct GraphEdit {
     graph: Shared<ProcessingGraph> | null = null;
+    // null means this edit did not touch subgraphs. An empty array
+    // restores the state before the very first group was created.
+    subgraphs: Subgraph[] | null = null;
     positions: FoldOffset[] = [];
     offsets: FoldOffset[] = [];
     ids: int[] | null = null;
