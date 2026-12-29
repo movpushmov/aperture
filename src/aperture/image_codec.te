@@ -20,3 +20,12 @@ export fn encodeFromTiff(root: &string, file: &string, output: &string, format: 
     if result.status != 0 || result.timedOut { return Err(tr("Ошибка экспорта · ") + trim(result.stderr)); }
     return Ok(null);
 }
+
+import {decodeImage, exchange, exchangeHandle} from "./transfer-native";
+
+export fn decodeClipboardPicture(input: &string, output: &string): Result<null, string> {
+    if exchange(exchangeHandle()?, decodeImage, input, output)? != "+" {
+        return Err(tr("Не удалось прочитать изображение из буфера"));
+    }
+    return Ok(null);
+}

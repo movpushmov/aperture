@@ -1,0 +1,138 @@
+// Only the worker translates presentation pixels to and from a clipboard
+// picture. Native frame copy/paste never goes through this 8-bit path.
+import {tr} from "../localization";
+import {readFileBounded, readFileRange} from "std/fs";
+import {AtomicWriteMode, writeBytesAtomic} from "std/fs/atomic";
+import {join} from "std/path";
+import {Image} from "../image";
+import {batchDigest, openBatchCache, storeBatchImage} from "../batch_cache";
+import {decodeClipboardPicture} from "./image_codec";
+
+const maxRaster = 12582912;
+const maxBytes = 67108864;
+fn invalid(): string => tr("Не удалось прочитать изображение из буфера");
+
+fn word(data: &u8[], i: int): int => int(data[i]) + int(data[i + 1]) * 256;
+fn dword(data: &u8[], i: int): i64 => i64(word(data,i)) + i64(word(data,i + 2)) * 65536;
+
+fn dimensions(w: i64, h: i64): bool =>
+    w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= i64(maxRaster);
+
+fn rgb(data: &u8[], start: int, width: int, height: int, stride: int, pixel: int,
+    bgr: bool, inverted: bool): Image {
+    let frame = new Image {width: width, height: height, channels: 3, samples: [],
+        cards: ["ROWORDER= 'TOP-DOWN'", "HISTORY Aperture clipboard RGB 8-bit display samples"]};
+    frame.samples.reserve(width * height * 3);
+    for (let channel = 0; channel < 3; channel += 1) {
+        const offset = bgr ? 2 - channel : channel;
+        for (let y = 0; y < height; y += 1) {
+            let at = start + (inverted ? height - y - 1 : y) * stride;
+            for (let x = 0; x < width; x += 1) {
+                // DIB's fourth byte is often reserved and zero. The native
+                // RGBA decoders preserve transparency over a black matte.
+                const alpha = bgr ? 1.0 : float(data[at + 3]) / 255.0;
+                frame.samples.push(f32(float(data[at + offset]) * alpha / 255.0));
+                at += pixel;
+            }
+        }
+    }
+    return frame;
+}
+
+export fn fromDib(bytes: &u8[]): Result<Image, string> {
+    if bytes.length < 40 { return Err(invalid()); }
+    const header = dword(bytes, 0);
+    if (header != 40 && header != 52 && header != 56 && header != 108 && header != 124) ||
+        header > i64(bytes.length) || word(bytes, 12) != 1 { return Err(invalid()); }
+    const w = dword(bytes, 4);
+    const signed = dword(bytes, 8);
+    const flipped = signed < i64(2147483648);
+    const h = flipped ? signed : i64(4294967296) - signed;
+    if !dimensions(w,h) { return Err(invalid()); }
+    const bits = word(bytes, 14);
+    const mode = dword(bytes, 16);
+    if (bits != 24 && bits != 32) || (mode != 0 && mode != 3) || dword(bytes,32) != 0 {
+        return Err(invalid());
+    }
+    let start = int(header);
+    if mode == 3 {
+        if bits != 32 || bytes.length < 52 || dword(bytes,40) != 16711680 || dword(bytes,44) != 65280 ||
+            dword(bytes,48) != 255 { return Err(invalid()); }
+        if start == 40 { start += 12; }
+    }
+    const size = bits / 8;
+    const stride = ((int(w) * size + 3) / 4) * 4;
+    if bytes.length < start + stride * int(h) { return Err(invalid()); }
+    return Ok(rgb(bytes, start, int(w), int(h), stride, size, true, flipped));
+}
+
+export fn fromRgba(bytes: &u8[]): Result<Image, string> {
+    if bytes.length < 8 { return Err(invalid()); }
+    const w = dword(bytes,0);
+    const h = dword(bytes,4);
+    if !dimensions(w,h) || i64(bytes.length) != w * h * 4 + 8 { return Err(invalid()); }
+    return Ok(rgb(bytes, 8, int(w), int(h), int(w) * 4, 4, false, false));
+}
+
+fn readPicture(folder: &string): Result<Image, string> {
+    const input = join(folder, "clipboard.image")?;
+    const head = readFileRange(input, 0, 4)?;
+    if head.length != 4 { return Err(invalid()); }
+    const tag = dword(head,0);
+    if tag == 40 || tag == 52 || tag == 56 || tag == 108 || tag == 124 {
+        return fromDib(readFileBounded(input, maxBytes)?);
+    }
+    const rgba = join(folder, "picture.rgba")?;
+    decodeClipboardPicture(input, rgba)?;
+    return fromRgba(readFileBounded(rgba, maxBytes)?);
+}
+
+export fn importClipboardPicture(folder: &string): Result<string, string> {
+    const picture = readPicture(folder)?;
+    // This cache only lives in the private transfer directory. The source
+    // scanner promotes its verified FITS to the project's Frames store.
+    const cached = storeBatchImage(openBatchCache(folder)?, batchDigest("clipboard")?, picture)?;
+    return Ok(cached.path);
+}
+
+fn little(bytes: &mut u8[], n: int) {
+    bytes.push(u8(n & 255));
+    bytes.push(u8((n >> 8) & 255));
+    bytes.push(u8((n >> 16) & 255));
+    bytes.push(u8((n >> 24) & 255));
+}
+
+export fn asDib(w: int, h: int, rgba: &u8[]): Result<u8[], string> {
+    if !dimensions(i64(w),i64(h)) || rgba.length != w * h * 4 { return Err(invalid()); }
+    const stride = ((w * 3 + 3) / 4) * 4;
+    let dib: u8[] = [];
+    dib.reserve(stride * h + 40);
+    little(dib,40); little(dib,w); little(dib,h);
+    little(dib,1 + 24 * 65536); little(dib,0); little(dib,stride * h);
+    for (let field = 0; field < 4; field += 1) { little(dib,0); }
+    for (let y = h - 1; y >= 0; y -= 1) {
+        let index = y * w * 4;
+        for (let x = 0; x < w; x += 1) {
+            dib.push(rgba[index + 2]); dib.push(rgba[index + 1]); dib.push(rgba[index]);
+            index += 4;
+        }
+        for (let k = 3 * w; k < stride; k += 1) { dib.push(u8(0)); }
+    }
+    return Ok(dib);
+}
+
+@cfg(os == "windows") {
+    export fn encodedPreview(w: int, h: int, rgba: &u8[]): Result<u8[],string> => asDib(w,h,rgba);
+} else {
+    import {encodeRgbaPng} from "std/media/png";
+    export fn encodedPreview(w: int, h: int, rgba: &u8[]): Result<u8[],string> {
+        return match encodeRgbaPng(w,h,rgba,16777216) {
+            Ok(bytes) => Ok(bytes), Err(_) => Err(tr("Не удалось скопировать превью")),
+        };
+    }
+}
+
+export fn sharePreview(file: &string, w: int, h: int, rgba: &u8[]): Result<null,string> {
+    writeBytesAtomic(file, encodedPreview(w,h,rgba)?, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}

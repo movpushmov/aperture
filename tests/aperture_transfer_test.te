@@ -102,3 +102,25 @@ test "Pasting a ready result as a source survives cache eviction and preserves t
     expect(pixels.samples[0]).toBe(f32(-0.25));
     expect(pixels.samples[2]).toBe(f32(1.5));
 }
+
+import {asDib, fromDib, fromRgba, encodedPreview} from "../src/aperture/clipboard-picture";
+import {rowsTopDown} from "../src/image";
+
+test "Clipboard image has correct orientation, BGR rows, alpha and limits" {
+    const pixels: u8[] = [255,0,0,255, 0,255,0,255, 0,0,255,255, 0,0,0,255];
+    let dib = asDib(2,2,pixels)?;
+    expect(dib.length).toBe(56);
+    const restored = fromDib(dib)?;
+    expect(rowsTopDown(restored)).toBe(true);
+    expect(restored.samples[0]).toBe(f32(1));
+    expect(restored.samples[5]).toBe(f32(1));
+    expect(restored.samples[10]).toBe(f32(1));
+    const picture = encodedPreview(2,2,pixels)?;
+    expect(picture.length > 40).toBe(true);
+    dib[4] = u8(255);
+    expect(fromDib(dib)).toBeErr();
+    const sprite: u8[] = [1,0,0,0,1,0,0,0,255,255,255,0];
+    expect(fromRgba(sprite)?.samples[0]).toBe(f32(0));
+    expect(fromRgba([0,255,255,255,1,0,0,0])).toBeErr();
+    expect(fromDib([40,0,0,0])).toBeErr();
+}

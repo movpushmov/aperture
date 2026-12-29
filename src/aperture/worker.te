@@ -1,4 +1,5 @@
 import {tr} from "../localization";
+import {importClipboardPicture, sharePreview} from "./clipboard-picture";
 import {isImageWorker, doImageWork} from "../process_worker";
 import {exportFlag, prepareExport} from "./export-worker";
 import {reportFailure} from "../diagnostics";
@@ -60,6 +61,7 @@ import {Preferences, dataRoot} from "./studio_state";
 struct EvaluationRequest {editing: bool = false; graph: ProcessingGraph; target: int; prefs: Preferences;}
 struct PreviewRequest {
     item: BatchArtifact; mask: bool; tool: string = "";
+    clipboard: bool = false;
     stf: bool = false;
     detail: bool = false;
     scale: PreviewScale | null = null;
@@ -248,7 +250,10 @@ fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Resu
     const mask = request.mask || maskResult(request.tool);
     const scale = clone(request.scale) ?? (request.stf && !mask ? autoStf(small) : displayScale(small, mask));
     const levels = displayLevels(scale);
-    if !writePackedPreview(data, small, levels, scale.midtone)? {
+    if request.clipboard {
+        const product = renderPreview(small, levels, scale.midtone)?;
+        sharePreview(data, small.width, small.height, product.rgba)?;
+    } else if !writePackedPreview(data, small, levels, scale.midtone)? {
         const product = renderPreview(small, levels, scale.midtone)?;
         writeBytesAtomic(data, product.rgba, AtomicWriteMode.CreateNew)?;
     }
@@ -364,7 +369,8 @@ fn perform(args: &string[], ledger: &Shared<CacheLedger>): Result<null, string> 
     if args.length == 2 && args[0] == scanFlag {
         const input = join(args[1], "sources.json")?;
         const paths = parseBatchJson<string[]>(readFileTextBounded(input, maximumProjectBytes)?)?;
-        const result = scanSources(paths)?;
+        const picture = paths.length == 1 && paths[0] == join(args[1], "clipboard.image")?;
+        const result = picture ? scanSources([importClipboardPicture(args[1])?])? : scanSources(paths)?;
         writeTextAtomic(join(args[1], "frames.json")?, batchJson(result)?, AtomicWriteMode.CreateNew)?;
         return Ok(null);
     }
@@ -549,8 +555,8 @@ export async fn cacheUsageInWorker(lane: WorkerLane, quotaGB: int, days: int, cl
     return parseBatchJson<CacheUsage>(readFileTextBounded(join(directory, "usage.json")?, 4096)?);
 }
 
-export async fn sourcesInWorker(lane: WorkerLane, paths: string[]): Result<SourceScan, string> {
-    const temporary = createDirectory(new TempOptions {prefix: "aperture-sources-"})?;
+export async fn sourcesInWorker(lane: WorkerLane, paths: string[], staging: TempEntry | null = null): Result<SourceScan, string> {
+    const temporary = staging ?? createDirectory(new TempOptions {prefix: "aperture-sources-"})?;
     defer { reportFailure(temporary.cleanup()); }
     const directory = canonicalize(temporary.path())?;
     writeTextAtomic(join(directory, "sources.json")?, batchJson(paths)?, AtomicWriteMode.CreateNew)?;
@@ -562,13 +568,18 @@ async fn imagePreview(lane: WorkerLane, temporary: TempEntry, request: PreviewRe
     const directory = canonicalize(temporary.path())?;
     const input = join(directory, "request.json")?;
     const metadata = join(directory, "info.json")?;
-    const data = join(directory, "preview.rgba")?;
+    const data = join(directory, request.clipboard ? "clipboard.picture" : "preview.rgba")?;
     writeTextAtomic(input, batchJson(request)?, AtomicWriteMode.CreateNew)?;
     const kind = request.draft?.kind ?? "";
     const reusable = kind != "plugin" && kind != "custom" && kind != "builtin";
     (await ownFuture(dispatchJob(lane, [previewFlag, input, metadata, data], directory, null, reusable)))?;
     return readPreview(metadata, data);
 }
+
+export async fn copyPreviewInWorker(lane: WorkerLane, temporary: TempEntry, item: BatchArtifact,
+    mask: bool, info: PreviewInfo): Result<GraphPreview, string> =>
+    await ownFuture(imagePreview(lane, temporary, new PreviewRequest {item: item, mask: mask,
+        clipboard: true, detail: info.detail, scale: clone(info.scale)}));
 
 fn readPreview(metadata: &string, data: &string): Result<GraphPreview, string> {
     const info = parseBatchJson<PreviewInfo>(readFileTextBounded(metadata, 100000)?)?;

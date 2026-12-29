@@ -9,6 +9,9 @@ export const readTransfer = 3;
 export const writeTransfer = 4;
 export const dragTransfer = 5;
 export const readFiles = 6;
+export const captureImage = 7;
+export const publishImage = 8;
+export const decodeImage = 9;
 export const transferLimit = 2105344;
 
 @cfg(os == "macos") {
@@ -53,7 +56,8 @@ fn send(address: u64, command: int, paths: &string, ticket: &string, label: &str
 export fn exchange(address: u64, command: int, paths: string = "", ticket: string = "",
     label: string = ""): Result<string, string> {
     if address == 0 { return Ok(""); }
-    const reply = command == writeTransfer || command == dragTransfer ?
+    const reply = command == writeTransfer || command == dragTransfer || command == captureImage ||
+        command == publishImage || command == decodeImage ?
         send(address, command, paths, ticket, label)? : dispatch(address, command, 0, 0, 0);
     if reply == 0 { return Ok(""); }
     return unsafe readUtf8(unsafe fromAddress(reply), transferLimit);

@@ -106,7 +106,7 @@ mkdir -p "$bundle/MacOS"
 cp "$staging/Aperture" "$staging/libteyra_ui_native.dylib" "$staging/libzstd.1.dylib" "$staging/libcfitsio.dylib" "$staging/liblz4.1.dylib" "$bundle/MacOS/"
 xxd -i -n aperture_shader src/native/pixels.hlsl > "$staging/aperture-shader.h"
 /usr/bin/xcrun clang -I"$staging" -arch "$native_arch" -O3 -dynamiclib -install_name @rpath/libaperture_native.dylib \
-    -framework AppKit -framework Metal -fobjc-arc -fblocks -ffp-contract=off macos/aperture-native.m src/native/posix-fits.c \
+    -framework AppKit -framework Metal -framework ImageIO -framework CoreGraphics -fobjc-arc -fblocks -ffp-contract=off macos/aperture-native.m src/native/posix-fits.c \
     -o "$bundle/MacOS/libaperture_native.dylib"
 /usr/bin/codesign --force --sign - "$bundle/MacOS/libaperture_native.dylib"
 /usr/bin/strip -S "$bundle/MacOS/libteyra_ui_native.dylib"

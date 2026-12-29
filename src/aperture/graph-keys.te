@@ -8,6 +8,7 @@ export enum GraphKey {
     Remove,
     Copy,
     CopyFiles,
+    CopyPreview,
     Cut,
     Paste,
     PasteFiles,
@@ -44,7 +45,7 @@ export fn graphKey(e: &Event, primary: int): GraphKey {
         }
 
         if e.code == 67 {
-            return GraphKey.Copy;
+            return e.key == 610219 ? GraphKey.CopyPreview : GraphKey.Copy;
         }
 
         if e.code == 86 {
@@ -67,6 +68,8 @@ export fn graphKey(e: &Event, primary: int): GraphKey {
             return GraphKey.Redo;
         }
     }
+
+    if mods == (primary | Modifier.Alt) && e.code == 67 { return GraphKey.CopyPreview; }
 
     if mods == (primary | Modifier.Shift) {
         if e.code == 90 {

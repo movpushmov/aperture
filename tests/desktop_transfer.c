@@ -69,6 +69,32 @@ static void test_events(void) {
     ap_scale(100);
 }
 
+static void test_pictures(void) {
+    char input[512],output[512];
+#ifdef _WIN32
+    char root[MAX_PATH+1];
+    assert(GetTempPathA(sizeof root,root)>0);
+    snprintf(input,sizeof input,"%sclip-%lu-in",root,(unsigned long)GetCurrentProcessId());
+    snprintf(output,sizeof output,"%sclip-%lu-out",root,(unsigned long)GetCurrentProcessId());
+    const unsigned char bytes[44]={40,0,0,0,1,0,0,0,1,0,0,0,1,0,24,0,0,0,0,0,4};
+#else
+    snprintf(input,sizeof input,"/tmp/clip-%ld-in",(long)getpid());
+    snprintf(output,sizeof output,"/tmp/clip-%ld-out",(long)getpid());
+    const unsigned char bytes[]={0x89,'P','N','G',13,10,26,10,0,1,0,2,0};
+#endif
+    FILE *original=fopen(input,"wbx");
+    assert(original && fwrite(bytes,1,sizeof bytes,original)==sizeof bytes && !fclose(original));
+    assert(!strcmp(ap_transfer(AP_PUBLISH_IMAGE,input,NULL,NULL),"+"));
+    assert(!strcmp(ap_transfer(AP_READ,NULL,NULL,NULL),"I"));
+    assert(!strcmp(ap_transfer(AP_CAPTURE_IMAGE,output,NULL,NULL),"+"));
+    assert(!strcmp(ap_transfer(AP_CAPTURE_IMAGE,output,NULL,NULL),"!"));
+    unsigned char restored[sizeof bytes];
+    FILE *copy=fopen(output,"rb");
+    assert(copy && fread(restored,1,sizeof restored,copy)==sizeof restored && !fclose(copy));
+    assert(!memcmp(bytes,restored,sizeof bytes));
+    assert(!remove(input) && !remove(output));
+}
+
 static void test_copy(void) {
     assert(!strcmp(ap_transfer(AP_WRITE,"","graph-id","Hist"),"+"));
     assert(!strcmp(ap_transfer(AP_READ,NULL,NULL,NULL),"Ggraph-id"));
@@ -91,6 +117,7 @@ static void test_copy(void) {
 #endif
     assert(!strcmp(ap_transfer(AP_WRITE,paths,"",""),"+"));
     assert(ap_transfer(AP_READ,NULL,NULL,NULL)[0]!='G');
+    test_pictures();
     puts("CLIPBOARD_AND_DROP_OK");
 }
 

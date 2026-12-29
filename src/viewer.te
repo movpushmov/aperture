@@ -36,6 +36,7 @@ import {decodeDrop, regularFiles} from "./aperture/transfer-paths";
 import {GraphPlacement} from "./aperture/session";
 import {acceptGraphPaths} from "./aperture/files_view";
 import {GraphKey, graphKey} from "./aperture/graph-keys";
+import {copyPreview} from "./aperture/clipboard";
 import {chooseNodes, deleteSelection, duplicateNearby, historyStep, moveSelection, selectedIds, selectAllNodes,
     status} from "./aperture/session";
 import {flushWindowDrag, stopWindowDrag} from "./aperture/parameter-window";
@@ -2900,7 +2901,9 @@ fn exchangeStatus(viewer: &Viewer, result: Result<null, string>) {
 }
 
 fn transferKey(viewer: &Viewer, key: GraphKey): int {
-    if key == GraphKey.Copy || key == GraphKey.CopyFiles {
+    if key == GraphKey.CopyPreview {
+        exchangeStatus(viewer, copyPreview(viewer.graph));
+    } else if key == GraphKey.Copy || key == GraphKey.CopyFiles {
         exchangeStatus(viewer, copyNodes(viewer.graph, key == GraphKey.CopyFiles));
     } else if key == GraphKey.Cut {
         exchangeStatus(viewer, cutNodes(viewer.graph));

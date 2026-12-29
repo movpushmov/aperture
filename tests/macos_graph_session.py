@@ -31,6 +31,7 @@ def build_probe(bundle, folder):
     native = 'libaperture_native.dylib'
     subprocess.run(['xcrun', 'clang', '-I', str(folder), '-O2', '-dynamiclib',
                     '-install_name', '@rpath/' + native, '-framework', 'AppKit',
+                    '-framework', 'ImageIO', '-framework', 'CoreGraphics',
                     '-framework', 'Metal', '-fobjc-arc', '-fblocks', '-ffp-contract=off',
                     'tests/macos_graph_session.m', 'src/native/posix-fits.c', '-o', str(folder / native)],
                    cwd=ROOT, check=True)

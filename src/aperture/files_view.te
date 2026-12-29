@@ -1,6 +1,6 @@
 import {tr} from "../localization";
 import {selectedIds, deleteSelection, duplicateNearby} from "./session";
-import {copyNodes, cutNodes, pastePayload} from "./clipboard";
+import {copyNodes, copyPreview, cutNodes, pastePayload} from "./clipboard";
 import {regularFiles} from "./transfer-paths";
 import {GraphPlacement, selectAllNodes, openGraphProject, openGraphSources, reviewDelivery} from "./session";
 import {isExtension, loadDelivery} from "./packages";
@@ -462,9 +462,11 @@ fn graphHelp(s: &GraphWorkspace, w: float, height: float): Node[] {
     const target = clone(s);
     const mw = w - 14.0;
     const rows = [
-        shortcutRow(tr("Выбрать несколько нод"), tr("Shift + клик"), mw),
+        shortcutRow(tr("Выбрать несколько нод"), commandKey + tr(" или Shift + клик"), mw),
+        shortcutRow(tr("Выделить цепочку"), commandKey + tr(" + Shift + клик"), mw),
         shortcutRow(tr("Выделить область"), tr("Рамка мышью"), mw),
         shortcutRow(tr("Добавить к выделению"), tr("Shift + рамка"), mw),
+        shortcutRow(tr("Инвертировать выделение"), commandKey + tr(" + рамка"), mw),
         shortcutRow(tr("Убрать из выделения"), altKey + tr(" + рамка"), mw),
         shortcutRow(tr("Выделить всё"), commandKey + " + A", mw),
         shortcutRow(tr("Снять выделение"), "Esc", mw),
@@ -479,6 +481,7 @@ fn graphHelp(s: &GraphWorkspace, w: float, height: float): Node[] {
         shortcutRow(tr("Копировать / вставить"), commandKey + " + C / V", mw),
         shortcutRow(tr("Вырезать"), commandKey + " + X", mw),
         shortcutRow(tr("Только файлы"), commandKey + " + Shift + C / V", mw),
+        shortcutRow(tr("Копировать превью"), commandKey + " + " + altKey + " + C", mw),
         caption(tr("Перетащите файлы на холст. Чтобы забрать кадр, потяните ноду за край окна или перетащите превью при масштабе «Вписать»."), 12.5, secondary, false, 5)
     ];
     const listHeight = min(502.0, max(80.0, height));
@@ -541,6 +544,12 @@ fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
         target.modal.value = "";
         status(target, copyNodes(target, true));
     }));
+    if !multiple {
+        rows.pushMove(menuItem(660131, tr("Копировать превью"), w, () => {
+            target.modal.value = "";
+            status(target, copyPreview(target));
+        }));
+    }
     rows.pushMove(menuItem(660128, tr("Вырезать"), w, () => {
         target.modal.value = "";
         status(target, cutNodes(target));

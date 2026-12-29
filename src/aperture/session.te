@@ -249,6 +249,7 @@ export struct GraphWorkspace {
     library: Store<LibraryNode[]>;
     plugins: Store<PluginInfo[]>;
     sourceTask: Store<Future<null> | null>;
+    pictureTask: Store<Future<null> | null> = store<Future<null> | null>(null);
     exportTask: Store<Future<null> | null>;
     autosaveTask: Store<Future<null> | null>;
     saves: SaveQueue;
@@ -498,6 +499,7 @@ export fn stopGraphWorkspace(session: &GraphWorkspace) {
     cancelTask(session.importTask);
     cancelTask(session.exportTask);
     cancelTask(session.autosaveTask);
+    cancelTask(session.pictureTask);
     cancelSourceScan(session);
     hideToolHint(session);
     stopWorkers(session.workers);
@@ -2277,10 +2279,18 @@ export fn openGraphSources(session: &GraphWorkspace, paths: &string[], transfer:
     return finishSelection(session, paths, transfer, replaceId, previous, scanSources(paths)?);
 }
 
+export fn openClipboardSource(session: &GraphWorkspace, path: string, temporary: TempEntry, at: GraphPlacement | null) {
+    cancelSourceScan(session);
+    session.placement.value = at;
+    session.notice.value = "";
+    session.modal.value = "scan-sources";
+    session.sourceTask.value = scanInBackground(clone(session), [path], [], session.layoutRevision.peek(), false, 0, temporary);
+}
+
 async fn scanInBackground(session: GraphWorkspace, paths: string[], previous: SourceInput[], revision: u64,
-    transfer: bool, replaceId: int): null {
+    transfer: bool, replaceId: int, staging: TempEntry | null = null): null {
     await sleep(1);
-    const result = await ownFuture(sourcesInWorker(clone(session.workers.preview), clone(paths)));
+    const result = await ownFuture(sourcesInWorker(clone(session.workers.preview), clone(paths), staging));
     reportFailure(session.sourceTask.set(null));
     if session.modal.peek() != "scan-sources" { return null; }
     session.modal.value = "";

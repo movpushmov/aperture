@@ -1,4 +1,5 @@
 #import <objc/runtime.h>
+#import <ImageIO/ImageIO.h>
 #include "../src/native/transfer.h"
 
 #ifndef AP_TRANSFER_BOARD
@@ -20,6 +21,50 @@ static BOOL apLocalFile(NSURL *url) {
         [path rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound;
 }
 
+static NSPasteboardType apPictureType(NSPasteboard *board) {
+    return [board availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg"]];
+}
+
+// Decode only the privately staged clipboard data, in the preview worker.
+// ImageIO reads the dimensions before allocating a full-size bitmap.
+static BOOL apDecodePicture(NSString *input, NSString *output) {
+    NSDictionary *options = @{(id)kCGImageSourceShouldCache:@NO};
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:input],
+                                                          (__bridge CFDictionaryRef)options);
+    if (!source) return NO;
+    BOOL ok = NO;
+    CGImageRef image = NULL;
+    NSString *type = (__bridge NSString *)CGImageSourceGetType(source);
+    if (type && [@[NSPasteboardTypePNG,NSPasteboardTypeTIFF,@"public.jpeg"] containsObject:type]) {
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source,0,NULL));
+        NSUInteger w = [props[(id)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+        NSUInteger h = [props[(id)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+        if (w && h && w <= AP_PICTURE_EDGE && h <= AP_PICTURE_EDGE && w*h <= AP_PICTURE_PIXELS)
+            image = CGImageSourceCreateImageAtIndex(source,0,(__bridge CFDictionaryRef)options);
+        if (image && CGImageGetWidth(image)==w && CGImageGetHeight(image)==h) {
+            NSMutableData *pixels = [NSMutableData dataWithLength:8+w*h*4];
+            uint32_t *header = pixels.mutableBytes;
+            header[0] = (uint32_t)w;
+            header[1] = (uint32_t)h;
+            CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            CGContextRef canvas = CGBitmapContextCreate(header+2,w,h,8,w*4,space,
+                (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+            CGColorSpaceRelease(space);
+            if (canvas) {
+                CGRect rect = CGRectMake(0,0,w,h);
+                CGContextSetRGBFillColor(canvas,0,0,0,1);
+                CGContextFillRect(canvas,rect);
+                CGContextDrawImage(canvas,rect,image);
+                CGContextRelease(canvas);
+                ok = [pixels writeToFile:output options:NSDataWritingWithoutOverwriting error:nil];
+            }
+        }
+    }
+    if (image) CGImageRelease(image);
+    CFRelease(source);
+    return ok;
+}
+
 static NSString *apReadPasteboard(NSPasteboard *board, BOOL graph) {
     if (graph) {
         NSString *ticket = [board stringForType:APGraphTicket];
@@ -36,6 +81,7 @@ static NSString *apReadPasteboard(NSPasteboard *board, BOOL graph) {
         }
         return [@"F" stringByAppendingString:[paths componentsJoinedByString:@"\n"]];
     }
+    if (graph && apPictureType(board)) return @"I";
     NSString *text = [board stringForType:NSPasteboardTypeString];
     if (!text.length || text.length > AP_TRANSFER_BYTES) return @"!";
     return [@"T" stringByAppendingString:text];
@@ -194,6 +240,25 @@ API const char *ap_transfer(int command, const char *files, const char *marker, 
         case AP_READ_FILES:
             reply = apReadPasteboard(AP_TRANSFER_BOARD, command == AP_READ);
             break;
+        case AP_CAPTURE_IMAGE: {
+            NSPasteboard *board = AP_TRANSFER_BOARD;
+            NSPasteboardType kind = apPictureType(board);
+            NSData *data = kind ? [board dataForType:kind] : nil;
+            return files && data.length && data.length<=AP_PICTURE_BYTES &&
+                [data writeToFile:@(files) options:NSDataWritingWithoutOverwriting error:nil] ? "+" : "!";
+        }
+        case AP_DECODE_IMAGE:
+            return files && marker && apDecodePicture(@(files),@(marker)) ? "+" : "!";
+        case AP_PUBLISH_IMAGE: {
+            if (!files) return "!";
+            NSData *png = [NSData dataWithContentsOfFile:@(files) options:NSDataReadingMappedIfSafe error:nil];
+            if (png.length<=8 || png.length>AP_PICTURE_BYTES || memcmp(png.bytes,"\x89PNG\r\n\x1a\n",8)) return "!";
+            NSPasteboardItem *item = [NSPasteboardItem new];
+            if (![item setData:png forType:NSPasteboardTypePNG]) return "!";
+            NSPasteboard *board = AP_TRANSFER_BOARD;
+            [board clearContents];
+            return [board writeObjects:@[item]] ? "+" : "!";
+        }
         case AP_WRITE:
             return apWritePasteboard(AP_TRANSFER_BOARD,@(files),@(marker),@(label)) ? "+" : "!";
         case AP_DRAG:

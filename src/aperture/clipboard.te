@@ -1,5 +1,13 @@
 import {FileKind, metadata, canonicalize} from "std/fs";
 import {Map} from "std/maps";
+import {join} from "std/path";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {ownFuture, sleep} from "std/tasks";
+import {reportFailure} from "../diagnostics";
+import {copyPreviewInWorker, takePreviewPath, PreviewInfo} from "./worker";
+import {BatchArtifact} from "../batch_cache";
+import {producesMask} from "./graph";
+import {captureImage, publishImage} from "./transfer-native";
 import {clone, read, write} from "std/memory";
 import {TextBuilder, includes, slice, startsWith, toString} from "std/text";
 import {monotonicNanos} from "std/time";
@@ -8,7 +16,8 @@ import {GraphNode, nodeLabel, ProcessingGraph, shownLane} from "./graph";
 import {GraphReport, graphResult} from "./evaluate";
 import {fragmentCenter, idSet} from "./graph-selection";
 import {GraphWorkspace, GraphClipboard, GraphPlacement, fragmentOfSelection, fromGraph,
-    insertNearby, selectedIds, deleteSelection} from "./session";
+    insertNearby, selectedIds, deleteSelection, cancelTask, currentGraphNode, shownResult, nodePreview,
+    openClipboardSource} from "./session";
 import {exchange, exchangeHandle, stopTransfer, startTransfer, pollTransfer, readTransfer,
     writeTransfer, readFiles, dragTransfer, transferLimit} from "./transfer-native";
 
@@ -22,6 +31,7 @@ export fn beginExchange(session: &GraphWorkspace): Result<null, string> {
 }
 
 export fn endExchange(session: &GraphWorkspace) {
+    cancelTask(session.pictureTask);
     const ignored = exchange(handle(session), stopTransfer);
     write(session.exchangeHandle, current => { current = 0; });
 }
@@ -95,7 +105,53 @@ fn writeFiles(session: &GraphWorkspace, files: &TransferFiles, ticket: &string, 
 export fn dragFiles(session: &GraphWorkspace, ids: &int[]): Result<null, string> =>
     writeFiles(session, resolveFiles(session, ids), "", true);
 
+async fn publishPreview(session: GraphWorkspace, item: BatchArtifact, mask: bool,
+    info: PreviewInfo): Result<null, string> {
+    const temporary = createDirectory(new TempOptions {prefix: "aperture-copy-"})?;
+    defer { reportFailure(temporary.cleanup()); }
+    const image = (await ownFuture(copyPreviewInWorker(clone(session.workers.preview), clone(temporary), item, mask, info)))?;
+    if exchange(handle(session), publishImage, takePreviewPath(image))? != "+" { return Err(tr("Буфер обмена недоступен")); }
+    write(session.copied, previous => { previous = new GraphClipboard {}; });
+    return Ok(null);
+}
+
+async fn prepareCopy(session: GraphWorkspace, item: BatchArtifact, mask: bool, info: PreviewInfo): null {
+    await sleep(1);
+    const done = await ownFuture(publishPreview(clone(session), item, mask, info));
+    reportFailure(session.pictureTask.set(null));
+    session.notice.value = match done {
+        Ok(_) => tr("Превью скопировано"), Err(reason) => reason,
+    };
+    return null;
+}
+
+export fn copyPreview(session: &GraphWorkspace): Result<null,string> {
+    if session.pictureTask.peek() != null { return Ok(null); }
+    const node = currentGraphNode(session);
+    if node == null { return Err(tr("Выберите ноды")); }
+    const item = shownResult(session, node.id)?.artifact;
+    const displayed = nodePreview(session, node.id);
+    if item == null || displayed == null || session.draftTask.peek() != null {
+        return Err(tr("Сначала пересчитайте результат"));
+    }
+    session.notice.value = tr("Копирование превью…");
+    session.pictureTask.value = prepareCopy(clone(session), item, producesMask(node), clone(displayed.info));
+    return Ok(null);
+}
+
+fn pastePicture(session: &GraphWorkspace, at: &GraphPlacement | null): Result<null,string> {
+    const stage = createDirectory(new TempOptions {prefix: "aperture-paste-"})?;
+    let transferred = false;
+    defer { if !transferred { reportFailure(stage.cleanup()); } }
+    const path = join(canonicalize(stage.path())?, "clipboard.image")?;
+    if exchange(handle(session), captureImage, path)? != "+" { return Err(tr("Не удалось прочитать изображение из буфера")); }
+    openClipboardSource(session, path, clone(stage), clone(at));
+    transferred = true;
+    return Ok(null);
+}
+
 export fn copyNodes(session: &GraphWorkspace, filesOnly: bool): Result<null, string> {
+    cancelTask(session.pictureTask);
     const ids = selectedIds(session);
     if ids.length == 0 { return Err(tr("Выберите ноды")); }
     const files = resolveFiles(session, ids);
@@ -143,6 +199,10 @@ export fn pasteTicket(session: &GraphWorkspace, ticket: &string, placement: &Gra
 export fn pastePayload(session: &GraphWorkspace, filesOnly: bool, placement: &GraphPlacement | null): Result<string, string> {
     const address = handle(session);
     let payload = exchange(address, filesOnly ? readFiles : readTransfer)?;
+    if !filesOnly && payload == "I" {
+        pastePicture(session, placement)?;
+        return Ok("");
+    }
     if !filesOnly && startsWith(payload, "G") {
         if pasteTicket(session, slice(payload, 1, payload.length), placement)? { return Ok(""); }
         payload = exchange(address, readFiles)?;

@@ -44,10 +44,16 @@ static char *ap_uri_list(const char *paths,bool gnome) {
 
 typedef struct {
     char *uris,*gnome,*text,*ticket;
+    void *png;
+    size_t length;
 } APClipboard;
 
 static const void *SDLCALL ap_offer(void *userdata,const char *mime,size_t *size) {
     const APClipboard *item=userdata;
+    if (!strcmp(mime,"image/png")) {
+        *size=item->length;
+        return item->png;
+    }
     const char *result=NULL;
     if (!strcmp(mime,AP_GRAPH_TYPE)) result=item->ticket;
     else if (!strcmp(mime,AP_URIS)) result=item->uris;
@@ -65,6 +71,7 @@ static void SDLCALL ap_release_offer(void *userdata) {
     free(item->gnome);
     free(item->text);
     free(item->ticket);
+    free(item->png);
     free(item);
 }
 
@@ -118,6 +125,7 @@ static char *ap_platform_read(bool graph) {
     char *result=graph?ap_read_mime(AP_GRAPH_TYPE,'G'):NULL;
     if (!result) result=ap_read_mime(AP_URIS,'T');
     if (!result) result=ap_read_mime(AP_GNOME,'T');
+    if (!result && graph && SDL_HasClipboardData("image/png")) result=strdup("I");
     if (!result) result=ap_read_mime(AP_TEXT,'T');
     if (!result) result=ap_read_mime("text/plain",'T');
     if (!result && SDL_HasClipboardText()) {
@@ -126,6 +134,42 @@ static char *ap_platform_read(bool graph) {
         SDL_free(text);
     }
     return result;
+}
+
+static bool ap_capture_image(const char *path) {
+    size_t size=0;
+    void *data=SDL_GetClipboardData("image/png",&size);
+    bool ok=false;
+    if (data && size>=8 && size<=AP_PICTURE_BYTES) {
+        FILE *output=fopen(path,"wbx");
+        if (output) {
+            ok=fwrite(data,1,size,output)==size;
+            if (fclose(output)) ok=false;
+        }
+    }
+    SDL_free(data);
+    return ok;
+}
+
+static bool ap_publish_image(const char *path) {
+    FILE *input=fopen(path,"rb");
+    if (!input) return false;
+    long length=fseek(input,0,SEEK_END)?-1:ftell(input);
+    if (length<8 || length>AP_PICTURE_BYTES || fseek(input,0,SEEK_SET)) { fclose(input);return false; }
+    APClipboard *item=calloc(1,sizeof *item);
+    if (!item) { fclose(input);return false; }
+    item->length=(size_t)length;
+    item->png=malloc(item->length);
+    bool ok=item->png && fread(item->png,1,item->length,input)==item->length &&
+        !memcmp(item->png,"\x89PNG\r\n\x1a\n",8);
+    fclose(input);
+    if (!ok) { ap_release_offer(item);return false; }
+    const char *mime="image/png";
+    ap_setting=item;
+    ok=SDL_SetClipboardData(ap_offer,ap_release_offer,item,&mime,1);
+    if (!ok && ap_setting) ap_release_offer(ap_setting);
+    ap_setting=NULL;
+    return ok;
 }
 
 #include "drag.inc"

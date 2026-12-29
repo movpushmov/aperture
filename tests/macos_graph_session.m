@@ -87,12 +87,13 @@ static void drive(NSView *view, NSString *folder) {
         NSArray *nodes = saved[@"graphs"][0][@"nodes"];
         if (now - changed > 14.0) {
             fprintf(stderr,"PROBE ERROR stage %ld expected %ld nodes, found %lu\n",step,need,(unsigned long)nodes.count);
-            snapshot(view,folder,step);
+            snapshot(view,folder,step+100);
             [timer invalidate];
             [window performClose:nil];
             return;
         }
-        if ((!sent || (step == 10 && (NSInteger)nodes.count != need)) && step > 0) {
+        if (step == 13 && !sent) snapshot(view,folder,step);
+        if ((!sent || ((step == 10 || step == 13) && (NSInteger)nodes.count != need)) && step > 0 && step != 12) {
             key(window, @"s", 1, cmd);
             if (!sent) changed = now;
             sent = YES;
@@ -246,6 +247,25 @@ static void drive(NSView *view, NSString *folder) {
                 break;
             }
             case 11:
+                // After undo the focused node is an evaluated source.
+                key(window,@"c",8,cmd|alt);
+                break;
+            case 12:
+                if (![apReadPasteboard(testBoard,YES) isEqual:@"I"]) return;
+                assert([testBoard dataForType:NSPasteboardTypePNG].length > 40);
+                key(window,@"v",9,cmd);
+                need = 7;
+                break;
+            case 13: {
+                NSString *retained = nodes.lastObject[@"path"];
+                assert([retained containsString:@"/Frames/"] && [nodes.lastObject[@"channels"] intValue]==3);
+                assert([[NSFileManager defaultManager] fileExistsAtPath:retained]);
+                snapshot(view,folder,step);
+                key(window,@"z",6,cmd);
+                need = 6;
+                break;
+            }
+            case 14:
                 fprintf(stderr,"PROBE PASS\n");
                 [timer invalidate];
                 [window performClose:nil];
@@ -259,6 +279,8 @@ static void drive(NSView *view, NSString *folder) {
 
 API const char *ap_transfer(int command, const char *files, const char *marker, const char *label) {
     const char *value = native_transfer(command,files,marker,label);
+    if (command == AP_CAPTURE_IMAGE || command == AP_DECODE_IMAGE || command == AP_PUBLISH_IMAGE)
+        fprintf(stderr, "PROBE image command %d: %s\n", command, value ?: "nil");
     if (command == AP_DRAG)
         fprintf(stderr,"PROBE outgoing event %lu: %s\n",(unsigned long)NSApp.currentEvent.type,value ?: "nil");
     if (command == AP_START) {

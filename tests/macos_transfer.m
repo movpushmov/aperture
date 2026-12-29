@@ -3,6 +3,8 @@
 #import <AppKit/AppKit.h>
 #include <assert.h>
 #define API
+static NSPasteboard *testBoard;
+#define AP_TRANSFER_BOARD testBoard
 #include "../macos/transfer.inc"
 
 @interface TeyraAppKitViewProbe : NSView <NSWindowDelegate>
@@ -20,11 +22,48 @@
 - (NSDragOperation)draggingSourceOperationMask { return NSDragOperationCopy; }
 @end
 
+static void pictures(NSPasteboard *board) {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSFileManager *fs = [NSFileManager defaultManager];
+    assert([fs createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:nil]);
+    @try {
+        NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:1 pixelsHigh:2 bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+            bytesPerRow:4 bitsPerPixel:32];
+        const uint8_t redBlue[] = {255,0,0,255,0,0,255,255};
+        memcpy(bitmap.bitmapData,redBlue,sizeof redBlue);
+        NSString *png = [dir stringByAppendingPathComponent:@"out.png"];
+        NSString *input = [dir stringByAppendingPathComponent:@"clipboard.image"];
+        NSString *raw = [dir stringByAppendingPathComponent:@"picture.rgba"];
+        assert([[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:png atomically:YES]);
+        assert(!strcmp(ap_transfer(AP_PUBLISH_IMAGE,png.fileSystemRepresentation,NULL,NULL),"+"));
+        assert(!strcmp(ap_transfer(AP_READ,NULL,NULL,NULL),"I"));
+        assert(!strcmp(ap_transfer(AP_CAPTURE_IMAGE,input.fileSystemRepresentation,NULL,NULL),"+"));
+        assert(!strcmp(ap_transfer(AP_CAPTURE_IMAGE,input.fileSystemRepresentation,NULL,NULL),"!"));
+        assert(!strcmp(ap_transfer(AP_DECODE_IMAGE,input.fileSystemRepresentation,raw.fileSystemRepresentation,NULL),"+"));
+        NSData *bytes = [NSData dataWithContentsOfFile:raw];
+        assert(bytes.length==16 && ((const uint32_t *)bytes.bytes)[0]==1 && ((const uint32_t *)bytes.bytes)[1]==2);
+        const uint8_t *p = bytes.bytes;
+        assert(p[8]>230 && p[10]<20 && p[12]<20 && p[14]>230);
+        [board clearContents];
+        assert([board setData:bitmap.TIFFRepresentation forType:NSPasteboardTypeTIFF]);
+        assert(!strcmp(ap_transfer(AP_READ,NULL,NULL,NULL),"I"));
+        NSString *tiff = [dir stringByAppendingPathComponent:@"other.image"];
+        assert(!strcmp(ap_transfer(AP_CAPTURE_IMAGE,tiff.fileSystemRepresentation,NULL,NULL),"+"));
+        assert(!strcmp(ap_transfer(AP_DECODE_IMAGE,tiff.fileSystemRepresentation,png.stringByDeletingPathExtension.fileSystemRepresentation,NULL),"+"));
+    } @finally {
+        assert([fs removeItemAtPath:dir error:nil]);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+        testBoard = board;
         @try {
+            pictures(board);
             NSString *paths = @"/tmp/Луна+RGB 50%25.fits\n/tmp/星 и туманность.xisf";
             assert(apWritePasteboard(board, paths, @"ticket", @"ignored"));
             assert([apReadPasteboard(board, YES) isEqual:@"Gticket"]);

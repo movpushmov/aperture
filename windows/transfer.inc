@@ -4,13 +4,14 @@
 #include <shellapi.h>
 
 static HWND ap_owner;
-static UINT ap_ticket;
+static UINT ap_ticket,ap_png;
 static SDL_Window *ap_exchange_window(void) { return editor(&ap_owner); }
 #include "../src/native/transfer-sdl.h"
 
 static void ap_platform_start(SDL_Window *window) {
     (void)window;
     ap_ticket=RegisterClipboardFormatA(AP_GRAPH_TYPE);
+    ap_png=RegisterClipboardFormatW(L"PNG");
 }
 static void ap_platform_stop(void) { ap_owner=NULL; }
 static void ap_platform_poll(void) {}
@@ -122,12 +123,62 @@ fail:
     return NULL;
 }
 
+static UINT ap_picture_format(void) {
+    if (ap_png && IsClipboardFormatAvailable(ap_png)) return ap_png;
+    if (IsClipboardFormatAvailable(CF_DIB)) return CF_DIB;
+    if (IsClipboardFormatAvailable(CF_DIBV5)) return CF_DIBV5;
+    return 0;
+}
+static FILE *ap_image_file(const char *path,const wchar_t *mode) {
+    wchar_t name[4097];
+    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,name,4097)) return NULL;
+    return _wfopen(name,mode);
+}
+static bool ap_capture_image(const char *path) {
+    if (!OpenClipboard(ap_owner)) return false;
+    UINT format=ap_picture_format();
+    HGLOBAL handle=format?GetClipboardData(format):NULL;
+    SIZE_T size=handle?GlobalSize(handle):0;
+    void *source=size>0 && size<=AP_PICTURE_BYTES?GlobalLock(handle):NULL;
+    void *data=source?malloc(size):NULL;
+    if (data) memcpy(data,source,size);
+    if (source) GlobalUnlock(handle);
+    CloseClipboard();
+    if (!data) return false;
+    FILE *file=ap_image_file(path,L"wbx");
+    bool ok=file && fwrite(data,1,size,file)==size;
+    if (file && fclose(file)) ok=false;
+    free(data);
+    return ok;
+}
+static bool ap_publish_image(const char *path) {
+    // The worker has already made a 24-bit DIB with DWORD-aligned rows.
+    FILE *file=ap_image_file(path,L"rb");
+    if (!file) return false;
+    long n=fseek(file,0,SEEK_END)?-1:ftell(file);
+    if (n<40 || n>AP_PICTURE_BYTES || fseek(file,0,SEEK_SET)) { fclose(file);return false; }
+    HGLOBAL block=GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT,(SIZE_T)n);
+    BITMAPINFOHEADER *dib=block?GlobalLock(block):NULL;
+    bool ok=dib && fread(dib,1,(size_t)n,file)==(size_t)n && dib->biSize==sizeof(*dib) &&
+        dib->biBitCount==24 && dib->biCompression==BI_RGB && dib->biSizeImage==(DWORD)n-40;
+    if (dib) GlobalUnlock(block);
+    fclose(file);
+    if (ok && OpenClipboard(ap_owner)) {
+        ok=EmptyClipboard() && SetClipboardData(CF_DIB,block)!=NULL;
+        CloseClipboard();
+        if (ok) return true;
+    }
+    if (block) GlobalFree(block);
+    return false;
+}
+
 static char *ap_platform_read(bool graph) {
     if (!OpenClipboard(ap_owner)) return NULL;
     char *value=NULL;
     if (graph && ap_ticket && IsClipboardFormatAvailable(ap_ticket)) value=ap_read_text(ap_ticket,'G');
     if (!value) {
         if (IsClipboardFormatAvailable(CF_HDROP)) value=ap_read_paths(GetClipboardData(CF_HDROP));
+        else if (graph && ap_picture_format()) value=_strdup("I");
         else if (IsClipboardFormatAvailable(CF_UNICODETEXT)) value=ap_read_text(CF_UNICODETEXT,'T');
     }
     CloseClipboard();

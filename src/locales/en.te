@@ -2077,7 +2077,10 @@ fn addBundledExtensions(messages: &mut Map<string, string>) {
     messages.set("Выделить всё", "Select all");
     messages.set("Управление графом", "Graph controls");
     messages.set("Выбрать несколько нод", "Select multiple nodes");
-    messages.set("Shift + клик", "Shift + click");
+    messages.set(" или Shift + клик", " or Shift + click");
+    messages.set("Выделить цепочку", "Select a chain");
+    messages.set(" + Shift + клик", " + Shift + click");
+    messages.set("Инвертировать выделение", "Toggle nodes in box");
     messages.set("Выделить область", "Select an area");
     messages.set("Рамка мышью", "Drag on the canvas");
     messages.set("Добавить к выделению", "Add to selection");
@@ -2095,5 +2098,10 @@ fn addBundledExtensions(messages: &mut Map<string, string>) {
     messages.set("Копировать / вставить", "Copy / paste");
     messages.set("Только файлы", "Files only");
     messages.set("Перетащите файлы на холст. Чтобы забрать кадр, потяните ноду за край окна или перетащите превью при масштабе «Вписать».", "Drop files onto the canvas. To take a frame out, drag a node outside the window or drag its preview at Fit zoom.");
+    messages.set("Не удалось прочитать изображение из буфера", "Could not read the clipboard image");
+    messages.set("Не удалось скопировать превью", "Could not copy the preview");
+    messages.set("Копировать превью", "Copy preview");
+    messages.set("Копирование превью…", "Copying preview…");
+    messages.set("Превью скопировано", "Preview copied");
     messages.set("Коэффициент", "Factor");
 }

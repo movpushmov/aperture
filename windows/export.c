@@ -1,6 +1,8 @@
 // Consume only our own interleaved RGB strip and the same ICC as the TIFF.
 // Write to the private export directory before the atomic publish in Teyra.
 #include <stdint.h>
+#include <stdlib.h>
+#include "../src/native/transfer.h"
 #include <stdio.h>
 #include <setjmp.h>
 #include <png.h>
@@ -54,10 +56,14 @@ static int png_rgb(FILE *fp, uint8_t *pixels, int w, int h, int depth, uint8_t *
 #define EXPORT __declspec(dllexport)
 #define DEST wchar_t
 #define open_output(p) _wfopen(p,L"wb")
+#define open_source(p) _wfopen(p,L"rb")
+#define new_picture(p) _wfopen(p,L"wbx")
 #else
 #define EXPORT
 #define DEST char
 #define open_output(p) fopen(p,"wb")
+#define open_source(p) fopen(p,"rb")
+#define new_picture(p) fopen(p,"wbx")
 #endif
 EXPORT int ap_export(const DEST *dest, uint8_t *data, int size, int w,
                                    int h, int depth, int jpeg, int profileSize) {
@@ -69,4 +75,33 @@ EXPORT int ap_export(const DEST *dest, uint8_t *data, int size, int w,
     int ok=jpeg ? jpeg_rgb(fp,data+pixels,w,h,data+152,profileSize)
                 : png_rgb(fp,data+pixels,w,h,depth,data+152,profileSize);
     return fclose(fp)==0 && ok;
+}
+
+// Worker-only. Normalize a clipboard PNG to straight RGBA, bounded before
+// allocating the raster. Width and height are little endian on desktop hosts.
+EXPORT int ap_decode_png(const DEST *input,const DEST *output) {
+    FILE *file=open_source(input);
+    if (!file) return 0;
+    png_image image={.version=PNG_IMAGE_VERSION};
+    int ok=0;
+    uint8_t *pixels=NULL;
+    if (png_image_begin_read_from_stdio(&image,file) && image.width>0 && image.height>0 &&
+        image.width<=AP_PICTURE_EDGE && image.height<=AP_PICTURE_EDGE &&
+        image.width*image.height<=AP_PICTURE_PIXELS) {
+        image.format=PNG_FORMAT_RGBA;
+        const uint32_t dimensions[]={image.width,image.height};
+        const size_t bytes=PNG_IMAGE_SIZE(image);
+        pixels=malloc(bytes);
+        if (pixels && png_image_finish_read(&image,NULL,pixels,0,NULL)) {
+            FILE *target=new_picture(output);
+            if (target) {
+                ok=fwrite(dimensions,1,8,target)==8 && fwrite(pixels,1,bytes,target)==bytes;
+                if (fclose(target)) ok=0;
+            }
+        }
+    }
+    free(pixels);
+    png_image_free(&image);
+    fclose(file);
+    return ok;
 }

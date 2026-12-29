@@ -25,3 +25,16 @@ export unsafe fn encodeRgb(root: &string, output: &string, format: &string, data
         format == "JPEG" ? 1 : 0, profileSize) != 1 { return Err(tr("Не удалось записать ") + format); }
     return Ok(null);
 }
+
+import native fn decodeClipboard(source: Pointer, dest: Pointer): int from "libaperture_export.so" as "ap_decode_png";
+
+export fn decodeClipboardPicture(input: &string, output: &string): Result<null, string> {
+    const source = utf8(input)?.address();
+    defer { unsafe free(unsafe fromAddress(source)); }
+    const target = utf8(output)?.address();
+    defer { unsafe free(unsafe fromAddress(target)); }
+    if unsafe decodeClipboard(unsafe fromAddress(source), unsafe fromAddress(target)) != 1 {
+        return Err(tr("Не удалось прочитать изображение из буфера"));
+    }
+    return Ok(null);
+}

@@ -17,6 +17,8 @@ static void ap_platform_poll(void);
 static char *ap_platform_read(bool graph);
 static bool ap_platform_write(const char *files,const char *marker,const char *label);
 static bool ap_platform_drag(const char *files);
+static bool ap_capture_image(const char *path);
+static bool ap_publish_image(const char *path);
 
 typedef struct {
     SDL_WindowID window;
@@ -167,6 +169,8 @@ API const char *ap_transfer(int command,const char *files,const char *marker,con
         if (!files || !marker || !label || (!*files && !*marker) ||
             strlen(files)>=AP_TRANSFER_BYTES-1 || strlen(marker)>128 || strlen(label)>=AP_TRANSFER_BYTES-1) return "!";
         return ap_platform_write(files,marker,label)?"+":"!";
+    case AP_CAPTURE_IMAGE: return files && *files && ap_capture_image(files)?"+":"!";
+    case AP_PUBLISH_IMAGE: return files && *files && ap_publish_image(files)?"+":"!";
     case AP_DRAG:
         return files && *files && strlen(files)<AP_TRANSFER_BYTES-1 && ap_platform_drag(files)?"+":"!";
     default: return "!";
