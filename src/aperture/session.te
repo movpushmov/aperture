@@ -45,7 +45,7 @@ import {ToolDemo, makeToolDemo} from "./demo";
 import {GraphReport, GraphResult, graphResult, mergeGraphReports, retainedAfterEdits, retainedResults} from "./evaluate";
 import {SourceInput, SourceScan, scanSources, orderChannels, canStack, suggestedComposition, withSources} from "./sources";
 import {Socket, Link} from "./wiring";
-import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
+import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeight, cardWidth, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
     ProcessingGraph, arrangeGraph, blankGraph, blankProject, connectGraph, disconnectGraph, graphInput, groupMembers, parameterValues, stepSettings,
     maskResult, producesMask, requiresMask, defaultExposedStep, stepLabel, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
     removeGraphNodes, structuralSelection, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
@@ -152,6 +152,21 @@ export struct GridDots {
 }
 
 import {SheetLayer, releaseLayer} from "./sheet-backdrop";
+// Only the opaque ticket leaves the process. Keeping the snapshot here
+// also lets users copy between projects without serializing plug-in state.
+export struct GraphClipboard {
+    ticket: string = "";
+    fragment: GraphFragment | null = null;
+    epoch: int = -1;
+    count: int = 0;
+    anchor: UiPoint | null = null;
+}
+
+export struct GraphPlacement {
+    point: UiPoint;
+    view: GraphNavigation;
+}
+
 export struct GraphWorkspace {
     transport: Shared<GraphTransport> = share(new GraphTransport {});
     backdrop: Shared<SheetLayer> = share(new SheetLayer {});
@@ -194,6 +209,11 @@ export struct GraphWorkspace {
     edits: Shared<GraphHistory> = share(new GraphHistory {});
     spaceHeld: Shared<bool> = share(false);
     clipboardEpoch: Shared<int> = share(0);
+    copied: Shared<GraphClipboard> = share(new GraphClipboard {});
+    exchangeHandle: Shared<u64> = share(u64(0));
+    dropHover: Store<bool> = store(false);
+    fileDrag: Shared<UiPoint | null> = share<UiPoint | null>(null);
+    placement: Store<GraphPlacement | null> = store<GraphPlacement | null>(null);
     link: Store<Link>;
     picker: Store<Socket>;
     listOffset: Store<float>;
@@ -545,6 +565,8 @@ fn resetGraphPresentation(session: &GraphWorkspace) {
 }
 
 export fn resetGraph(session: &GraphWorkspace) {
+    session.placement.value = null;
+    session.dropHover.value = false;
     write(session.edits, edits => { edits = new GraphHistory {}; });
     write(session.clipboardEpoch, epoch => { epoch += 1; });
     resetDocumentTasks(session);
@@ -2156,13 +2178,29 @@ fn applySource(session: &GraphWorkspace, path: &string, frame: int | null, trans
 }
 
 export fn installSources(session: &GraphWorkspace, inputs: &SourceInput[], compose: bool, replaceId: int = 0, stack: bool = false): Result<null, string> {
-    const graph = withSources(activeGraph(session), inputs, compose, replaceId, compose ? session.referenceChannel.value : "", stack)?;
+    let graph = withSources(activeGraph(session), inputs, compose, replaceId, compose ? session.referenceChannel.value : "", stack)?;
+    const at = session.placement.peek();
+    session.placement.value = null;
+    let added: int[] = [];
     if replaceId != 0 { invalidate(session, graph, replaceId); }
     else {
         cancelGraphRun(session);
-        session.nav.value = new GraphNavigation {};
+        const first = graph.nodes.length - inputs.length - (compose ? 2 : 0);
+        if at != null && first > 0 {
+            let rows: int[] = [];
+            for (let i = first; i < graph.nodes.length; i += 1) {
+                rows.push(i);
+                if graph.nodes[i].id != graph.selected { added.push(graph.nodes[i].id); }
+            }
+            added.push(graph.selected);
+            const delta = translation(graph, rows, at.point.x - cardWidth * 0.5 - graph.nodes[first].x,
+                at.point.y - cardHeight * 0.5 - graph.nodes[first].y - 112.0 * float(inputs.length - 1));
+            translate(graph, rows, delta);
+            session.nav.value = clone(at.view);
+        } else { session.nav.value = new GraphNavigation {}; }
     }
     publishGraph(session, graph, true);
+    if added.length > 1 && !stack { session.selection.value = added; }
     session.channels.value = [];
     session.retryFrame.value = null;
     session.modal.value = "";
@@ -2190,7 +2228,8 @@ export fn cancelSourceScan(session: &GraphWorkspace) {
 // Keep the entire selection pending until every ambiguous HDU has been
 // resolved. Dismissing a picker leaves the current project untouched.
 export fn openGraphSources(session: &GraphWorkspace, paths: &string[], transfer: bool, replaceId: int,
-    previous: SourceInput[]): Result<null, string> {
+    previous: SourceInput[], at: GraphPlacement | null = null): Result<null, string> {
+    session.placement.value = at;
     const single = transfer || applyingTemplate(session) || replaceId != 0;
     if single && paths.length + previous.length != 1 { return Err(tr("Выберите один кадр")); }
     if paths.length + previous.length > maximumGraphNodes { return Err(tr("Слишком много кадров")); }
@@ -2280,7 +2319,7 @@ export fn acceptFrames(session: &GraphWorkspace, at: int): Result<null, string> 
     for (let i = 0; i < picker.frames.length; i += 1) {
         if at < 0 || i == at { picked.pushMove(new SourceInput {path: picker.path, frame: clone(picker.frames[i])}); }
     }
-    return openGraphSources(session, picker.remaining, picker.transfer, picker.replaceId, picked);
+    return openGraphSources(session, picker.remaining, picker.transfer, picker.replaceId, picked, session.placement.peek());
 }
 
 export fn openGraphSource(session: &GraphWorkspace, path: &string, transfer: bool = false): Result<null, string> =>

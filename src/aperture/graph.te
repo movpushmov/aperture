@@ -958,10 +958,13 @@ export fn removeGraphNodes(graph: &mut ProcessingGraph, ids: &int[]): bool {
 
 export fn expandedCard(node: &GraphNode): bool => namedInputs(node.kind) || outputCount(node) > 1;
 
+export const cardWidth = 174.0;
+export const cardHeight = 108.0;
+
 export fn cardHeightFor(node: &GraphNode): float {
     if isImage(node) { return 198.0; }
     if node.kind == "snr" { return 50.0 + float(node.slots) * 26.0; }
-    return namedInputs(node.kind) ? 50.0 + float(inputPorts(node).length) * 26.0 : 108.0;
+    return namedInputs(node.kind) ? 50.0 + float(inputPorts(node).length) * 26.0 : cardHeight;
 }
 
 export fn arrangeGraph(graph: &mut ProcessingGraph): Result<null, string> {

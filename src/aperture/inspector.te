@@ -1,5 +1,6 @@
 import {frameSlider, SliderSample} from "./slider";
 import {tr} from "../localization";
+import {stfLabel} from "./graph-keys";
 import {nodeLabel, stepTitle} from "./graph";
 import {signalIndex, signalTools, signalValue} from "./signal_tools";
 import {numberText, intensityText} from "./values";
@@ -10,7 +11,10 @@ import {floor, min, max, round} from "std/math";
 import {toneTool} from "./tone-map";
 import {tonePanel, previewDistribution} from "./tone-panel";
 import {toneBins} from "./tone-histogram";
-import {clone, read} from "std/memory";
+import {clone, read, write} from "std/memory";
+import {status, selectedIds} from "./session";
+import {containsId} from "./graph-selection";
+import {dragFiles} from "./clipboard";
 import {toString} from "std/text";
 import {moveParameterWindow, parameterFrame, parameterWidth, parameterLimit, parameterRowsHeight,
     fitParameterRows, noteParameterBounds} from "./parameter-window";
@@ -48,12 +52,37 @@ fn zoomed(image: &GraphThumbnail, canvas: &Canvas, nav: &PreviewNav): Result<nul
     return withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => raster.draw(area));
 }
 
-fn interactivePreview(session: &GraphWorkspace, image: &GraphThumbnail, key: u64, width: float, height: float, title: &string): Node {
+// The fitted preview can be handed to a file manager. At magnification
+// the same gesture remains reserved for panning the pixels.
+fn dragPreview(session: &GraphWorkspace, id: int, event: &Event): bool {
+    if event.kind == EventKind.PointerUp || event.kind == EventKind.PointerCancel {
+        write(session.fileDrag, anchor => { anchor = null; });
+        return false;
+    }
+    if id == 0 || session.previewNav.peek().factor > 1.0 || event.kind == EventKind.Scroll { return false; }
+    if event.kind == EventKind.PointerDown && event.code == 0 {
+        write(session.fileDrag, anchor => { anchor = new UiPoint {x: event.x, y: event.y}; });
+        return true;
+    }
+    if event.kind != EventKind.PointerMove { return false; }
+    const start = read(session.fileDrag, anchor => clone(anchor));
+    if start == null { return false; }
+    const dx = event.x - start.x;
+    const dy = event.y - start.y;
+    if dx * dx + dy * dy < 25.0 { return true; }
+    write(session.fileDrag, anchor => { anchor = null; });
+    const ids = selectedIds(session);
+    status(session, dragFiles(session, containsId(ids, id) ? ids : [id]));
+    return true;
+}
+
+fn interactivePreview(session: &GraphWorkspace, image: &GraphThumbnail, key: u64, width: float, height: float, title: &string,
+    fileId: int = 0): Node {
     const current = clone(image);
     const target = clone(session);
     return (new Column {width: width, height: height, radius: 14.0, overflow: Overflow.Hidden, background: paper,
         children: [(new Custom {key: key, label: title, width: width, height: height, capturePointer: true,
-            handle: (event, canvas) => zoomGesture(target, current, event, canvas, true),
+            handle: (event, canvas) => dragPreview(target, fileId, event) || zoomGesture(target, current, event, canvas, true),
             drawResult: canvas => {
                 zoomed(current, canvas, target.previewNav.peek())?;
                 roundPhoto(canvas.x, canvas.y, canvas.width, canvas.height, 14.0, surface);
@@ -64,8 +93,8 @@ fn interactivePreview(session: &GraphWorkspace, image: &GraphThumbnail, key: u64
 fn previewControls(session: &GraphWorkspace, width: float): Node {
     const target = clone(session);
     const compact = width < 290.0;
-    const cell = compact ? 50.0 : 104.0;
-    return bar([previewAction(692010, compact ? "STF" : "STF · Ctrl+A", cell, () => toggleStf(target), session.stf.value),
+    const cell = compact ? 50.0 : stfLabel.length > 12 ? 136.0 : 104.0;
+    return bar([previewAction(692010, compact ? "STF" : stfLabel, cell, () => toggleStf(target), session.stf.value),
         (new Custom {key: 692012, label: tr("Масштаб"), width: width - cell - 84.0, height: 18.0,
             draw: c => {
                 const zoom = target.previewNav.peek().factor;
@@ -266,7 +295,8 @@ fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, 
         const showHistogram = editing && node.kind == "stretch";
         const compactPlot = height < 510.0;
         const extra = showHistogram ? (compactPlot ? 52.0 : 90.0) : 0.0;
-        rows.pushMove(interactivePreview(session, output, 610219, width, photoHeight(width, height, output, extra), nodeLabel(node)));
+        rows.pushMove(interactivePreview(session, output, 610219, width, photoHeight(width, height, output, extra), nodeLabel(node),
+            hasDraft || updating ? 0 : id));
         const imageType = producesMask(node) ? tr("Маска") : output.info.channels == 3 ? "RGB" : tr("Моно");
         const size = toString(output.info.sourceWidth) + " × " + toString(output.info.sourceHeight);
         const state = updating ? tr("Обновление…") : hasDraft ? tr("Быстрое превью") : "";

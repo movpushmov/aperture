@@ -1,6 +1,7 @@
 import {tr} from "../localization";
 import {SelectionMode, containsId, selectionIndices, boxBetween, crosses} from "./graph-selection";
-import {chooseNodes, extendSelection, selectedIds, duplicateSelection, moveSelection, status} from "./session";
+import {GraphPlacement, chooseNodes, extendSelection, selectedIds, duplicateSelection, moveSelection, status} from "./session";
+import {dragFiles} from "./clipboard";
 import {nodeLabel, stepUsesAmount, transformTitle} from "./graph";
 import {CanvasIndex, Diagram, occupiedPort, visibleResultRows, updateCanvasIndex} from "./canvas-index";
 import {Preferences} from "./studio_state";
@@ -26,8 +27,7 @@ import {elapsedMillis, nodeSelectMillis, processingWave, smoothStep, translucent
 import {ImageView} from "std/ui/image";
 import {GridDots, CanvasScene, SceneCard, SceneWire, selectLane, cutGraphInput, GraphCompare, GraphDrag, GraphNavigation, GraphWorkspace, activeGraph, fromGraph, cachedThumbnail, previewAnchor, assignCompare, rewireGraph, selectGraphNode, openGraphParameters, dismissGraphParameters} from "./session";
 
-const cardWidth = 174.0;
-const cardHeight = 108.0;
+import {cardWidth, cardHeight} from "./graph";
 const centerInsetX = 32.0;
 const centerInsetY = -8.0;
 const gridDot: u32 = 0xff2a2c32;
@@ -1094,7 +1094,7 @@ fn finishLink(session: &GraphWorkspace, from: &Socket, to: &Socket) {
 
 fn pressSocket(session: &GraphWorkspace, event: &Event, site: Socket) {
     const link = session.link.value;
-    const contextual = event.code != 0 || (event.flags & Modifier.Control) != 0;
+    const contextual = contextPress(event);
     if link.start.id != 0 {
         if contextual { cancelLink(session); }
         else { finishLink(session, link.start, site); }
@@ -1335,6 +1335,28 @@ fn pointerView(session: &GraphWorkspace, canvas: &Canvas): ViewGeometry {
     };
 }
 
+// Bind the destination to the transform the user saw, including an
+// in-flight fit animation. Opening an HDU picker must not change the spot.
+export fn placementAt(session: &GraphWorkspace, x: float, y: float): GraphPlacement | null {
+    const canvas = read(session.lastCanvas, last => clone(last));
+    if canvas == null || x < canvas.x || x >= canvas.x + canvas.width ||
+        y < canvas.y || y >= canvas.y + canvas.height ||
+        fromGraph<bool>(session, graph => graph.nodes.length == 0) { return null; }
+    const view = pointerView(session, canvas);
+    const middleX = canvas.x + canvas.width * 0.5 + centerInsetX;
+    const middleY = canvas.y + canvas.height * 0.5 + centerInsetY;
+    return new GraphPlacement {
+        point: new UiPoint {x: (x - view.originX) / view.scale, y: (y - view.originY) / view.scale},
+        view: new GraphNavigation {zoom: view.scale, fold: view.fold, centerX: (middleX - view.originX) / view.scale,
+            centerY: (middleY - view.originY) / view.scale}
+    };
+}
+
+export fn pastePlacement(session: &GraphWorkspace): GraphPlacement | null {
+    const at = viewportPointerLocation(session.pointer);
+    return at == null ? null : placementAt(session, at.x, at.y);
+}
+
 fn scrollGraphZoom(session: &GraphWorkspace, pointer: &ViewportPointer, canvas: &Canvas, factor: float) {
     const view = pointerView(session, canvas);
     const nav = session.nav.peek();
@@ -1492,6 +1514,15 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
     let movement = read(session.drag, drag => clone(drag));
     if movement.mode == "" { return false; }
     if movement.mode == "box" { moveBox(session, event, canvas, movement); return true; }
+    // A drag inside the editor always moves cards. Only hand off to the OS
+    // after crossing the actual window edge, never over the inspector.
+    if movement.mode == "node" && !movement.copy && event.kind == EventKind.PointerMove &&
+        event.width > 0.0 && event.height > 0.0 &&
+        (event.x < 0.0 || event.x >= event.width || event.y < 0.0 || event.y >= event.height) {
+        cancelGraphDrag(session);
+        status(session, dragFiles(session, selectedIds(session)));
+        return true;
+    }
     const dx = event.x - movement.startX;
     const dy = event.y - movement.startY;
     if isFinite(dx) && isFinite(dy) && (movement.active || absFloat(dx) > 1.0 || absFloat(dy) > 1.0) {
@@ -1551,11 +1582,25 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
 
 import {nameSheet, SheetLayer, releaseLayer, sheetLayer} from "./sheet-backdrop";
 
+export fn dropFeedback(canvas: &Canvas) {
+    if canvas.width < 70.0 || canvas.height < 50.0 { return; }
+    strokeRect(canvas.x + 6.0, canvas.y + 6.0, canvas.width - 12.0, canvas.height - 12.0, 14.0, 2.0, accent);
+    const title = tr("Отпустите файлы, чтобы добавить");
+    const width = min(canvas.width - 36.0, textWidth(title, 13.0, 0) + 32.0);
+    const x = canvas.x + (canvas.width - width) * 0.5;
+    const y = canvas.y + 18.0;
+    rect(x, y, width, 36.0, 11.0, surface);
+    strokeRect(x, y, width, 36.0, 11.0, 1.0, accent);
+    styledText(title, x + 10.0, y + 10.0, width - 20.0, 13.0, accent, 0, 1, Align.Center);
+}
+
 fn graphBehindSheet(s: &GraphWorkspace, area: &Canvas, scale: float): Result<null, string> {
     const modal = s.modal.peek();
     if !nameSheet(modal) {
         releaseLayer(s.backdrop);
-        return drawGraph(s, area);
+        drawGraph(s, area)?;
+        if s.dropHover.peek() { dropFeedback(area); }
+        return Ok(null);
     }
     const now = monotonicNanos();
     const link = s.link.peek();
@@ -1585,6 +1630,7 @@ export fn graphCanvas(session: &GraphWorkspace, pointer: &ViewportPointer, width
     reportFailure(session.compare.inspect(_ => {}));
     reportFailure(session.studio.rangeStart.inspect(_ => {}));
     reportFailure(session.selection.inspect(_ => {}));
+    reportFailure(session.dropHover.inspect(_ => {}));
     reportFailure(session.foldOffsets.inspect(_ => {}));
     return (new Custom {key: 610100, label: tr("Граф обработки"), width: width, height: height,
         capturePointer: true, drawResult: canvas => withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => graphBehindSheet(target, canvas, scale)),

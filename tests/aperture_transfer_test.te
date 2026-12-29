@@ -1,0 +1,76 @@
+import {expect} from "std/testing";
+import {Event, EventKind, Modifier} from "std/ui";
+import {GraphKey, graphKey} from "../src/aperture/graph-keys";
+import {decodePaths, decodeDrop, regularFiles} from "../src/aperture/transfer-paths";
+
+fn key(code: int, flags: int, focus: u64 = 610100): Event => new Event {
+    kind: EventKind.KeyDown, key: focus, code: code, flags: flags, text: "", x: 0.0, y: 0.0,
+    width: 1024.0, height: 768.0, scale: 1.0, seconds: 0.0, selectionAnchor: 0, selectionFocus: 0
+};
+
+test "Graph accelerators use platform keys, protect text input and ignore composing and repeat-up events" {
+    const platforms = [Modifier.Control, Modifier.Meta];
+    for (let i = 0; i < platforms.length; i += 1) {
+        const p = platforms[i];
+        const codes = [65, 67, 86, 88, 68, 90];
+        const keys = [GraphKey.SelectAll, GraphKey.Copy, GraphKey.Paste, GraphKey.Cut, GraphKey.Duplicate, GraphKey.Undo];
+        for (let j = 0; j < codes.length; j += 1) {
+            expect(graphKey(key(codes[j], p), p) == keys[j]).toBe(true);
+            expect(graphKey(key(codes[j], p, 627707), p) == GraphKey.None).toBe(true);
+            expect(graphKey(key(codes[j], p | Modifier.Composing), p) == GraphKey.None).toBe(true);
+        }
+        expect(graphKey(key(86, p, 610137), p) == GraphKey.Paste).toBe(true);
+        expect(graphKey(key(86, p | Modifier.Shift, 0), p) == GraphKey.PasteFiles).toBe(true);
+        expect(graphKey(key(67, p | Modifier.Shift), p) == GraphKey.CopyFiles).toBe(true);
+        expect(graphKey(key(65, p | Modifier.Shift), p) == GraphKey.Stretch).toBe(true);
+        expect(graphKey(key(90, p | Modifier.Shift), p) == GraphKey.Redo).toBe(true);
+        expect(graphKey(key(46, 0), p) == GraphKey.Remove).toBe(true);
+        expect(graphKey(key(8, 0), p) == GraphKey.Remove).toBe(true);
+        expect(graphKey(key(8, 0, 29344), p) == GraphKey.None).toBe(true);
+        expect(graphKey(key(37, Modifier.Shift), p) == GraphKey.Arrow).toBe(true);
+        let up = key(90, p);
+        up.kind = EventKind.KeyUp;
+        expect(graphKey(up, p) == GraphKey.None).toBe(true);
+    }
+}
+
+@cfg(os == "windows") {
+    const root = "C:\\";
+    const fileRoot = "file:///C:/";
+    const local = "file://localhost/C:/";
+} else {
+    const root = "/";
+    const fileRoot = "file:///";
+    const local = "file://localhost/";
+}
+
+test "Drop carries coordinates and paths preserve Unicode, plus, percent, comments, quotes and CRLF lists" {
+    const drop = decodeDrop("D42\n-12\nF" + root + "Луна+RGB 50%25.fits\n" + root + "星.xisf")?;
+    expect(drop.x).toBe(42);
+    expect(drop.y).toBe(-12);
+    const native = decodePaths(drop.payload)?;
+    expect(native.length).toBe(2);
+    expect(native[0]).toBe(root + "Луна+RGB 50%25.fits");
+    expect(native[1]).toBe(root + "星.xisf");
+    const uri = decodePaths("T# a comment\r\n" + fileRoot + "%D0%9B%D1%83%D0%BD%D0%B0+RGB%2050%25.fits\r\n" +
+        local + "%E6%98%9F.xisf\r\n\"" + root + "quoted path.fit\"\r\n")?;
+    expect(uri.length).toBe(3);
+    expect(uri[0]).toBe(root + "Луна+RGB 50%.fits");
+    expect(uri[1]).toBe(root + "星.xisf");
+    expect(uri[2]).toBe(root + "quoted path.fit");
+}
+
+test "No remote URL, malformed escape, extra records, directory or relative path is opened" {
+    const bad = ["F", "T", "T../sample.fit", "Thttps://example.invalid/f", "Tfile://elsewhere/x",
+        "T" + fileRoot + "%0D", "T" + fileRoot + "%00.fits", "T" + fileRoot + "%Fa", "T" + fileRoot + "%5",
+        "F" + root + "a\n", "T" + fileRoot + "a?b", "T" + root + "a\nrelative", "Gticket", "T\\\\host\\f"];
+    for (let i = 0; i < bad.length; i += 1) { expect(decodePaths(bad[i])).toBeErr(); }
+    expect(regularFiles("F" + root)).toBeErr();
+    expect(decodeDrop("D500\nno")).toBeErr();
+    expect(decodeDrop("Dfoo\n2\nF")).toBeErr();
+    let many = "F" + root + "a";
+    for (let i = 1; i < 512; i += 1) { many += "\n" + root + "a"; }
+    const limit = decodePaths(many)?;
+    expect(limit.length).toBe(512);
+    expect(decodePaths(many + "\n" + root + "a")).toBeErr();
+}

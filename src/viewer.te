@@ -30,7 +30,13 @@ import {Align, Button, Column, Dialog, EventKind, Justify, Modifier, Node, Overf
 import {WindowRestore, applyWindowPatch, reducedWindowMotion, restoreWindow} from "./desktop_window";
 import {FrameLayout, WindowFrame, fitRow, framedToolbar, startWindowFrame, watchWindowCreation} from "./window_frame";
 import {apertureName, projectExtension} from "./aperture/graph";
-import {cancelLink} from "./aperture/canvas";
+import {cancelGraphDrag, cancelLink, placementAt, pastePlacement} from "./aperture/canvas";
+import {beginExchange, endExchange, nextDrop, pastePayload, copyNodes, cutNodes} from "./aperture/clipboard";
+import {decodeDrop, regularFiles} from "./aperture/transfer-paths";
+import {GraphPlacement, openGraphSources} from "./aperture/session";
+import {GraphKey, graphKey} from "./aperture/graph-keys";
+import {chooseNodes, deleteSelection, duplicateSelection, historyStep, moveSelection, selectedIds, selectAllNodes,
+    status} from "./aperture/session";
 import {flushWindowDrag, stopWindowDrag} from "./aperture/parameter-window";
 import {GraphMenu, GraphWorkspace, dismissGraphParameters, autosave, chooseSaveGraph, graphFrameInterval, newGraphWorkspace, openGraphProject, openGraphSource,
     stopGraphWorkspace} from "./aperture/session";
@@ -2863,6 +2869,87 @@ else { fn shortcutKey(): int => Modifier.Control; }
 
 import {toggleStf} from "./aperture/session";
 import {ViewerShortcut, viewerShortcut} from "./viewer_shortcuts";
+fn acceptTransfer(viewer: &Viewer, payload: &string, at: &GraphPlacement | null): Result<null, string> {
+    const paths = regularFiles(payload)?;
+    if !viewer.graphVisible.peek() {
+        if paths.length == 1 && endsWith(paths[0], ".yasip-project") { return openSession(viewer, paths[0]); }
+        viewer.pendingFiles.value = paths;
+        openNextFiles(viewer);
+        return Ok(null);
+    }
+    const s = &viewer.graph;
+    if paths.length == 1 {
+        const path = paths[0];
+        const suffix = toLowerCase(path);
+        if isExtension(suffix) || endsWith(suffix, ".apack") || endsWith(suffix, ".aperture-node") {
+            // Dropping a package never grants trust or runs an installer.
+            reviewDelivery(s, loadDelivery(path)?);
+            return Ok(null);
+        }
+        if endsWith(suffix, ".agraph") { return openTemplate(s, path); }
+        if endsWith(suffix, projectExtension) || endsWith(suffix, ".aproj") || endsWith(suffix, ".zip") {
+            return openGraphProject(s, path);
+        }
+    }
+    return openGraphSources(s, paths, false, 0, [], clone(at));
+}
+
+fn pasteTransfer(viewer: &Viewer, filesOnly: bool): Result<null, string> {
+    const graph = viewer.graphVisible.peek();
+    const at = graph ? pastePlacement(viewer.graph) : null;
+    const payload = pastePayload(viewer.graph, filesOnly || !graph, at)?;
+    if payload == "" { return Ok(null); }
+    return acceptTransfer(viewer, payload, at);
+}
+
+fn exchangeStatus(viewer: &Viewer, result: Result<null, string>) {
+    match result {
+        Ok(_) => {},
+        Err(reason) => {
+            if viewer.graphVisible.peek() { viewer.graph.notice.value = reason; }
+            else { viewer.status.value = reason; }
+        },
+    };
+}
+
+fn transferKey(viewer: &Viewer, key: GraphKey): int {
+    if key == GraphKey.Copy || key == GraphKey.CopyFiles {
+        exchangeStatus(viewer, copyNodes(viewer.graph, key == GraphKey.CopyFiles));
+    } else if key == GraphKey.Cut {
+        exchangeStatus(viewer, cutNodes(viewer.graph));
+    } else if key == GraphKey.Paste || key == GraphKey.PasteFiles {
+        exchangeStatus(viewer, pasteTransfer(viewer, key == GraphKey.PasteFiles));
+    }
+    return WindowControl.Redraw;
+}
+
+fn acceptDrop(viewer: &Viewer, message: &string): Result<null, string> {
+    const drop = decodeDrop(message)?;
+    const at = viewer.graphVisible.peek() ? placementAt(viewer.graph, float(drop.x), float(drop.y)) : null;
+    return acceptTransfer(viewer, drop.payload, at);
+}
+
+fn pollDrop(viewer: &Viewer): bool {
+    const s = &viewer.graph;
+    const message = nextDrop(s);
+    if message == "" { return false; }
+    const graph = viewer.graphVisible.peek();
+    const free = (!graph || (s.modal.peek() == "" && s.studio.page.peek() == "" &&
+        s.menu.peek() == GraphMenu.Closed && s.studio.dropdown.peek() == 0)) &&
+        !hasPanel<FramePicker>(viewer.framePicker) && !hasPanel<StackForm>(viewer.stackForm) &&
+        !viewer.batch.visible.peek() && !viewer.documentsVisible.peek() && !pluginsVisible(viewer) &&
+        !processesVisible(viewer) && !viewer.historyVisible.peek();
+    s.dropHover.value = free && graph && message == "H";
+    if message == "H" || message == "L" { return true; }
+    if !free {
+        exchangeStatus(viewer, Err(tr("Закройте диалог перед добавлением файлов")));
+        return true;
+    }
+    if graph { cancelGraphDrag(s); cancelLink(s); }
+    exchangeStatus(viewer, acceptDrop(viewer, message));
+    return true;
+}
+
 fn mountViewer(viewer: &Viewer): Result<null, string> {
     const target = clone(viewer);
     const width = viewer.graphVisible.value ? 1440 : 1180;
@@ -2883,9 +2970,13 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
     const appliedLanguage = store(-1);
     const pointerPressed = share(false);
     watchWindowCreation(true);
-    defer { watchWindowCreation(false); }
+    defer { endExchange(viewer.graph); watchWindowCreation(false); }
     const result = window(tr(apertureName), width, height, event => {
-        if event.kind == EventKind.Started { viewer.windowFrame.value = startWindowFrame(); }
+        if event.kind == EventKind.Started {
+            viewer.windowFrame.value = startWindowFrame();
+            exchangeStatus(viewer, beginExchange(viewer.graph));
+        }
+        if event.kind == EventKind.Idle && pollDrop(viewer) { return WindowControl.Redraw; }
         const keyboard = event.kind == EventKind.KeyDown || event.kind == EventKind.AccessibilityFocus;
         if (keyboard || event.kind == EventKind.PointerDown) && keyboardFocus.peek() != keyboard {
             keyboardFocus.value = keyboard;
@@ -2948,8 +3039,14 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
             }
             observeWindowSize(viewer, event.width, event.height, event.scale);
         }
+        if (event.kind == EventKind.KeyUp && event.code == 32) ||
+            (event.kind == EventKind.Focus && event.key == 0 && event.code == 0) {
+            write(viewer.graph.spaceHeld, held => { held = false; });
+            if event.kind == EventKind.Focus { write(viewer.graph.fileDrag, anchor => { anchor = null; }); }
+        }
         const shortcut = viewerShortcut(event, shortcutKey());
-        const commands = shortcut != ViewerShortcut.None && !hasPanel<FramePicker>(viewer.framePicker) &&
+        const key = graphKey(event, shortcutKey());
+        const commands = (shortcut != ViewerShortcut.None || key != GraphKey.None) && !hasPanel<FramePicker>(viewer.framePicker) &&
             !hasPanel<StackForm>(viewer.stackForm) && !viewer.batch.visible.value;
         if commands && shortcut == ViewerShortcut.Documents {
             viewer.graph.menu.value = GraphMenu.Closed;
@@ -2958,7 +3055,32 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
         }
         if commands && !viewer.documentsVisible.value && !pluginsVisible(viewer) && !processesVisible(viewer) &&
             !viewer.historyVisible.value && (!viewer.graphVisible.value || viewer.graph.modal.value == "") {
+            if !viewer.graphVisible.value && (key == GraphKey.Paste || key == GraphKey.PasteFiles) {
+                return transferKey(viewer, key);
+            }
             const graphKeys = viewer.graphVisible.value && viewer.graph.studio.page.value == "";
+            const freeCanvas = graphKeys && viewer.graph.menu.peek() == GraphMenu.Closed && viewer.graph.studio.dropdown.peek() == 0;
+            if freeCanvas && shortcut == ViewerShortcut.Escape && cancelGraphDrag(viewer.graph) { return WindowControl.Redraw; }
+            if freeCanvas && key != GraphKey.None && key != GraphKey.Stretch {
+                const s = &viewer.graph;
+                if read(s.drag, drag => drag.mode != "") { return WindowControl.Redraw; }
+                if key == GraphKey.Pan {
+                    write(s.spaceHeld, held => { held = true; });
+                    return WindowControl.Redraw;
+                }
+                cancelLink(s);
+                if key == GraphKey.SelectAll { selectAllNodes(s); }
+                else if key == GraphKey.Remove { deleteSelection(s); }
+                else if key == GraphKey.Duplicate { status(s, duplicateSelection(s, 44.0, 44.0)); }
+                else if key == GraphKey.Undo || key == GraphKey.Redo { historyStep(s, key == GraphKey.Redo); }
+                else if key == GraphKey.Arrow {
+                    const step = (event.flags & Modifier.Shift) != 0 ? 10.0 : 1.0;
+                    moveSelection(s, selectedIds(s), event.code == 37 ? -step : event.code == 39 ? step : 0.0,
+                        event.code == 38 ? -step : event.code == 40 ? step : 0.0, true);
+                }
+                else { return transferKey(viewer, key); }
+                return WindowControl.Redraw;
+            }
             if graphKeys && shortcut == ViewerShortcut.Escape && viewer.graph.link.value.start.id != 0 {
                 cancelLink(viewer.graph);
                 return 1;
@@ -2968,11 +3090,16 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
                 dismissGraphParameters(viewer.graph);
                 return WindowControl.Redraw;
             }
-            if graphKeys && shortcut == ViewerShortcut.Stretch {
+            if freeCanvas && shortcut == ViewerShortcut.Escape && selectedIds(viewer.graph).length > 0 &&
+                (event.key == 0 || event.key == 610100) {
+                chooseNodes(viewer.graph, []);
+                return WindowControl.Redraw;
+            }
+            if freeCanvas && (shortcut == ViewerShortcut.Stretch || key == GraphKey.Stretch) {
                 // Let focused fields consume Select All before using the global shortcut.
-                if event.key != 0 {
+                if event.key != 0 && event.key != 610100 && event.key != 610137 {
                     match renderer.dispatch(event) {
-                        Ok(code) => { if code != WindowControl.None { return code; } },
+                        Ok(code) => { return code; },
                         Err(error) => { failure.value = error; return -1; },
                     };
                 }

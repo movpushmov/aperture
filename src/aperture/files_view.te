@@ -1,4 +1,6 @@
 import {tr} from "../localization";
+import {selectedIds, deleteSelection, duplicateSelection} from "./session";
+import {copyNodes, cutNodes} from "./clipboard";
 import {FrameLayout, fitRow, framedToolbar} from "../window_frame";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {resetEditor} from "std/ui/forms";
@@ -393,12 +395,14 @@ fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
     const target = clone(s);
     const selected = fileSelection(s, false);
     const id = selected.id;
-    const count = kind == "selection" ? match selectionSteps(s) { Ok(steps) => steps.length, Err(_) => 0 } : 0;
-    let rows = [
+    const multiple = selectedIds(s).length > 1;
+    const count = kind == "selection" && (!multiple || s.studio.rangeStart.peek() != 0) ?
+        match selectionSteps(s) { Ok(steps) => steps.length, Err(_) => 0 } : 0;
+    let rows: Node[] = multiple ? [] : [
         menuItem(660001, tr("Показать превью"), w, () => { target.modal.value = ""; target.historyVisible.value = false; }),
         menuItem(619030, tr("Параметры"), w, () => { target.modal.value = ""; openGraphParameters(target, id); }),
         menuItem(660002, tr("Экспорт изображения…"), w, () => startFile(target, "export-image"))];
-    if kind == "result" && fromGraph<bool>(s, graph => {
+    if !multiple && kind == "result" && fromGraph<bool>(s, graph => {
         const row = nodeIndex(graph, id);
         return row >= 0 && producesMask(graph.nodes[row]);
     }) {
@@ -427,9 +431,32 @@ fn graphSelectionMenu(s: &GraphWorkspace, kind: &string, w: float): Node[] {
                 assignCompare(target, id, false);
             }));
         }
-        rows.pushMove(menuItem(660004, tr("Точка сравнения A"), w, () => { target.modal.value = ""; assignCompare(target, id, true); }));
-        rows.pushMove(menuItem(660005, tr("Точка сравнения B"), w, () => { target.modal.value = ""; assignCompare(target, id, false); }));
+        if !multiple {
+            rows.pushMove(menuItem(660004, tr("Точка сравнения A"), w, () => { target.modal.value = ""; assignCompare(target, id, true); }));
+            rows.pushMove(menuItem(660005, tr("Точка сравнения B"), w, () => { target.modal.value = ""; assignCompare(target, id, false); }));
+        }
     }
+    if rows.length > 0 { rows.pushMove(rule(w)); }
+    rows.pushMove(menuItem(660126, tr("Копировать"), w, () => {
+        target.modal.value = "";
+        status(target, copyNodes(target, false));
+    }));
+    rows.pushMove(menuItem(660127, tr("Копировать файлы"), w, () => {
+        target.modal.value = "";
+        status(target, copyNodes(target, true));
+    }));
+    rows.pushMove(menuItem(660128, tr("Вырезать"), w, () => {
+        target.modal.value = "";
+        status(target, cutNodes(target));
+    }));
+    rows.pushMove(menuItem(660129, tr("Дублировать"), w, () => {
+        target.modal.value = "";
+        status(target, duplicateSelection(target, 44.0, 44.0));
+    }));
+    rows.pushMove(menuItem(660130, tr("Удалить"), w, () => {
+        target.modal.value = "";
+        deleteSelection(target);
+    }));
     return rows;
 }
 
@@ -609,6 +636,11 @@ export fn fileDialog(s: &GraphWorkspace, kind: &string, available: float, scale:
     };
     const cancel = (new Button {key: 660000, value: tr("Отмена"), width: 80.0, height: 36.0, size: 14.0,
         radius: 10.0, padding: 6.0, color: secondary, background: u32(0), align: Align.Center, onClick: clone(dismiss)}).render();
+    if kind == "remove-selection" {
+        return [caption(tr("Удалить вместе с операцией?"), 17.0, ink, true, 2),
+            caption(tr("Результат связан с операцией. Она и все её выходы тоже будут удалены. Исходные файлы останутся на диске."), 14.0, secondary, false, 4),
+            bar([spacer(), cancel, action(660131, tr("Удалить"), 112.0, () => deleteSelection(target, true), true)], 8.0)];
+    }
     if kind == "import-graph" || kind == "apply-graph" {
         return graphImportDialog(s, kind, available, cancel, dismiss);
     }

@@ -1,0 +1,170 @@
+import {FileKind, metadata, canonicalize} from "std/fs";
+import {Map} from "std/maps";
+import {absFloat} from "std/math";
+import {clone, read, write} from "std/memory";
+import {TextBuilder, includes, slice, startsWith, toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {UiPoint} from "std/ui";
+import {tr} from "../localization";
+import {GraphNode, nodeLabel, ProcessingGraph, shownLane} from "./graph";
+import {GraphReport, graphResult} from "./evaluate";
+import {fragmentCenter, idSet} from "./graph-selection";
+import {GraphWorkspace, GraphClipboard, GraphPlacement, fragmentOfSelection, fromGraph,
+    insertFragment, selectedIds, deleteSelection} from "./session";
+import {exchange, exchangeHandle, stopTransfer, startTransfer, pollTransfer, readTransfer,
+    writeTransfer, readFiles, dragTransfer, transferLimit} from "./transfer-native";
+
+fn handle(session: &GraphWorkspace): u64 => read(session.exchangeHandle, value => value);
+
+export fn beginExchange(session: &GraphWorkspace): Result<null, string> {
+    const address = exchangeHandle()?;
+    write(session.exchangeHandle, current => { current = address; });
+    if exchange(address, startTransfer)? != "+" { return Err(tr("Не удалось включить перетаскивание файлов")); }
+    return Ok(null);
+}
+
+export fn endExchange(session: &GraphWorkspace) {
+    const ignored = exchange(handle(session), stopTransfer);
+    write(session.exchangeHandle, current => { current = 0; });
+}
+
+export fn nextDrop(session: &GraphWorkspace): string =>
+    match exchange(handle(session), pollTransfer) { Ok(payload) => payload, Err(_) => "" };
+
+export struct TransferFiles {
+    paths: string = "";
+    label: string = "";
+    count: int = 0;
+}
+
+fn readyPath(node: &GraphNode, report: &GraphReport | null): string {
+    if node.kind == "source" { return node.path; }
+    const result = graphResult(report, node.id, shownLane(node));
+    return result?.artifact?.path ?? "";
+}
+
+fn availableFile(path: &string): string {
+    if path == "" || includes(path, "\n") || includes(path, "\r") || includes(path, "\u0000") { return ""; }
+    const info = match metadata(path) { Ok(entry) => entry, Err(_) => null };
+    if info == null || info.kind != FileKind.File { return ""; }
+    return match canonicalize(path) { Ok(name) => name, Err(_) => "" };
+}
+
+// Resolve metadata only on an explicit user action. An uncomputed operation
+// is still a valid graph copy. Never run processing or encode a preview here.
+export fn filesFor(graph: &ProcessingGraph, report: &GraphReport | null, ids: &int[]): TransferFiles {
+    const chosen = idSet(ids);
+    let seen = Map<string, bool>.make();
+    let paths = TextBuilder.make();
+    let labels = TextBuilder.make();
+    let count = 0;
+    let names = 0;
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = &graph.nodes[i];
+        if !chosen.has(node.id) { continue; }
+        if names > 0 { labels.append("\n"); }
+        labels.append(nodeLabel(node));
+        names += 1;
+        const path = availableFile(readyPath(node, report));
+        if path == "" || seen.has(path) { continue; }
+        seen.set(path, true);
+        if count > 0 { paths.append("\n"); }
+        paths.append(path);
+        count += 1;
+    }
+    return new TransferFiles {paths: paths.finish(), label: labels.finish(), count: count};
+}
+
+fn resolveFiles(session: &GraphWorkspace, ids: &int[]): TransferFiles {
+    const report = clone(session.report);
+    return fromGraph<TransferFiles>(session, graph =>
+        match report.readWith<ProcessingGraph, TransferFiles>(graph, (rows, data) => filesFor(data, rows, ids)) {
+            Ok(files) => files, Err(reason) => { panic(reason); },
+        });
+}
+
+fn epoch(session: &GraphWorkspace): int => read(session.clipboardEpoch, revision => revision);
+
+fn writeFiles(session: &GraphWorkspace, files: &TransferFiles, ticket: &string, drag: bool): Result<null, string> {
+    if files.count == 0 && ticket == "" { return Err(tr("Выберите исходник или готовый результат")); }
+    if files.paths.length + files.label.length >= transferLimit { return Err(tr("Слишком много кадров")); }
+    if exchange(handle(session), drag ? dragTransfer : writeTransfer, files.paths, ticket, files.label)? != "+" {
+        return Err(drag ? tr("Не удалось начать перетаскивание") : tr("Буфер обмена недоступен"));
+    }
+    return Ok(null);
+}
+
+export fn dragFiles(session: &GraphWorkspace, ids: &int[]): Result<null, string> =>
+    writeFiles(session, resolveFiles(session, ids), "", true);
+
+export fn copyNodes(session: &GraphWorkspace, filesOnly: bool): Result<null, string> {
+    const ids = selectedIds(session);
+    if ids.length == 0 { return Err(tr("Выберите ноды")); }
+    const files = resolveFiles(session, ids);
+    let next = new GraphClipboard {};
+    if !filesOnly {
+        next.fragment = fragmentOfSelection(session)?;
+        next.ticket = "aperture-" + toString(monotonicNanos());
+        next.epoch = epoch(session);
+    }
+    // Commit the private snapshot only once the OS has accepted the copy.
+    writeFiles(session, files, next.ticket, false)?;
+    write(session.copied, previous => { previous = clone(next); });
+    session.notice.value = filesOnly ? tr("Скопировано файлов") + " · " + toString(files.count) :
+        tr("Скопировано нод") + " · " + toString(ids.length);
+    return Ok(null);
+}
+
+export fn cutNodes(session: &GraphWorkspace): Result<null, string> {
+    copyNodes(session, false)?;
+    deleteSelection(session);
+    const after = epoch(session);
+    write(session.copied, copied => { copied.epoch = after; });
+    return Ok(null);
+}
+
+fn sameAnchor(old: &UiPoint | null, current: &UiPoint | null): bool {
+    if old == null || current == null { return old == null && current == null; }
+    return absFloat(old.x - current.x) < 1.0 && absFloat(old.y - current.y) < 1.0;
+}
+
+// Accept the graph marker only if we issued it. An unrelated instance or
+// an editor restart falls back to the native file/URI representation.
+export fn pasteTicket(session: &GraphWorkspace, ticket: &string, placement: &GraphPlacement | null): Result<bool, string> {
+    if ticket == "" || !read(session.copied, state => state.ticket == ticket && state.fragment != null) { return Ok(false); }
+    const snapshot = read(session.copied, state => clone(state));
+    const part = clone(snapshot.fragment);
+    if part == null { return Ok(false); }
+    const same = snapshot.epoch == epoch(session);
+    const anchor = placement?.point;
+    const count = sameAnchor(snapshot.anchor, anchor) ? snapshot.count : 0;
+    const center = fragmentCenter(part.graph);
+    let dx = 44.0;
+    let dy = 44.0;
+    if anchor != null {
+        dx = anchor.x - center.x;
+        dy = anchor.y - center.y;
+        if absFloat(dx) < 8.0 && absFloat(dy) < 8.0 { dx = 44.0; dy = 44.0; }
+    }
+    const step = float(count) * 44.0;
+    insertFragment(session, part, dx + step, dy + step, same)?;
+    if placement != null { session.nav.value = clone(placement.view); }
+    const after = epoch(session);
+    write(session.copied, state => {
+        state.anchor = clone(anchor);
+        state.count = count + 1;
+        state.epoch = same ? after : -1;
+    });
+    return Ok(true);
+}
+
+export fn pastePayload(session: &GraphWorkspace, filesOnly: bool, placement: &GraphPlacement | null): Result<string, string> {
+    const address = handle(session);
+    let payload = exchange(address, filesOnly ? readFiles : readTransfer)?;
+    if !filesOnly && startsWith(payload, "G") {
+        if pasteTicket(session, slice(payload, 1, payload.length), placement)? { return Ok(""); }
+        payload = exchange(address, readFiles)?;
+    }
+    if payload == "" { return Err(tr("Буфер обмена недоступен")); }
+    return Ok(payload);
+}

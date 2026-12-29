@@ -35,6 +35,14 @@ export struct ComputeDevice {
         return Ok(pointer);
     }
 
+    // The editor keeps the address for its lifetime. The same NODELETE
+    // library owns the AppKit drag receiver and its registered selectors.
+    export fn exchangeAddress(): Result<u64, string> {
+        const handle = library()?;
+        defer { const ignored = unsafe closeLibrary(unsafe fromAddress(handle)); }
+        return symbol(handle, "ap_transfer");
+    }
+
     export fn chooseDirectory(initial: &string): Result<string, string> {
         const handle = library()?;
         defer { const ignored = unsafe closeLibrary(unsafe fromAddress(handle)); }

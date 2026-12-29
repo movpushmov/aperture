@@ -8,6 +8,8 @@ import {
     ProcessingGraph,
     blankGraph,
     cardHeightFor,
+    cardHeight,
+    cardWidth,
     maximumGraphNodes,
     nextNodeId,
     nodeIndex,
@@ -186,9 +188,9 @@ export fn fragmentCenter(part: &ProcessingGraph): UiPoint {
         const n = &part.nodes[i];
         const half = cardHeightFor(n) * 0.5;
         left = min(left, n.x);
-        right = max(right, n.x + 174.0);
-        top = min(top, n.y + 54.0 - half);
-        bottom = max(bottom, n.y + 54.0 + half);
+        right = max(right, n.x + cardWidth);
+        top = min(top, n.y + cardHeight * 0.5 - half);
+        bottom = max(bottom, n.y + cardHeight * 0.5 + half);
     }
 
     return new UiPoint {

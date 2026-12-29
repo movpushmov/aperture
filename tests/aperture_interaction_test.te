@@ -974,3 +974,87 @@ test "Option drag duplicates at the zoom-adjusted delta and preserves original r
     expect(historyStep(s, false)).toBe(true);
     expect(activeGraph(s).nodes.length).toBe(4);
 }
+
+import {GraphClipboard, GraphPlacement, fragmentOfSelection, chooseNodes, openGraphSources, installSources} from "../src/aperture/session";
+import {pasteTicket, cutNodes, filesFor} from "../src/aperture/clipboard";
+import {fragmentCenter} from "../src/aperture/graph-selection";
+import {UiPoint} from "std/ui";
+import {canonicalize} from "std/fs";
+import {TempOptions, createDirectory} from "std/fs/temp";
+import {AtomicWriteMode} from "std/fs/atomic";
+import {join} from "std/path";
+import {Image} from "../src/image";
+import {saveFits} from "../src/fits";
+import {regularFiles} from "../src/aperture/transfer-paths";
+
+test "Clipboard ticket restores ports only in its own graph; a failed cut never deletes, and repeated paste offsets copies" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    chooseNodes(s, [3]);
+    expect(cutNodes(s)).toBeErr();
+    expect(activeGraph(s).nodes.length).toBe(4);
+    const fragment = fragmentOfSelection(s)?;
+    const initial = read(s.clipboardEpoch, value => value);
+    write(s.copied, state => {
+        state = new GraphClipboard {ticket: "internal", epoch: initial, fragment: clone(fragment)};
+    });
+    const placement = new GraphPlacement {point: new UiPoint {x: 820.0, y: 560.0},
+        view: new GraphNavigation {zoom: 1.25, centerX: 600.0, centerY: 300.0, fold: 0.0}};
+    expect(pasteTicket(s, "someone-else", placement)?).toBe(false);
+    expect(activeGraph(s).nodes.length).toBe(4);
+    expect(pasteTicket(s, "internal", placement)?).toBe(true);
+    const first = activeGraph(s);
+    expect(first.nodes.length).toBe(6);
+    expect(graphInput(first, 5, "image")).toBe(2);
+    const pasted = fragmentOfSelection(s)?;
+    expect(fragmentCenter(pasted.graph).x).toBe(820.0);
+    expect(fragmentCenter(pasted.graph).y).toBe(560.0);
+    expect(s.nav.peek().zoom).toBe(1.25);
+    expect(pasteTicket(s, "internal", placement)?).toBe(true);
+    const second = activeGraph(s);
+    expect(second.nodes[6].x - first.nodes[4].x).toBe(44.0);
+    expect(graphInput(second, 7, "image")).toBe(2);
+    expect(historyStep(s, false)).toBe(true);
+    expect(activeGraph(s).nodes.length).toBe(6);
+    resetGraph(s);
+    expect(pasteTicket(s, "internal", null)?).toBe(true);
+    const other = activeGraph(s);
+    expect(graphInput(other, 7, "image")).toBe(0);
+    validateGraph(other)?;
+}
+
+test "File drop keeps its graph position through channel choice, adds a group, and undo leaves original FITS intact" {
+    const tmp = createDirectory(new TempOptions {prefix: "aperture-drop-"})?;
+    defer { const _ = tmp.cleanup(); }
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    let paths: string[] = [];
+    const names = ["Кадр R.fits", "Кадр G.fits", "Кадр B.fits"];
+    for (let i = 0; i < names.length; i += 1) {
+        const file = join(tmp.path(), names[i])?;
+        saveFits(file, new Image {width: 2, height: 1, channels: 1, samples: [f32(0.75), f32(0.25)], cards: []},
+            AtomicWriteMode.CreateNew)?;
+        paths.pushMove(canonicalize(file)?);
+    }
+    const here = new GraphPlacement {point: new UiPoint {x: 680.0, y: 320.0},
+        view: new GraphNavigation {zoom: 0.75, centerX: 330.0, centerY: 150.0, fold: 0.0}};
+    openGraphSources(s, paths, false, 0, [], here)?;
+    expect(s.modal.peek()).toBe("channels");
+    expect(activeGraph(s).nodes.length).toBe(4);
+    installSources(s, s.channels.peek(), false)?;
+    const graph = activeGraph(s);
+    expect(graph.nodes.length).toBe(7);
+    expect(graph.nodes[5].x + 87.0).toBe(680.0);
+    expect(graph.nodes[5].y + 54.0).toBe(320.0);
+    expect(s.nav.peek().zoom).toBe(0.75);
+    expect(s.placement.peek() == null).toBe(true);
+    expect(selectedIds(s).length).toBe(3);
+    const transfer = filesFor(graph, null, selectedIds(s));
+    expect(transfer.count).toBe(3);
+    const returned = regularFiles("F" + transfer.paths)?;
+    expect(returned[0]).toBe(paths[0]);
+    expect(returned[2]).toBe(paths[2]);
+    expect(historyStep(s, false)).toBe(true);
+    expect(activeGraph(s).nodes.length).toBe(4);
+    expect(regularFiles("F" + transfer.paths)).toBeOk();
+}

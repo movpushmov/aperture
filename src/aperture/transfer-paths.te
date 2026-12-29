@@ -1,0 +1,114 @@
+import {FileKind, metadata} from "std/fs";
+import {isFullyQualified} from "std/path";
+import {endsWith, fromUtf8, includes, indexOf, replaceAll, slice, split, startsWith, toLowerCase, trim, utf8} from "std/text";
+import {tr} from "../localization";
+import {parseBatchJson} from "../batch_manifest";
+import {transferLimit} from "./transfer-native";
+
+export struct Drop {
+    x: int;
+    y: int;
+    payload: string;
+}
+
+fn invalid(): string => tr("Выберите локальные файлы или скопируйте ноды графа");
+
+fn hexDigit(unit: int): int {
+    if unit >= 48 && unit <= 57 { return unit - 48; }
+    if unit >= 65 && unit <= 70 { return unit - 55; }
+    if unit >= 97 && unit <= 102 { return unit - 87; }
+    return -1;
+}
+
+// URI escaping applies to text/uri-list only. A native path named e.g.
+// "M42+Ha 50%25.fits" must survive the round trip byte for byte.
+fn pathBytes(value: &string, escaped: bool): Result<string, string> {
+    const bytes = utf8(value)?;
+    let out: u8[] = [];
+    let i = 0;
+    while i < bytes.length {
+        let unit = int(bytes[i]);
+        if escaped && unit == 37 {
+            if i + 2 >= bytes.length { return Err(invalid()); }
+            const hi = hexDigit(int(bytes[i + 1]));
+            const lo = hexDigit(int(bytes[i + 2]));
+            if hi < 0 || lo < 0 { return Err(invalid()); }
+            unit = hi * 16 + lo;
+            i += 2;
+        }
+        if unit < 32 || unit == 127 { return Err(invalid()); }
+        out.push(u8(unit));
+        i += 1;
+    }
+    return fromUtf8(out);
+}
+
+@cfg(os == "windows") {
+    fn nativePath(path: string, uri: bool): Result<string, string> {
+        if uri && startsWith(path, "/") && slice(path, 2, 3) == ":" { path = slice(path, 1, path.length); }
+        path = replaceAll(path, "/", "\\");
+        // Do not contact remote shares or device namespaces on paste.
+        if !startsWith(path, ":\\", 1) || includes(slice(path, 2, path.length), ":") { return Err(invalid()); }
+        return Ok(path);
+    }
+} else {
+    fn nativePath(path: string, uri: bool): Result<string, string> => Ok(path);
+}
+
+fn localPath(raw: &string, text: bool): Result<string, string> {
+    if raw.length > 16384 { return Err(invalid()); }
+    let value = text ? trim(raw) : raw;
+    if text && value.length >= 2 && ((startsWith(value, "\"") && endsWith(value, "\"")) ||
+        (startsWith(value, "'") && endsWith(value, "'"))) {
+        value = slice(value, 1, value.length - 1);
+    }
+    const uri = text && toLowerCase(slice(value, 0, 5)) == "file:";
+    if uri {
+        const prefix = toLowerCase(slice(value, 0, 17));
+        if startsWith(prefix, "file://localhost/") { value = slice(value, 16, value.length); }
+        else if startsWith(prefix, "file:///") { value = slice(value, 7, value.length); }
+        else if startsWith(prefix, "file:/") && !startsWith(prefix, "file://") { value = slice(value, 5, value.length); }
+        else { return Err(invalid()); }
+        if includes(value, "?") || includes(value, "#") { return Err(invalid()); }
+    }
+    const path = nativePath(pathBytes(value, uri)?, uri)?;
+    if path.length > 4096 || startsWith(path, "//") || startsWith(path, "\\\\") || !isFullyQualified(path)? {
+        return Err(invalid());
+    }
+    return Ok(path);
+}
+
+export fn decodePaths(payload: &string): Result<string[], string> {
+    const text = startsWith(payload, "T");
+    if payload.length >= transferLimit || (!text && !startsWith(payload, "F")) { return Err(invalid()); }
+    const raw = slice(payload, 1, payload.length);
+    const lines = split(text ? replaceAll(raw, "\r\n", "\n") : raw, "\n", 1025);
+    if lines.length > 1024 { return Err(tr("Слишком много кадров")); }
+    let paths: string[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+        if text && (trim(lines[i]) == "" || startsWith(lines[i], "#")) { continue; }
+        if paths.length >= 512 { return Err(tr("Слишком много кадров")); }
+        paths.pushMove(localPath(lines[i], text)?);
+    }
+    if paths.length == 0 { return Err(invalid()); }
+    return Ok(paths);
+}
+
+export fn regularFiles(payload: &string): Result<string[], string> {
+    const paths = decodePaths(payload)?;
+    for (let i = 0; i < paths.length; i += 1) {
+        const info = metadata(paths[i])?;
+        if info == null || info.kind != FileKind.File { return Err(tr("Файл недоступен") + " · " + paths[i]); }
+    }
+    return Ok(paths);
+}
+
+export fn decodeDrop(message: &string): Result<Drop, string> {
+    if !startsWith(message, "D") || message.length >= transferLimit { return Err(invalid()); }
+    const first = indexOf(message, "\n", 1);
+    if first < 2 || first > 12 { return Err(invalid()); }
+    const last = indexOf(message, "\n", first + 1);
+    if last <= first + 1 || last > first + 12 { return Err(invalid()); }
+    return Ok(new Drop {x: parseBatchJson<int>(slice(message, 1, first))?,
+        y: parseBatchJson<int>(slice(message, first + 1, last))?, payload: slice(message, last + 1, message.length)});
+}

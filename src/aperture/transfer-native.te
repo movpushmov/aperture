@@ -1,0 +1,60 @@
+// Keep the command order in sync with src/native/transfer.h. The native
+// side retains ownership of the reply until the next call on the UI thread.
+import {Pointer, free, fromAddress, readUtf8, utf8} from "std/ffi";
+
+export const stopTransfer = 0;
+export const startTransfer = 1;
+export const pollTransfer = 2;
+export const readTransfer = 3;
+export const writeTransfer = 4;
+export const dragTransfer = 5;
+export const readFiles = 6;
+export const transferLimit = 2105344;
+
+@cfg(os == "macos") {
+    import {exchangeAddress} from "./compute";
+    import native fn bridge(address: Pointer, command: int, paths: Pointer, ticket: Pointer,
+        label: Pointer): Pointer from "pointer";
+
+    export fn exchangeHandle(): Result<u64, string> => exchangeAddress();
+
+    fn dispatch(address: u64, command: int, paths: u64, ticket: u64, label: u64): u64 {
+        return (unsafe bridge(unsafe fromAddress(address), command, unsafe fromAddress(paths),
+            unsafe fromAddress(ticket), unsafe fromAddress(label))).address();
+    }
+} else {
+    @cfg(os == "windows") {
+        import native fn bridge(command: int, paths: Pointer, ticket: Pointer,
+            label: Pointer): Pointer from "aperture_desktop.dll" as "ap_transfer";
+    } else {
+        import native fn bridge(command: int, paths: Pointer, ticket: Pointer,
+            label: Pointer): Pointer from "libaperture_desktop.so" as "ap_transfer";
+    }
+
+    export fn exchangeHandle(): Result<u64, string> => Ok(1);
+
+    fn dispatch(address: u64, command: int, paths: u64, ticket: u64, label: u64): u64 {
+        if address == 0 { return 0; }
+        return (unsafe bridge(command, unsafe fromAddress(paths),
+            unsafe fromAddress(ticket), unsafe fromAddress(label))).address();
+    }
+}
+
+fn send(address: u64, command: int, paths: &string, ticket: &string, label: &string): Result<u64, string> {
+    const files = utf8(paths)?.address();
+    defer { unsafe free(unsafe fromAddress(files)); }
+    const marker = utf8(ticket)?.address();
+    defer { unsafe free(unsafe fromAddress(marker)); }
+    const text = utf8(label)?.address();
+    defer { unsafe free(unsafe fromAddress(text)); }
+    return Ok(dispatch(address, command, files, marker, text));
+}
+
+export fn exchange(address: u64, command: int, paths: string = "", ticket: string = "",
+    label: string = ""): Result<string, string> {
+    if address == 0 { return Ok(""); }
+    const reply = command == writeTransfer || command == dragTransfer ?
+        send(address, command, paths, ticket, label)? : dispatch(address, command, 0, 0, 0);
+    if reply == 0 { return Ok(""); }
+    return unsafe readUtf8(unsafe fromAddress(reply), transferLimit);
+}

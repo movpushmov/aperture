@@ -2055,5 +2055,22 @@ fn addBundledExtensions(messages: &mut Map<string, string>) {
     messages.set("Компоновка окна", "Window layout");
     messages.set("Панель растяжки", "Stretch panel");
     messages.set("Мягкая яркость", "Soft luminance");
+    messages.set("Отпустите файлы, чтобы добавить", "Drop files to add them");
+    messages.set("Не удалось включить перетаскивание файлов", "Could not enable file drops");
+    messages.set("Выберите исходник или готовый результат", "Select a source or a completed result");
+    messages.set("Не удалось начать перетаскивание", "Could not start dragging files");
+    messages.set("Буфер обмена недоступен", "Clipboard unavailable");
+    messages.set("Выберите ноды", "Select nodes");
+    messages.set("Скопировано файлов", "Files copied");
+    messages.set("Скопировано нод", "Nodes copied");
+    messages.set("Копировать", "Copy");
+    messages.set("Копировать файлы", "Copy files");
+    messages.set("Вырезать", "Cut");
+    messages.set("Дублировать", "Duplicate");
+    messages.set("Удалить вместе с операцией?", "Delete the operation too?");
+    messages.set("Результат связан с операцией. Она и все её выходы тоже будут удалены. Исходные файлы останутся на диске.", "This deletes the operation and all its outputs. Source files stay on disk.");
+    messages.set("Выберите локальные файлы или скопируйте ноды графа", "Select local files or copy graph nodes");
+    messages.set("Файл недоступен", "File unavailable");
+    messages.set("Закройте диалог перед добавлением файлов", "Close the dialog before adding files");
     messages.set("Коэффициент", "Factor");
 }

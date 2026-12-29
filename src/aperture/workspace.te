@@ -22,7 +22,7 @@ import {BatchArtifact} from "../batch_cache";
 import {builtInProcesses} from "../processes";
 import {ViewportPointer} from "../viewport_geometry";
 import {portTint, header, raised, sheet, accent, amber, blue, fault, field, green, ink, muted, outline, paper, secondary, surface, tint} from "./appearance";
-import {trackGraphSockets, grid, changeGraphZoom, navigateGraph, graphCanvas, nodeSummary, zoomLabel} from "./canvas";
+import {trackGraphSockets, grid, dropFeedback, changeGraphZoom, navigateGraph, graphCanvas, nodeSummary, zoomLabel} from "./canvas";
 import {ToolDemo, toolDemoHeight, toolDemoView} from "./demo";
 import {openNameSheet, shownResult} from "./session";
 import {inputChoices, socketName} from "./wiring";
@@ -437,9 +437,11 @@ fn rail(session: &GraphWorkspace, height: float, current: &string, toolbarHeight
 fn emptyCanvas(session: &GraphWorkspace, width: float, height: float): Node {
     const target = clone(session);
     const style = session.studio.prefs.value.grid;
+    const hover = session.dropHover.value;
     return (new Custom {key: 610137, label: tr("Холст"), width: width, height: height,
         drawResult: canvas => withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => {
             grid(canvas, style, clone(target.dots));
+            if hover { dropFeedback(canvas); }
             return Ok(null);
         })}).render();
 }
@@ -877,6 +879,11 @@ fn workspaceDialog(session: &GraphWorkspace, size: &WindowSize, modal: &string, 
         const usable = cardWidth - pad * 2.0;
         let items = library ? libraryList(session, size, usable) : fileDialog(session, modal, usable);
         if library && session.notice.value != "" { items.pushMove(caption(session.notice.value, 12.0, accent, false, 3)); }
+        if !library && float(items.length) * 32.0 + 40.0 > size.height {
+            const menuHeight = max(60.0, size.height - pad * 2.0 - 28.0);
+            items = [(new Scroll {key: 660131, width: usable, height: menuHeight,
+                padding: 0.0, gap: 4.0, children: items}).render()];
+        }
         const card = (new Column {width: cardWidth, gap: library ? 9.0 : 4.0, radius: 16.0, padding: pad,
             drawBackground: c => panelShadow(c, 16.0, raised, false), children: items}).render();
         const anchor = new UiPoint {x: library ? 86.0 : session.studio.menuX.value,

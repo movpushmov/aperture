@@ -1,0 +1,96 @@
+import { Event, EventKind, Modifier } from "std/ui";
+
+export enum GraphKey {
+    None,
+    Pan,
+    SelectAll,
+    Stretch,
+    Remove,
+    Copy,
+    CopyFiles,
+    Cut,
+    Paste,
+    PasteFiles,
+    Duplicate,
+    Arrow,
+    Undo,
+    Redo
+}
+
+// The native host sends the focused input's key, including when Copy writes
+// to the system clipboard but returns no redraw. Never dispatch it twice.
+export fn graphKey(e: &Event, primary: int): GraphKey {
+    if e.kind != EventKind.KeyDown || (e.flags & Modifier.Composing) != 0
+        || (e.key != 0 && e.key != 610100 && e.key != 610137 && e.key != 610219) {
+        return GraphKey.None;
+    }
+
+    const mods = e.flags & 15;
+    if mods == 0 && e.code == 32 {
+        return GraphKey.Pan;
+    }
+
+    if mods == 0 && (e.code == 8 || e.code == 46) {
+        return GraphKey.Remove;
+    }
+
+    if (mods == 0 || mods == Modifier.Shift) && e.code >= 37 && e.code <= 40 {
+        return GraphKey.Arrow;
+    }
+
+    if mods == primary {
+        if e.code == 65 {
+            return GraphKey.SelectAll;
+        }
+
+        if e.code == 67 {
+            return GraphKey.Copy;
+        }
+
+        if e.code == 86 {
+            return GraphKey.Paste;
+        }
+
+        if e.code == 88 {
+            return GraphKey.Cut;
+        }
+
+        if e.code == 68 {
+            return GraphKey.Duplicate;
+        }
+
+        if e.code == 90 {
+            return GraphKey.Undo;
+        }
+
+        if e.code == 89 && primary == Modifier.Control {
+            return GraphKey.Redo;
+        }
+    }
+
+    if mods == (primary | Modifier.Shift) {
+        if e.code == 90 {
+            return GraphKey.Redo;
+        }
+
+        if e.code == 65 {
+            return GraphKey.Stretch;
+        }
+
+        if e.code == 67 {
+            return GraphKey.CopyFiles;
+        }
+
+        if e.code == 86 {
+            return GraphKey.PasteFiles;
+        }
+    }
+
+    return GraphKey.None;
+}
+
+@cfg(os == "macos") {
+    export const stfLabel = "STF · Ctrl+A";
+} else {
+    export const stfLabel = "STF · Ctrl+Shift+A";
+}
