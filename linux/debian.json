@@ -123,6 +123,22 @@
     "pool/main/n/ncurses/libtinfo6_6.5+20250216-2_amd64.deb",
     "8b9f6a7983e9418564e48a627518de4c03917b56efe68d7f3e93bd8fffa1cc10"
   ],
+  "libwayland-client0": [
+    "pool/main/w/wayland/libwayland-client0_1.23.1-3_amd64.deb",
+    "d1607e1db1a7c5378a2e5c6ae7b20f64dc6acf134f953d84a7f5204b74339f33"
+  ],
+  "libwayland-dev": [
+    "pool/main/w/wayland/libwayland-dev_1.23.1-3_amd64.deb",
+    "66055b7df9a6c4b15fe0b52a42a76680bb4d0f4d1083800e7cd7ba26e59e68ed"
+  ],
+  "libx11-6": [
+    "pool/main/libx/libx11/libx11-6_1.8.12-1_amd64.deb",
+    "b5a3fd3bf8c8fd0364bfb9bea00dcba7fc301229bd02dded084632d31f5b0fb3"
+  ],
+  "libx11-dev": [
+    "pool/main/libx/libx11/libx11-dev_1.8.12-1_amd64.deb",
+    "530de60c9c6dadd997ae7d74eca2a41b25e849373a5ad5dcdb619aa05713d6e0"
+  ],
   "libxml2": [
     "pool/main/libx/libxml2/libxml2_2.12.7+dfsg+really2.9.14-2.1+deb13u3_amd64.deb",
     "e0c6b63ce4602a036a526f60fe5e6c1586710688058d98fc1001b9b3147b7efd"
@@ -146,6 +162,10 @@
   "llvm-19": [
     "pool/main/l/llvm-toolchain-19/llvm-19_19.1.7-3+b1_amd64.deb",
     "0b1b7263f4f45e261099240fdbf00fc14b42b88410fd829e041bf83ea45866cb"
+  ],
+  "x11proto-dev": [
+    "pool/main/x/xorgproto/x11proto-dev_2024.1-1_all.deb",
+    "6a6764500eb8171d3cd6d793c09902974f8ea87bd20c68d9eac5f1eeaf3fc407"
   ],
   "zlib1g": [
     "pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb",

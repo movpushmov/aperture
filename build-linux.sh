@@ -45,7 +45,9 @@ cp "$work/cfitsio/License.txt" "$out/Resources/Licenses/CFITSIO.txt"
 glslangValidator -D -V -S comp -e main --vn blur_spirv -o "$work/blur-spirv.h" src/native/pixels.hlsl
 "$cc" -O3 -shared -fPIC -ffp-contract=off -I"$work" linux/compute.c src/native/gpu-sdl.c \
     -o "$runtime/libaperture_compute.so" -lSDL3 -lm -pthread
-"$cc" -O2 -shared -fPIC linux/desktop.c -o "$runtime/libaperture_desktop.so" -lSDL3
+"$cc" -O2 -shared -fPIC linux/desktop.c -o "$runtime/libaperture_desktop.so" -lSDL3 -ldl
+"$cc" -O2 -shared -fPIC linux/drag-x11.c -o "$runtime/libaperture_drag_x11.so" -lSDL3 -lX11
+"$cc" -O2 -shared -fPIC linux/drag-wayland.c -o "$runtime/libaperture_drag_wayland.so" -lSDL3 -lwayland-client -pthread
 "$cc" -O3 -shared -fPIC -ffp-contract=off src/native/posix-fits.c -o "$runtime/libaperture_fits.so" \
     -Wl,-rpath,'$ORIGIN/../NodeSDK/lib' -l:libmbedcrypto.so.16
 "$cc" -O2 -shared -fPIC windows/export.c -o "$runtime/libaperture_export.so" -lpng16 -ljpeg -lz

@@ -44,9 +44,9 @@ fn pathBytes(value: &string, escaped: bool): Result<string, string> {
 }
 
 @cfg(os == "windows") {
-    fn nativePath(path: string, uri: bool): Result<string, string> {
-        if uri && startsWith(path, "/") && slice(path, 2, 3) == ":" { path = slice(path, 1, path.length); }
-        path = replaceAll(path, "/", "\\");
+    fn nativePath(value: string, uri: bool): Result<string, string> {
+        const start = uri && startsWith(value, "/") && slice(value, 2, 3) == ":" ? 1 : 0;
+        const path = replaceAll(slice(value, start, value.length), "/", "\\");
         // Do not contact remote shares or device namespaces on paste.
         if !startsWith(path, ":\\", 1) || includes(slice(path, 2, path.length), ":") { return Err(invalid()); }
         return Ok(path);

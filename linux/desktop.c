@@ -96,3 +96,5 @@ int ap_patch(const char *title,int changed,int visible,int resize,int chrome,int
     if (x>=0 && y>=0) SDL_SetWindowPosition(window,(int)x,(int)y);
     return 1;
 }
+
+#include "transfer.inc"

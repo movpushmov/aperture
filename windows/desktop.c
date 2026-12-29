@@ -2,6 +2,7 @@
 // only to the calling UI thread's unowned top-level window.
 #define UNICODE
 #define _UNICODE
+#define COBJMACROS
 #include <windows.h>
 #include <wchar.h>
 #include <commctrl.h>
@@ -209,3 +210,5 @@ API int ap_patch(const wchar_t *title,int changeTitle,int visible,int resize,int
     SetWindowTextW(hwnd,original.visible?original.current:L"");
     return SetWindowPos(hwnd,NULL,left,top,w,h,SWP_NOACTIVATE|SWP_NOZORDER|SWP_FRAMECHANGED);
 }
+
+#include "transfer.inc"
