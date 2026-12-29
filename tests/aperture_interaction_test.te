@@ -1248,3 +1248,44 @@ test "Boundary pins handle disconnection and rewiring between two collapsed grou
     expect(graphInput(activeGraph(s),1,"image")).toBe(0);
     validateGraph(activeGraph(s))?;
 }
+
+test "Grouped controls and sockets keep their hit areas at different zoom levels without invalidating the scene" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    const canvas = pickCanvas();
+    const ui = graphCanvas(s,s.pointer,canvas.width,canvas.height);
+    chooseNodes(s,[1,2]);
+    changeSubgraph(s,SubgraphAction.Group)?;
+    const scales = [0.55,1.0,1.75,2.5];
+    const runs = s.revision.peek();
+    for (let i = 0; i < scales.length; i += 1) {
+        const z = scales[i];
+        s.nav.value = new GraphNavigation {zoom:z,fold:0.0,centerX:225.0,centerY:44.0};
+        paint(ui,canvas)?;
+        const rev = read(s.scene,scene => scene.revision);
+        const box = sectionBox(s,0);
+        let event = input(EventKind.PointerMove,box.x + 20.0 * z,box.y + 20.0 * z);
+        event.key = 0;
+        trackGraphSockets(s,event,true);
+        expect(s.link.peek().hotGroup).toBe(1);
+        expect(s.link.peek().hotMenu).toBe(false);
+        event.x = box.x + box.width - 16.0 * z;
+        trackGraphSockets(s,event,true);
+        expect(s.link.peek().hotMenu).toBe(true);
+        paint(ui,canvas)?;
+        event.x = box.x;
+        event.y = box.y + 85.0 * z;
+        trackGraphSockets(s,event,true);
+        expect(s.link.peek().hot.port).toBe("mask");
+        expect(s.link.peek().hotGroup).toBe(0);
+        event.x = box.x + box.width;
+        event.y = box.y + 59.0 * z;
+        trackGraphSockets(s,event,true);
+        expect(s.link.peek().hot.id).toBe(2);
+        trackGraphSockets(s,event,false);
+        expect(s.link.peek().hot.id).toBe(0);
+        paint(ui,canvas)?;
+        expect(read(s.scene,scene => scene.revision)).toBe(rev);
+        expect(s.revision.peek()).toBe(runs);
+    }
+}

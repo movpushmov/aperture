@@ -65,7 +65,67 @@ static void snapshot(NSView *view, NSString *folder, NSInteger step) {
     [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
 }
 
+// Reopen a real project with an image selected inside a collapsed
+// subgroup. All events are scoped to this disposable test window.
+static void branches(NSView *view, NSString *folder) {
+    __block NSInteger step = 30;
+    const NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+    NSString *path = [folder stringByAppendingPathComponent:@"session.aperture-project"];
+    [NSTimer scheduledTimerWithTimeInterval:1.15 repeats:YES block:^(NSTimer *timer) {
+        NSWindow *window = view.window;
+        if (!window) { [timer invalidate]; return; }
+        NSData *saved = [NSData dataWithContentsOfFile:path];
+        NSDictionary *project = [NSJSONSerialization JSONObjectWithData:saved options:0 error:nil];
+        NSArray *groups = project[@"graphs"][0][@"subgraphs"];
+        fprintf(stderr,"PROBE nested %ld %.0f x %.0f\n",step,NSWidth(view.bounds),NSHeight(view.bounds));
+        switch (step++) {
+            case 30: break;
+            case 31:
+                assert(groups.count==3 && [groups[1][@"collapsed"] boolValue]);
+                snapshot(view,folder,31);
+                key(window,@"g",5,cmd);
+                break;
+            case 32:
+                snapshot(view,folder,32);
+                key(window,@"s",1,cmd);
+                break;
+            case 33:
+                assert(![groups[1][@"collapsed"] boolValue]);
+                key(window,@"g",5,cmd);
+                break;
+            case 34:
+                key(window,@"s",1,cmd);
+                [window setContentSize:NSMakeSize(1100,700)];
+                break;
+            case 35:
+                assert([groups[1][@"collapsed"] boolValue]);
+                snapshot(view,folder,35);
+                [window setContentSize:NSMakeSize(1680,1024)];
+                break;
+            case 36:
+                snapshot(view,folder,36);
+                key(window,@"a",0,cmd);
+                key(window,@"g",5,cmd);
+                break;
+            case 37:
+                snapshot(view,folder,37);
+                key(window,@"g",5,cmd|NSEventModifierFlagShift);
+                break;
+            case 38:
+                key(window,@"s",1,cmd);
+                break;
+            case 39:
+                assert(groups.count==3);
+                fprintf(stderr,"PROBE PASS\n");
+                [timer invalidate];
+                [window performClose:nil];
+                return;
+        }
+    }];
+}
+
 static void drive(NSView *view, NSString *folder) {
+    if (getenv("APERTURE_TEST_GROUPS")) { branches(view,folder); return; }
     NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
     SEL begin = @selector(beginDraggingSessionWithItems:event:source:);
     assert(class_addMethod(view.class,begin,(IMP)captureDrag,method_getTypeEncoding(class_getInstanceMethod(NSView.class,begin))));

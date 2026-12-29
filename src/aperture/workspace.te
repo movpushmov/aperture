@@ -4,6 +4,7 @@ import {extensionLabel, tr} from "../localization";
 import {nodeLabel, graphLabel, projectLabel} from "./graph";
 import {changeSubgraph} from "./session";
 import {SubgraphAction} from "./subgraphs";
+import {submitFieldEditor} from "./widgets";
 import {resetEditor} from "std/ui/forms";
 import {signalTools} from "./signal_tools";
 import {fileDialog, importGraph, openShelf, shelfView, startFile} from "./files_view";
@@ -516,16 +517,19 @@ fn dialogActions(session: &GraphWorkspace, children: Node[]): Node {
 fn scrollDialog(key: u64, width: float, height: float, children: Node[]): Node =>
     (new Scroll {key: key, width: width, height: height, gap: 5.0, padding: 0.0, children: children}).render();
 
+fn saveSubgraphName(target: &GraphWorkspace) {
+    match changeSubgraph(target,SubgraphAction.Rename,0,target.projectName.value.text()) {
+        Ok(_) => { target.modal.value = ""; },
+        Err(reason) => { target.notice.value = reason; },
+    };
+}
+
 fn renameSubgraphDialog(session: &GraphWorkspace, width: float): Node[] {
     const target = clone(session);
     return [caption(tr("Переименовать подграф"), 19.0, ink, true),
-        fieldEditor(660154, tr("Название"), session.projectName, width, tr("Подграф")),
-        dialogActions(session, [action(660155, tr("Сохранить"), 110.0, () => {
-            match changeSubgraph(target,SubgraphAction.Rename,0,target.projectName.value.text()) {
-                Ok(_) => { target.modal.value = ""; },
-                Err(reason) => { target.notice.value = reason; },
-            };
-        }, true)])];
+        submitFieldEditor(660154, tr("Название"), session.projectName, width, tr("Подграф"), false,
+            (): Result<null,string> => { saveSubgraphName(target); return Ok(null); }),
+        dialogActions(session, [action(660155, tr("Сохранить"), 110.0, () => saveSubgraphName(target), true)])];
 }
 
 fn newProjectDialog(session: &GraphWorkspace, width: float): Node[] {

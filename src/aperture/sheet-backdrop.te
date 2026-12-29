@@ -7,7 +7,8 @@ import {transitionService, TransitionService} from "std/ui/internal/transition_s
 export fn diagramSheet(modal: &string): bool => modal == "save-template" || modal == "export-graph";
 
 export fn nameSheet(modal: &string): bool => diagramSheet(modal) || modal == "save-project" ||
-    modal == "export-project" || modal == "export-image" || modal == "export-node" || modal == "new-project";
+    modal == "export-project" || modal == "export-image" || modal == "export-node" || modal == "new-project" ||
+    modal == "rename-subgraph";
 
 export struct SheetLayer {
     private id: u64 = 0;

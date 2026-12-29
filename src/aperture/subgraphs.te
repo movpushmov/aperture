@@ -2,7 +2,7 @@ import {clone} from "std/memory";
 import {toString, trim} from "std/text";
 import {tr} from "../localization";
 import {ProcessingGraph, Subgraph, availableSubgraphId, structuralSelection, validateSubgraphs, validNodeTitle} from "./graph";
-import {containsId, idSet} from "./graph-selection";
+import {containsId, idSet, positionGroup} from "./graph-selection";
 
 export enum SubgraphAction {Group, Toggle, Expand, Collapse, Ungroup, Rename}
 
@@ -16,6 +16,7 @@ export struct SubgraphEdit {
 // representation is an entire group. The inspector can keep its preview.
 export fn visibleSelection(graph: &ProcessingGraph, ids: &int[]): int[] {
     if ids.length == 0 { return []; }
+    if graph.subgraphs == null { return clone(ids); }
     let selected = idSet(ids);
     let extra: int[] = [];
     match &graph.subgraphs {
@@ -118,6 +119,7 @@ export fn editSubgraphs(graph: &ProcessingGraph, selection: &int[], action: Subg
             }
             if !added { updated.pushMove(new Subgraph {id: id, title: title, members: clone(members)}); }
             validateSubgraphs(graph,updated)?;
+            positionGroup(graph,updated,id);
             return Ok(new SubgraphEdit {groups: updated, ids: withPrimary(members,graph.selected), id: id});
         }
     }
@@ -134,5 +136,6 @@ export fn editSubgraphs(graph: &ProcessingGraph, selection: &int[], action: Subg
     } else {
         groups[at].collapsed = !groups[at].collapsed;
     }
+    if action != SubgraphAction.Ungroup && action != SubgraphAction.Rename { positionGroup(graph,groups,id); }
     return Ok(new SubgraphEdit {groups: groups, ids: members, id: id});
 }

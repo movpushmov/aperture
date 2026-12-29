@@ -321,3 +321,42 @@ test "An externally used intermediate image is still a pin when another consumer
     expect(card.inputs[1].mask).toBe(true);
     expect(card.inputs[2].mask).toBe(true);
 }
+
+import {cardWidth, cardHeightFor} from "../src/aperture/graph";
+import {nodeBounds} from "../src/aperture/subgraph-layout";
+
+test "Grouping the outside branches avoids the visible center branch without moving any members" {
+    let graph = blankGraph("Parallel");
+    appendOperation(graph,op(1,"stretch",0.0));
+    appendOperation(graph,op(3,"curves",0.0));
+    appendOperation(graph,op(5,"denoise",0.0));
+    graph.nodes[0].y = -224.0;
+    graph.nodes[1].y = -224.0;
+    graph.nodes[4].y = 224.0;
+    graph.nodes[5].y = 224.0;
+    graph.selected = 1;
+    graph.subgraphs = clone(editSubgraphs(graph,[1,5],SubgraphAction.Group)?.groups);
+    validateGraph(graph)?;
+    const layout = groupLayout(graph);
+    const b = &layout.cards[0].bounds;
+    for (let i = 2; i < 4; i += 1) {
+        const n = &graph.nodes[i];
+        expect(crosses(b,nodeBounds(n.x,n.y,cardWidth,cardHeightFor(n)))).toBe(false);
+    }
+    expect(graph.nodes[0].y).toBe(-224.0);
+    expect(graph.nodes[5].y).toBe(224.0);
+    const restored = parseBatchJson<ProcessingGraph>(batchJson(graph)?)?;
+    const stored = groupLayout(restored);
+    expect(stored.cards[0].bounds.y).toBe(b.y);
+    expect(stored.cards[0].bounds.x).toBe(b.x);
+    const delta = translation(graph,[2,3],1000.0,0.0);
+    translate(graph,[2,3],delta);
+    const unchanged = groupLayout(graph);
+    expect(unchanged.cards[0].bounds.x).toBe(b.x);
+    expect(unchanged.cards[0].bounds.y).toBe(b.y);
+    const copy = pasteFragment(graph,copyFragment(graph,[1,5])?,480.0,126.0,true)?;
+    const layout2 = groupLayout(copy.graph);
+    expect(layout2.cards[1].bounds.x).toBe(b.x + 480.0);
+    expect(layout2.cards[1].bounds.y).toBe(b.y + 126.0);
+    expect(layout2.cards[1].title == layout2.cards[0].title).toBe(false);
+}

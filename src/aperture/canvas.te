@@ -23,7 +23,9 @@ import {iconPath, roundPhoto} from "./widgets";
 import {Socket, Link, linkEdge, linkProblem, portX, portY, sameSocket, socketAt, socketName} from "./wiring";
 import {sourceDisplay} from "./sources";
 import {SubgraphAction, visibleSelection} from "./subgraphs";
-import {GroupCard, GroupLayout, GroupPin, groupLayout, groupPortY, groupRow, groupSocketAt, hiddenMember,
+import {dot,port,markSocket} from "./canvas-sockets";
+import {groupHeader,groupHeading,drawGroupCard} from "./subgraph-view";
+import {GroupCard, GroupLayout, groupLayout, groupPortY, groupSocketAt, hiddenMember,
     insideGroup, ownerAt, projectedBounds} from "./subgraph-layout";
 import {changeSubgraph} from "./session";
 import {resultImage, expandedCard, inputPorts, stackRows, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, namedInputs, requiresMask, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
@@ -164,7 +166,10 @@ export fn zoomLabel(session: &GraphWorkspace, width: float, height: float): stri
 
 export fn navigateGraph(session: &GraphWorkspace, nav: GraphNavigation) {
     // A zoom can move the hovered card without another pointer event.
-    if session.link.peek().hintId != 0 { reportFailure(session.link.update(link => { link.hintId = 0; })); }
+    const link = session.link.peek();
+    if link.hintId != 0 || link.hotGroup != 0 {
+        reportFailure(session.link.update(value => { value.hintId = 0; value.hotGroup = 0; value.hotMenu = false; }));
+    }
     session.nav.value = nav;
     requestRedraw();
 }
@@ -323,20 +328,6 @@ export fn nodeSummary(node: &GraphNode): string {
     return caption + " · " + signalValue(node.kind, node.settings.value);
 }
 
-fn dot(x: float, y: float, color: u32, radius: float) {
-    rect(x - radius, y - radius, radius * 2.0, radius * 2.0, radius, color);
-}
-
-fn port(x: float, y: float, color: u32, opacity: float, mask: bool) {
-    if mask {
-        const shape = "M6 0 L12 6 L6 12 L0 6 Z";
-        path(shape, x - 6.0, y - 6.0, 1.0, translucent(color, opacity), translucent(paper, opacity), 1.6);
-    } else {
-        dot(x, y, translucent(paper, opacity), 5.3);
-        dot(x, y, translucent(color, opacity), 3.9);
-    }
-}
-
 export fn nodeReadout(node: &GraphNode): string {
     if requiresMask(node.kind) || transformTitle(node.kind) != "" || node.settings.tones != null ||
         node.kind == "ghs" || node.kind == "builtin" { return ""; }
@@ -365,15 +356,6 @@ fn lift(area: &UiRect, radius: float, opacity: float) {
             radius + d, 3.0, translucent(u32(0), opacity * alpha[i]));
     }
     strokeRect(area.x, area.y + 1.0, area.width, area.height, radius, 2.0, translucent(u32(0), opacity * 0.066));
-}
-
-fn markSocket(socket: &Socket, link: &Link, x: float, y: float, color: u32, opacity: float, mask: bool, hollow: bool) {
-    const hot = sameSocket(socket, link.hot);
-    const on = sameSocket(socket, link.start);
-    const tint = hot && link.error != "" ? fault : hot || on ? ink : color;
-    if hot || on { dot(x, y, translucent(hot && link.error != "" ? fault : color, 0.32 * opacity), 11.0); }
-    port(x, y, tint, opacity, mask);
-    if hollow && !on && !hot { dot(x, y, translucent(paper, opacity), 2.1); }
 }
 
 fn drawSockets(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasScene, position: int, node: &GraphNode, area: &UiRect, reverse: bool, link: &Link,
@@ -430,6 +412,15 @@ fn drawSockets(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasScene, po
     }
 }
 
+fn socketTitle(graph: &ProcessingGraph, scene: &CanvasScene, site: &Socket): string {
+    const index = nodeIndex(graph,site.id);
+    if ownerAt(scene.groups,index) < 0 { return socketName(graph,site); }
+    const node = &graph.nodes[index];
+    const name = node.kind == "source" ? sourceDisplay(node) : nodeLabel(node);
+    const pin = site.port == "" ? "" : portLabel(site.port) + " · ";
+    return pin + name + " #" + toString(site.id);
+}
+
 fn drawLink(graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, scene: &CanvasScene, link: &Link) {
     const reverse = &scene.reverse;
     const active = link.start.id != 0;
@@ -438,9 +429,10 @@ fn drawLink(graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, scene
     let color = accent;
     if !active {
         const site = &link.hot;
-        text = socketName(graph, site) + (site.port == "" ? tr("  ·  тяните ко входу") : tr("  ·  тяните к выходу"));
+        const title = socketTitle(graph,scene,site);
+        text = title + (site.port == "" ? tr("  ·  тяните ко входу") : tr("  ·  тяните к выходу"));
         if site.port != "" && graphInput(graph, site.id, site.port, site.lane) != 0 {
-            text = socketName(graph, site) + tr("  ·  правая кнопка для отключения");
+            text = title + tr("  ·  правая кнопка для отключения");
         }
     } else {
         const at = nodeIndex(graph, link.start.id);
@@ -465,7 +457,7 @@ fn drawLink(graph: &ProcessingGraph, view: &ViewGeometry, canvas: &Canvas, scene
             flipped = reverse[end];
             const input = forward ? clone(link.hot) : clone(link.start);
             color = link.error != "" ? fault : green;
-            text = link.error != "" ? link.error : tr("Подключить · ") + socketName(graph, input);
+            text = link.error != "" ? link.error : tr("Подключить · ") + socketTitle(graph,scene,input);
         }
         if forward { wire(first, last, firstY, lastY, false, true, 1.0, reverse[at], flipped, 1.0, color); }
         else { wire(last, first, lastY, firstY, false, true, 1.0, flipped, reverse[at], 1.0, color); }
@@ -762,35 +754,7 @@ fn screenGroup(group: &GroupCard, view: &ViewGeometry, scene: &CanvasScene): UiR
         height: bottom - y + 67.0 * gap};
 }
 
-fn groupHeader(area: &UiRect, scale: float, collapsed: bool): UiRect {
-    return new UiRect {x: area.x, y: area.y, width: collapsed ? area.width : min(area.width,282.0 * scale),
-        height: (collapsed ? 41.0 : 34.0) * scale};
-}
-
-fn groupHeading(group: &GroupCard, area: &UiRect, scale: float, opacity: float) {
-    const header = groupHeader(area,scale,group.collapsed);
-    const x = header.x;
-    const y = header.y + header.height * 0.5;
-    const right = x + header.width;
-    const tint = translucent(u32(0xffc4b2f7),opacity);
-    const text = translucent(ink,opacity);
-    const count = toString(group.indices.length);
-    const chip = (count.length > 2 ? 35.0 : 29.0) * scale;
-    if scale < 0.28 {
-        rect(x + 12.0 * scale,y - 2.0 * scale,header.width * 0.51,4.0 * scale,2.0,tint);
-        return;
-    }
-    rect(x + 9.0 * scale,y - 11.0 * scale,22.0 * scale,22.0 * scale,6.0 * scale,translucent(u32(0xff44375e),opacity));
-    path(iconPath(group.collapsed ? "right" : "down"),x + 9.2 * scale,y - 10.8 * scale,0.90 * scale,u32(0),tint,1.75);
-    const available = header.width - 82.0 * scale - chip;
-    styledText(group.title,x + 40.0 * scale,y - 9.0 * scale,available,14.5 * scale,text,1,1);
-    const tagX = right - 35.0 * scale - chip;
-    rect(tagX,y - 9.5 * scale,chip,19.0 * scale,6.0 * scale,translucent(u32(0xff3b334e),opacity));
-    styledText(count,tagX,y - 7.2 * scale,chip,12.0 * scale,tint,0,1,Align.Center);
-    path(iconPath("more"),right - 28.0 * scale,y - 10.0 * scale,0.84 * scale,u32(0),tint,2.1);
-}
-
-fn groupFrames(view: &ViewGeometry, scene: &CanvasScene, copying: bool) {
+fn groupFrames(view: &ViewGeometry, scene: &CanvasScene, copying: bool, link: &Link) {
     for (let i = scene.groups.cards.length - 1; i >= 0; i -= 1) {
         const group = &scene.groups.cards[i];
         if group.collapsed { continue; }
@@ -808,39 +772,8 @@ fn groupFrames(view: &ViewGeometry, scene: &CanvasScene, copying: bool) {
         const color = selected ? u32(0xffab91ea) : u32(0xff665580);
         rect(area.x,area.y,area.width,area.height,18.0 * scale,translucent(u32(0xff8360b8),alpha * (selected ? 0.092 : 0.05)));
         strokeRect(area.x,area.y,area.width,area.height,18.0 * scale,selected ? 1.6 : 1.0,translucent(color,alpha));
-        groupHeading(group,area,scale,alpha);
+        groupHeading(group,area,scale,alpha,link);
     }
-}
-
-fn groupPins(pins: &GroupPin[], group: &GroupCard, link: &Link, area: &UiRect, scale: float,
-    opacity: float, output: bool) {
-    const x = output ? area.x + area.width : area.x;
-    const single = group.inputs.length == 0 || group.outputs.length == 0;
-    const width = (single ? area.width - 32.0 * scale : area.width * 0.5 - 21.0 * scale);
-    const left = output ? x - width - 15.0 * scale : x + 15.0 * scale;
-    for (let i = 0; i < pins.length; i += 1) {
-        const pin = &pins[i];
-        const y = area.y + groupRow(group,i) * area.height;
-        const tint = pin.mask ? purple : output ? accent : portTint(pin.socket.port);
-        if scale >= 0.36 {
-            styledText(pin.label,left,y - 7.8 * scale,width,13.0 * scale,translucent(pin.mask ? purple : ink,opacity),
-                0,1,output ? Align.End : Align.Start);
-        }
-        markSocket(pin.socket,link,x,y,tint,opacity,pin.mask,!output && !pin.connected);
-    }
-}
-
-fn drawGroupCard(group: &GroupCard, area: &UiRect, link: &Link, scale: float, opacity: float, selected: bool) {
-    const radius = 15.0 * scale;
-    const border = selected ? u32(0xffc4a8ff) : u32(0xff8571af);
-    const fill = selected ? u32(0xff312840) : u32(0xff25212f);
-    rect(area.x + 6.0 * scale,area.y + 7.0 * scale,area.width - 12.0 * scale,area.height,radius,translucent(u32(0xff514365),opacity));
-    rect(area.x,area.y,area.width,area.height,radius,translucent(fill,opacity));
-    strokeRect(area.x,area.y,area.width,area.height,radius,selected ? 1.8 : 1.0,translucent(border,opacity));
-    groupHeading(group,area,scale,opacity);
-    rect(area.x + 12.0 * scale,area.y + 40.0 * scale,area.width - 24.0 * scale,1.0,0.0,translucent(border,0.28 * opacity));
-    groupPins(group.inputs,group,link,area,scale,opacity,false);
-    groupPins(group.outputs,group,link,area,scale,opacity,true);
 }
 
 fn paintRange(view: &ViewGeometry, graph: &ProcessingGraph, scene: &CanvasScene, canvas: &Canvas): UiRect | null {
@@ -1184,7 +1117,7 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
         // Only rigid, fully settled content can be reprojected. Draw dynamic
         // overlays, the minimap and grid at the live camera position.
         const stable = pose.fold == 0.0 && pose.focus == 0.0 && pose.focusId == 0 &&
-            link.start.id == 0 && link.hot.id == 0 && glow == 0.0 && !session.processing.value &&
+            link.start.id == 0 && link.hot.id == 0 && link.hotGroup == 0 && glow == 0.0 && !session.processing.value &&
             !read(session.drag, drag => drag.mode == "node") &&
             (reduced || now >= scene.appearance.until);
         const layer = stable ? beginLayer(session, view, canvas, moving) : 0;
@@ -1225,7 +1158,7 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
     let offset = clone(view);
     offset.originX += dx;
     offset.originY += dy;
-    groupFrames(offset,scene,copying);
+    groupFrames(offset,scene,copying,link);
     const results = new CanvasResults {
         moving: moving,
         sourceCount: scene.sourceCount,
@@ -1269,7 +1202,7 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
             area.y + area.height < canvas.y || area.y > canvas.y + canvas.height { continue; }
         const owner = ownerAt(scene.groups,i);
         if owner >= 0 {
-            drawGroupCard(scene.groups.cards[owner],area,link,view.scale,copying ? 0.72 : 1.0,copying || scene.cards[i].inRange);
+            drawGroupCard(scene.groups.cards[owner],area,link,view.scale,copying ? 0.72 : 1.0,copying || scene.cards[i].inRange,glow);
             continue;
         }
         const visible = pose.focusId == 0 || scene.focus.visible[i];
@@ -1296,7 +1229,7 @@ fn drawTransformHint(canvas: &Canvas, graph: &ProcessingGraph, scene: &CanvasSce
     styledText(title, x + 5.0, y + 7.0, width - 10.0, 12.5, ink, 0, 1, Align.Center);
 }
 
-struct PointerTarget {socket: Socket = new Socket {}; hintId: int = 0;}
+struct PointerTarget {socket: Socket = new Socket {}; hintId: int = 0; hotGroup: int = 0; hotMenu: bool = false;}
 
 // A click can arrive between a command and its first repaint. Use the
 // same projection as the renderer instead of targeting invisible cards.
@@ -1317,6 +1250,17 @@ fn pendingScene(graph: &ProcessingGraph, index: CanvasIndex): CanvasScene {
 
 fn findTarget(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], event: &Event, start: &Socket,
     scene: &CanvasScene | null): PointerTarget {
+    if start.id == 0 && scene != null {
+        for (let i = 0; i < scene.groups.cards.length; i += 1) {
+            const group = &scene.groups.cards[i];
+            const heading = groupHeader(screenGroup(group,view,scene),view.scale,group.collapsed);
+            if !includes(heading,event.x,event.y) { continue; }
+            const more = event.x >= heading.x + heading.width - 32.0 * view.scale;
+            if more || event.x <= heading.x + 36.0 * view.scale {
+                return new PointerTarget {hotGroup: group.id, hotMenu: more};
+            }
+        }
+    }
     for (let i = graph.nodes.length - 1; i >= 0; i -= 1) {
         const node = &graph.nodes[i];
         if scene != null && hiddenMember(scene.groups,i) { continue; }
@@ -1346,7 +1290,7 @@ fn findTarget(graph: &ProcessingGraph, view: &ViewGeometry, reverse: &bool[], ev
 
 export fn cancelLink(session: &GraphWorkspace) {
     const link = session.link.value;
-    if link.start.id != 0 || link.hot.id != 0 || link.hintId != 0 { session.link.value = new Link {}; requestRedraw(); }
+    if link.start.id != 0 || link.hot.id != 0 || link.hintId != 0 || link.hotGroup != 0 { session.link.value = new Link {}; requestRedraw(); }
 }
 
 fn finishLink(session: &GraphWorkspace, from: &Socket, to: &Socket) {
@@ -1408,7 +1352,8 @@ fn trackSockets(session: &GraphWorkspace, event: &Event, canvas: &Canvas) {
         link.pressed = false;
     }
     const active = link.start.id != 0;
-    const changed = target.hintId != link.hintId || !sameSocket(site, link.hot);
+    const changed = target.hintId != link.hintId || !sameSocket(site, link.hot) ||
+        target.hotGroup != link.hotGroup || target.hotMenu != link.hotMenu;
     if !active && !changed { return; }
     if changed {
         const start = clone(link.start);
@@ -1417,6 +1362,8 @@ fn trackSockets(session: &GraphWorkspace, event: &Event, canvas: &Canvas) {
             fromGraph<string>(session, graph => linkProblem(graph, start, endpoint)) : "";
         link.hot = endpoint;
         link.hintId = target.hintId;
+        link.hotGroup = target.hotGroup;
+        link.hotMenu = target.hotMenu;
     }
     link.x = event.x;
     link.y = event.y;
@@ -1437,8 +1384,10 @@ export fn trackGraphSockets(session: &GraphWorkspace, event: &Event, overGraph: 
     if event.kind != EventKind.PointerMove || read(session.drag, drag => drag.mode != "") { return; }
     if !overGraph || overParameters(session.panel, event.x, event.y) {
         const state = session.link.value;
-        if state.hot.id != 0 || state.hintId != 0 {
-            reportFailure(session.link.update(value => { value.hot = new Socket {}; value.hintId = 0; value.error = ""; }));
+        if state.hot.id != 0 || state.hintId != 0 || state.hotGroup != 0 {
+            reportFailure(session.link.update(value => {
+                value.hot = new Socket {}; value.hintId = 0; value.hotGroup = 0; value.hotMenu = false; value.error = "";
+            }));
             requestRedraw();
         }
         return;

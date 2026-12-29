@@ -1,0 +1,27 @@
+import {path,rect} from "std/ui";
+import {translucent} from "./motion";
+import {fault,ink,paper} from "./appearance";
+import {Socket,Link,sameSocket} from "./wiring";
+
+export fn dot(x: float, y: float, color: u32, radius: float) {
+    rect(x - radius, y - radius, radius * 2.0, radius * 2.0, radius, color);
+}
+
+export fn port(x: float, y: float, color: u32, opacity: float, mask: bool) {
+    if mask {
+        const shape = "M6 0 L12 6 L6 12 L0 6 Z";
+        path(shape, x - 6.0, y - 6.0, 1.0, translucent(color, opacity), translucent(paper, opacity), 1.6);
+    } else {
+        dot(x, y, translucent(paper, opacity), 5.3);
+        dot(x, y, translucent(color, opacity), 3.9);
+    }
+}
+
+export fn markSocket(socket: &Socket, link: &Link, x: float, y: float, color: u32, opacity: float, mask: bool, hollow: bool) {
+    const hot = sameSocket(socket, link.hot);
+    const on = sameSocket(socket, link.start);
+    const tint = hot && link.error != "" ? fault : hot || on ? ink : color;
+    if hot || on { dot(x, y, translucent(hot && link.error != "" ? fault : color, 0.32 * opacity), 11.0); }
+    port(x, y, tint, opacity, mask);
+    if hollow && !on && !hot { dot(x, y, translucent(paper, opacity), 2.1); }
+}

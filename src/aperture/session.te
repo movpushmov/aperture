@@ -1552,6 +1552,9 @@ export fn changeSubgraph(session: &GraphWorkspace, action: SubgraphAction,
     write(session.drag, drag => { drag = new GraphDrag {}; });
     session.notice.value = "";
     chooseNodes(session,change.ids);
+    if action != SubgraphAction.Rename {
+        write(session.selectionStart, start => { start = monotonicNanos(); });
+    }
     return Ok(null);
 }
 

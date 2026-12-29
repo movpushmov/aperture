@@ -110,6 +110,10 @@ export struct Subgraph {
     title: string;
     members: int[];
     collapsed: bool = true;
+    // Relative to the members' center. Collapsing a non-contiguous
+    // selection can otherwise cover an unrelated node in the middle.
+    offsetX: float = 0.0;
+    offsetY: float = 0.0;
 }
 
 export struct ProcessingGraph {
@@ -802,6 +806,8 @@ export fn validateSubgraphs(graph: &ProcessingGraph, groups: &Subgraph[]): Resul
     for (let index = 0; index < groups.length; index += 1) {
         const group = &groups[index];
         if group.id <= 0 || group.id > 1000000 || ids.has(group.id) || !validNodeTitle(group.title) ||
+            !isFinite(group.offsetX) || !isFinite(group.offsetY) ||
+            absFloat(group.offsetX) > 180000.0 || absFloat(group.offsetY) > 180000.0 ||
             group.members.length < 2 || group.members.length > graph.nodes.length {
             return Err(tr("Некорректный подграф"));
         }
@@ -1046,7 +1052,8 @@ export fn removeGraphNodes(graph: &mut ProcessingGraph, ids: &int[]): bool {
             }
             if members.length < 2 || (sizes.get(members[0]) ?? 0) == members.length { continue; }
             for (let k = 0; k < members.length; k += 1) { sizes.set(members[k],members.length); }
-            kept.pushMove(new Subgraph {id: group.id, title: clone(group.title), members: members, collapsed: group.collapsed});
+            kept.pushMove(new Subgraph {id: group.id, title: clone(group.title), members: members,
+                collapsed: group.collapsed, offsetX: group.offsetX, offsetY: group.offsetY});
         }
         if kept.length > 0 { graph.subgraphs = kept; }
     }

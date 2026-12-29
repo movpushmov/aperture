@@ -40,7 +40,7 @@ def build_probe(bundle, folder):
     return mac
 
 
-def exercise(bundle, folder, screenshots):
+def exercise(bundle, folder, screenshots, branches=None):
     mac = build_probe(bundle, folder)
     home = folder / 'home'
     home.mkdir()
@@ -55,12 +55,31 @@ def exercise(bundle, folder, screenshots):
     photo = dict(id=3, title='Hist', kind='image', x=510, y=0, settings={})
     graph = dict(title='Graph', selected=3, nodes=[source, hist, photo],
                  edges=[{'from': 1, 'to': 2}, {'from': 2, 'to': 3}])
+    title = 'Selection'
+    if branches:
+        from graph_cache_check import branch_graph
+        graph, _ = branch_graph(folder)
+        english = branches == 'en'
+        (home / 'preferences.json').write_text(json.dumps(dict(language=branches)), encoding='utf8')
+        for item in graph['nodes']:
+            if item['kind'] == 'source':
+                path = Path(item['path'])
+                originals[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        title = 'RGB'
+        graph.update(title='Three branches' if english else 'Три ветки', selected=10, subgraphs=[
+            dict(id=1, title='RGB channels' if english else 'Сборка RGB', members=[4, 5], collapsed=True),
+            dict(id=2, title='Stars and sky' if english else 'Звёзды и фон', members=[8, 9, 10], collapsed=True),
+            dict(id=3, title='Processing' if english else 'Обработка',
+                 members=[6, 7, 8, 9, 10, 11, 12], collapsed=False),
+        ])
     project = folder / 'session.aperture-project'
-    project.write_text(json.dumps(dict(version=2, title='Selection', graphs=[graph])), encoding='utf8')
+    project.write_text(json.dumps(dict(version=2, title=title, graphs=[graph])), encoding='utf8')
     env = dict(os.environ, APERTURE_TRANSFER_FIXTURE=str(folder), APERTURE_HOME=str(home),
                APERTURE_NODE_DIR=str(home / 'nodes'), YASIP_PLUGIN_DIR=str(home / 'plugins'),
                TEYRA_UI_LIBRARY=str(mac / 'libteyra_ui_native.dylib'),
                YASIP_CFITSIO_LIBRARY=str(mac / 'libcfitsio.dylib'))
+    if branches:
+        env['APERTURE_TEST_GROUPS'] = branches
     log = folder / 'session.log'
     try:
         with log.open('w') as stream:
@@ -76,6 +95,13 @@ def exercise(bundle, folder, screenshots):
     result.check_returncode()
     assert 'PROBE PASS' in trace, 'the native window did not finish all steps'
     final = json.loads(project.read_text(encoding='utf8'))['graphs'][0]
+    if branches:
+        assert len(final['nodes']) == 12
+        assert [(g['id'], g['members'], g['collapsed']) for g in final['subgraphs']] == [
+            (g['id'], g['members'], g['collapsed']) for g in graph['subgraphs']]
+        assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in originals.items())
+        print('Nested groups, selected hidden image, resizing, saved layout and original sources OK')
+        return
     assert len(final['nodes']) == len({node['id'] for node in final['nodes']}) == 6
     assert not final.get('subgraphs')
     assert sorted((e['from'], e['to']) for e in final['edges']) == [(1, 2), (2, 3)]
@@ -87,6 +113,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('bundle', type=Path)
     parser.add_argument('--screenshots', type=Path)
+    parser.add_argument('--branches', choices=['ru', 'en'], help='Check a saved nested RGB layout across window sizes')
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='aperture-graph-ui-') as directory:
-        exercise(options.bundle.resolve(strict=True), Path(directory).resolve(), options.screenshots)
+        exercise(options.bundle.resolve(strict=True), Path(directory).resolve(), options.screenshots, options.branches)

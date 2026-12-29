@@ -13,6 +13,8 @@ export struct Link {
     start: Socket = new Socket {};
     hot: Socket = new Socket {};
     hintId: int = 0;
+    hotGroup: int = 0;
+    hotMenu: bool = false;
     x: float = 0.0; y: float = 0.0;
     downX: float = 0.0; downY: float = 0.0;
     pressed: bool = false; moved: bool = false;

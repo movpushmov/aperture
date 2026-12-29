@@ -6,7 +6,7 @@ import {UiRect} from "std/ui";
 import {ProcessingGraph, Subgraph, cardWidth, cardHeight, cardHeightFor, inputPorts, portLabel,
     nodeLabel, nodeIndex, isImage, producesMask} from "./graph";
 import {Socket, sameSocket} from "./wiring";
-import {idSet} from "./graph-selection";
+import {sourceDisplay} from "./sources";
 
 // A pin identifies the actual socket inside the group. None of these
 // display objects is serialized, evaluated or used as a synthetic node.
@@ -76,13 +76,15 @@ fn labelDuplicates(pins: &mut GroupPin[]) {
     }
     for (let i = 0; i < pins.length; i += 1) {
         if (counts.get(pins[i].label) ?? 0) > 1 {
-            pins[i].label = pins[i].label + " · #" + toString(pins[i].socket.id);
+            const id = toString(pins[i].socket.id);
+            pins[i].label = pins[i].socket.port == "" ? "#" + id + " · " + pins[i].label : pins[i].label + " · #" + id;
         }
     }
 }
 
 fn boundaryPins(graph: &ProcessingGraph, group: &Subgraph, card: &mut GroupCard) {
-    const members = idSet(group.members);
+    let members = Map<int,bool>.make();
+    for (let i = 0; i < group.members.length; i += 1) { members.set(group.members[i],true); }
     let incoming = Map<string,int>.make();
     let consumers = Map<int,bool>.make();
     let exported = Map<int,bool>.make();
@@ -99,8 +101,9 @@ fn boundaryPins(graph: &ProcessingGraph, group: &Subgraph, card: &mut GroupCard)
             // A fan-out still has just one reusable output. Keep terminal
             // images exposed so a collapsed branch can start a new wire.
             if exported.has(node.id) || !consumers.has(node.id) {
+                const label = node.kind == "source" ? sourceDisplay(node) : nodeLabel(node);
                 card.outputs.pushMove(new GroupPin {socket: new Socket {id: node.id},
-                    label: nodeLabel(node), mask: producesMask(node), connected: exported.has(node.id)});
+                    label: label, mask: producesMask(node), connected: exported.has(node.id)});
             }
         } else {
             const ports = inputPorts(node);
@@ -134,7 +137,7 @@ export fn frameBounds(content: &UiRect, depth: int): UiRect {
         width: content.width + 2.0 * pad, height: content.height + 2.0 * pad + header};
 }
 
-fn makeLayout(graph: &ProcessingGraph, groups: &Subgraph[]): GroupLayout {
+export fn layoutForGroups(graph: &ProcessingGraph, groups: &Subgraph[]): GroupLayout {
     let layout = new GroupLayout {};
     if groups.length == 0 { return layout; }
     let indices = Map<int,int>.make();
@@ -174,8 +177,8 @@ fn makeLayout(graph: &ProcessingGraph, groups: &Subgraph[]): GroupLayout {
             boundaryPins(graph,group,card);
             const count = max(1,max(card.inputs.length,card.outputs.length));
             const height = firstPin + rowHeight * float(count - 1) + 21.0;
-            card.bounds = new UiRect {x: area.x + (area.width - collapsedWidth) * 0.5,
-                y: area.y + (area.height - height) * 0.5, width: collapsedWidth, height: height};
+            card.bounds = new UiRect {x: area.x + (area.width - collapsedWidth) * 0.5 + group.offsetX,
+                y: area.y + (area.height - height) * 0.5 + group.offsetY, width: collapsedWidth, height: height};
             for (let j = 0; j < rows.length; j += 1) {
                 layout.owners[rows[j]] = layout.cards.length;
                 positions[rows[j]] = clone(card.bounds);
@@ -190,7 +193,7 @@ fn makeLayout(graph: &ProcessingGraph, groups: &Subgraph[]): GroupLayout {
 
 export fn groupLayout(graph: &ProcessingGraph): GroupLayout {
     return match &graph.subgraphs {
-        groups: Subgraph[] => makeLayout(graph,groups),
+        groups: Subgraph[] => layoutForGroups(graph,groups),
         null => new GroupLayout {},
     };
 }

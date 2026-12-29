@@ -1,0 +1,80 @@
+import {Align,UiRect,path,rect,strokeRect,styledText} from "std/ui";
+import {toString} from "std/text";
+import {accent,ink,purple,portTint} from "./appearance";
+import {translucent} from "./motion";
+import {iconPath} from "./widgets";
+import {Link} from "./wiring";
+import {GroupCard,GroupPin,groupRow} from "./subgraph-layout";
+import {dot,markSocket} from "./canvas-sockets";
+
+export fn groupHeader(area: &UiRect, scale: float, collapsed: bool): UiRect {
+    return new UiRect {x: area.x, y: area.y, width: area.width,
+        height: (collapsed ? 41.0 : 34.0) * scale};
+}
+
+export fn groupHeading(group: &GroupCard, area: &UiRect, scale: float, opacity: float, link: &Link) {
+    const header = groupHeader(area,scale,group.collapsed);
+    const x = header.x;
+    const y = header.y + header.height * 0.5;
+    const right = x + header.width;
+    const tint = translucent(u32(0xffc4b2f7),opacity);
+    const text = translucent(ink,opacity);
+    const count = toString(group.indices.length);
+    const chip = (count.length > 2 ? 35.0 : 29.0) * scale;
+    if scale < 0.28 {
+        rect(x + 12.0 * scale,y - 2.0 * scale,header.width * 0.51,4.0 * scale,2.0,tint);
+        return;
+    }
+    const hover = link.hotGroup == group.id;
+    const fill = hover && !link.hotMenu ? u32(0xff665384) : u32(0xff44375e);
+    rect(x + 9.0 * scale,y - 11.0 * scale,22.0 * scale,22.0 * scale,6.0 * scale,translucent(fill,opacity));
+    path(iconPath(group.collapsed ? "right" : "down"),x + 9.2 * scale,y - 10.8 * scale,0.90 * scale,u32(0),tint,1.75);
+    const available = header.width - 82.0 * scale - chip;
+    styledText(group.title,x + 40.0 * scale,y - 9.0 * scale,available,15.0 * scale,text,0,1);
+    const tagX = right - 35.0 * scale - chip;
+    rect(tagX,y - 9.5 * scale,chip,19.0 * scale,6.0 * scale,translucent(u32(0xff3b334e),opacity));
+    styledText(count,tagX,y - 7.2 * scale,chip,12.0 * scale,tint,0,1,Align.Center);
+    if hover && link.hotMenu {
+        rect(right - 29.0 * scale,y - 11.0 * scale,23.0 * scale,22.0 * scale,6.0 * scale,
+            translucent(u32(0xff57496c),opacity));
+    }
+    for (let i = 0; i < 3; i += 1) {
+        dot(right - (23.0 - 5.5 * float(i)) * scale,y,hover && link.hotMenu ? text : tint,1.45 * scale);
+    }
+}
+
+fn groupPins(pins: &GroupPin[], group: &GroupCard, link: &Link, area: &UiRect, scale: float,
+    opacity: float, output: bool) {
+    const x = output ? area.x + area.width : area.x;
+    const single = group.inputs.length == 0 || group.outputs.length == 0;
+    const width = (single ? area.width - 32.0 * scale : area.width * 0.5 - 21.0 * scale);
+    const left = output ? x - width - 15.0 * scale : x + 15.0 * scale;
+    for (let i = 0; i < pins.length; i += 1) {
+        const pin = &pins[i];
+        const y = area.y + groupRow(group,i) * area.height;
+        const tint = pin.mask ? purple : output ? accent : portTint(pin.socket.port);
+        if scale >= 0.36 {
+            styledText(pin.label,left,y - 7.8 * scale,width,13.0 * scale,translucent(pin.mask ? purple : ink,opacity),
+                0,1,output ? Align.End : Align.Start);
+        }
+        markSocket(pin.socket,link,x,y,tint,opacity,pin.mask,!output && !pin.connected);
+    }
+}
+
+export fn drawGroupCard(group: &GroupCard, area: &UiRect, link: &Link, scale: float, opacity: float, selected: bool, glow: float) {
+    const radius = 15.0 * scale;
+    const border = selected ? u32(0xffc4a8ff) : u32(0xff8571af);
+    const fill = selected ? u32(0xff312840) : u32(0xff25212f);
+    if selected && glow > 0.0 {
+        const space = (2.0 + 4.0 * glow) * scale;
+        rect(area.x - space,area.y - space,area.width + 2.0 * space,area.height + 2.0 * space,
+            radius + space,translucent(border,0.19 * glow * opacity));
+    }
+    rect(area.x + 6.0 * scale,area.y + 7.0 * scale,area.width - 12.0 * scale,area.height,radius,translucent(u32(0xff514365),opacity));
+    rect(area.x,area.y,area.width,area.height,radius,translucent(fill,opacity));
+    strokeRect(area.x,area.y,area.width,area.height,radius,selected ? 1.8 : 1.0,translucent(border,opacity));
+    groupHeading(group,area,scale,opacity,link);
+    rect(area.x + 12.0 * scale,area.y + 40.0 * scale,area.width - 24.0 * scale,1.0,0.0,translucent(border,0.28 * opacity));
+    groupPins(group.inputs,group,link,area,scale,opacity,false);
+    groupPins(group.outputs,group,link,area,scale,opacity,true);
+}

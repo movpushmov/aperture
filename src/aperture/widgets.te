@@ -199,10 +199,14 @@ export fn iconAction(key: u64, title: &string, name: &string, active: bool, hove
 
 export fn fieldEditor(key: u64, title: &string, model: &Store<TextEditor>, width: float,
     placeholder: string = "", multiline: bool = false): Node =>
+    submitFieldEditor(key,title,model,width,placeholder,multiline,null);
+
+export fn submitFieldEditor(key: u64, title: &string, model: &Store<TextEditor>, width: float,
+    placeholder: string, multiline: bool, submit: (fn(): Result<null,string>) | null): Node =>
     (new Column {width: width, gap: 4.0, children: [
         caption(title, 12.0),
         (new TextInput {key: key, label: title, model: clone(model), placeholder: placeholder, width: width,
-            mode: multiline ? TextInputMode.Multiline : TextInputMode.Plain,
+            mode: multiline ? TextInputMode.Multiline : TextInputMode.Plain, onSubmit: submit,
             size: 13.0, background: paper, color: ink, focusColor: accent, radius: 8.0, padding: 9.0}).render(),
     ]}).render();
 

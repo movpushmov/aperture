@@ -3,6 +3,8 @@ import { Map } from "std/maps";
 import { absFloat, isFinite, max, min } from "std/math";
 import { UiPoint, UiRect } from "std/ui";
 import { tr } from "../localization";
+import { toString } from "std/text";
+import { groupLayout, layoutForGroups, ownerAt, nodeBounds, projectedBounds } from "./subgraph-layout";
 import {
     GraphEdge,
     Subgraph,
@@ -218,22 +220,22 @@ export fn fragmentCenter(part: &ProcessingGraph): UiPoint {
 // originals), find the nearest clear lane without shifting existing cards.
 // Each pass clears at least one obstacle along a single axis. Only the
 // completed paste runs this search, never pointer updates.
-fn clearLane(graph: &ProcessingGraph, limit: int, area: &UiRect, axis: int): float {
+fn clearLane(blockers: &UiRect[], area: &UiRect, axis: int): float {
     let offset = 0.0;
     const gap = 30.0;
-    for (let pass = 0; pass <= limit; pass += 1) {
+    for (let pass = 0; pass <= blockers.length; pass += 1) {
         const previous = offset;
-        for (let i = 0; i < limit; i += 1) {
-            const node = &graph.nodes[i];
-            const h = cardHeightFor(node);
-            const top = node.y + (cardHeight - h) * 0.5;
+        for (let i = 0; i < blockers.length; i += 1) {
+            const node = &blockers[i];
+            const h = node.height;
+            const top = node.y;
             const x = axis < 2 ? area.x : area.x + offset;
             const y = axis < 2 ? area.y + offset : area.y;
-            if x >= node.x + cardWidth + gap - 0.001 || x + area.width <= node.x - gap + 0.001 ||
+            if x >= node.x + node.width + gap - 0.001 || x + area.width <= node.x - gap + 0.001 ||
                 y >= top + h + gap - 0.001 || y + area.height <= top - gap + 0.001 { continue; }
             if axis == 0 { offset = top + h + gap - area.y; }
             else if axis == 1 { offset = top - area.height - gap - area.y; }
-            else if axis == 2 { offset = node.x + cardWidth + gap - area.x; }
+            else if axis == 2 { offset = node.x + node.width + gap - area.x; }
             else { offset = node.x - area.width - gap - area.x; }
         }
         if previous == offset { break; }
@@ -241,15 +243,14 @@ fn clearLane(graph: &ProcessingGraph, limit: int, area: &UiRect, axis: int): flo
     return offset;
 }
 
-export fn placementDelta(graph: &ProcessingGraph, limit: int, part: &ProcessingGraph,
-    first: int, dx: float, dy: float): UiPoint {
-    let area = boundsOf(part, first);
+fn freeSpace(blockers: &UiRect[], box: &UiRect, dx: float, dy: float): UiPoint {
+    let area = clone(box);
     area.x += dx;
     area.y += dy;
     let best = new UiPoint {x: dx, y: dy};
     let distance = 1000000.0;
     for (let i = 0; i < 4; i += 1) {
-        const d = clearLane(graph, limit, area, i);
+        const d = clearLane(blockers,area,i);
         const x = area.x + (i < 2 ? 0.0 : d);
         const y = area.y + (i < 2 ? d : 0.0);
         if x < -90000.0 || x + area.width > 90000.0 + cardWidth || y < -90000.0 ||
@@ -262,6 +263,66 @@ export fn placementDelta(graph: &ProcessingGraph, limit: int, part: &ProcessingG
         if d == 0.0 { break; }
     }
     return best;
+}
+
+export fn placementDelta(graph: &ProcessingGraph, limit: int, part: &ProcessingGraph,
+    first: int, dx: float, dy: float): UiPoint {
+    let blockers: UiRect[] = [];
+    for (let i = 0; i < limit; i += 1) {
+        const n = &graph.nodes[i];
+        blockers.pushMove(nodeBounds(n.x,n.y,cardWidth,cardHeightFor(n)));
+    }
+    if graph.subgraphs != null {
+        const layout = groupLayout(graph);
+        for (let i = 0; i < layout.cards.length; i += 1) {
+            if layout.cards[i].collapsed && layout.cards[i].anchor < limit {
+                blockers.pushMove(clone(layout.cards[i].bounds));
+            }
+        }
+    }
+    let area = boundsOf(part,first);
+    if first == 0 && part.subgraphs != null {
+        const layout = groupLayout(part);
+        if layout.cards.length > 0 {
+            const display = projectedBounds(part,layout);
+            const x = min(display.x,area.x);
+            const y = min(display.y,area.y);
+            area.width = max(display.x + display.width,area.x + area.width) - x;
+            area.height = max(display.y + display.height,area.y + area.height) - y;
+            area.x = x; area.y = y;
+        }
+    }
+    return freeSpace(blockers,area,dx,dy);
+}
+
+// Compute a free spot only when a group is collapsed. Persist the offset
+// so moving an outside card later cannot make a group jump away.
+export fn positionGroup(graph: &ProcessingGraph, groups: &mut Subgraph[], id: int) {
+    let index = -1;
+    for (let i = 0; i < groups.length; i += 1) {
+        if groups[i].id == id { index = i; break; }
+    }
+    if index < 0 || !groups[index].collapsed { return; }
+    groups[index].offsetX = 0.0;
+    groups[index].offsetY = 0.0;
+    const layout = layoutForGroups(graph,groups);
+    let blockers: UiRect[] = [];
+    let target = -1;
+    for (let i = 0; i < layout.cards.length; i += 1) {
+        const card = &layout.cards[i];
+        if !card.collapsed { continue; }
+        if card.id == id { target = i; }
+        else { blockers.pushMove(clone(card.bounds)); }
+    }
+    if target < 0 { return; }
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if ownerAt(layout,i) >= 0 { continue; }
+        const n = &graph.nodes[i];
+        blockers.pushMove(nodeBounds(n.x,n.y,cardWidth,cardHeightFor(n)));
+    }
+    const shift = freeSpace(blockers,layout.cards[target].bounds,0.0,0.0);
+    groups[index].offsetX = shift.x;
+    groups[index].offsetY = shift.y;
 }
 
 export struct PastedGraph {
@@ -331,7 +392,10 @@ export fn pasteFragment(
             members.push(renamed.get(old.members[k]) ?? 0);
         }
         const id = availableSubgraphId(groups);
-        groups.pushMove(new Subgraph {id: id, title: clone(old.title), collapsed: old.collapsed, members: members});
+        const generated = old.title == tr("Подграф") + " " + toString(old.id);
+        const title = generated ? tr("Подграф") + " " + toString(id) : clone(old.title);
+        groups.pushMove(new Subgraph {id: id, title: title, collapsed: old.collapsed, members: members,
+            offsetX: old.offsetX, offsetY: old.offsetY});
     }
     if groups.length > 0 { graph.subgraphs = groups; }
     graph.selected = renamed.get(body.selected) ?? start;
