@@ -83,7 +83,8 @@ static void branches(NSView *view, NSString *folder) {
             case 31:
                 assert(groups.count==3 && [groups[1][@"collapsed"] boolValue]);
                 snapshot(view,folder,31);
-                key(window,@"g",5,cmd);
+                // Same physical shortcut when the keyboard emits a Cyrillic letter.
+                key(window,strcmp(getenv("APERTURE_TEST_GROUPS"),"ru")==0 ? @"п" : @"g",5,cmd);
                 break;
             case 32:
                 snapshot(view,folder,32);
@@ -422,8 +423,8 @@ static void drive(NSView *view, NSString *folder) {
                 if (!groups.count) return;
                 assert(groups.count==1 && [groups[0][@"members"] count]==6 && [groups[0][@"collapsed"] boolValue]);
                 snapshot(view,folder,step);
-                key(window,@"c",8,cmd);
-                key(window,@"v",9,cmd);
+                key(window,@"с",8,cmd); // Russian layout on the C and V keys.
+                key(window,@"м",9,cmd);
                 need = 12;
                 break;
             case 16: {
