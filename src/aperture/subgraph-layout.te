@@ -1,0 +1,249 @@
+import {Map} from "std/maps";
+import {absFloat, min, max} from "std/math";
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {UiRect} from "std/ui";
+import {ProcessingGraph, Subgraph, cardWidth, cardHeight, cardHeightFor, inputPorts, portLabel,
+    nodeLabel, nodeIndex, isImage, producesMask} from "./graph";
+import {Socket, sameSocket} from "./wiring";
+import {idSet} from "./graph-selection";
+
+// A pin identifies the actual socket inside the group. None of these
+// display objects is serialized, evaluated or used as a synthetic node.
+export struct GroupPin {
+    socket: Socket;
+    label: string;
+    mask: bool;
+    connected: bool;
+}
+
+export struct GroupCard {
+    id: int;
+    title: string;
+    collapsed: bool;
+    indices: int[];
+    anchor: int;
+    depth: int = 0;
+    inputs: GroupPin[] = [];
+    outputs: GroupPin[] = [];
+    bounds: UiRect;
+}
+
+export struct GroupLayout {
+    owners: int[] = [];
+    cards: GroupCard[] = [];
+}
+
+export fn ownerAt(layout: &GroupLayout, index: int): int =>
+    index < 0 || index >= layout.owners.length ? -1 : layout.owners[index];
+
+export fn hiddenMember(layout: &GroupLayout, index: int): bool {
+    const at = ownerAt(layout,index);
+    return at >= 0 && layout.cards[at].anchor != index;
+}
+
+export fn insideGroup(layout: &GroupLayout, from: int, to: int): bool {
+    const left = ownerAt(layout,from);
+    return left >= 0 && left == ownerAt(layout,to);
+}
+
+const collapsedWidth = 246.0;
+const firstPin = 59.0;
+const rowHeight = 26.0;
+
+export fn groupRow(card: &GroupCard, row: int): float =>
+    (firstPin + rowHeight * float(row)) / card.bounds.height;
+
+export fn groupPortY(card: &GroupCard, socket: &Socket): float {
+    if socket.port == "" {
+        for (let i = 0; i < card.outputs.length; i += 1) {
+            if sameSocket(socket,card.outputs[i].socket) { return groupRow(card,i); }
+        }
+    } else {
+        for (let i = 0; i < card.inputs.length; i += 1) {
+            if sameSocket(socket,card.inputs[i].socket) { return groupRow(card,i); }
+        }
+    }
+    return 0.5;
+}
+
+fn labelDuplicates(pins: &mut GroupPin[]) {
+    let counts = Map<string,int>.make();
+    for (let i = 0; i < pins.length; i += 1) {
+        const name = clone(pins[i].label);
+        const count = counts.get(name) ?? 0;
+        counts.set(name,count + 1);
+    }
+    for (let i = 0; i < pins.length; i += 1) {
+        if (counts.get(pins[i].label) ?? 0) > 1 {
+            pins[i].label = pins[i].label + " · #" + toString(pins[i].socket.id);
+        }
+    }
+}
+
+fn boundaryPins(graph: &ProcessingGraph, group: &Subgraph, card: &mut GroupCard) {
+    const members = idSet(group.members);
+    let incoming = Map<string,int>.make();
+    let consumers = Map<int,bool>.make();
+    let exported = Map<int,bool>.make();
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        if members.has(edge.to) {
+            incoming.set(toString(edge.to) + "/" + edge.port,edge.from);
+            consumers.set(edge.from,true);
+        } else if members.has(edge.from) { exported.set(edge.from,true); }
+    }
+    for (let i = 0; i < card.indices.length; i += 1) {
+        const node = &graph.nodes[card.indices[i]];
+        if isImage(node) {
+            // A fan-out still has just one reusable output. Keep terminal
+            // images exposed so a collapsed branch can start a new wire.
+            if exported.has(node.id) || !consumers.has(node.id) {
+                card.outputs.pushMove(new GroupPin {socket: new Socket {id: node.id},
+                    label: nodeLabel(node), mask: producesMask(node), connected: exported.has(node.id)});
+            }
+        } else {
+            const ports = inputPorts(node);
+            for (let k = 0; k < ports.length; k += 1) {
+                const port = &ports[k];
+                const from = incoming.get(toString(node.id) + "/" + port) ?? 0;
+                if from > 0 && members.has(from) { continue; }
+                card.inputs.pushMove(new GroupPin {socket: new Socket {id: node.id, port: clone(port)},
+                    label: portLabel(port), mask: port == "mask", connected: from != 0});
+            }
+        }
+    }
+    labelDuplicates(card.inputs);
+    labelDuplicates(card.outputs);
+}
+
+fn union(a: &UiRect, b: &UiRect): UiRect {
+    const x = min(a.x,b.x);
+    const y = min(a.y,b.y);
+    return new UiRect {x: x, y: y, width: max(a.x + a.width,b.x + b.width) - x,
+        height: max(a.y + a.height,b.y + b.height) - y};
+}
+
+export fn nodeBounds(x: float, y: float, width: float, height: float): UiRect =>
+    new UiRect {x: x + (cardWidth - width) * 0.5, y: y + (cardHeight - height) * 0.5, width: width, height: height};
+
+export fn frameBounds(content: &UiRect, depth: int): UiRect {
+    const pad = 16.0 * float(depth + 1);
+    const header = 35.0 * float(depth + 1);
+    return new UiRect {x: content.x - pad, y: content.y - pad - header,
+        width: content.width + 2.0 * pad, height: content.height + 2.0 * pad + header};
+}
+
+fn makeLayout(graph: &ProcessingGraph, groups: &Subgraph[]): GroupLayout {
+    let layout = new GroupLayout {};
+    if groups.length == 0 { return layout; }
+    let indices = Map<int,int>.make();
+    let positions: UiRect[] = [];
+    let depth: int[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &graph.nodes[i];
+        indices.set(n.id,i);
+        layout.owners.push(-1);
+        positions.pushMove(nodeBounds(n.x,n.y,isImage(n) ? cardWidth - 6.0 : cardWidth,cardHeightFor(n)));
+        depth.push(0);
+    }
+    // The source order is inside-out. Pick the outermost collapsed owner
+    // once, so even deeply nested groups require no searches during paint.
+    let outer = Map<int,int>.make();
+    for (let i = 0; i < groups.length; i += 1) {
+        const group = &groups[i];
+        if !group.collapsed { continue; }
+        for (let j = 0; j < group.members.length; j += 1) { outer.set(group.members[j],i); }
+    }
+    for (let i = 0; i < groups.length; i += 1) {
+        const group = &groups[i];
+        if group.members.length < 2 || (outer.get(group.members[0]) ?? -1) > i { continue; }
+        let rows: int[] = [];
+        let level = 0;
+        for (let j = 0; j < group.members.length; j += 1) {
+            const k = indices.get(group.members[j]) ?? -1;
+            if k >= 0 { rows.push(k); level = max(level,depth[k]); }
+        }
+        if rows.length < 2 { continue; }
+        let area = clone(positions[rows[0]]);
+        for (let j = 1; j < rows.length; j += 1) { area = union(area,positions[rows[j]]); }
+        const anchor = rows[rows.length - 1];
+        let card = new GroupCard {id: group.id, title: clone(group.title), collapsed: group.collapsed,
+            indices: clone(rows), anchor: anchor, depth: level, bounds: frameBounds(area,level)};
+        if group.collapsed {
+            boundaryPins(graph,group,card);
+            const count = max(1,max(card.inputs.length,card.outputs.length));
+            const height = firstPin + rowHeight * float(count - 1) + 21.0;
+            card.bounds = new UiRect {x: area.x + (area.width - collapsedWidth) * 0.5,
+                y: area.y + (area.height - height) * 0.5, width: collapsedWidth, height: height};
+            for (let j = 0; j < rows.length; j += 1) {
+                layout.owners[rows[j]] = layout.cards.length;
+                positions[rows[j]] = clone(card.bounds);
+            }
+        } else {
+            for (let j = 0; j < rows.length; j += 1) { depth[rows[j]] = level + 1; }
+        }
+        layout.cards.pushMove(card);
+    }
+    return layout;
+}
+
+export fn groupLayout(graph: &ProcessingGraph): GroupLayout {
+    return match &graph.subgraphs {
+        groups: Subgraph[] => makeLayout(graph,groups),
+        null => new GroupLayout {},
+    };
+}
+
+export fn projectedBounds(graph: &ProcessingGraph, layout: &GroupLayout): UiRect {
+    let bounds = clone(layout.cards[0].bounds);
+    for (let i = 1; i < layout.cards.length; i += 1) { bounds = union(bounds,layout.cards[i].bounds); }
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if ownerAt(layout,i) >= 0 { continue; }
+        const node = &graph.nodes[i];
+        bounds = union(bounds,nodeBounds(node.x,node.y,cardWidth,cardHeightFor(node)));
+    }
+    return bounds;
+}
+
+fn nearestPin(pins: &GroupPin[], card: &GroupCard, area: &UiRect, y: float, limit: float,
+    body: bool, mask: bool): Socket {
+    let best = limit;
+    let target = -1;
+    for (let i = 0; i < pins.length; i += 1) {
+        let distance = absFloat(y - (area.y + groupRow(card,i) * area.height));
+        if body {
+            if pins[i].mask != mask { distance += 2.0 * area.height; }
+            if pins[i].connected && pins[i].socket.port != "" { distance += 4.0 * area.height; }
+        }
+        if distance <= best { target = i; best = distance; }
+    }
+    if target >= 0 { return clone(pins[target].socket); }
+    return new Socket {};
+}
+
+// Direct pin hits take precedence. A wire dropped over a card prefers
+// vacant inputs of the expected type. The ordinary graph validator is
+// still responsible for uniqueness, cycles, and channels.
+export fn groupSocketAt(graph: &ProcessingGraph, card: &GroupCard, area: &UiRect,
+    x: float, y: float, start: &Socket): Socket {
+    const radius = max(9.0,min(15.0,area.width * 0.06));
+    if x < area.x - radius || x > area.x + area.width + radius ||
+        y < area.y - radius || y > area.y + area.height + radius { return new Socket {}; }
+    if absFloat(x - area.x) <= radius {
+        const found = nearestPin(card.inputs,card,area,y,radius,false,false);
+        if found.id != 0 { return found; }
+    }
+    if absFloat(x - area.x - area.width) <= radius {
+        const found = nearestPin(card.outputs,card,area,y,radius,false,false);
+        if found.id != 0 { return found; }
+    }
+    if start.id == 0 || x < area.x || x > area.x + area.width ||
+        y < area.y || y > area.y + area.height { return new Socket {}; }
+    const origin = nodeIndex(graph,start.id);
+    if origin < 0 { return new Socket {}; }
+    const mask = start.port == "mask" || (start.port == "" && producesMask(graph.nodes[origin]));
+    const limit = 8.0 * area.height;
+    if start.port == "" { return nearestPin(card.inputs,card,area,y,limit,true,mask); }
+    return nearestPin(card.outputs,card,area,y,limit,true,mask);
+}

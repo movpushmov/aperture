@@ -2103,5 +2103,12 @@ fn addBundledExtensions(messages: &mut Map<string, string>) {
     messages.set("Копировать превью", "Copy preview");
     messages.set("Копирование превью…", "Copying preview…");
     messages.set("Превью скопировано", "Preview copied");
+    messages.set("Некорректный подграф", "Invalid subgraph");
+    messages.set("Подграф уже существует", "This subgraph already exists");
+    messages.set("Выберите подграф целиком", "Select the entire subgraph");
+    messages.set("Выберите несколько нод для подграфа", "Select multiple nodes to create a subgraph");
+    messages.set("Подграф", "Subgraph");
+    messages.set("Выберите подграф", "Select a subgraph");
+    messages.set("Укажите название подграфа", "Enter a subgraph name");
     messages.set("Коэффициент", "Factor");
 }

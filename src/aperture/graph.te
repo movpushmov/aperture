@@ -102,7 +102,31 @@ export fn shownLane(node: &GraphNode): int => node.view ?? 0;
 export fn edgeInput(edge: &GraphEdge): int => edge.input ?? 0;
 export fn edgeOutput(edge: &GraphEdge): int => edge.output ?? 0;
 
-export struct ProcessingGraph {title: string; selected: int = 0; nodes: GraphNode[]; edges: GraphEdge[];}
+// Subgraphs are non-destructive canvas metadata. Membership is stored
+// inside-out and always includes an operation and all its result images.
+// Neither the evaluator nor the wire format of an edge needs proxy IDs.
+export struct Subgraph {
+    id: int;
+    title: string;
+    members: int[];
+    collapsed: bool = true;
+}
+
+export struct ProcessingGraph {
+    title: string;
+    selected: int = 0;
+    nodes: GraphNode[];
+    edges: GraphEdge[];
+    subgraphs: Subgraph[] | null = null;
+}
+
+export fn availableSubgraphId(groups: &Subgraph[]): int {
+    let used = Map<int,bool>.make();
+    for (let i = 0; i < groups.length; i += 1) { used.set(groups[i].id, true); }
+    let id = 1;
+    while used.has(id) { id += 1; }
+    return id;
+}
 // Unversioned documents on disk use the original schema. New projects start at v2.
 export struct GraphProject {title: string; version: int = 1; active: int = 0; graphs: ProcessingGraph[];}
 
@@ -760,11 +784,67 @@ export fn availableImages(graph: &ProcessingGraph, to: int, port: &string, lane:
     return Ok(choices);
 }
 
+// A membership tree cannot contain crossing or identical groups. A
+// single parent per node also makes a collapsed socket unambiguous.
+export fn validateSubgraphs(graph: &ProcessingGraph, groups: &Subgraph[]): Result<null,string> {
+    if groups.length == 0 { return Ok(null); }
+    if groups.length >= graph.nodes.length || groups.length > maximumGraphNodes {
+        return Err(tr("Некорректный подграф"));
+    }
+    let parent = Map<int,int>.make();
+    let ids = Map<int,bool>.make();
+    let results = Map<int,bool>.make();
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &graph.nodes[i];
+        parent.set(n.id, -1);
+        if n.kind == "image" { results.set(n.id, true); }
+    }
+    for (let index = 0; index < groups.length; index += 1) {
+        const group = &groups[index];
+        if group.id <= 0 || group.id > 1000000 || ids.has(group.id) || !validNodeTitle(group.title) ||
+            group.members.length < 2 || group.members.length > graph.nodes.length {
+            return Err(tr("Некорректный подграф"));
+        }
+        ids.set(group.id,true);
+        let selected = Map<int,bool>.make();
+        for (let k = 0; k < group.members.length; k += 1) {
+            const id = group.members[k];
+            if !parent.has(id) || selected.has(id) { return Err(tr("Некорректный подграф")); }
+            selected.set(id,true);
+        }
+        let checked = Map<int,bool>.make();
+        for (let k = 0; k < group.members.length; k += 1) {
+            const id = group.members[k];
+            const inner = parent.get(id) ?? -1;
+            if inner >= 0 && !checked.has(inner) {
+                const child = &groups[inner].members;
+                if child.length >= group.members.length { return Err(tr("Подграф уже существует")); }
+                for (let c = 0; c < child.length; c += 1) {
+                    if !selected.has(child[c]) { return Err(tr("Выберите подграф целиком")); }
+                }
+                checked.set(inner,true);
+            }
+            parent.set(id,index);
+        }
+        for (let k = 0; k < graph.edges.length; k += 1) {
+            const edge = &graph.edges[k];
+            if results.has(edge.to) && selected.has(edge.to) != selected.has(edge.from) {
+                return Err(tr("Некорректный подграф"));
+            }
+        }
+    }
+    return Ok(null);
+}
+
 export fn validatedOrder(graph: &ProcessingGraph): Result<int[], string> {
     if !validNodeTitle(graph.title) || (graph.selected != 0 && nodeIndex(graph, graph.selected) < 0) {
         return Err(tr("Проверьте имя графа и выбранную ноду"));
     }
     for (let i = 0; i < graph.nodes.length; i += 1) { validateNode(graph.nodes[i])?; }
+    match &graph.subgraphs {
+        groups: Subgraph[] => validateSubgraphs(graph, groups)?,
+        null => {},
+    };
     return topologicalOrder(graph);
 }
 
@@ -952,6 +1032,24 @@ export fn removeGraphNodes(graph: &mut ProcessingGraph, ids: &int[]): bool {
         if removed.has(graph.nodes[i].id) { graph.nodes.splice(i, 1); }
     }
     for (let i = 0; i < graph.nodes.length; i += 1) { resizeStack(graph, i); }
+    const groups = replace(graph.subgraphs, null);
+    if groups != null {
+        // A surviving child can become identical to its parent when the
+        // parent's last other member is removed. Keep the named child.
+        let sizes = Map<int,int>.make();
+        let kept: Subgraph[] = [];
+        for (let i = 0; i < groups.length; i += 1) {
+            const group = &groups[i];
+            let members: int[] = [];
+            for (let k = 0; k < group.members.length; k += 1) {
+                if !removed.has(group.members[k]) { members.push(group.members[k]); }
+            }
+            if members.length < 2 || (sizes.get(members[0]) ?? 0) == members.length { continue; }
+            for (let k = 0; k < members.length; k += 1) { sizes.set(members[k],members.length); }
+            kept.pushMove(new Subgraph {id: group.id, title: clone(group.title), members: members, collapsed: group.collapsed});
+        }
+        if kept.length > 0 { graph.subgraphs = kept; }
+    }
     if removed.has(graph.selected) { graph.selected = graph.nodes.length > 0 ? graph.nodes[0].id : 0; }
     return true;
 }

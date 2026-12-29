@@ -7,7 +7,7 @@ import {TextBuilder, toString, utf8} from "std/text";
 import {monotonicNanos} from "std/time";
 import {batchJson} from "../batch_manifest";
 import {tr} from "../localization";
-import {GraphProject, maximumProjectBytes} from "./graph";
+import {GraphProject, Subgraph, maximumProjectBytes} from "./graph";
 
 // Archives may contain long input paths and history that are stripped before
 // packaging. The final project document is still limited to 8 MiB.
@@ -17,6 +17,7 @@ export struct SnapshotCursor {
     graph: int = 0;
     node: int = 0;
     edge: int = 0;
+    group: int = 0;
     bytes: int = 0;
     done: bool = false;
 }
@@ -35,7 +36,7 @@ export fn snapshotSlice(project: &GraphProject, file: &string, cursor: &mut Snap
     }
     while cursor.graph < project.graphs.length {
         const graph = &project.graphs[cursor.graph];
-        if cursor.node == 0 && cursor.edge == 0 {
+        if cursor.node == 0 && cursor.edge == 0 && cursor.group == 0 {
             if cursor.graph > 0 { out.append(","); }
             out.append("{\"title\":");
             out.append(batchJson(graph.title)?);
@@ -46,16 +47,31 @@ export fn snapshotSlice(project: &GraphProject, file: &string, cursor: &mut Snap
             out.append(batchJson(graph.nodes[cursor.node])?);
             cursor.node += 1;
         } else {
-            if cursor.edge == 0 { out.append("],\"edges\":["); }
+            if cursor.edge == 0 && cursor.group == 0 { out.append("],\"edges\":["); }
             if cursor.edge < graph.edges.length {
                 if cursor.edge > 0 { out.append(","); }
                 out.append(batchJson(graph.edges[cursor.edge])?);
                 cursor.edge += 1;
             } else {
-                out.append("]}");
-                cursor.graph += 1;
-                cursor.node = 0;
-                cursor.edge = 0;
+                let finished = true;
+                match &graph.subgraphs {
+                    groups: Subgraph[] => {
+                        if cursor.group == 0 { out.append("],\"subgraphs\":["); }
+                        if cursor.group < groups.length {
+                            if cursor.group > 0 { out.append(","); }
+                            out.append(batchJson(groups[cursor.group])?);
+                            cursor.group += 1;
+                            finished = false;
+                        } else { out.append("]}"); }
+                    },
+                    null => out.append("],\"subgraphs\":null}"),
+                };
+                if finished {
+                    cursor.graph += 1;
+                    cursor.node = 0;
+                    cursor.edge = 0;
+                    cursor.group = 0;
+                }
             }
         }
         if out.length() >= 131072 || monotonicNanos() - start >= 2000000 { break; }

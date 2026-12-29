@@ -1,3 +1,4 @@
+import {clone} from "std/memory";
 import { expect } from "std/testing";
 import { UiRect } from "std/ui";
 import {
@@ -148,4 +149,175 @@ test "Keyboard duplication finds room for the whole branch while a free destinat
     const space = placementDelta(graph, graph.nodes.length, branch.graph, 0, -3400.0, 6100.0);
     expect(space.x).toBe(-3400.0);
     expect(space.y).toBe(6100.0);
+}
+
+import {SubgraphAction, editSubgraphs, visibleSelection, subgraphFor} from "../src/aperture/subgraphs";
+import {validateSubgraphs, Subgraph} from "../src/aperture/graph";
+import {batchJson, parseBatchJson} from "../src/batch_manifest";
+
+test "Collapsed subgraphs preserve an arbitrary branch, its real masks and selection across a file round trip" {
+    let graph = sample()?;
+    const original = batchJson(graph)?;
+    const edit = editSubgraphs(graph,[4,6],SubgraphAction.Group,0,"  Stars  ")?;
+    expect(edit.ids.length).toBe(5);
+    expect(edit.ids[4]).toBe(3);
+    expect(edit.groups[0].title).toBe("Stars");
+    graph.subgraphs = clone(edit.groups);
+    let loaded = parseBatchJson<ProcessingGraph>(batchJson(graph)?)?;
+    validateGraph(loaded)?;
+    const selection = visibleSelection(loaded,[5]);
+    expect(selection.length).toBe(5);
+    expect(selection[4]).toBe(5);
+    expect(subgraphFor(loaded,selection) != null).toBe(true);
+    expect(subgraphFor(loaded,[8]) == null).toBe(true);
+    const opened = editSubgraphs(loaded,selection,SubgraphAction.Group)?;
+    expect(opened.groups[0].collapsed).toBe(false);
+    loaded.subgraphs = clone(opened.groups);
+    expect(visibleSelection(loaded,[5]).length).toBe(1);
+    const removed = editSubgraphs(loaded,[5],SubgraphAction.Ungroup)?;
+    expect(removed.groups.length).toBe(0);
+    loaded.subgraphs = null;
+    expect(batchJson(loaded)?).toBe(original);
+}
+
+test "Subgraphs support nesting and reject partial overlaps, orphaned outputs and unknown nodes" {
+    let graph = sample()?;
+    graph.subgraphs = clone(editSubgraphs(graph,[3,6],SubgraphAction.Group)?.groups);
+    const expanded = editSubgraphs(graph,[3],SubgraphAction.Expand)?;
+    graph.subgraphs = clone(expanded.groups);
+    const nested = editSubgraphs(graph,[3,5],SubgraphAction.Group)?;
+    expect(nested.groups.length).toBe(2);
+    expect(nested.groups[0].id).toBe(2);
+    graph.subgraphs = clone(nested.groups);
+    expect(visibleSelection(graph,[3]).length).toBe(3);
+    const parent = editSubgraphs(graph,[6],SubgraphAction.Collapse,1)?;
+    graph.subgraphs = clone(parent.groups);
+    expect(visibleSelection(graph,[5]).length).toBe(5);
+    expect(validateSubgraphs(graph,[new Subgraph {id: 1, title:"bad", members:[3,4]}])).toBeErr();
+    expect(validateSubgraphs(graph,[new Subgraph {id: 1, title:"bad", members:[1,2,11]}])).toBeErr();
+    expect(validateSubgraphs(graph,[new Subgraph {id: 1, title:"bad", members:[1,1,2]}])).toBeErr();
+    expect(editSubgraphs(graph,[6],SubgraphAction.Rename,1," ")).toBeErr();
+    graph.subgraphs = clone(expanded.groups);
+    expect(editSubgraphs(graph,[3,8],SubgraphAction.Group)).toBeErr();
+}
+
+test "Copy remaps group IDs and deleting members prunes redundant parent groups" {
+    let graph = sample()?;
+    graph.subgraphs = clone(editSubgraphs(graph,[3,4],SubgraphAction.Group)?.groups);
+    const larger = editSubgraphs(graph,[5,6],SubgraphAction.Group,0,"Full")?;
+    graph.subgraphs = clone(larger.groups);
+    const part = copyFragment(graph,larger.ids)?;
+    const pasted = pasteFragment(graph,part,0.0,350.0,true)?;
+    validateGraph(pasted.graph)?;
+    const copies = clone(pasted.graph.subgraphs) ?? [];
+    expect(copies.length).toBe(4);
+    expect(copies[2].id).toBe(3);
+    expect(copies[3].members[4]).toBe(14);
+    expect(copies[3].title).toBe("Full");
+    expect(graphInput(pasted.graph,13,"mask")).toBe(11);
+    expect(removeGraphNodes(graph,[7])).toBe(true);
+    validateGraph(graph)?;
+    const kept = clone(graph.subgraphs) ?? [];
+    expect(kept.length).toBe(1);
+    expect(kept[0].id).toBe(1);
+    expect(removeGraphNodes(graph,[3])).toBe(true);
+    expect(graph.subgraphs == null).toBe(true);
+    validateGraph(graph)?;
+}
+
+import {ownerAt, groupLayout, groupPortY, groupSocketAt, insideGroup} from "../src/aperture/subgraph-layout";
+import {Socket} from "../src/aperture/wiring";
+import {disconnectGraph} from "../src/aperture/graph";
+
+test "Collapsed RemoveStars exposes two real outputs and one input, preserving mask and background" {
+    let graph = sample()?;
+    graph.subgraphs = clone(editSubgraphs(graph,[3,4],SubgraphAction.Group)?.groups);
+    const layout = groupLayout(graph);
+    expect(layout.cards.length).toBe(1);
+    expect(insideGroup(layout,2,3)).toBe(true);
+    expect(insideGroup(layout,1,2)).toBe(false);
+    const card = &layout.cards[0];
+    expect(card.inputs.length).toBe(1);
+    expect(card.outputs.length).toBe(2);
+    expect(card.outputs[0].socket.id).toBe(4);
+    expect(card.outputs[0].mask).toBe(true);
+    expect(card.outputs[1].socket.id).toBe(5);
+    expect(card.outputs[1].mask).toBe(false);
+    const area = &card.bounds;
+    const input = groupSocketAt(graph,card,area,area.x,area.y + groupPortY(card,new Socket {id:3,port:"image"}) * area.height,new Socket {});
+    expect(input.id).toBe(3);
+    expect(input.port).toBe("image");
+    const mask = groupSocketAt(graph,card,area,area.x + area.width,area.y + groupPortY(card,new Socket {id:4}) * area.height,new Socket {});
+    expect(mask.id).toBe(4);
+    const image = groupSocketAt(graph,card,area,area.x + area.width * 0.5,area.y + 30.0,new Socket {id:6,port:"image"});
+    expect(image.id).toBe(5);
+    disconnectGraph(graph,input.id,input.port);
+    expect(connectGraph(graph,7,input.id,input.port)).toBeErr();
+    connectGraph(graph,9,input.id,input.port)?;
+    expect(graphInput(graph,3,"image")).toBe(9);
+    validateGraph(graph)?;
+}
+
+test "An open parent renders a nested collapsed child and a closed parent hides every internal edge" {
+    let graph = sample()?;
+    graph.subgraphs = clone(editSubgraphs(graph,[3,4],SubgraphAction.Group)?.groups);
+    graph.subgraphs = clone(editSubgraphs(graph,[4,6],SubgraphAction.Group)?.groups);
+    const closed = groupLayout(graph);
+    expect(closed.cards.length).toBe(1);
+    expect(closed.cards[0].inputs.length).toBe(1);
+    expect(closed.cards[0].outputs.length).toBe(1);
+    expect(closed.cards[0].outputs[0].socket.id).toBe(7);
+    expect(insideGroup(closed,3,5)).toBe(true);
+    graph.subgraphs = clone(editSubgraphs(graph,[4],SubgraphAction.Expand)?.groups);
+    const opened = groupLayout(graph);
+    expect(opened.cards.length).toBe(2);
+    expect(ownerAt(opened,2)).toBe(0);
+    expect(ownerAt(opened,5)).toBe(-1);
+    expect(insideGroup(opened,3,5)).toBe(false);
+}
+
+test "LRGB keeps four optional sockets, one reusable output and all cross-boundary fan-out" {
+    let graph = blankGraph("Colour");
+    appendOperation(graph,op(1,"lrgb-combine",250.0));
+    appendOperation(graph,op(3,"stretch",762.0));
+    appendOperation(graph,op(5,"curves",762.0));
+    appendOperation(graph,op(7,"remove-stars",762.0));
+    connectGraph(graph,2,3,"image")?;
+    connectGraph(graph,2,5,"image")?;
+    connectGraph(graph,2,7,"image")?;
+    graph.selected = 2;
+    graph.subgraphs = clone(editSubgraphs(graph,[1,2],SubgraphAction.Group)?.groups);
+    validateGraph(graph)?;
+    const layout = groupLayout(graph);
+    const card = &layout.cards[0];
+    expect(card.outputs.length).toBe(1);
+    expect(card.outputs[0].connected).toBe(true);
+    expect(card.outputs[0].socket.id).toBe(2);
+    expect(card.inputs.length).toBe(4);
+    expect(card.inputs[0].socket.port).toBe("l");
+    expect(card.inputs[1].socket.port).toBe("r");
+    expect(card.inputs[2].socket.port).toBe("g");
+    expect(card.inputs[3].socket.port).toBe("b");
+    expect(graphInput(graph,3,"image")).toBe(2);
+    expect(graphInput(graph,5,"image")).toBe(2);
+    expect(graphInput(graph,7,"image")).toBe(2);
+    expect(connectGraph(graph,4,1,"g")).toBeErr();
+    expect(connectGraph(graph,2,3,"mask")).toBeErr();
+    expect(connectGraph(graph,2,6,"image")).toBeErr();
+}
+
+test "An externally used intermediate image is still a pin when another consumer is inside" {
+    let graph = sample()?;
+    graph.subgraphs = clone(editSubgraphs(graph,[1,8],SubgraphAction.Group)?.groups);
+    const layout = groupLayout(graph);
+    const card = &layout.cards[0];
+    expect(card.outputs.length).toBe(2);
+    expect(card.outputs[0].socket.id).toBe(2);
+    expect(card.outputs[0].connected).toBe(true);
+    expect(card.outputs[1].socket.id).toBe(9);
+    expect(card.outputs[1].connected).toBe(false);
+    expect(card.inputs.length).toBe(3);
+    expect(card.inputs[1].label == card.inputs[2].label).toBe(false);
+    expect(card.inputs[1].mask).toBe(true);
+    expect(card.inputs[2].mask).toBe(true);
 }

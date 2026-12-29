@@ -5,6 +5,8 @@ import { UiPoint, UiRect } from "std/ui";
 import { tr } from "../localization";
 import {
     GraphEdge,
+    Subgraph,
+    availableSubgraphId,
     ProcessingGraph,
     blankGraph,
     cardHeightFor,
@@ -171,6 +173,17 @@ export fn copyFragment(graph: &ProcessingGraph, ids: &int[]): Result<GraphFragme
         }
     }
 
+    const groups = clone(graph.subgraphs) ?? [];
+    let all: Subgraph[] = [];
+    for (let i = 0; i < groups.length; i += 1) {
+        const g = &groups[i];
+        let full = true;
+        for (let k = 0; k < g.members.length; k += 1) {
+            if !selected.has(g.members[k]) { full = false; break; }
+        }
+        if full { all.pushMove(clone(g)); }
+    }
+    if all.length > 0 { part.subgraphs = all; }
     part.selected = selected.has(graph.selected) ? graph.selected : part.nodes[0].id;
     validateGraph(part)?;
     return Ok(new GraphFragment {
@@ -309,6 +322,18 @@ export fn pasteFragment(
         }
     }
 
+    const copies = clone(body.subgraphs) ?? [];
+    let groups = clone(graph.subgraphs) ?? [];
+    for (let i = 0; i < copies.length; i += 1) {
+        const old = &copies[i];
+        let members: int[] = [];
+        for (let k = 0; k < old.members.length; k += 1) {
+            members.push(renamed.get(old.members[k]) ?? 0);
+        }
+        const id = availableSubgraphId(groups);
+        groups.pushMove(new Subgraph {id: id, title: clone(old.title), collapsed: old.collapsed, members: members});
+    }
+    if groups.length > 0 { graph.subgraphs = groups; }
     graph.selected = renamed.get(body.selected) ?? start;
     validateGraph(graph)?;
     return Ok(new PastedGraph {
