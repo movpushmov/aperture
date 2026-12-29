@@ -97,9 +97,11 @@ fn nodePositions(graph: &ProcessingGraph): Map<int,int> {
 }
 
 fn reachable(graph: &ProcessingGraph, positions: &Map<int,int>, target: int, lane: int, forward: bool): Result<Map<string,bool>, string> {
+    return reachableFrom(graph, positions, [target], lane, forward);
+}
+
+fn reachableFrom(graph: &ProcessingGraph, positions: &Map<int,int>, targets: &int[], lane: int, forward: bool): Result<Map<string,bool>, string> {
     let needed = Map<string,bool>.make();
-    const row = positions.get(target) ?? -1;
-    if row < 0 || lane >= outputCount(graph.nodes[row]) { return Err(tr("Выбранный выход отсутствует")); }
     let incident: int[][] = [];
     for (let i = 0; i < graph.nodes.length; i += 1) { incident.pushMove([]); }
     for (let i = 0; i < graph.edges.length; i += 1) {
@@ -108,10 +110,17 @@ fn reachable(graph: &ProcessingGraph, positions: &Map<int,int>, target: int, lan
         if owner >= 0 { incident[owner].push(i); }
     }
     let pending: OutputRef[] = [];
-    for (let k = 0; k < outputCount(graph.nodes[row]); k += 1) {
-        if lane >= 0 && k != lane { continue; }
-        pending.pushMove(new OutputRef {index: row, lane: k});
-        needed.set(keyOf(target, k), true);
+    for (let i = 0; i < targets.length; i += 1) {
+        const target = targets[i];
+        const row = positions.get(target) ?? -1;
+        if row < 0 || lane >= outputCount(graph.nodes[row]) { return Err(tr("Выбранный выход отсутствует")); }
+        for (let k = 0; k < outputCount(graph.nodes[row]); k += 1) {
+            if lane >= 0 && k != lane { continue; }
+            const key = keyOf(target, k);
+            if needed.has(key) { continue; }
+            pending.pushMove(new OutputRef {index: row, lane: k});
+            needed.set(key, true);
+        }
     }
     for (let i = 0; i < pending.length; i += 1) {
         const edges = &incident[pending[i].index];
@@ -135,11 +144,16 @@ fn reachable(graph: &ProcessingGraph, positions: &Map<int,int>, target: int, lan
     return Ok(needed);
 }
 
-export fn retainedResults(graph: &ProcessingGraph, saved: &GraphReport, id: int, lane: int): GraphReport {
+export fn retainedResults(graph: &ProcessingGraph, saved: &GraphReport, id: int, lane: int): GraphReport =>
+    retainedAfterEdits(graph, saved, [id]);
+
+// Invalidate all descendants in one pass, even for a selection spanning
+// hundreds of results. The other branches retain their exact artifacts.
+export fn retainedAfterEdits(graph: &ProcessingGraph, saved: &GraphReport, ids: &int[]): GraphReport {
     let result = new GraphReport {results: [], complete: true};
     const positions = nodePositions(graph);
     // All output lanes depend on the changed input.
-    const affected = match reachable(graph, positions, id, -1, true) {
+    const affected = match reachableFrom(graph, positions, ids, -1, true) {
         Ok(entries) => entries, Err(_) => { return result; },
     };
     for (let i = 0; i < saved.results.length; i += 1) {

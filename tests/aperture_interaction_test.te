@@ -818,3 +818,159 @@ test "Settings window movement is frame-bounded, stays on the canvas and never s
     expect(session.sceneRevision.peek()).toBe(scene);
     expect(session.currentTask.peek() == null && session.draftTask.peek() == null).toBe(true);
 }
+
+import {GraphWorkspace, selectedIds, selectAllNodes, historyStep, deleteSelection, moveSelection,
+    resetGraph} from "../src/aperture/session";
+import {containsId} from "../src/aperture/graph-selection";
+import {connectGraph, validateGraph} from "../src/aperture/graph";
+
+fn pickScene(): Result<GraphWorkspace, string> {
+    const s = newGraphWorkspace();
+    s.reducedMotion.value = true;
+    let g = activeGraph(s);
+    const result = appendOperation(g, new GraphNode {id: 1, kind: "stretch", title: "Hist", settings: new NodeSettings {}});
+    appendOperation(g, new GraphNode {id: 3, kind: "curves", title: "Curves", y: 224.0, settings: new NodeSettings {}});
+    connectGraph(g, result, 3, "image")?;
+    g.selected = 1;
+    publishGraph(s, g, false, true);
+    s.nav.value = new GraphNavigation {zoom: 1.0, fold: 0.0};
+    return Ok(s);
+}
+
+fn pickCanvas(): Canvas => new Canvas {x: 0.0, y: 0.0, width: 900.0, height: 700.0, focused: true};
+
+fn pointerStep(s: &GraphWorkspace, kind: int, x: float, y: float, flags: int = 0) {
+    let e = input(kind, x, y);
+    e.flags = flags;
+    handleGraph(s, s.pointer, e, pickCanvas());
+}
+
+fn clickAt(s: &GraphWorkspace, x: float, y: float, flags: int = 0) {
+    pointerStep(s, EventKind.PointerDown, x, y, flags);
+    pointerStep(s, EventKind.PointerUp, x, y, flags);
+}
+
+test "Modifier clicks toggle arbitrary cards, a drag keeps the set until release and undo is atomic" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    const canvas = pickCanvas();
+    const ui = graphCanvas(s, s.pointer, canvas.width, canvas.height);
+    paint(ui, canvas)?;
+    clickAt(s, 795.0, 575.0, Modifier.Shift);
+    expect(selectedIds(s).length).toBe(2);
+    expect(containsId(selectedIds(s), 4)).toBe(true);
+    clickAt(s, 795.0, 575.0, Modifier.Meta);
+    expect(selectedIds(s).length).toBe(1);
+    clickAt(s, 795.0, 575.0, Modifier.Meta);
+    paint(ui, canvas)?;
+    const revision = s.book.revision.peek();
+    const renders = s.revision.peek();
+    pointerStep(s, EventKind.PointerDown, 569.0, 396.0);
+    pointerStep(s, EventKind.PointerMove, 585.0, 404.0);
+    paint(ui, canvas)?;
+    expect(read(s.scene, scene => scene.boxes[0].x == 16.0 && scene.boxes[3].x == 242.0 && scene.boxes[1].x == 226.0)).toBe(true);
+    pointerStep(s, EventKind.PointerMove, 589.0, 405.0);
+    paint(ui, canvas)?;
+    expect(read(s.scene, scene => scene.boxes[0].x == 20.0 && scene.boxes[3].x == 246.0)).toBe(true);
+    expect(s.book.revision.peek()).toBe(revision);
+    pointerStep(s, EventKind.PointerUp, 589.0, 405.0);
+    expect(s.book.revision.peek()).toBe(revision + 1);
+    expect(s.panel.node.peek()).toBe(0);
+    const graph = activeGraph(s);
+    expect(graph.nodes[0].x).toBe(20.0);
+    expect(graph.nodes[3].y).toBe(233.0);
+    expect(graph.nodes[2].y).toBe(224.0);
+    expect(historyStep(s, false)).toBe(true);
+    expect(activeGraph(s).nodes[3].y).toBe(224.0);
+    expect(historyStep(s, false)).toBe(false);
+    expect(historyStep(s, true)).toBe(true);
+    expect(activeGraph(s).nodes[0].x).toBe(20.0);
+    expect(selectedIds(s).length).toBe(2);
+    expect(s.revision.peek()).toBe(renders);
+    expect(s.currentTask.peek() == null).toBe(true);
+}
+
+test "Marquee is projected and additive, Option subtracts, Esc and space pan leave the project intact" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    const canvas = pickCanvas();
+    const ui = graphCanvas(s, s.pointer, canvas.width, canvas.height);
+    paint(ui, canvas)?;
+    pointerStep(s, EventKind.PointerDown, 890.0, 502.0);
+    pointerStep(s, EventKind.PointerMove, 470.0, 272.0);
+    paint(ui, canvas)?;
+    expect(selectedIds(s).length).toBe(1);
+    pointerStep(s, EventKind.PointerUp, 470.0, 272.0);
+    expect(selectedIds(s).length).toBe(2);
+    expect(containsId(selectedIds(s), 2)).toBe(true);
+    pointerStep(s, EventKind.PointerDown, 458.0, 544.0, Modifier.Shift);
+    pointerStep(s, EventKind.PointerUp, 868.0, 695.0, Modifier.Shift);
+    expect(selectedIds(s).length).toBe(4);
+    pointerStep(s, EventKind.PointerDown, 460.0, 266.0, Modifier.Alt);
+    pointerStep(s, EventKind.PointerUp, 670.0, 474.0, Modifier.Alt);
+    expect(selectedIds(s).length).toBe(3);
+    expect(containsId(selectedIds(s), 1)).toBe(false);
+    pointerStep(s, EventKind.PointerDown, 320.0, 100.0);
+    pointerStep(s, EventKind.PointerMove, 820.0, 596.0);
+    pointerStep(s, EventKind.PointerCancel, 820.0, 596.0);
+    expect(selectedIds(s).length).toBe(3);
+    const revision = s.book.revision.peek();
+    write(s.spaceHeld, held => { held = true; });
+    pointerStep(s, EventKind.PointerDown, 569.0, 396.0);
+    pointerStep(s, EventKind.PointerUp, 649.0, 388.0);
+    expect(s.nav.peek().centerX).toBe(-80.0);
+    expect(s.book.revision.peek()).toBe(revision);
+    write(s.spaceHeld, held => { held = false; });
+    clickAt(s, 116.0, 85.0);
+    expect(selectedIds(s).length).toBe(0);
+    deleteSelection(s);
+    expect(activeGraph(s).nodes.length).toBe(4);
+}
+
+test "Result removal asks before deleting its producer, and undo restores the entire branch after deleting all" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    selectGraphNode(s, 2);
+    deleteSelection(s);
+    expect(s.modal.peek()).toBe("remove-selection");
+    expect(activeGraph(s).nodes.length).toBe(4);
+    deleteSelection(s, true);
+    expect(activeGraph(s).nodes.length).toBe(2);
+    expect(graphInput(activeGraph(s), 3, "image")).toBe(0);
+    expect(historyStep(s, false)).toBe(true);
+    expect(graphInput(activeGraph(s), 3, "image")).toBe(2);
+    selectAllNodes(s);
+    deleteSelection(s);
+    expect(activeGraph(s).nodes.length).toBe(0);
+    expect(historyStep(s, false)).toBe(true);
+    expect(selectedIds(s).length).toBe(4);
+    expect(historyStep(s, true)).toBe(true);
+    expect(activeGraph(s).nodes.length).toBe(0);
+    resetGraph(s);
+    expect(historyStep(s, false)).toBe(false);
+}
+
+test "Option drag duplicates at the zoom-adjusted delta and preserves original results" {
+    const s = pickScene()?;
+    defer { stopGraphWorkspace(s); }
+    s.nav.value = new GraphNavigation {zoom: 0.5, fold: 0.0};
+    selectAllNodes(s);
+    pointerStep(s, EventKind.PointerDown, 525.0, 369.0, Modifier.Alt);
+    pointerStep(s, EventKind.PointerMove, 380.0, 300.0, Modifier.Alt);
+    expect(activeGraph(s).nodes.length).toBe(4);
+    pointerStep(s, EventKind.PointerUp, 380.0, 300.0, Modifier.Alt);
+    const graph = activeGraph(s);
+    expect(graph.nodes.length).toBe(8);
+    expect(graph.nodes[0].x).toBe(0.0);
+    expect(graph.nodes[4].x).toBe(-290.0);
+    expect(graph.nodes[6].y).toBe(86.0);
+    expect(graphInput(graph, 7, "image")).toBe(6);
+    expect(selectedIds(s).length).toBe(4);
+    validateGraph(graph)?;
+    moveSelection(s, selectedIds(s), 1.0, 0.0, true);
+    moveSelection(s, selectedIds(s), 10.0, 0.0, true);
+    expect(historyStep(s, false)).toBe(true);
+    expect(activeGraph(s).nodes[4].x).toBe(-290.0);
+    expect(historyStep(s, false)).toBe(true);
+    expect(activeGraph(s).nodes.length).toBe(4);
+}

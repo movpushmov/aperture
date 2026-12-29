@@ -1,0 +1,159 @@
+import {
+    clone,
+    replace,
+    share,
+    write
+} from "std/memory";
+import { Map } from "std/maps";
+import { UiPoint } from "std/ui";
+import { ProcessingGraph, blankGraph } from "./graph";
+import { FoldOffset } from "./graph_motion";
+
+// A layout edit keeps only the changed coordinates. Structural edits move the
+// old graph into history instead of copying the project or any pixel buffers.
+export struct GraphEdit {
+    graph: Shared<ProcessingGraph> | null = null;
+    positions: FoldOffset[] = [];
+    offsets: FoldOffset[] = [];
+    ids: int[] | null = null;
+    range: int = 0;
+    primary: int = 0;
+    arrow: u64 = 0;
+}
+
+export struct GraphHistory {
+    past: GraphEdit[] = [];
+    future: GraphEdit[] = [];
+}
+
+fn sameNudge(previous: &GraphEdit, next: &GraphEdit): bool {
+    if previous.arrow == 0 || next.arrow < previous.arrow
+        || next.arrow - previous.arrow > u64(370000000)
+        || previous.positions.length != next.positions.length {
+        return false;
+    }
+
+    for (let i = 0; i < previous.positions.length; i += 1) {
+        if previous.positions[i].id != next.positions[i].id {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+export fn rememberEdit(history: &Shared<GraphHistory>, edit: GraphEdit) {
+    write(
+        history,
+        log => {
+            log.future = [];
+            const last = log.past.length - 1;
+            if last >= 0 && sameNudge(log.past[last], edit) {
+                log.past[last].arrow = edit.arrow;
+                return;
+            }
+
+            if log.past.length >= 24 {
+                log.past.splice(0, 1);
+            }
+
+            log.past.pushMove(clone(edit));
+        }
+    );
+}
+
+export fn takeEdit(history: &Shared<GraphHistory>, redo: bool): GraphEdit | null => write(
+    history,
+    log => redo ? log.future.pop() : log.past.pop()
+);
+
+export fn returnEdit(history: &Shared<GraphHistory>, redo: bool, edit: GraphEdit) {
+    write(
+        history,
+        log => {
+            if redo {
+                log.past.pushMove(clone(edit));
+            } else {
+                log.future.pushMove(clone(edit));
+            }
+        }
+    );
+}
+
+export fn replaceDocument(
+    graph: &mut ProcessingGraph,
+    state: &Shared<ProcessingGraph>
+): Shared<ProcessingGraph> {
+    const incoming = write(state, next => replace(next, blankGraph("")));
+    return share(replace(graph, incoming));
+}
+
+export fn capturePositions(graph: &ProcessingGraph, indices: &int[]): FoldOffset[] {
+    let positions: FoldOffset[] = [];
+    positions.reserve(indices.length);
+    for (let i = 0; i < indices.length; i += 1) {
+        const n = &graph.nodes[indices[i]];
+        positions.pushMove(new FoldOffset {
+            id: n.id,
+            x: n.x,
+            y: n.y
+        });
+    }
+
+    return positions;
+}
+
+export fn restorePositions(graph: &mut ProcessingGraph, positions: &FoldOffset[]): FoldOffset[] {
+    let lookup = Map<int, int>.make();
+    for (let i = 0; i < positions.length; i += 1) {
+        lookup.set(positions[i].id, i);
+    }
+
+    let current: FoldOffset[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &mut graph.nodes[i];
+        const at = lookup.get(n.id) ?? -1;
+        if at < 0 {
+            continue;
+        }
+
+        current.pushMove(new FoldOffset {
+            id: n.id,
+            x: n.x,
+            y: n.y
+        });
+        n.x = positions[at].x;
+        n.y = positions[at].y;
+    }
+
+    return current;
+}
+
+export fn movedOffsets(
+    previous: FoldOffset[],
+    positions: &FoldOffset[],
+    delta: &UiPoint
+): FoldOffset[] {
+    let offsets = previous;
+    let lookup = Map<int, int>.make();
+    for (let i = 0; i < offsets.length; i += 1) {
+        lookup.set(offsets[i].id, i);
+    }
+
+    for (let i = 0; i < positions.length; i += 1) {
+        const id = positions[i].id;
+        const at = lookup.get(id) ?? -1;
+        if at < 0 {
+            offsets.pushMove(new FoldOffset {
+                id: id,
+                x: delta.x,
+                y: delta.y
+            });
+        } else {
+            offsets[at].x += delta.x;
+            offsets[at].y += delta.y;
+        }
+    }
+
+    return offsets;
+}

@@ -1,4 +1,6 @@
 import {tr} from "../localization";
+import {SelectionMode, containsId, selectionIndices, boxBetween, crosses} from "./graph-selection";
+import {chooseNodes, extendSelection, selectedIds, duplicateSelection, moveSelection, status} from "./session";
 import {nodeLabel, stepUsesAmount, transformTitle} from "./graph";
 import {CanvasIndex, Diagram, occupiedPort, visibleResultRows, updateCanvasIndex} from "./canvas-index";
 import {Preferences} from "./studio_state";
@@ -18,11 +20,11 @@ import {portTint, activeWire, accent, amber, fault, field, green, ink, muted, ou
 import {iconPath, roundPhoto} from "./widgets";
 import {Socket, Link, linkEdge, linkProblem, portX, portY, sameSocket, socketAt, socketName} from "./wiring";
 import {sourceDisplay} from "./sources";
-import {expandedCard, inputPorts, stackRows, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, namedInputs, requiresMask, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
+import {resultImage, expandedCard, inputPorts, stackRows, outputCount, isImage, maskAt, outputName, shownLane, edgeInput, edgeOutput, portLabel, cardHeightFor, namedInputs, requiresMask, GraphNode, ProcessingGraph, stepLabel, graphInput, groupMembers, producesMask, nodeIndex} from "./graph";
 import {cameraMoving, CameraPose, FoldOffset, focusLayout, focusMember, projectFocus, projectRows, advanceCamera, edgeAppearance, nodeAppearance, updateGraphAppearance} from "./graph_motion";
 import {elapsedMillis, nodeSelectMillis, processingWave, smoothStep, translucent} from "./motion";
 import {ImageView} from "std/ui/image";
-import {GridDots, CanvasScene, SceneCard, SceneWire, selectLane, cutGraphInput, GraphCompare, GraphDrag, GraphNavigation, GraphWorkspace, activeGraph, fromGraph, cachedThumbnail, previewAnchor, assignCompare, moveGraphNode, rewireGraph, selectGraphNode, openGraphParameters, dismissGraphParameters} from "./session";
+import {GridDots, CanvasScene, SceneCard, SceneWire, selectLane, cutGraphInput, GraphCompare, GraphDrag, GraphNavigation, GraphWorkspace, activeGraph, fromGraph, cachedThumbnail, previewAnchor, assignCompare, rewireGraph, selectGraphNode, openGraphParameters, dismissGraphParameters} from "./session";
 
 const cardWidth = 174.0;
 const cardHeight = 108.0;
@@ -454,7 +456,7 @@ fn drawCard(canvas: &Canvas, results: &CanvasResults, scene: &CanvasScene, posit
     compare: &GraphCompare, link: &Link, inRange: bool, scale: float, glow: float, pulse: float, opacity: float, dependency: bool, reverse: bool) {
     const comparing = compare.mode != "off";
     const firstSide = comparing && compare.a == node.id;
-    const selection = inRange || (comparing ? compare.b == node.id : node.id == graph.selected) || node.id == link.start.id;
+    const selection = inRange || (comparing ? compare.b == node.id : !scene.explicitSelection && node.id == graph.selected) || node.id == link.start.id;
     const photo = isImage(node);
     const phase = scene.cards[position].phase;
     const border = phase == "failed" ? fault : phase == "running" ? amber : firstSide ? purple :
@@ -606,7 +608,7 @@ fn paintMap(graph: &ProcessingGraph, scene: &CanvasScene, bounds: &UiRect,
     now: u64, reduced: bool, box: &UiRect, scale: float, x: float, y: float) {
     const index = &scene.index;
     const appearance = &scene.appearance;
-    const dragged = scene.dragIndex;
+    const movingCards = scene.dragIndex >= 0;
     rect(box.x, box.y, box.width, box.height, 14.0, u32(0xff191a1e));
     strokeRect(box.x, box.y, box.width, box.height, 14.0, 1.0, outline);
     for (let i = 0; i < graph.edges.length; i += 1) {
@@ -616,10 +618,10 @@ fn paintMap(graph: &ProcessingGraph, scene: &CanvasScene, bounds: &UiRect,
         if start < 0 || end < 0 { continue; }
         const a = &graph.nodes[start];
         const b = &graph.nodes[end];
-        const ax = x + ((start == dragged ? scene.boxes[start].x : a.x) + cardWidth - bounds.x) * scale;
-        const ay = y + ((start == dragged ? scene.boxes[start].y : a.y) + cardHeight * 0.5 - bounds.y) * scale;
-        const bx = x + ((end == dragged ? scene.boxes[end].x : b.x) - bounds.x) * scale;
-        const by = y + ((end == dragged ? scene.boxes[end].y : b.y) + cardHeight * 0.5 - bounds.y) * scale;
+        const ax = x + ((movingCards ? scene.boxes[start].x : a.x) + cardWidth - bounds.x) * scale;
+        const ay = y + ((movingCards ? scene.boxes[start].y : a.y) + cardHeight * 0.5 - bounds.y) * scale;
+        const bx = x + ((movingCards ? scene.boxes[end].x : b.x) - bounds.x) * scale;
+        const by = y + ((movingCards ? scene.boxes[end].y : b.y) + cardHeight * 0.5 - bounds.y) * scale;
         const color = translucent(u32(0xff717986), reduced ? 1.0 : edgeAppearance(appearance, edge, now));
         if ay == by {
             rect(min(ax, bx), ay - 0.5, absFloat(bx - ax), 1.0, 0.0, color);
@@ -634,8 +636,8 @@ fn paintMap(graph: &ProcessingGraph, scene: &CanvasScene, bounds: &UiRect,
         const node = &graph.nodes[i];
         const color = isImage(node) ? accent : u32(0xffed7984);
         const opacity = reduced ? 1.0 : nodeAppearance(appearance, node.id, now);
-        const left = i == dragged ? scene.boxes[i].x : node.x;
-        const top = i == dragged ? scene.boxes[i].y : node.y;
+        const left = movingCards ? scene.boxes[i].x : node.x;
+        const top = movingCards ? scene.boxes[i].y : node.y;
         rect(x + (left - bounds.x) * scale, y + (top - bounds.y) * scale,
             max(1.0, cardWidth * scale), max(1.0, cardHeight * scale), 2.0, translucent(color, opacity));
     }
@@ -836,7 +838,9 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
         } else if scene.index.highlighted != highlighted {
             updateCanvasIndex(scene.index, graph, highlighted);
         }
-        scene.branch = selectedBranch(graph, session.studio.rangeStart.peek());
+        const selected = session.selection.peek();
+        scene.explicitSelection = selected != null;
+        scene.branch = selected == null ? selectedBranch(graph, session.studio.rangeStart.peek()) : selectionIndices(graph, selected);
         const previews = session.previews.peek();
         // Read only what is displayed, leaving artifact paths and detailed
         // worker diagnostics in the report store.
@@ -866,8 +870,8 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
     }
     if scene.fold == pose.fold && scene.focus.id == pose.focusId && scene.focusAmount == pose.focus &&
         scene.dragIndex < 0 && !(drag.active && drag.mode == "node") { return; }
-    // A changing focus moves only its direct neighbours. A drag updates
-    // just one position. Neither path needs to clone settings or undo data.
+    // Only restore the positions touched by the previous frame. Pointer
+    // motion never reads or copies operation settings or undo snapshots.
     const rebuilt = scene.fold != pose.fold;
     if rebuilt {
         scene.fold = pose.fold;
@@ -881,9 +885,17 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
         scene.bounds = clone(bounds);
         scene.dragIndex = -1;
     } else if scene.dragIndex >= 0 {
-        const index = scene.dragIndex;
-        scene.boxes[index].x = graph.nodes[index].x;
-        scene.boxes[index].y = graph.nodes[index].y;
+        if scene.branch.length > 1 {
+            for (let k = 0; k < scene.branch.length; k += 1) {
+                const index = scene.branch[k];
+                scene.boxes[index].x = graph.nodes[index].x;
+                scene.boxes[index].y = graph.nodes[index].y;
+            }
+        } else {
+            const index = scene.dragIndex;
+            scene.boxes[index].x = graph.nodes[index].x;
+            scene.boxes[index].y = graph.nodes[index].y;
+        }
     }
     if rebuilt || scene.focus.id != pose.focusId {
         if !rebuilt {
@@ -903,7 +915,13 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
         scene.boxes[target.index].y = original.y + (target.y - original.y) * pose.focus;
     }
     scene.dragIndex = drag.active && drag.mode == "node" ? nodeIndex(graph, drag.id) : -1;
-    if scene.dragIndex >= 0 {
+    if scene.dragIndex >= 0 && scene.branch.length > 1 {
+        for (let k = 0; k < scene.branch.length; k += 1) {
+            const index = scene.branch[k];
+            scene.boxes[index].x += drag.dx;
+            scene.boxes[index].y += drag.dy;
+        }
+    } else if scene.dragIndex >= 0 {
         scene.boxes[scene.dragIndex].x = drag.x;
         scene.boxes[scene.dragIndex].y = drag.y;
     }
@@ -959,6 +977,7 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
             paintNodes(session, canvas, data, pose, view, compare, link, scene, reduced, glow, now, moving);
         }
         if moving { endZoomTiles(); }
+        paintMarquee(drag, view, scene);
         if link.hintId != 0 && prefs.hints && !moving && !dragging && session.modal.peek() == "" {
             drawTransformHint(canvas, data, scene, view, link.hintId);
         }
@@ -1142,9 +1161,10 @@ export fn trackGraphSockets(session: &GraphWorkspace, event: &Event, overGraph: 
         event.kind == EventKind.Resized || event.kind == EventKind.PointerCancel ||
         (event.kind == EventKind.PointerDown && !overGraph) {
         cancelLink(session);
+        if event.kind != EventKind.PointerDown { cancelGraphDrag(session); }
         return;
     }
-    if event.kind != EventKind.PointerMove { return; }
+    if event.kind != EventKind.PointerMove || read(session.drag, drag => drag.mode != "") { return; }
     if !overGraph || overParameters(session.panel, event.x, event.y) {
         const state = session.link.value;
         if state.hot.id != 0 || state.hintId != 0 {
@@ -1184,7 +1204,8 @@ fn hitGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeomet
     const target = findTarget(graph, view, reverse, event, link.start, scene);
     if link.start.id != 0 || target.socket.id != 0 { return GraphHit.Port(clone(target.socket)); }
     const first = session.studio.rangeStart.value;
-    const branch = selectedBranch(graph, first);
+    const picked = session.selection.peek();
+    const branch = picked == null ? selectedBranch(graph, first) : selectionIndices(graph, picked);
     if branch.length > 1 {
         const label = rangeLabel(canvas, rangeBox(view, graph, branch, scene));
         if includes(label, event.x, event.y) { return GraphHit.Selection(new UiPoint {x: label.x, y: label.y + label.height}); }
@@ -1199,8 +1220,8 @@ fn hitGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeomet
         const id = node.id;
         if !reduced && (scene != null ? nodeAppearance(scene.appearance, id, now) :
             read(session.scene, current => nodeAppearance(current.appearance, id, now))) < 0.06 { continue; }
-        const contextual = event.code != 0 || (event.flags & Modifier.Control) != 0;
-        if !contextual && outputCount(node) > 1 && absFloat(event.x - (box.x + box.width * 0.5)) < box.width * 0.38 {
+        const contextual = contextPress(event);
+        if !contextual && (event.flags & 15) == 0 && branch.length < 2 && outputCount(node) > 1 && absFloat(event.x - (box.x + box.width * 0.5)) < box.width * 0.38 {
             for (let k = 0; k < outputCount(node); k += 1) {
                 if absFloat(event.y - box.y - box.height * portY(node, k, "")) < 11.0 * view.scale {
                     return GraphHit.Card(new CardHit {id: id, lane: k});
@@ -1210,7 +1231,8 @@ fn hitGraph(session: &GraphWorkspace, graph: &ProcessingGraph, view: &ViewGeomet
         if contextual && memberIndex(branch, i) {
             return GraphHit.Selection(new UiPoint {x: event.x, y: event.y + 8.0});
         }
-        if (event.flags & Modifier.Shift) != 0 && graph.selected != 0 && graph.selected != node.id {
+        if (event.flags & Modifier.Shift) != 0 && (event.flags & (Modifier.Meta | Modifier.Control)) != 0 &&
+            graph.selected != 0 && graph.selected != node.id {
             const anchor = first != 0 ? first : graph.selected;
             if anchor != node.id {
                 match groupMembers(graph, anchor, node.id) {
@@ -1235,18 +1257,41 @@ fn pressCard(session: &GraphWorkspace, card: &CardHit, event: &Event) {
     session.studio.menuY.value = event.y + 8.0;
     if card.lane >= 0 { selectLane(session, id, card.lane); return; }
     if card.rangeStart != 0 {
-        selectGraphNode(session, id);
-        session.studio.rangeStart.value = card.rangeStart;
+        const ids = fromGraph<int[]>(session, graph => {
+            // Include intermediate images in both drag directions.
+            let entries = [card.rangeStart];
+            match groupMembers(graph, card.rangeStart, id) {
+                Ok(indices) => {
+                    for (let i = 0; i < indices.length; i += 1) {
+                        const op = graph.nodes[indices[i]].id;
+                        if op != id && op != card.rangeStart { entries.push(op); }
+                        if i + 1 < indices.length { entries.push(resultImage(graph, op)); }
+                    }
+                },
+                Err(_) => {},
+            };
+            entries.push(id);
+            return entries;
+        });
+        chooseNodes(session, ids, card.rangeStart);
         session.notice.value = "";
         return;
     }
-    session.studio.rangeStart.value = 0;
-    selectGraphNode(session, id);
-    if event.code != 0 || (event.flags & Modifier.Control) != 0 {
-        session.modal.value = card.image ? "result" : "selection";
+    const contextual = contextPress(event);
+    const option = !contextual && (event.flags & Modifier.Alt) != 0;
+    const multiple = session.selection.peek();
+    const inGroup = multiple != null && multiple.length > 1 && containsId(multiple, id);
+    if !contextual && !option && selectionMode(event.flags, false) == SelectionMode.Toggle {
+        extendSelection(session, [id], SelectionMode.Toggle);
+        requestRedraw();
         return;
     }
-    if card.editable {
+    if !inGroup && !option { selectGraphNode(session, id); }
+    if contextual {
+        session.modal.value = card.image && !inGroup ? "result" : "selection";
+        return;
+    }
+    if card.editable && !option && !inGroup {
         const now = monotonicNanos();
         if session.studio.lastCard.value == id && elapsedMillis(session.studio.lastClick.value, now) < 380.0 {
             session.studio.lastCard.value = 0;
@@ -1257,7 +1302,7 @@ fn pressCard(session: &GraphWorkspace, card: &CardHit, event: &Event) {
         session.studio.lastClick.value = now;
     } else { session.studio.lastCard.value = 0; }
     write(session.drag, drag => { drag = new GraphDrag {mode: "node", id: id, startX: event.x,
-        startY: event.y, anchorX: card.anchorX, anchorY: card.anchorY}; });
+        startY: event.y, anchorX: card.anchorX, anchorY: card.anchorY, copy: option}; });
 }
 
 fn clickGraph(session: &GraphWorkspace, event: &Event, hit: GraphHit): bool {
@@ -1272,11 +1317,7 @@ fn clickGraph(session: &GraphWorkspace, event: &Event, hit: GraphHit): bool {
         },
         GraphHit.Problem(reason) => { cancelLink(session); session.notice.value = reason; },
         GraphHit.Card(card) => { cancelLink(session); pressCard(session, card, event); },
-        GraphHit.Background => {
-            cancelLink(session);
-            session.studio.rangeStart.value = 0;
-            write(session.drag, drag => { drag = new GraphDrag {mode: "pan", startX: event.x, startY: event.y}; });
-        },
+        GraphHit.Background => beginBackground(session, event),
     }
     return true;
 }
@@ -1319,42 +1360,97 @@ fn scrollGraphZoom(session: &GraphWorkspace, pointer: &ViewportPointer, canvas: 
     navigateGraph(session, new GraphNavigation {zoom: zoom, fold: view.fold, centerX: centerX, centerY: centerY});
 }
 
-// Apply the pointer delta to the one edited card. A resize, fit or zoom
-// alone must not rewrite any graph position or mark the project dirty.
-fn moveDisplayedNode(session: &GraphWorkspace, id: int, fold: float, x: float, y: float) {
-    const original = fromGraph<UiPoint | null>(session, graph => {
-        const at = nodeIndex(graph, id);
-        if at < 0 { return null; }
-        return new UiPoint {x: graph.nodes[at].x, y: graph.nodes[at].y};
-    });
-    if original == null { return; }
-    const originalX = original.x;
-    const originalY = original.y;
-    let offsets = session.foldOffsets.value;
-    let displayedX = originalX;
-    let displayedY = originalY;
-    if fold > 0.0 {
-        let rows = activeGraph(session);
-        const at = nodeIndex(rows, id);
-        if at < 0 { return; }
-        projectRows(rows, fold, offsets);
-        displayedX = rows.nodes[at].x;
-        displayedY = rows.nodes[at].y;
+fn marqueeRect(drag: &GraphDrag): UiRect => boxBetween(drag.startX, drag.startY, drag.x, drag.y);
+
+// A marquee is an overlay on the last presented frame, even at a fractional
+// zoom or when a short branch wraps. Recompute nothing in the document until up.
+fn paintMarquee(drag: &GraphDrag, view: &ViewGeometry, scene: &CanvasScene) {
+    if !drag.active || drag.mode != "box" { return; }
+    const area = marqueeRect(drag);
+    rect(area.x, area.y, area.width, area.height, 3.0, u32(0x234480f4));
+    strokeRect(area.x, area.y, area.width, area.height, 3.0, 1.25, accent);
+    for (let i = 0; i < scene.boxes.length; i += 1) {
+        if view.focusId != 0 && !scene.focus.visible[i] { continue; }
+        const box = screenCard(scene, i, view);
+        if !crosses(area, box) { continue; }
+        const remove = drag.selectionMode == SelectionMode.Subtract ||
+            (drag.selectionMode == SelectionMode.Toggle && scene.cards[i].inRange);
+        strokeRect(box.x - 3.0, box.y - 3.0, box.width + 6.0, box.height + 6.0,
+            min(20.0, 15.0 * view.scale + 3.0), 1.6, remove ? fault : accent);
     }
-    const dx = max(-90000.0, min(90000.0, originalX + x - displayedX)) - originalX;
-    const dy = max(-90000.0, min(90000.0, originalY + y - displayedY)) - originalY;
-    let found = false;
-    for (let i = 0; i < offsets.length; i += 1) {
-        if offsets[i].id == id {
-            offsets[i].x += dx;
-            offsets[i].y += dy;
-            found = true;
-            break;
-        }
+}
+
+fn marqueeHits(session: &GraphWorkspace, canvas: &Canvas, drag: &GraphDrag): int[] {
+    const area = marqueeRect(drag);
+    const shown = read(session.camera, motion => clone(motion.shown));
+    const layout = session.layoutRevision.peek();
+    if shown != null && read(session.scene, scene => scene.layoutRevision == layout && scene.dragIndex < 0) {
+        const view = geometry(shown, area, canvas);
+        return fromGraph<int[]>(session, graph => readWith(session.scene, graph, (scene, data) => {
+            let ids: int[] = [];
+            for (let i = 0; i < scene.boxes.length; i += 1) {
+                if view.focusId != 0 && !scene.focus.visible[i] { continue; }
+                if crosses(area, screenCard(scene, i, view)) { ids.push(data.nodes[i].id); }
+            }
+            return ids;
+        }));
     }
-    if !found { offsets.pushMove(new FoldOffset {id: id, x: dx, y: dy}); }
-    session.foldOffsets.value = offsets;
-    moveGraphNode(session, id, originalX + dx, originalY + dy);
+    let graph = activeGraph(session);
+    const view = presentedCamera(session, graph, canvas);
+    let ids: int[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        const n = &graph.nodes[i];
+        if view.focusId != 0 && !focusMember(graph, view.focusId, n.id) { continue; }
+        if crosses(area, card(view, n)) { ids.push(n.id); }
+    }
+    return ids;
+}
+
+fn selectionMode(flags: int, box: bool): SelectionMode {
+    if (flags & Modifier.Alt) != 0 { return SelectionMode.Subtract; }
+    if (flags & (Modifier.Meta | Modifier.Control)) != 0 { return SelectionMode.Toggle; }
+    if (flags & Modifier.Shift) != 0 { return box ? SelectionMode.Extend : SelectionMode.Toggle; }
+    return SelectionMode.Replace;
+}
+
+@cfg(os == "macos") {
+    fn contextPress(event: &Event): bool => event.code != 0 ||
+        ((event.flags & Modifier.Control) != 0 && (event.flags & (Modifier.Shift | Modifier.Meta)) == 0);
+} else {
+    fn contextPress(event: &Event): bool => event.code != 0;
+}
+
+export fn cancelGraphDrag(session: &GraphWorkspace): bool {
+    if read(session.drag, drag => drag.mode == "") { return false; }
+    write(session.drag, drag => { drag = new GraphDrag {}; });
+    requestRedraw();
+    return true;
+}
+
+fn panPress(session: &GraphWorkspace, event: &Event): bool =>
+    event.code == 2 || (event.code == 0 && read(session.spaceHeld, held => held));
+
+fn beginBackground(session: &GraphWorkspace, event: &Event) {
+    cancelLink(session);
+    const pan = panPress(session, event) || event.code != 0;
+    const mode = selectionMode(event.flags, true);
+    write(session.drag, drag => { drag = new GraphDrag {mode: pan ? "pan" : "box", selectionMode: mode,
+        startX: event.x, startY: event.y, x: event.x, y: event.y}; });
+}
+
+fn moveBox(session: &GraphWorkspace, event: &Event, canvas: &Canvas, movement: &GraphDrag) {
+    let box = clone(movement);
+    if isFinite(event.x) && isFinite(event.y) {
+        box.x = max(canvas.x, min(canvas.x + canvas.width, event.x));
+        box.y = max(canvas.y, min(canvas.y + canvas.height, event.y));
+        box.active = box.active || absFloat(box.x - box.startX) > 3.0 || absFloat(box.y - box.startY) > 3.0;
+    }
+    if event.kind == EventKind.PointerUp {
+        cancelGraphDrag(session);
+        if box.active { extendSelection(session, marqueeHits(session, canvas, box), box.selectionMode); }
+        else if box.selectionMode == SelectionMode.Replace { chooseNodes(session, []); }
+    } else { write(session.drag, state => { state = clone(box); }); }
+    requestRedraw();
 }
 
 export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event: &Event, canvas: &Canvas): bool {
@@ -1374,6 +1470,7 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
         return true;
     }
     if event.kind == EventKind.PointerDown {
+        if panPress(session, event) { beginBackground(session, event); return true; }
         const shown = read(session.camera, camera => clone(camera.shown));
         const revision = session.layoutRevision.peek();
         if shown != null && read(session.scene, scene => scene.layoutRevision == revision && scene.dragIndex < 0) {
@@ -1394,6 +1491,7 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
     }
     let movement = read(session.drag, drag => clone(drag));
     if movement.mode == "" { return false; }
+    if movement.mode == "box" { moveBox(session, event, canvas, movement); return true; }
     const dx = event.x - movement.startX;
     const dy = event.y - movement.startY;
     if isFinite(dx) && isFinite(dy) && (movement.active || absFloat(dx) > 1.0 || absFloat(dy) > 1.0) {
@@ -1417,10 +1515,15 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
         if movement.mode == "node" {
             const x = nav.centerX + offsetX - movement.anchorX;
             const y = nav.centerY + offsetY - movement.anchorY;
+            const shiftX = dx / nav.zoom;
+            const shiftY = dy / nav.zoom;
+            if movement.copy && !containsId(selectedIds(session), movement.id) { selectGraphNode(session, movement.id); }
             if event.kind == EventKind.PointerUp {
-                moveDisplayedNode(session, movement.id, nav.fold, x, y);
+                if movement.copy { status(session, duplicateSelection(session, shiftX, shiftY)); }
+                else { moveSelection(session, selectedIds(session), shiftX, shiftY); }
+                requestRedraw();
             } else {
-                write(session.drag, drag => { drag.x = x; drag.y = y; });
+                write(session.drag, drag => { drag.x = x; drag.y = y; drag.dx = shiftX; drag.dy = shiftY; });
                 requestRedraw();
             }
         } else {
@@ -1432,7 +1535,11 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
     if event.kind == EventKind.PointerUp {
         write(session.drag, drag => { drag = new GraphDrag {}; });
         if !movement.active && event.code == 0 {
-            if movement.mode == "pan" { dismissGraphParameters(session); }
+            if movement.mode == "node" && movement.copy {
+                extendSelection(session, [movement.id], SelectionMode.Subtract);
+                return true;
+            }
+            if movement.mode == "node" && session.selection.peek() != null { selectGraphNode(session, movement.id); }
             if movement.mode == "node" && fromGraph<bool>(session, graph => {
                 const at = nodeIndex(graph, movement.id);
                 return at >= 0 && !isImage(graph.nodes[at]);
@@ -1477,6 +1584,7 @@ export fn graphCanvas(session: &GraphWorkspace, pointer: &ViewportPointer, width
     reportFailure(session.report.inspect(_ => {}));
     reportFailure(session.compare.inspect(_ => {}));
     reportFailure(session.studio.rangeStart.inspect(_ => {}));
+    reportFailure(session.selection.inspect(_ => {}));
     reportFailure(session.foldOffsets.inspect(_ => {}));
     return (new Custom {key: 610100, label: tr("Граф обработки"), width: width, height: height,
         capturePointer: true, drawResult: canvas => withClip(canvas.x, canvas.y, canvas.width, canvas.height, () => graphBehindSheet(target, canvas, scale)),

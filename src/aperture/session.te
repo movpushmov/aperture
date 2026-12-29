@@ -1,5 +1,9 @@
 import {editPause, InteractionDelay, postpone, remainingMillis, InputActivity, inputWait, noteInput, waitForInputPause} from "../interaction";
 import {tr} from "../localization";
+import {GraphEdit, GraphHistory, capturePositions, rememberEdit, takeEdit, returnEdit,
+    replaceDocument, restorePositions, movedOffsets} from "./graph-history";
+import {GraphFragment, PastedGraph, SelectionMode, combineSelection, idSet, selectionIndices, nodeIds,
+    translation, translate, copyFragment, pasteFragment} from "./graph-selection";
 import {PreviewNav} from "./preview-nav";
 import {ViewportPointer, newViewportPointer} from "../viewport_geometry";
 import {CanvasIndex, sourceRow} from "./canvas-index";
@@ -38,13 +42,13 @@ import {ProcessChoice, parametersFor, processByCommand} from "../processes";
 import {supportsImage} from "../plugins/admission";
 import {PluginInfo, listPlugins} from "../plugins/catalog";
 import {ToolDemo, makeToolDemo} from "./demo";
-import {GraphReport, GraphResult, graphResult, mergeGraphReports, retainedResults} from "./evaluate";
+import {GraphReport, GraphResult, graphResult, mergeGraphReports, retainedAfterEdits, retainedResults} from "./evaluate";
 import {SourceInput, SourceScan, scanSources, orderChannels, canStack, suggestedComposition, withSources} from "./sources";
 import {Socket, Link} from "./wiring";
 import {appendOperation, updateResult, isImage, inputEdge, edgeOutput, outputCount, shownLane, cardHeightFor, multiInput, imagePorts, imageInputRows, stackSources, missingInputs, GraphNode, GraphProject, GraphStep, NodeDefinition, NodeRevision, NodeSettings,
     ProcessingGraph, arrangeGraph, blankGraph, blankProject, connectGraph, disconnectGraph, graphInput, groupMembers, parameterValues, stepSettings,
     maskResult, producesMask, requiresMask, defaultExposedStep, stepLabel, maximumProjectBytes, maximumGraphNodes, nextNodeId, nodeIndex, projectExtension,
-    removeGraphNode, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
+    removeGraphNodes, structuralSelection, toolDefaults, toolName, transferGraph, validNodeTitle, validateGraph} from "./graph";
 import {FoldOffset, FocusLayout, CameraMotion, GraphAppearance, cameraMoving} from "./graph_motion";
 import {suggestedImageName} from "./image_export";
 import {readProject} from "./documents";
@@ -86,6 +90,9 @@ export struct GraphNavigation {zoom: float = 0.0; centerX: float = 0.0; centerY:
 export struct GraphCompare {a: int = 0; b: int = 0; mode: string = "off";}
 export struct GraphDrag {mode: string = ""; id: int = 0; startX: float = 0.0; startY: float = 0.0; anchorX: float = 0.0; anchorY: float = 0.0;
     active: bool = false; x: float = 0.0; y: float = 0.0;
+    selectionMode: SelectionMode = SelectionMode.Replace;
+    copy: bool = false;
+    dx: float = 0.0; dy: float = 0.0;
 }
 export struct GraphFrameChoice {
     path: string; frames: AstroFrame[]; transfer: bool = false; replaceId: int = 0;
@@ -127,6 +134,7 @@ export struct CanvasScene {
     fold: float = 0.0;
     focusAmount: float = 0.0;
     dragIndex: int = -1;
+    explicitSelection: bool = false;
     bounds: UiRect | null = null;
     boxes: UiRect[] = [];
     reverse: bool[] = [];
@@ -180,6 +188,12 @@ export struct GraphWorkspace {
     layoutRevision: Signal<u64>;
     sceneRevision: Signal<u64>;
     drag: Shared<GraphDrag>;
+    // Null follows the primary inspector node. An empty selection leaves
+    // its preview visible without implicitly targeting it for deletion.
+    selection: Store<int[] | null>;
+    edits: Shared<GraphHistory> = share(new GraphHistory {});
+    spaceHeld: Shared<bool> = share(false);
+    clipboardEpoch: Shared<int> = share(0);
     link: Store<Link>;
     picker: Store<Socket>;
     listOffset: Store<float>;
@@ -306,6 +320,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
     const reducedMotion = store(false);
     const prefs = clone(studio.prefs);
     const rangeStart = clone(studio.rangeStart);
+    const selection = store<int[] | null>(null);
     // A new thumbnail or progress snapshot updates card contents without
     // invalidating the port geometry, focus projection or graph bounds.
     const offsets = store<FoldOffset[]>([]);
@@ -322,6 +337,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         reportFailure(previewTask.inspect(_ => {}));
         reportFailure(prefs.inspect(_ => {}));
         reportFailure(rangeStart.inspect(_ => {}));
+        reportFailure(selection.inspect(_ => {}));
         reportFailure(reducedMotion.inspect(_ => {}));
         return write(canvasSequence, sequence => {
             sequence += 1;
@@ -341,7 +357,7 @@ export fn newGraphWorkspace(): GraphWorkspace {
         zoomDelay: share(new InteractionDelay {}), zoomTask: store<Future<null> | null>(null), nav: clone(nav), focused: computed(() => nav.value.focus),
         camera: share(new CameraMotion {}), foldOffsets: offsets, layoutRevision: layoutRevision,
         topology: share(0), scene: share(new CanvasScene {}), dots: share(new GridDots {}), sceneRevision: sceneRevision,
-        drag: share(new GraphDrag {}), link: store(new Link {}), picker: store(new Socket {}),
+        drag: share(new GraphDrag {}), selection: selection, link: store(new Link {}), picker: store(new Socket {}),
         listOffset: store(0.0), stackOffset: store(0.0), lastCanvas: share<Canvas | null>(null), report: clone(report),
         previews: clone(previews), notice: store(""),
         currentTask: currentTask, processing: processing, previewTask: clone(previewTask),
@@ -513,6 +529,8 @@ export fn dialogStatus(session: &GraphWorkspace, result: Result<null, DocumentDi
 
 fn resetGraphPresentation(session: &GraphWorkspace) {
     hideParameters(session.panel);
+    session.selection.value = null;
+    write(session.spaceHeld, held => { held = false; });
     session.historyVisible.value = false;
     session.listOffset.value = 0.0;
     session.stackOffset.value = 0.0;
@@ -527,6 +545,12 @@ fn resetGraphPresentation(session: &GraphWorkspace) {
 }
 
 export fn resetGraph(session: &GraphWorkspace) {
+    write(session.edits, edits => { edits = new GraphHistory {}; });
+    write(session.clipboardEpoch, epoch => { epoch += 1; });
+    resetDocumentTasks(session);
+}
+
+fn resetDocumentTasks(session: &GraphWorkspace) {
     cancelTask(session.exportTask);
     cancelTask(session.autosaveTask);
     cancelSourceScan(session);
@@ -549,19 +573,27 @@ export fn resetGraph(session: &GraphWorkspace) {
 
 fn selectionChanged(session: &GraphWorkspace) {
     hideParameters(session.panel);
+    session.selection.value = null;
     session.stackOffset.value = 0.0;
     session.studio.rangeStart.value = 0;
     const now = monotonicNanos();
     write(session.selectionStart, current => { current = now; });
 }
 
+fn currentEdit(session: &GraphWorkspace): GraphEdit =>
+    new GraphEdit {offsets: session.foldOffsets.peek(), ids: session.selection.peek(),
+        range: session.studio.rangeStart.peek(), primary: fromGraph<int>(session, graph => graph.selected)};
+
 export fn publishGraph(session: &GraphWorkspace, graph: ProcessingGraph, dirty: bool, rewired: bool = false) {
+    const before = dirty ? currentEdit(session) : new GraphEdit {};
     const selected = graph.selected;
     const nodes = graph.nodes.length;
     const edges = graph.edges.length;
     if fromGraph<bool>(session, old => old.selected != selected) { selectionChanged(session); }
     if rewired || fromGraph<bool>(session, old => old.nodes.length != nodes || old.edges.length != edges) {
         session.link.value = new Link {};
+        session.selection.value = null;
+        write(session.clipboardEpoch, epoch => { epoch += 1; });
         session.studio.rangeStart.value = 0;
         session.foldOffsets.value = [];
         write(session.topology, current => { current += 1; });
@@ -571,8 +603,13 @@ export fn publishGraph(session: &GraphWorkspace, graph: ProcessingGraph, dirty: 
     session.book.mutate(book => {
         const tab = &mut book.projects[book.active];
         const index = tab.project.active;
-        tab.project.graphs[index] = write(next, entry => replace(entry, blankGraph("")));
-        if dirty { tab.dirty = true; }
+        const previous = replaceDocument(tab.project.graphs[index], next);
+        if dirty {
+            let edit = clone(before);
+            edit.graph = previous;
+            rememberEdit(session.edits, edit);
+            tab.dirty = true;
+        }
     });
 }
 
@@ -762,6 +799,8 @@ export fn selectLane(session: &GraphWorkspace, id: int, lane: int) {
     });
     if at < 0 { return; }
     if fromGraph<bool>(session, graph => graph.selected != id) { selectionChanged(session); }
+    session.selection.value = null;
+    session.studio.rangeStart.value = 0;
     session.book.mutate(book => {
         const tab = &mut book.projects[book.active];
         const index = tab.project.active;
@@ -1381,7 +1420,10 @@ export fn syncParameters(session: &GraphWorkspace) {
 }
 
 export fn selectGraphNode(session: &GraphWorkspace, id: int) {
-    if !fromGraph<bool>(session, graph => graph.selected != id && nodeIndex(graph, id) >= 0) { return; }
+    if !fromGraph<bool>(session, graph => nodeIndex(graph, id) >= 0) { return; }
+    if session.selection.peek() != null { session.selection.value = null; }
+    if session.studio.rangeStart.peek() != 0 { session.studio.rangeStart.value = 0; }
+    if fromGraph<bool>(session, graph => graph.selected == id) { return; }
     selectionChanged(session);
     session.book.mutate(book => {
         const index = book.active;
@@ -1429,16 +1471,134 @@ fn inputsChanged(session: &GraphWorkspace, id: int) {
     syncParameters(session);
 }
 
-export fn moveGraphNode(session: &GraphWorkspace, id: int, x: float, y: float) {
-    const at = fromGraph<int>(session, graph => nodeIndex(graph, id));
-    if at < 0 { return; }
+export fn selectedIds(session: &GraphWorkspace): int[] {
+    const ids = session.selection.peek();
+    if ids != null { return ids; }
+    const primary = fromGraph<int>(session, graph => graph.selected);
+    return primary > 0 ? [primary] : [];
+}
+
+export fn chooseNodes(session: &GraphWorkspace, ids: &int[], branch: int = 0) {
+    const count = ids.length;
+    if count > 0 { selectGraphNode(session, ids[count - 1]); }
+    if count != 1 { dismissGraphParameters(session); }
+    session.selection.value = count == 1 ? null : clone(ids);
+    session.studio.rangeStart.value = branch;
+    session.studio.lastCard.value = 0;
+    session.historyVisible.value = false;
+}
+
+export fn selectAllNodes(session: &GraphWorkspace) {
+    const ids = fromGraph<int[]>(session, graph => nodeIds(graph));
+    chooseNodes(session, ids);
+}
+
+export fn extendSelection(session: &GraphWorkspace, hits: &int[], mode: SelectionMode) {
+    const ids = combineSelection(selectedIds(session), hits, mode);
+    chooseNodes(session, ids);
+}
+
+// One history record and one book change per release, independent of the
+// number of pointer events or nodes. Moving never starts an evaluation.
+export fn moveSelection(session: &GraphWorkspace, ids: &int[], dx: float, dy: float, nudge: bool = false) {
+    if ids.length == 0 { return; }
+    const indices = fromGraph<int[]>(session, graph => selectionIndices(graph, ids));
+    if indices.length == 0 { return; }
+    const delta = fromGraph<UiPoint>(session, graph => translation(graph, indices, dx, dy));
+    if delta.x == 0.0 && delta.y == 0.0 { return; }
+    let previous = currentEdit(session);
+    previous.positions = fromGraph<FoldOffset[]>(session, graph => capturePositions(graph, indices));
+    if nudge { previous.arrow = monotonicNanos(); }
+    // Folded rows are only used for short chains. Don't grow an offsets
+    // table with hundreds of unused entries on large free-form canvases.
+    const folded = fromGraph<bool>(session, graph => graph.nodes.length <= 9);
+    if folded { session.foldOffsets.value = movedOffsets(clone(previous.offsets), previous.positions, delta); }
+    rememberEdit(session.edits, previous);
     session.book.mutate(book => {
-        const index = book.active;
-        const active = book.projects[index].project.active;
-        book.projects[index].project.graphs[active].nodes[at].x = max(-90000.0, min(90000.0, x));
-        book.projects[index].project.graphs[active].nodes[at].y = max(-90000.0, min(90000.0, y));
-        book.projects[index].dirty = true;
+        const tab = &mut book.projects[book.active];
+        const index = tab.project.active;
+        translate(tab.project.graphs[index], indices, delta);
+        tab.dirty = true;
     });
+}
+
+export fn moveGraphNode(session: &GraphWorkspace, id: int, x: float, y: float) {
+    const current = fromGraph<UiPoint | null>(session, graph => {
+        const at = nodeIndex(graph, id);
+        if at < 0 { return null; }
+        return new UiPoint {x: graph.nodes[at].x, y: graph.nodes[at].y};
+    });
+    if current != null { moveSelection(session, [id], x - current.x, y - current.y); }
+}
+
+export fn historyStep(session: &GraphWorkspace, redo: bool): bool {
+    const step = takeEdit(session.edits, redo);
+    if step == null { return false; }
+    const structural = step.graph != null;
+    if structural {
+        cancelGraphRun(session);
+        session.report.value = null;
+        session.compare.value = new GraphCompare {};
+        write(session.clipboardEpoch, epoch => { epoch += 1; });
+        write(session.topology, serial => { serial += 1; });
+    }
+    session.link.value = new Link {};
+    write(session.drag, drag => { drag = new GraphDrag {}; });
+    const current = currentEdit(session);
+    session.book.mutate(book => {
+        const tab = &mut book.projects[book.active];
+        const index = tab.project.active;
+        const graph = &mut tab.project.graphs[index];
+        let inverse = clone(current);
+        const snapshot = clone(step.graph);
+        if snapshot != null { inverse.graph = replaceDocument(graph, snapshot); }
+        else {
+            inverse.positions = restorePositions(graph, step.positions);
+            graph.selected = step.primary;
+        }
+        returnEdit(session.edits, redo, inverse);
+        tab.dirty = true;
+    });
+    hideParameters(session.panel);
+    session.foldOffsets.value = clone(step.offsets);
+    session.selection.value = clone(step.ids);
+    session.studio.rangeStart.value = step.range;
+    session.notice.value = "";
+    syncParameters(session);
+    if structural {
+        if fromGraph<bool>(session, graph => graph.nodes.length == 0) { resetDocumentTasks(session); }
+        else { runGraph(session); }
+    } else if current.primary != step.primary { refreshGraphPreview(session); }
+    return true;
+}
+
+export fn fragmentOfSelection(session: &GraphWorkspace): Result<GraphFragment, string> {
+    const ids = selectedIds(session);
+    return fromGraph<Result<GraphFragment, string>>(session, graph => copyFragment(graph, ids));
+}
+
+export fn insertFragment(session: &GraphWorkspace, part: &GraphFragment, dx: float, dy: float,
+    sameGraph: bool): Result<null, string> {
+    let applied = fromGraph<Result<PastedGraph, string>>(session, graph => pasteFragment(graph, part, dx, dy, sameGraph))?;
+    const ids = replace(applied.ids, []);
+    const primary = applied.graph.selected;
+    let ordered: int[] = [];
+    for (let i = 0; i < ids.length; i += 1) {
+        if ids[i] != primary { ordered.push(ids[i]); }
+    }
+    ordered.push(primary);
+    publishGraph(session, replace(applied.graph, blankGraph("")), true, true);
+    session.selection.value = ordered.length == 1 ? null : ordered;
+    session.compare.value = new GraphCompare {};
+    session.historyVisible.value = false;
+    syncParameters(session);
+    runGraph(session);
+    return Ok(null);
+}
+
+export fn duplicateSelection(session: &GraphWorkspace, dx: float, dy: float): Result<null, string> {
+    const part = fragmentOfSelection(session)?;
+    return insertFragment(session, part, dx, dy, true);
 }
 
 export fn autoArrange(session: &GraphWorkspace) {
@@ -1496,25 +1656,64 @@ export fn cutGraphInput(session: &GraphWorkspace, id: int, port: &string, lane: 
     refreshGraphPreview(session);
 }
 
-export fn deleteGraphNode(session: &GraphWorkspace, id: int) {
+fn deleteNodes(session: &GraphWorkspace, ids: &int[]) {
+    if ids.length == 0 { return; }
     let graph = activeGraph(session);
-    const at = nodeIndex(graph, id);
-    if at < 0 || graph.nodes[at].kind == "image" {
-        session.notice.value = tr("Удалите операцию, которая создаёт это изображение");
-        return;
+    const selected = structuralSelection(graph, ids);
+    let removed: int[] = [];
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        if selected.has(graph.nodes[i].id) { removed.push(graph.nodes[i].id); }
     }
+    if removed.length == 0 { return; }
     const interrupted = session.currentTask.value != null;
-    invalidate(session, graph, id);
-    if !removeGraphNode(graph, id) { return; }
+    cancelGraphRun(session);
+    const saved = session.report.peek();
+    if saved != null { session.report.value = retainedAfterEdits(graph, saved, removed); }
+    if !removeGraphNodes(graph, ids) { return; }
     const empty = graph.nodes.length == 0;
-    publishGraph(session, graph, true);
-    if empty { resetGraph(session); return; }
-    session.link.value = new Link {};
+    publishGraph(session, graph, true, true);
+    if empty { resetDocumentTasks(session); return; }
+    // Keep showing the surviving preview. A repeating Delete must not
+    // start deleting unrelated nodes once the selected cards have gone.
+    session.selection.value = [];
+    hideParameters(session.panel);
     session.compare.value = new GraphCompare {};
     session.compareSplit.value = 0.52;
+    session.notice.value = "";
     syncParameters(session);
     if interrupted { runGraph(session); }
     else { refreshGraphPreview(session); }
+}
+
+export fn deleteSelection(session: &GraphWorkspace, confirmed: bool = false) {
+    const ids = selectedIds(session);
+    if ids.length == 0 { return; }
+    if !confirmed && fromGraph<bool>(session, graph => {
+        const picked = idSet(ids);
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            const node = &graph.nodes[i];
+            if node.kind == "image" && picked.has(node.id) && !picked.has(graphInput(graph, node.id, "image")) {
+                return true;
+            }
+        }
+        return false;
+    }) {
+        session.modal.value = "remove-selection";
+        return;
+    }
+    session.modal.value = "";
+    deleteNodes(session, ids);
+}
+
+export fn deleteGraphNode(session: &GraphWorkspace, id: int) {
+    if !fromGraph<bool>(session, graph => {
+        const at = nodeIndex(graph, id);
+        return at >= 0 && graph.nodes[at].kind != "image";
+    }) {
+        session.notice.value = tr("Удалите операцию, которая создаёт это изображение");
+        return;
+    }
+    deleteNodes(session, [id]);
 }
 
 fn insertGraphNode(session: &GraphWorkspace, node: GraphNode): Result<null, string> {
