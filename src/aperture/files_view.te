@@ -945,6 +945,16 @@ fn shareTemplate(s: &GraphWorkspace, diagram: Shared<Diagram>) {
         path => read(diagram, d => saveTemplate(withFileSuffix(path, ".agraph"), d.graph, true))));
 }
 
+fn shelfPorts(body: float, side: float, ports: float): Node {
+    return (new Row {width: body, height: ports, background: header, gap: 12.0, align: Align.Center, children: [
+        (new Row {width: side - 12.0}).render(), glyph("source", 16.0),
+        (new Text {value: tr("Вход"), width: 35.0, size: 13.0, color: ink}).render(),
+        (new Text {value: "Float32", width: 75.0, size: 13.0, color: muted}).render(),
+        (new Row {width: 16.0}).render(), glyph("output", 16.0),
+        (new Text {value: tr("Выход"), width: 43.0, size: 13.0, color: ink}).render(),
+        (new Text {value: "Float32", width: 75.0, size: 13.0, color: muted}).render(), spacer()]}).render();
+}
+
 fn shelfDetails(s: &GraphWorkspace, chosen: Shared<Diagram> | null, query: &string, small: bool,
     body: float, side: float, top: float, h: float): Node[] {
     const target = clone(s);
@@ -978,13 +988,7 @@ fn shelfDetails(s: &GraphWorkspace, chosen: Shared<Diagram> | null, query: &stri
                     return Ok(null);
                 }),
                 children: [gap(top), legend, gap(16.0), panelMotion("shelf-graph", name, chart), gap(16.0), shelfToolbar(s, inner)]}).render());
-            right.pushMove((new Row {width: body, height: ports, background: header, gap: 12.0, align: Align.Center, children: [
-                (new Row {width: side - 12.0}).render(), glyph("source", 16.0),
-                (new Text {value: tr("Вход"), width: 35.0, size: 13.0, color: ink}).render(),
-                (new Text {value: "Float32", width: 75.0, size: 13.0, color: muted}).render(),
-                (new Row {width: 16.0}).render(), glyph("output", 16.0),
-                (new Text {value: tr("Выход"), width: 43.0, size: 13.0, color: ink}).render(),
-                (new Text {value: "Float32", width: 75.0, size: 13.0, color: muted}).render(), spacer()]}).render());
+            right.pushMove(shelfPorts(body, side, ports));
         },
         null => {
             right.pushMove(gap(32.0));
@@ -1020,28 +1024,14 @@ fn shelfRow(s: &GraphWorkspace, index: int, key: u64, on: bool, width: float, en
         }}).render();
 }
 
-export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: FrameLayout = new FrameLayout {}): Node {
+// Build the library panes independently. The UI nodes used for search,
+// sorting and the list are no longer live when the diagram is assembled.
+fn shelfSidebar(s: &GraphWorkspace, matches: Shared<int[]>, selected: int, query: &string,
+    small: bool, w: float, sidebar: float, h: float, top: float): Node {
     const target = clone(s);
-    const w = max(780.0, width);
-    const small = height <= 825.0;
-    const top = small ? 16.0 : 24.0;
-    const side = w <= 1100.0 ? 20.0 : 32.0;
-    const sidebar = w <= 1100.0 ? 288.0 : min(408.0, max(320.0, w * 0.26));
-    const h = max(260.0, height - frame.height);
-    const body = w - sidebar;
     const entryHeight = small ? 72.0 : 80.0;
     const thumb = min(100.0, max(64.0, w * 0.062));
-    const query = trim(s.studio.query.value.text());
-    const matches = s.studio.shelfOrder.value;
     const count = read(matches, items => items.length);
-    const current = s.studio.selected.value;
-    const selected = read(matches, items => {
-        for (let i = 0; i < items.length; i += 1) {
-            if items[i] == current { return current; }
-        }
-        return items.length > 0 ? items[0] : -1;
-    });
-    const chosen: Shared<Diagram> | null = selected < 0 ? null : shelfItem(s, selected);
     const headerSpace = small ? 99.5 : 119.5;
     const listHeight = max(60.0, h - headerSpace - 70.0);
     const rowWidth = sidebar - 33.0;
@@ -1072,7 +1062,7 @@ export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: Fram
     const search = (new Row {width: sidebar - 41.0, height: 40.0, padding: 9.0, gap: 8.0, radius: 10.0, align: Align.Center,
         background: query == "" ? u32(0xff26272a) : paper, border: accent, borderWidth: query == "" ? 0.0 : 1.0,
         children: searchFields}).render();
-    const left = (new Column {width: sidebar, height: h, background: surface, gap: 0.0, align: Align.Center, children: [
+    return (new Column {width: sidebar, height: h, background: surface, gap: 0.0, align: Align.Center, children: [
         gap(top), search, gap(top),
         (new Row {width: sidebar - 57.0, height: 19.5, gap: 6.0, align: Align.Center, children: [
             (new Text {value: (query == "" ? tr("Сохранённые · ") : tr("Найдено · ")) + toString(count), width: sidebar - 161.0,
@@ -1086,6 +1076,28 @@ export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: Fram
                 return Ok(null);
             }, onClick: () => importGraph(target)}).render(),
     ]}).render();
+}
+
+export fn shelfView(s: &GraphWorkspace, width: float, height: float, frame: FrameLayout = new FrameLayout {}): Node {
+    const target = clone(s);
+    const w = max(780.0, width);
+    const small = height <= 825.0;
+    const top = small ? 16.0 : 24.0;
+    const side = w <= 1100.0 ? 20.0 : 32.0;
+    const sidebar = w <= 1100.0 ? 288.0 : min(408.0, max(320.0, w * 0.26));
+    const h = max(260.0, height - frame.height);
+    const body = w - sidebar;
+    const query = trim(s.studio.query.value.text());
+    const matches = s.studio.shelfOrder.value;
+    const current = s.studio.selected.value;
+    const selected = read(matches, items => {
+        for (let i = 0; i < items.length; i += 1) {
+            if items[i] == current { return current; }
+        }
+        return items.length > 0 ? items[0] : -1;
+    });
+    const chosen: Shared<Diagram> | null = selected < 0 ? null : shelfItem(s, selected);
+    const left = shelfSidebar(s, matches, selected, query, small, w, sidebar, h, top);
     const right = shelfDetails(s, chosen, query, small, body, side, top, h);
     const available = frame.available(width);
     let items = [iconButton(660024, tr("Закрыть библиотеку"), "back", 36.0, () => leavePage(target))];
