@@ -26,6 +26,37 @@ static void key(NSWindow *window, NSString *text, unsigned short code, NSEventMo
     }
 }
 
+// Queue events through the app's own loop. No system input injection or
+// synthetic drag sessions may leave the test process.
+static void mouse(NSView *view, NSEventType type, CGFloat x, CGFloat y, NSEventModifierFlags flags) {
+    NSEvent *event = [NSEvent mouseEventWithType:type
+        location:[view convertPoint:NSMakePoint(x,y) toView:nil] modifierFlags:flags
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:view.window.windowNumber
+        context:nil eventNumber:0 clickCount:1 pressure:1.0];
+    [NSApp postEvent:event atStart:NO];
+}
+
+static NSArray<NSString *> *exported;
+static NSDraggingSession *captureDrag(NSView *view, SEL selector, NSArray<NSDraggingItem *> *items,
+                                     NSEvent *event, id<NSDraggingSource> source) {
+    (void)selector;
+    assert(event.window == view.window && event.type == NSEventTypeLeftMouseDragged);
+    NSDraggingSession *session = (NSDraggingSession *)[NSObject new];
+    assert([source draggingSession:session sourceOperationMaskForDraggingContext:NSDraggingContextOutsideApplication] == NSDragOperationCopy);
+    assert([source draggingSession:session sourceOperationMaskForDraggingContext:NSDraggingContextWithinApplication] == NSDragOperationNone);
+    assert([source ignoreModifierKeysForDraggingSession:session]);
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSDraggingItem *drag in items) {
+        NSPasteboardItem *item = drag.item;
+        NSURL *url = [NSURL URLWithString:[item stringForType:NSPasteboardTypeFileURL]];
+        assert(url.isFileURL && url.path.isAbsolutePath && drag.draggingFrame.size.width > 0);
+        [paths addObject:url.path];
+    }
+    exported = [paths copy];
+    // The native entry point checks that a session was returned.
+    return session;
+}
+
 static void snapshot(NSView *view, NSString *folder, NSInteger step) {
     NSBitmapImageRep *bitmap = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
     if (!bitmap) return;
@@ -36,7 +67,9 @@ static void snapshot(NSView *view, NSString *folder, NSInteger step) {
 
 static void drive(NSView *view, NSString *folder) {
     NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
-    __block NSInteger step = 0;
+    SEL begin = @selector(beginDraggingSessionWithItems:event:source:);
+    assert(class_addMethod(view.class,begin,(IMP)captureDrag,method_getTypeEncoding(class_getInstanceMethod(NSView.class,begin))));
+    __block NSInteger step = -14;
     __block NSInteger need = 3;
     __block NSTimeInterval changed = start;
     __block BOOL sent = NO;
@@ -59,7 +92,7 @@ static void drive(NSView *view, NSString *folder) {
             [window performClose:nil];
             return;
         }
-        if (!sent && step) {
+        if (!sent && step > 0) {
             key(window, @"s", 1, cmd);
             sent = YES;
             changed = now;
@@ -69,7 +102,80 @@ static void drive(NSView *view, NSString *folder) {
         fprintf(stderr,"PROBE stage %ld: %lu nodes\n",step,(unsigned long)nodes.count);
         if (step == 1 || step == 6) snapshot(view,folder,step);
         NSString *ticket = nil;
+        const CGFloat x = NSWidth(view.bounds) * 0.36, y = NSHeight(view.bounds) * 0.50;
+        const NSEventModifierFlags alt = NSEventModifierFlagOption;
         switch (step) {
+            case -14:
+                // Sweep across all three cards, starting and ending in empty space.
+                mouse(view,NSEventTypeLeftMouseDown,104,y-158,0);
+                mouse(view,NSEventTypeLeftMouseDragged,x+325,y+148,0);
+                break;
+            case -13:
+                snapshot(view,folder,step);
+                mouse(view,NSEventTypeLeftMouseUp,x+325,y+148,0);
+                break;
+            case -12:
+                mouse(view,NSEventTypeLeftMouseDown,x,y,0);
+                mouse(view,NSEventTypeLeftMouseDragged,x+57,y-60,0);
+                mouse(view,NSEventTypeLeftMouseUp,x+57,y-60,0);
+                break;
+            case -11:
+                key(window,@"s",1,cmd);
+                break;
+            case -10: {
+                if ([nodes[0][@"x"] doubleValue] < 30) return;
+                for (NSInteger i = 0; i < 3; i++) {
+                    assert(fabs([nodes[i][@"x"] doubleValue] - 255*i - [nodes[0][@"x"] doubleValue]) < 0.1);
+                    assert(fabs([nodes[i][@"y"] doubleValue] - [nodes[0][@"y"] doubleValue]) < 0.1);
+                }
+                key(window,@"z",6,cmd);
+                break;
+            }
+            case -9:
+                mouse(view,NSEventTypeLeftMouseDown,122,y-140,0);
+                mouse(view,NSEventTypeLeftMouseUp,122,y-140,0);
+                break;
+            case -8:
+                mouse(view,NSEventTypeLeftMouseDown,x,y,alt);
+                mouse(view,NSEventTypeLeftMouseDragged,x-120,y-180,alt);
+                break;
+            case -7:
+                snapshot(view,folder,step);
+                mouse(view,NSEventTypeLeftMouseUp,x-120,y-180,alt);
+                break;
+            case -6:
+                key(window,@"s",1,cmd);
+                need = 5;
+                break;
+            case -5:
+                assert([nodes[0][@"x"] doubleValue] == 0 && [nodes[1][@"x"] doubleValue] == 255);
+                assert([nodes[3][@"kind"] isEqual:@"stretch"] && [nodes[4][@"kind"] isEqual:@"image"]);
+                assert([saved[@"graphs"][0][@"edges"] count] == 4);
+                key(window,@"z",6,cmd);
+                break;
+            case -4:
+                mouse(view,NSEventTypeLeftMouseDown,x-255,y,0);
+                mouse(view,NSEventTypeLeftMouseDragged,-8,y,0);
+                break;
+            case -3:
+                if (exported.count != 1 || ![exported[0].lastPathComponent isEqual:@"field.fits"]) {
+                    fprintf(stderr,"PROBE ERROR outbound file drag: %lu items\n",(unsigned long)exported.count);
+                    snapshot(view,folder,step);
+                    [timer invalidate]; [window performClose:nil]; return;
+                }
+                mouse(view,NSEventTypeLeftMouseUp,-8,y,0);
+                key(window,@"s",1,cmd);
+                need = 3;
+                break;
+            case -2:
+                assert([nodes[0][@"x"] doubleValue] == 0);
+                mouse(view,NSEventTypeRightMouseDown,185,142,0);
+                mouse(view,NSEventTypeRightMouseUp,185,142,0);
+                break;
+            case -1:
+                snapshot(view,folder,step);
+                key(window,@"\x1b",53,0);
+                break;
             case 0:
                 key(window, @"a", 0, cmd);
                 key(window, @"c", 8, cmd);
@@ -126,6 +232,8 @@ static void drive(NSView *view, NSString *folder) {
 
 API const char *ap_transfer(int command, const char *files, const char *marker, const char *label) {
     const char *value = native_transfer(command,files,marker,label);
+    if (command == AP_DRAG)
+        fprintf(stderr,"PROBE outgoing event %lu: %s\n",(unsigned long)NSApp.currentEvent.type,value ?: "nil");
     if (command == AP_START) {
         const char *directory = getenv("APERTURE_TRANSFER_FIXTURE");
         if (!directory || !*directory || !apDropView || !value || *value != '+') {

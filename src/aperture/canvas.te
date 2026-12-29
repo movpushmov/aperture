@@ -2,7 +2,7 @@ import {tr} from "../localization";
 import {SelectionMode, containsId, selectionIndices, boxBetween, crosses} from "./graph-selection";
 import {GraphPlacement, chooseNodes, extendSelection, selectedIds, duplicateSelection, moveSelection, status} from "./session";
 import {dragFiles} from "./clipboard";
-import {nodeLabel, stepUsesAmount, transformTitle} from "./graph";
+import {nodeLabel, stepUsesAmount, transformTitle, structuralSelection} from "./graph";
 import {CanvasIndex, Diagram, occupiedPort, visibleResultRows, updateCanvasIndex} from "./canvas-index";
 import {Preferences} from "./studio_state";
 import {wire, wireVisible} from "./graph-wire";
@@ -866,10 +866,19 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
             return cards;
         }) { Ok(value) => value, Err(error) => { panic(error); }, };
         for (let i = 0; i < scene.branch.length; i += 1) { scene.cards[scene.branch[i]].inRange = true; }
+        scene.copied = [];
         scene.revision = revision;
     }
+    // Option drag is an overlay. Leave the original boxes, wires and
+    // minimap intact, and only resolve the operation's owned outputs once.
+    if drag.active && drag.copy && scene.copied.length == 0 {
+        const selected = session.selection.peek();
+        const ids = structuralSelection(graph, selected == null ? [drag.id] : selected);
+        scene.copied.reserve(graph.nodes.length);
+        for (let i = 0; i < graph.nodes.length; i += 1) { scene.copied.push(ids.has(graph.nodes[i].id)); }
+    }
     if scene.fold == pose.fold && scene.focus.id == pose.focusId && scene.focusAmount == pose.focus &&
-        scene.dragIndex < 0 && !(drag.active && drag.mode == "node") { return; }
+        scene.dragIndex < 0 && !(drag.active && !drag.copy && drag.mode == "node") { return; }
     // Only restore the positions touched by the previous frame. Pointer
     // motion never reads or copies operation settings or undo snapshots.
     const rebuilt = scene.fold != pose.fold;
@@ -914,7 +923,7 @@ fn refreshScene(scene: &mut CanvasScene, session: &GraphWorkspace, graph: &Proce
         scene.boxes[target.index].x = original.x + (target.x - original.x) * pose.focus;
         scene.boxes[target.index].y = original.y + (target.y - original.y) * pose.focus;
     }
-    scene.dragIndex = drag.active && drag.mode == "node" ? nodeIndex(graph, drag.id) : -1;
+    scene.dragIndex = drag.active && !drag.copy && drag.mode == "node" ? nodeIndex(graph, drag.id) : -1;
     if scene.dragIndex >= 0 && scene.branch.length > 1 {
         for (let k = 0; k < scene.branch.length; k += 1) {
             const index = scene.branch[k];
@@ -976,6 +985,10 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
         if !presented {
             paintNodes(session, canvas, data, pose, view, compare, link, scene, reduced, glow, now, moving);
         }
+        if dragging && drag.copy && (drag.dx != 0.0 || drag.dy != 0.0) {
+            paintNodes(session, canvas, data, pose, view, compare, link, scene, true, 0.0, now, true,
+                drag.dx * view.scale, drag.dy * view.scale);
+        }
         if moving { endZoomTiles(); }
         paintMarquee(drag, view, scene);
         if link.hintId != 0 && prefs.hints && !moving && !dragging && session.modal.peek() == "" {
@@ -993,7 +1006,11 @@ fn paintGraph(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
 
 fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph, pose: &CameraPose,
     view: &ViewGeometry, compare: &GraphCompare, link: &Link, scene: &CanvasScene,
-    reduced: bool, glow: float, now: u64, moving: bool) {
+    reduced: bool, glow: float, now: u64, moving: bool, dx: float = 0.0, dy: float = 0.0) {
+    const copying = dx != 0.0 || dy != 0.0;
+    let offset = clone(view);
+    offset.originX += dx;
+    offset.originY += dy;
     const results = new CanvasResults {
         moving: moving,
         sourceCount: scene.sourceCount,
@@ -1008,11 +1025,11 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
         const edge = &graph.edges[i];
         const source = index.sources[i];
         const end = index.targets[i];
-        if source < 0 || end < 0 { continue; }
-        const visible = pose.focusId == 0 || edge.from == pose.focusId || edge.to == pose.focusId;
+        if source < 0 || end < 0 || (copying && !scene.copied[end]) { continue; }
+        const visible = copying || pose.focusId == 0 || edge.from == pose.focusId || edge.to == pose.focusId;
         if !visible && pose.focus >= 1.0 { continue; }
-        const from = screenCard(scene, source, view);
-        const to = screenCard(scene, end, view);
+        const from = copying && !scene.copied[source] ? screenCard(scene, source, view) : screenCard(scene, source, offset);
+        const to = screenCard(scene, end, offset);
         if !wireVisible(canvas, from, to, reverse[source], reverse[end]) { continue; }
         const layout = &scene.wires[i];
         const fromY = layout.fromY;
@@ -1027,18 +1044,19 @@ fn paintNodes(session: &GraphWorkspace, canvas: &Canvas, graph: &ProcessingGraph
         const replacing = (link.start.id == edge.to && link.start.port == edge.port && link.start.lane == edgeInput(edge)) ||
             (link.start.id != 0 && link.hot.id == edge.to && link.hot.port == edge.port && link.hot.lane == edgeInput(edge));
         wire(from, to, fromY, toY, layout.mask, selected, progress, reverse[source], reverse[end],
-            (visible ? 1.0 : 1.0 - pose.focus) * (replacing ? 0.25 : 1.0), layout.tint);
+            (copying ? 0.64 : visible ? 1.0 : 1.0 - pose.focus) * (replacing ? 0.25 : 1.0), layout.tint);
     }
     for (let i = 0; i < graph.nodes.length; i += 1) {
+        if copying && !scene.copied[i] { continue; }
         const node = &graph.nodes[i];
-        const area = screenCard(scene, i, view);
+        const area = screenCard(scene, i, offset);
         if area.x + area.width < canvas.x || area.x > canvas.x + canvas.width ||
             area.y + area.height < canvas.y || area.y > canvas.y + canvas.height { continue; }
         const visible = pose.focusId == 0 || scene.focus.visible[i];
-        const opacity = (reduced ? 1.0 : nodeAppearance(appearance, node.id, now)) * (visible ? 1.0 : 1.0 - pose.focus);
-        if opacity > 0.0 { drawCard(canvas, results, scene, i, area, node, graph, compare, link, scene.cards[i].inRange, view.scale, glow, pulse, opacity, index.used[i], reverse[i]); }
+        const opacity = copying ? 0.72 : (reduced ? 1.0 : nodeAppearance(appearance, node.id, now)) * (visible ? 1.0 : 1.0 - pose.focus);
+        if opacity > 0.0 { drawCard(canvas, results, scene, i, area, node, graph, compare, link, copying || scene.cards[i].inRange, view.scale, glow, pulse, opacity, index.used[i], reverse[i]); }
     }
-    drawLink(graph, view, canvas, scene, link);
+    if !copying { drawLink(graph, view, canvas, scene, link); }
 }
 
 // Paint above the retained graph texture. Pointer motion inside one card
@@ -1541,6 +1559,7 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
         const middleY = canvas.y + canvas.height * 0.5 + centerInsetY;
         let nav = session.nav.peek();
         if !movement.active {
+            if movement.copy && !containsId(selectedIds(session), movement.id) { selectGraphNode(session, movement.id); }
             const view = pointerView(session, canvas);
             nav = new GraphNavigation {zoom: view.scale, fold: view.fold, centerX: (middleX - view.originX) / view.scale,
                 centerY: (middleY - view.originY) / view.scale};
@@ -1559,7 +1578,6 @@ export fn handleGraph(session: &GraphWorkspace, pointer: &ViewportPointer, event
             const y = nav.centerY + offsetY - movement.anchorY;
             const shiftX = dx / nav.zoom;
             const shiftY = dy / nav.zoom;
-            if movement.copy && !containsId(selectedIds(session), movement.id) { selectGraphNode(session, movement.id); }
             if event.kind == EventKind.PointerUp {
                 if movement.copy { status(session, duplicateSelection(session, shiftX, shiftY)); }
                 else { moveSelection(session, selectedIds(session), shiftX, shiftY); }

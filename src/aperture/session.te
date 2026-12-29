@@ -127,6 +127,8 @@ export struct CanvasScene {
     index: CanvasIndex = new CanvasIndex {};
     cards: SceneCard[] = [];
     branch: int[] = [];
+    // Only populated while previewing a duplicate, including owned outputs.
+    copied: bool[] = [];
     sourceCount: int = 0;
     // Boxes store the graph anchor (before centring taller image cards)
     // and the actual card dimensions, all in world coordinates.
