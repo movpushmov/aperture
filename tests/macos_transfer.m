@@ -5,9 +5,9 @@
 #define API
 #include "../macos/transfer.inc"
 
-@interface DropTarget : NSView <NSWindowDelegate>
+@interface TeyraAppKitViewProbe : NSView <NSWindowDelegate>
 @end
-@implementation DropTarget
+@implementation TeyraAppKitViewProbe
 - (BOOL)isFlipped { return YES; }
 @end
 
@@ -44,11 +44,12 @@ int main(void) {
             NSWindow *window = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled
                 backing:NSBackingStoreBuffered defer:NO];
             window.releasedWhenClosed = NO;
-            DropTarget *view = [[DropTarget alloc] initWithFrame:r];
+            TeyraAppKitViewProbe *view = [[TeyraAppKitViewProbe alloc] initWithFrame:r];
             window.title = @"Aperture";
             window.contentView = view;
-            window.delegate = view;
+            assert(!window.delegate);
             assert(!strcmp(ap_transfer(AP_START,NULL,NULL,NULL),"+"));
+            window.delegate = view;
             assert([view.registeredDraggedTypes containsObject:NSPasteboardTypeFileURL]);
             assert(!ap_transfer(AP_POLL,NULL,NULL,NULL));
             FileDrag *drag = [FileDrag new];

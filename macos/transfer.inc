@@ -1,6 +1,10 @@
 #import <objc/runtime.h>
 #include "../src/native/transfer.h"
 
+#ifndef AP_TRANSFER_BOARD
+#define AP_TRANSFER_BOARD NSPasteboard.generalPasteboard
+#endif
+
 static NSPasteboardType const APGraphTicket = @"dev.movpushmov.aperture.selection";
 static __weak NSView *apDropView;
 static char *apTransferBytes;
@@ -95,6 +99,15 @@ static BOOL apBeginDrag(NSView *view, NSEvent *event, NSString *files) {
     return [view beginDraggingSessionWithItems:drag event:event source:apDragSource] != nil;
 }
 
+// AppKit runs drag callbacks in a nested tracking loop. Ensure the SDK
+// exits its wait even when no mouse/key event follows the drop.
+static void apWakeEditor(NSView *view) {
+    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:view.window.windowNumber
+        context:nil subtype:0 data1:0 data2:0];
+    if (event) [NSApp postEvent:event atStart:NO];
+}
+
 // The SDK constructs its own NSView class at runtime. Add only the drop
 // selectors to this class, never replace an SDK method or steal focus with
 // an overlay. The active receiver is tied to the current editor window.
@@ -104,17 +117,18 @@ static NSDragOperation apDragEntered(NSView *view, SEL selector, id<NSDraggingIn
         !(drag.draggingSourceOperationMask & NSDragOperationCopy)) return NSDragOperationNone;
     NSPasteboardType type = [drag.draggingPasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL,NSPasteboardTypeString]];
     if (!type) return NSDragOperationNone;
-    apDropHover = YES;
+    if (!apDropHover) { apDropHover = YES; apWakeEditor(view); }
     return NSDragOperationCopy;
 }
 static void apDragExited(NSView *view, SEL selector, id<NSDraggingInfo> drag) {
     (void)selector; (void)drag;
-    if (view == apDropView) apDropHover = NO;
+    if (view == apDropView && apDropHover) { apDropHover = NO; apWakeEditor(view); }
 }
 static BOOL apAcceptDrop(NSView *view, SEL selector, id<NSDraggingInfo> drag) {
     (void)selector;
     if (view != apDropView || (apDragSource && drag.draggingSource == apDragSource)) return NO;
     apDropHover = NO;
+    apWakeEditor(view);
     if (apPendingDrops.count >= 8) return NO;
     NSString *payload = apReadPasteboard(drag.draggingPasteboard,NO);
     NSPoint point = [view convertPoint:drag.draggingLocation fromView:nil];
@@ -141,8 +155,13 @@ static BOOL apRegisterView(NSView *view) {
 
 static NSView *apEditorView(void) {
     for (NSWindow *w in NSApp.windows) {
-        if (![w isKindOfClass:NSPanel.class] && w.contentView == (id)w.delegate &&
-            ([w.title isEqualToString:@"Апертура"] || [w.title isEqualToString:@"Aperture"])) return w.contentView;
+        // Started runs after setContentView: but before setDelegate:.
+        // Identify the SDK view in either phase without modifying NSView.
+        NSView *view = w.contentView;
+        if (!view || [w isKindOfClass:NSPanel.class] ||
+            !([w.title isEqualToString:@"Апертура"] || [w.title isEqualToString:@"Aperture"])) continue;
+        if (view == (id)w.delegate ||
+            (!w.delegate && [NSStringFromClass(view.class) hasPrefix:@"TeyraAppKitView"])) return view;
     }
     return nil;
 }
@@ -173,10 +192,10 @@ API const char *ap_transfer(int command, const char *files, const char *marker, 
             break;
         case AP_READ:
         case AP_READ_FILES:
-            reply = apReadPasteboard(NSPasteboard.generalPasteboard, command == AP_READ);
+            reply = apReadPasteboard(AP_TRANSFER_BOARD, command == AP_READ);
             break;
         case AP_WRITE:
-            return apWritePasteboard(NSPasteboard.generalPasteboard,@(files),@(marker),@(label)) ? "+" : "!";
+            return apWritePasteboard(AP_TRANSFER_BOARD,@(files),@(marker),@(label)) ? "+" : "!";
         case AP_DRAG:
             return apBeginDrag(apDropView, NSApp.currentEvent, @(files)) ? "+" : "!";
         default: return "!";
