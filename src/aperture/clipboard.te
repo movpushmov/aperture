@@ -139,14 +139,20 @@ export fn copyPreview(session: &GraphWorkspace): Result<null,string> {
     return Ok(null);
 }
 
+fn capturePicture(session: &GraphWorkspace, folder: &string): Result<string,string> {
+    const path = join(canonicalize(folder)?, "clipboard.image")?;
+    if exchange(handle(session), captureImage, path)? != "+" { return Err(tr("Не удалось прочитать изображение из буфера")); }
+    return Ok(path);
+}
+
 fn pastePicture(session: &GraphWorkspace, at: &GraphPlacement | null): Result<null,string> {
     const stage = createDirectory(new TempOptions {prefix: "aperture-paste-"})?;
-    let transferred = false;
-    defer { if !transferred { reportFailure(stage.cleanup()); } }
-    const path = join(canonicalize(stage.path())?, "clipboard.image")?;
-    if exchange(handle(session), captureImage, path)? != "+" { return Err(tr("Не удалось прочитать изображение из буфера")); }
-    openClipboardSource(session, path, clone(stage), clone(at));
-    transferred = true;
+    // Hand off the directory only on success. A deferred cleanup here
+    // would run before the source worker opens the captured picture.
+    match capturePicture(session, stage.path()) {
+        Ok(path) => openClipboardSource(session, path, clone(stage), clone(at)),
+        Err(reason) => { reportFailure(stage.cleanup()); return Err(reason); },
+    };
     return Ok(null);
 }
 
