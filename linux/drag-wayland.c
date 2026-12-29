@@ -25,6 +25,7 @@ static struct {
     struct wl_data_device_manager *manager;
     struct wl_data_device *device;
     struct wl_data_source *source;
+    struct wl_data_offer *pending,*local;
     uint32_t seat_id,manager_id,serial;
     bool inside;
     char *uris;
@@ -86,7 +87,13 @@ static void offer_send(void *data,struct wl_data_source *source,const char *mime
     close(fd);
 }
 
+static void release_offer(struct wl_data_offer **offer) {
+    if (*offer) wl_data_offer_destroy(*offer);
+    *offer=NULL;
+}
 static void end_drag(void) {
+    release_offer(&state.pending);
+    release_offer(&state.local);
     if (state.source) wl_data_source_destroy(state.source);
     if (state.device) wl_data_device_release(state.device);
     free(state.uris);
@@ -107,23 +114,36 @@ static const struct wl_data_source_listener sender={
     .dnd_finished=finished,.action=action
 };
 
-// This device is only a source. Leave all incoming data to SDL's device.
-static void discard(void *data,struct wl_data_device *device,struct wl_data_offer *offer) {
-    (void)data;(void)device;wl_data_offer_destroy(offer);
+// This secondary device is a source. When a drag starts inside our
+// window Weston may offer our own URI list back to us. Destroying it in
+// data_offer cancels the whole drag before the pointer can leave the view.
+// Reject a local drop, but keep the offer alive until leave or cancellation.
+static void offered(void *data,struct wl_data_device *device,struct wl_data_offer *offer) {
+    (void)data;(void)device;
+    release_offer(&state.pending);
+    state.pending=offer;
 }
 static void enter(void *data,struct wl_data_device *d,uint32_t serial,struct wl_surface *s,
                   wl_fixed_t x,wl_fixed_t y,struct wl_data_offer *offer) {
-    (void)data;(void)d;(void)serial;(void)s;(void)x;(void)y;(void)offer;
+    (void)data;(void)d;(void)s;(void)x;(void)y;
+    release_offer(&state.local);
+    if (offer==state.pending) state.pending=NULL;
+    state.local=offer;
+    if (offer) wl_data_offer_accept(offer,serial,NULL);
 }
-static void leave(void *data,struct wl_data_device *d) { (void)data;(void)d; }
+static void leave(void *data,struct wl_data_device *d) {
+    (void)data;(void)d;
+    release_offer(&state.local);
+}
 static void motion(void *data,struct wl_data_device *d,uint32_t time,wl_fixed_t x,wl_fixed_t y) {
     (void)data;(void)d;(void)time;(void)x;(void)y;
 }
 static void selection(void *data,struct wl_data_device *d,struct wl_data_offer *offer) {
-    (void)data;(void)d;(void)offer;
+    (void)data;(void)d;
+    if (offer==state.pending) release_offer(&state.pending);
 }
 static const struct wl_data_device_listener receiver={
-    .data_offer=discard,.enter=enter,.leave=leave,.motion=motion,.drop=leave,.selection=selection
+    .data_offer=offered,.enter=enter,.leave=leave,.motion=motion,.drop=leave,.selection=selection
 };
 static void pointer_enter(void *data,struct wl_pointer *p,uint32_t serial,struct wl_surface *s,wl_fixed_t x,wl_fixed_t y) {
     (void)data;(void)p;(void)serial;(void)x;(void)y;

@@ -1,5 +1,5 @@
 // Windows uses native DROPFILES and a private clipboard stand-in. Run the
-// Linux program only on a throwaway X server (see linux_transfer.sh).
+// Linux program only on a throwaway X server or its nested Weston compositor.
 #define _GNU_SOURCE
 #ifdef _WIN32
 #define UNICODE
@@ -114,9 +114,21 @@ int main(int argc,char **argv) {
     const bool target=!strcmp(argv[1],"target");
     const bool source=!strcmp(argv[1],"source");
     assert(SDL_Init(SDL_INIT_VIDEO));
-    SDL_Window *window=SDL_CreateWindow(target?"Receiver":"Aperture",420,300,0);
+    const bool wayland=!strcmp(SDL_GetCurrentVideoDriver(),"wayland");
+    SDL_WindowFlags flags=wayland ? SDL_WINDOW_BORDERLESS : 0;
+    if (wayland && target) flags |= SDL_WINDOW_RESIZABLE | SDL_WINDOW_MAXIMIZED;
+    SDL_Window *window=SDL_CreateWindow(target?"Receiver":"Aperture",wayland && target?1400:420,
+                                        wayland && target?820:300,flags);
     assert(window);
-    assert(SDL_SetWindowPosition(window,target?620:50,60));
+    if (wayland) {
+        SDL_Surface *surface=SDL_GetWindowSurface(window);
+        if (!surface || !SDL_FillSurfaceRect(surface,NULL,0xff34343c) || !SDL_UpdateWindowSurface(window)) {
+            fprintf(stderr,"Cannot display test window: %s\n",SDL_GetError());
+            return 1;
+        }
+    } else {
+        assert(SDL_SetWindowPosition(window,target?620:50,60));
+    }
     assert(!strcmp(ap_transfer(AP_START,NULL,NULL,NULL),"+"));
     const Uint64 start=SDL_GetTicks();
     bool received=false,started=false;
@@ -126,9 +138,13 @@ int main(int argc,char **argv) {
     } else {
         printf("READY %s\n",argv[1]);
         fflush(stdout);
-        while (SDL_GetTicks()-start<30000 && !received) {
+        while (SDL_GetTicks()-start<60000 && !received) {
             SDL_Event event;
             while (SDL_PollEvent(&event)) {
+                if (source && wayland && event.type==SDL_EVENT_MOUSE_MOTION && !started) {
+                    puts("OVER_SOURCE");
+                    fflush(stdout);
+                }
                 if (source && event.type==SDL_EVENT_MOUSE_BUTTON_DOWN && !started) {
                     assert(ap_dnd.handle);
                     assert(!strcmp(ap_transfer(AP_DRAG,paths,"",""),"+"));
@@ -142,7 +158,7 @@ int main(int argc,char **argv) {
                 const char *list=strstr(message,"\nF");
                 if (!list || strcmp(list+2,paths)) fprintf(stderr,"Unexpected: %s\n",message);
                 assert(list && !strcmp(list+2,paths));
-                puts("XDND_FILES_OK");
+                puts(wayland ? "WAYLAND_FILES_OK" : "XDND_FILES_OK");
                 received=true;
             }
             if (source && started && !ap_dnd.active) received=true;
