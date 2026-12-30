@@ -6,7 +6,7 @@ To publish through GitHub Actions, go directly to [Publish a stable release](#pu
 
 ## Build the macOS app
 
-Use an Apple Silicon Mac with macOS 27.2 or later and Xcode command line tools. Install Homebrew packages for the native libraries, build tools and the Go updater. Use Python 3.10+ and Go 1.23+.
+Use an Apple Silicon Mac with macOS 27.2 or later and Xcode command line tools. Install Homebrew packages for the native libraries, build tools, updater and MCP server. Use Python 3.10+ and Go 1.23+.
 
 ```sh
 brew install python go cmake llvm lld zstd lz4 libgit2
@@ -64,7 +64,13 @@ python3 -m unittest discover -s scripts
 export APERTURE_RELEASE_DIR="$PWD/dist/release"
 export APERTURE_VERSION="$(python3 scripts/version.py)"
 (cd updater && go vet ./... && go test -count=1 ./...)
+(cd src/mcp && go vet ./... && go test -race -count=1 ./...)
+python3 -B tests/mcp_session.py dist/Aperture.app/Contents/MacOS/aperture-mcp
 ```
+
+The [MCP server](mcp.md) is a stdio adapter written in Go with no external modules. It runs the bundled Teyra CLI as a separate process. The integration test uses a temporary profile and needs the complete application, including the node SDK. It verifies the public protocol, graph transactions, image output, measurements, Teyra node compilation and export.
+
+For the live editor test, run `python3 -B tests/macos_mcp_session.py dist/Aperture.app --language en` on a Mac with a desktop session. Repeat with `--language ru`. The test builds an instrumented copy in a temporary directory, opens a sample project, grants and revokes access, and checks a preview, A/B comparison, native Undo and a stale draft. The test input stays in that copy.
 
 On Windows, run `python windows/verify.py` followed by the Windows archive path. On Debian 13, install the [desktop dependencies](../README.md), `unzip`, `xvfb`, `xauth`, `x11-utils` and `fonts-dejavu-core`. Run `bash linux/verify.sh` followed by the Linux archive path.
 

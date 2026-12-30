@@ -87,6 +87,14 @@ Select a branch and press **⌘G**. Its external inputs and outputs stay availab
 
 Pasting in the graph restores nodes, settings and connections. Paste into a file manager to get the source files and any available FITS results. You can also drag them out of the window. Right-click the canvas and choose **Graph controls** for all shortcuts.
 
+## Work with an agent
+
+Select a blue image node, open **Settings → Agents & MCP** and connect Codex or another MCP client. Try asking “Bring out the faint dust, keep the star colors and show me two versions before applying one.”
+
+The agent can inspect the pixels, build alternative branches and compare them at the same display scale. Review the resulting nodes on the canvas. One **Undo** reverts a committed graph edit. Access ends when you close the window.
+
+[Set up MCP and explore the tools](docs/mcp.md)
+
 ## Write your own nodes
 
 The editor compiles Teyra to WebAssembly offline. The compiler, standard library and WASM tooling ship with all three builds. Try the [gain example](examples/teyra-gain/gain.te).
