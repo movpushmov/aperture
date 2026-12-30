@@ -60,7 +60,8 @@ class Client:
         assert info["serverInfo"]["name"] == "aperture"
         self.send("notifications/initialized", {}, True)
         tools = self.send("tools/list", {})["tools"]
-        assert len({t["name"] for t in tools}) >= 13
+        names = {t["name"] for t in tools}
+        assert len(names) >= 15 and {"aperture_connection", "aperture_create_project"} <= names
         assert self.send("prompts/list", {})["prompts"][0]["name"] == "improve"
         return self
 
@@ -89,7 +90,7 @@ class Client:
         return data
 
 
-def check_trial(client, base):
+def check_trial(client, base, review=None):
     rev = base["revision"]
     assert base["nodesTotal"] == 12 and base["selected"] == 5
     catalog = client.call("catalog")
@@ -123,6 +124,9 @@ def check_trial(client, base):
     preview = client.call("improve", revision=rev, style="detailed")
     assert preview["applied"] is False and preview["before"]["scale"] == preview["preview"]["scale"]
     assert len(client.images) == 2 and client.images[0] != client.images[1]
+    if review:
+        assert preview["shownInEditor"] and client.call("state")["editor"]["showingTrial"]
+        review()
     draft = preview["draft"]
     edited = client.call("state", draft=draft, details=True)
     assert edited["nodesTotal"] == preview["nodesTotal"] > 12
@@ -131,6 +135,8 @@ def check_trial(client, base):
     assert client.call("state")["revision"] == rev
     applied = client.call("commit", draft=draft)
     assert applied["revision"] != rev and applied["nodesTotal"] == preview["nodesTotal"]
+    if review:
+        assert not applied["editor"]["showingTrial"]
     client.call("commit", draft=draft, fail=True)
     client.call("history", revision=rev, action="undo", fail=True)
     undone = client.call("history", revision=applied["revision"], action="undo")
@@ -145,17 +151,26 @@ def headless(server):
         folder = Path(temporary).resolve()
         env = profile(folder)
         with Client(server, env, "--live") as client:
-            assert "MCP" in client.call("state", fail=True)
+            check = client.call("connection")
+            assert check["mode"] == "live" and not check["connected"]
+            assert "Allow project access" in client.call("state", fail=True)
             client.call("cli", fail=True, command="gpu")
         with Client(server, env, "--headless") as client:
-            blank = client.call("state")
-            assert blank["nodesTotal"] == 0 and blank["mode"] == "headless"
+            connection = client.call("connection")
+            assert connection["mode"] == "headless" and not connection["connected"]
+            blank = client.call("create_project", name="M42")
+            assert blank["project"] == "M42" and blank["nodesTotal"] == 0 and blank["mode"] == "headless"
+            client.call("project", action="switch_project", tab=0, revision=blank["revision"], fail=True)
             client.call("project", action="open", revision=blank["revision"], path=str(SAMPLE))
             base = client.call("state")
             current = check_trial(client, base)
             rev = current["revision"]
             channels = [x["path"] for x in base["nodes"] if x["kind"] == "source"]
             assert len(channels) == 3
+            client.call("create_project", name="Missing", sources=[str(folder / "missing.fits")], fail=True)
+            client.call("create_project", name="Bad mix", sources=channels, combine="lrgb", fail=True)
+            client.call("create_project", name="Stale", revision=base["revision"], fail=True)
+            assert client.call("state")["revision"] == rev
             client.call("cli", command="images", args=channels[:1])
             client.call("cli", fail=True, command="--aperture-agent")
             assert "allow-install" in client.call("cli", fail=True, command="node", args=["install", "demo.anode"])
@@ -194,6 +209,11 @@ def headless(server):
                 {"op": "add", "kind": "stretch", "from": start["selected"]}])
             client.call("edit", revision=start["revision"], steps=[{"op": "rename_graph", "name": "New name"}])
             client.call("commit", draft=old["draft"], fail=True)
+            for layout, paths in (("rgb", channels), ("lrgb", channels[:1] + channels)):
+                mix = client.call("create_project", name="Вуаль", sources=paths, combine=layout)
+                assert mix["project"] == "Вуаль" and mix["nodesTotal"] == len(paths) + 2
+                assert client.call("measure")["channels"] == 3
+                assert client.call("state")["selected"] == mix["selected"]
         with Client(server, env, "--project", str(copy)) as client:
             assert client.call("state")["nodesTotal"] == current["nodesTotal"]
             client.call("preview")

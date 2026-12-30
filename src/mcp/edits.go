@@ -159,3 +159,34 @@ func prepareStep(input object) (object, error) {
 	}
 	return out, nil
 }
+
+// Create and populate a tab in a single worker transaction. The editor
+// never sees a half-imported project when a source cannot be opened.
+func sourceSteps(args object) ([]object, error) {
+	sources := list(args["sources"])
+	channels := str(args, "combine")
+	if channels != "" && len(sources) != len(channels) {
+		return nil, fmt.Errorf("%s needs %d mono files in %s order", channels, len(channels), strings.ToUpper(channels))
+	}
+	if len(sources) == 0 {
+		return nil, nil
+	}
+	steps := make([]any, 0, len(sources)+2)
+	ports := object{}
+	for i, path := range sources {
+		step := object{"op": "source", "path": path}
+		if channels != "" {
+			port := channels[i : i+1]
+			step["alias"] = port
+			ports[port] = port
+		}
+		steps = append(steps, step)
+	}
+	if channels != "" {
+		steps = append(steps, object{"op": "add", "kind": channels + "-combine", "inputs": ports})
+	}
+	if len(steps) > 1 {
+		steps = append(steps, object{"op": "arrange"})
+	}
+	return prepareSteps(steps)
+}

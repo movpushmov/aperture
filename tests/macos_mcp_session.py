@@ -59,6 +59,9 @@ def exercise(mac, folder, language, screenshots):
         ui("size", 1440, 900, pause=1.35)
         with Client(mac / "aperture-mcp", env, "--live") as c:
             assert "MCP" in c.call("state", fail=True)
+            wait_for(lambda: not (grant.parent / "access-request").exists(), proc, 4)
+            assert not grant.exists() and not list(grant.parent.glob("mcp-*"))
+            time.sleep(.25)
             shot(50)
             ui("click", 1405, 26, pause=.8)
             shot(51)
@@ -70,11 +73,38 @@ def exercise(mac, folder, language, screenshots):
             ui("size", 960, 650)
             shot(54)
             ui("size", 1440, 900)
-            ui("click", 1404, 26)
+            assert c.call("connection")["connected"]
+            source = c.call("state")
+            assert source["editor"]["page"] == "settings"
+            paths = [n["path"] for n in source["nodes"] if n["kind"] == "source"]
+            assert len(paths) == 3
+            # Access has just been granted. Leave Settings open to catch edits
+            # hidden behind that page, including from a brand new project.
+            blank = c.call("create_project", name="Вуаль")
+            assert blank["project"] == "Вуаль" and not blank["nodesTotal"]
+            assert blank["editor"]["page"] == "graph" and blank["editor"]["projects"]["active"] == 1
+            assert c.call("state")["project"] == "Вуаль"
+            time.sleep(.4)
+            shot(60)
+            c.call("create_project", name="Missing", sources=[str(folder / "missing.fits")], fail=True)
+            assert c.call("state")["revision"] == blank["revision"]
+            mix = c.call("create_project", name="M42", sources=paths, combine="rgb", revision=blank["revision"])
+            assert mix["nodesTotal"] == 5 and mix["editor"]["projects"]["titles"][1:] == ["Вуаль", "M42"]
+            assert c.call("measure")["channels"] == 3
+            time.sleep(.65)
+            shot(61)
+            c.call("project", action="switch_project", tab=20, revision=mix["revision"], fail=True)
+            c.call("project", action="switch_project", tab=0, revision=mix["revision"])
+            time.sleep(.6)
             shot(55)
             base = c.call("state")
+            assert base["project"] == source["project"] and base["nodesTotal"] == source["nodesTotal"]
             assert base["mode"] == "live" and base["editor"]["selection"] == [5]
-            current = check_trial(c, base)
+            def review():
+                time.sleep(.6)
+                shot(62)
+
+            current = check_trial(c, base, review)
             assert current["editor"]["canUndo"]
             time.sleep(1.25)
             shot(56)
@@ -101,11 +131,13 @@ def exercise(mac, folder, language, screenshots):
             ui("click", 1222, 185)
             wait_for(lambda: not grant.exists(), proc, 4)
             assert "MCP" in c.call("state", fail=True)
+            assert not c.call("connection")["connected"]
             assert not list(grant.parent.glob("mcp-*"))
             assert sample.read_bytes() == SAMPLE.read_bytes()
             ui("click", 1222, 185)
             wait_for(grant.is_file, proc, 4)
             assert c.call("state")["nodesTotal"] == 12
+            assert not (grant.parent / "access-request").exists()
     finally:
         if proc.poll() is None:
             ui("close", pause=0)

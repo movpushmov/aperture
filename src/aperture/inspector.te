@@ -12,7 +12,7 @@ import {toneTool} from "./tone-map";
 import {tonePanel, previewDistribution} from "./tone-panel";
 import {toneBins} from "./tone-histogram";
 import {clone, read, write} from "std/memory";
-import {status, selectedIds} from "./session";
+import {status, selectedIds, dismissAgentReview, AgentReview} from "./session";
 import {containsId} from "./graph-selection";
 import {dragFiles} from "./clipboard";
 import {toString} from "std/text";
@@ -268,6 +268,36 @@ fn metadataRow(left: &string, right: &string, width: float, tint: u32): Node {
         (new Text {value: left, size: noteSize, color: secondary, width: width - end - 8.0, maxLines: 1}).render(),
         (new Text {value: right, size: noteSize, color: tint, width: end, maxLines: 1, align: Align.End}).render()
     ]}).render();
+}
+
+fn trialPane(session: &GraphWorkspace, trial: &AgentReview, width: float, height: float): Node[] {
+    const target = clone(session);
+    let rows = [bar([caption(tr("Черновик агента"), headingSize, ink, true),
+        iconButton(619992, tr("Закрыть"), "close", 28.0, () => dismissAgentReview(target), 16.0)])];
+    const first = clone(trial.before);
+    const next = clone(trial.after);
+    const h = photoHeight(width, height, next);
+    if first != null {
+        const cell = (width - 12.0) * 0.5;
+        rows.pushMove((new Row {width: width, gap: 12.0, align: Align.Center, children: [
+            caption(tr("Исходный кадр"), 13.0, secondary), spacer(),
+            caption(tr("Вариант агента"), 13.0, accent)
+        ]}).render());
+        if first.info.width == next.info.width && first.info.height == next.info.height {
+            rows.pushMove(splitPreview(session, first, next, width, h));
+        } else {
+            rows.pushMove(bar([framePreview(first, 619993, cell, h, tr("Исходный кадр")),
+                framePreview(next, 619994, cell, h, tr("Вариант агента"))], 12.0));
+        }
+    } else {
+        rows.pushMove(framePreview(next, 619994, width, h, tr("Вариант агента")));
+    }
+    const count = fromGraph<int>(session, graph => graph.nodes.length);
+    if trial.count != count {
+        rows.pushMove(metadataRow(tr("Нод в графе"), toString(count) + " → " + toString(trial.count), width, secondary));
+    }
+    rows.pushMove(caption(tr("Пробный вариант. Граф пока не изменён."), labelSize, muted, false, 3));
+    return rows;
 }
 
 fn previewPane(session: &GraphWorkspace, node: &GraphNode | null, width: float, height: float): Node[] {
@@ -734,9 +764,13 @@ export fn inspectorPane(session: &GraphWorkspace, width: float, height: float, a
     const history = session.historyVisible.value;
     const node = currentGraphNode(session);
     let body: Node[] = [gap(4.0)];
-    if node != null && outputCount(node) > 1 && !history { body.pushMove(laneSelector(session, node, content)); }
+    const trial = session.agentReview.value;
+    const reviewing = trial != null && !history && session.agent.mailbox.value != null &&
+        session.book.revision.value == trial.revision;
+    if node != null && outputCount(node) > 1 && !history && !reviewing { body.pushMove(laneSelector(session, node, content)); }
     const offset = body.length > 1 ? 44.0 : 0.0;
-    if !history { body.pushAll(previewPane(session, node, content, height - offset)); }
+    if reviewing && trial != null { body.pushAll(trialPane(session, trial, content, height)); }
+    else if !history { body.pushAll(previewPane(session, node, content, height - offset)); }
     else if node == null { body.pushMove(caption(tr("Выберите ноду на графе"), labelSize)); }
     else {
         const preview = nodePreview(session, node.id);
@@ -759,7 +793,7 @@ export fn inspectorPane(session: &GraphWorkspace, width: float, height: float, a
         body.pushAll(nodeHistory(session, node, content));
     }
     body.pushMove(gap(6.0));
-    const revision = (history ? "history" : "preview") + "/" + toString(node?.id ?? 0) + "/" + session.compare.value.mode;
+    const revision = (history ? "history" : reviewing ? "trial" : "preview") + "/" + toString(node?.id ?? 0) + "/" + session.compare.value.mode;
     const panel = panelMotion("graph-inspector", revision,
         (new Column {width: content, gap: 12.0, children: body}).render(), true);
     return (new Column {width: width - 6.0, height: height, padding: 0.0, gap: 0.0, background: surface, align: Align.Center, children: [

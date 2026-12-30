@@ -16,7 +16,7 @@ import (
 // No listener or localhost port. The editor creates a private, per-launch
 // mailbox only after the user opts in. Each caller owns its response files.
 var sessionName = regexp.MustCompile(`^mcp-[0-9a-f]{32}$`)
-var offline = errors.New("open Aperture and enable Settings → MCP for this session, or start aperture-mcp --headless for an isolated project")
+var offline = errors.New("Live editor access is off. In the open Aperture window enable Settings → Agents & MCP → Allow project access (Настройки → Агенты и MCP → Разрешить доступ к проекту). Ask the user to enable access, then retry aperture_state here. Do not switch to a detached session or use the CLI to simulate a visible edit.")
 
 func appHome() (string, error) {
 	if root := os.Getenv("APERTURE_HOME"); root != "" {
@@ -97,6 +97,9 @@ func checkView(p snapshot, args object) error {
 func (s *session) remote(ctx context.Context, action, revision string, project []byte, args object) (object, []byte, error) {
 	dir, err := editorDir()
 	if err != nil {
+		if errors.Is(err, offline) && revision == "" && ctx.Err() == nil {
+			requestAccess()
+		}
 		return nil, nil, err
 	}
 	if revision != "" && !strings.HasPrefix(revision, filepath.Base(dir)+":") {
@@ -107,11 +110,11 @@ func (s *session) remote(ctx context.Context, action, revision string, project [
 		return nil, nil, err
 	}
 	name := func(prefix string) string { return filepath.Join(dir, prefix+"-"+id) }
-	for _, p := range []string{"tmp", "in", "out", "data", "snapshot"} {
+	for _, p := range []string{"tmp", "in", "out", "data", "before", "snapshot"} {
 		defer os.Remove(name(p))
 	}
 	until := time.Now().Add(12 * time.Second)
-	req := subset(args, "graph", "ids", "enabled", "split")
+	req := subset(args, "graph", "ids", "enabled", "split", "tab", "intent", "width", "height", "beforeWidth", "beforeHeight", "nodeCount")
 	req["wire"] = 1
 	req["action"] = action
 	req["revision"] = revision
@@ -122,6 +125,11 @@ func (s *session) remote(ctx context.Context, action, revision string, project [
 	b, err := json.Marshal(req)
 	if err != nil {
 		return nil, nil, err
+	}
+	if before, ok := args["original"].([]byte); ok && action == "trial" {
+		if err = os.WriteFile(name("before"), before, 0600); err != nil {
+			return nil, nil, err
+		}
 	}
 	if len(project) > 0 {
 		if err = os.WriteFile(name("data"), project, 0600); err != nil {
@@ -177,4 +185,39 @@ func (s *session) remote(ctx context.Context, action, revision string, project [
 			return msg, snapshot, err
 		}
 	}
+}
+
+func (s *session) connection(ctx context.Context) (object, error) {
+	if s.headless {
+		return resultData(object{"mode": "headless", "connected": false, "message": "Private copy. Changes are not visible in Aperture. For work in the open window use the registered --live server."}), nil
+	}
+	_, _, err := s.remote(ctx, "status", "", nil, nil)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return resultData(object{"mode": "live", "connected": false, "message": err.Error()}), nil
+	}
+	return resultData(object{"mode": "live", "connected": true, "message": "Editor responded. Call aperture_state to check the active project."}), nil
+}
+
+// Signal a pending connection without asking the editor to run any tool. The
+// signal carries no paths, prompts, tool arguments or reusable credentials.
+// Never create a profile at startup and never replace an existing file.
+func requestAccess() {
+	home, err := appHome()
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(home, "MCP")
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "access-request"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString("aperture-live-v1")
+	_ = f.Close()
 }

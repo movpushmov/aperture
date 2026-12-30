@@ -106,6 +106,13 @@ export struct GraphFrameChoice {
 import {SnrArea, validSnr} from "./snr";
 export struct RegionPick {mode: int = 0; x: float = -1.0; y: float = -1.0; pending: Shared<SnrArea | null> = share<SnrArea | null>(null);}
 export struct GraphThumbnail {info: PreviewInfo; raster: PreviewRaster; histogram: Shared<int[]> | null = null;}
+export struct AgentReview {
+    revision: u64;
+    count: int;
+    before: GraphThumbnail | null;
+    after: GraphThumbnail;
+}
+
 export struct PreviewSlot {digest: string; anchor: string; mask: bool; stf: bool = false; image: GraphThumbnail;}
 export struct GraphToolHover {kind: string; anchor: UiPoint; started: u64 = 0;}
 export enum GraphMenu {Closed, Commands, More, Inspector, Projects}
@@ -178,6 +185,7 @@ export struct GraphPlacement {
 
 export struct GraphWorkspace {
     agent: AgentAccess = new AgentAccess {};
+    agentReview: Store<AgentReview | null> = store<AgentReview | null>(null);
     transport: Shared<GraphTransport> = share(new GraphTransport {});
     backdrop: Shared<SheetLayer> = share(new SheetLayer {});
     backdropRevision: Signal<u64>;
@@ -493,7 +501,19 @@ fn stopPreviewQueue(session: &GraphWorkspace) {
 }
 
 import {discardSlider, flushSlider} from "./slider";
+export fn dismissAgentReview(session: &GraphWorkspace) {
+    const last = session.agentReview.peek();
+    if last == null { return; }
+    session.agentReview.value = null;
+    session.compareDrag.value = false;
+    const original = clone(last.before);
+    if original != null { reportFailure(original.raster.close()); }
+    reportFailure(last.after.raster.close());
+}
+
 export fn stopGraphWorkspace(session: &GraphWorkspace) {
+    cancelTask(session.agent.indicator);
+    dismissAgentReview(session);
     revokeAccess(session.agent);
     cancelTask(session.usageTask);
     cancelTask(session.deviceTask);
@@ -586,6 +606,7 @@ export fn resetGraph(session: &GraphWorkspace) {
 }
 
 fn resetDocumentTasks(session: &GraphWorkspace) {
+    dismissAgentReview(session);
     cancelTask(session.exportTask);
     cancelTask(session.autosaveTask);
     cancelSourceScan(session);
@@ -607,6 +628,7 @@ fn resetDocumentTasks(session: &GraphWorkspace) {
 }
 
 fn selectionChanged(session: &GraphWorkspace) {
+    dismissAgentReview(session);
     hideParameters(session.panel);
     session.selection.value = null;
     session.stackOffset.value = 0.0;
@@ -620,6 +642,7 @@ fn currentEdit(session: &GraphWorkspace): GraphEdit =>
         range: session.studio.rangeStart.peek(), primary: fromGraph<int>(session, graph => graph.selected)};
 
 export fn publishGraph(session: &GraphWorkspace, graph: ProcessingGraph, dirty: bool, rewired: bool = false) {
+    dismissAgentReview(session);
     const before = dirty ? currentEdit(session) : new GraphEdit {};
     const selected = graph.selected;
     const nodes = graph.nodes.length;

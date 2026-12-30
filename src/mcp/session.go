@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 var conflict = errors.New("the project or selection changed. Read aperture_state again and review the new revision before editing")
@@ -46,9 +47,9 @@ type session struct {
 	drafts     []draft
 }
 
-func (s *session) read(ctx context.Context) (snapshot, error) {
+func (s *session) read(ctx context.Context, intent string) (snapshot, error) {
 	if !s.headless {
-		msg, raw, err := s.remote(ctx, "snapshot", "", nil, nil)
+		msg, raw, err := s.remote(ctx, "snapshot", "", nil, object{"intent": intent})
 		if err != nil {
 			return snapshot{}, err
 		}
@@ -120,14 +121,19 @@ func (s *session) change(ctx context.Context, base snapshot, action string, next
 		if len(next) > 0 {
 			p, err = parseSnapshot(str(msg, "revision"), next, props(msg["editor"]))
 		} else {
-			p, err = s.read(ctx)
+			p, err = s.read(ctx, "")
 		}
 		if err != nil {
 			return nil, err
 		}
 	}
 	s.drafts = nil
-	return resultData(p.summary()), nil
+	info := p.summary()
+	info["mode"] = "live"
+	if s.headless {
+		info["mode"] = "headless"
+	}
+	return resultData(info), nil
 }
 
 func (s *session) resolveDraft(p snapshot, id string) (snapshot, error) {
@@ -145,16 +151,54 @@ func (s *session) resolveDraft(p snapshot, id string) (snapshot, error) {
 	return snapshot{}, errors.New("unknown or expired draft. Use aperture_state and prepare a new trial")
 }
 
-func (s *session) execute(ctx context.Context, name string, args object) (object, error) {
+func (s *session) execute(ctx context.Context, name string, args object) (reply object, err error) {
 	action := strings.TrimPrefix(name, "aperture_")
+	intent := action
+	switch {
+	case action == "edit" && flagValue(args, "trial"):
+		intent = "trial"
+	case action == "project":
+		intent = str(args, "action")
+	case action == "create_project":
+		intent = "new"
+	}
+	// The editor reports in-progress work while the CLI is running. Never
+	// turn an already completed export into a retry if its notice is lost.
+	revision := ""
+	if !s.headless {
+		defer func() {
+			if revision == "" || ctx.Err() != nil {
+				return
+			}
+			end := ""
+			if err != nil {
+				end = "failed"
+			} else {
+				switch intent {
+				case "export", "save", "library", "cli", "measure", "preview":
+					end = intent + "_done"
+				}
+			}
+			if end == "" {
+				return
+			}
+			short, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			_, _, _ = s.remote(short, "status", revision, nil, object{"intent": end})
+		}()
+	}
 	switch action {
+	case "connection":
+		return s.connection(ctx)
 	case "help":
 		return s.help(ctx, str(args, "command"))
 	case "catalog", "cli":
 		if !s.headless {
-			if _, _, err := s.remote(ctx, "status", "", nil, nil); err != nil {
-				return nil, err
+			msg, _, checkErr := s.remote(ctx, "status", "", nil, object{"intent": intent})
+			if checkErr != nil {
+				return nil, checkErr
 			}
+			revision = str(msg, "revision")
 		}
 		if action == "cli" {
 			return s.command(ctx, args)
@@ -165,10 +209,11 @@ func (s *session) execute(ctx context.Context, name string, args object) (object
 		}
 		return resultData(catalog(out.data, args)), nil
 	}
-	base, err := s.read(ctx)
+	base, err := s.read(ctx, intent)
 	if err != nil {
 		return nil, err
 	}
+	revision = base.revision
 	if _, ok := args["revision"]; ok && str(args, "revision") != base.revision {
 		return nil, conflict
 	}
@@ -221,6 +266,10 @@ func (s *session) execute(ctx context.Context, name string, args object) (object
 		return s.export(ctx, p, args)
 	case "history":
 		return s.change(ctx, p, str(args, "action"), nil, nil)
+	case "create_project":
+		req := subset(args, "name", "revision", "sources", "combine")
+		req["action"] = "new"
+		return s.manage(ctx, p, req)
 	case "project":
 		return s.manage(ctx, p, args)
 	case "view":
@@ -235,11 +284,20 @@ func (s *session) execute(ctx context.Context, name string, args object) (object
 func (s *session) manage(ctx context.Context, p snapshot, args object) (object, error) {
 	action := str(args, "action")
 	req := object{"action": action}
-	allowed := map[string]string{"open": "path", "save": "path history", "switch": "graph", "new": "name", "new_graph": "name", "branch": "name", "library": ""}
+	allowed := map[string]string{"open": "path", "save": "path history", "switch": "graph", "new": "name sources combine", "switch_project": "tab", "new_graph": "name", "branch": "name", "library": ""}
 	if err := checkFields(args, "action", "revision "+allowed[action]); err != nil {
 		return nil, err
 	}
 	switch action {
+	case "switch_project":
+		at := number(args, "tab", -1)
+		if s.headless {
+			return nil, errors.New("switch_project requires an open editor")
+		}
+		if at < 0 || at >= len(list(props(p.view["projects"])["titles"])) {
+			return nil, errors.New("choose a tab from aperture_state.editor.projects.titles")
+		}
+		return s.change(ctx, p, action, nil, subset(args, "tab"))
 	case "open", "save":
 		path := str(args, "path")
 		if !filepath.IsAbs(path) {
@@ -255,6 +313,15 @@ func (s *session) manage(ctx context.Context, p snapshot, args object) (object, 
 			return nil, errors.New("a name is required")
 		}
 		req["name"] = name
+		if action == "new" {
+			steps, err := sourceSteps(args)
+			if err != nil {
+				return nil, err
+			}
+			if len(steps) > 0 {
+				req["edits"] = steps
+			}
+		}
 	case "switch":
 		if args["graph"] == nil {
 			return nil, errors.New("a graph index is required")
@@ -264,6 +331,15 @@ func (s *session) manage(ctx context.Context, p snapshot, args object) (object, 
 	out, err := s.job(ctx, p.raw, req)
 	if err != nil {
 		return nil, err
+	}
+	if action == "new" && req["edits"] != nil {
+		created, err := parseSnapshot(p.revision, out.raw, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(list(created.graph["nodes"])) == 0 {
+			return nil, errors.New("the installed worker does not support importing files on project creation. Update the full application")
+		}
 	}
 	if action == "save" || action == "library" {
 		return resultData(object{"saved": true, "revision": p.revision, "destination": str(args, "path"), "action": action}), nil

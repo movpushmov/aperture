@@ -33,6 +33,7 @@ import {apertureName, projectExtension} from "./aperture/graph";
 import {cancelGraphDrag, cancelLink, placementAt, pastePlacement} from "./aperture/canvas";
 import {SubgraphAction} from "./aperture/subgraphs";
 import {changeSubgraph} from "./aperture/session";
+import {watchAgentAccess} from "./aperture/agent-access";
 import {beginExchange, endExchange, nextDrop, pastePayload, copyNodes, cutNodes} from "./aperture/clipboard";
 import {decodeDrop, regularFiles} from "./aperture/transfer-paths";
 import {GraphPlacement} from "./aperture/session";
@@ -2973,6 +2974,7 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
         if event.kind == EventKind.Started {
             viewer.windowFrame.value = startWindowFrame();
             exchangeStatus(viewer, beginExchange(viewer.graph));
+            watchAgentAccess(viewer.graph.agent);
         }
         if event.kind == EventKind.Idle && pollDrop(viewer) { return WindowControl.Redraw; }
         const keyboard = event.kind == EventKind.KeyDown || event.kind == EventKind.AccessibilityFocus;
@@ -3167,7 +3169,9 @@ fn mountViewer(viewer: &Viewer): Result<null, string> {
 }
 
 fn newViewer(): Viewer {
-    return new Viewer {graph: newGraphWorkspace(), graphVisible: store(true),
+    const graph = newGraphWorkspace();
+    const canvas = clone(graph.agent.onCanvas);
+    return new Viewer {graph: graph, graphVisible: canvas,
         lastPreview: store<RevisionPreview | null>(null),
         documents: store(new Documents {}), documentsVisible: store(false), choosingMask: store(false),
         exportForm: store<ExportForm | null>(null),

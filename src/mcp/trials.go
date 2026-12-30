@@ -40,6 +40,7 @@ func (s *session) preview(ctx context.Context, base, p snapshot, args, extra obj
 		data["draft"] = key
 	}
 	blocks := []object{}
+	var before output
 	if id := number(args, "compareTo", 0); id != 0 {
 		original := subset(req, "action", "stf", "region")
 		original["id"] = id
@@ -49,6 +50,7 @@ func (s *session) preview(ctx context.Context, base, p snapshot, args, extra obj
 		}
 		summarizePreview(prev.data)
 		prev.data["id"] = id
+		before = prev
 		data["before"] = prev.data
 		blocks = append(blocks, textBlock(fmt.Sprintf("Before · #%d", id)), prev.picture)
 		req["scale"] = prev.data["scale"]
@@ -63,6 +65,20 @@ func (s *session) preview(ctx context.Context, base, p snapshot, args, extra obj
 	data["preview"] = after.data
 	if len(blocks) > 0 {
 		blocks = append(blocks, textBlock(fmt.Sprintf("After · #%d · same scale", id)))
+	}
+	// Show the exact two preview buffers used by the client. The live editor
+	// does no image processing and retains no copy of the trial project.
+	if extra["draft"] != nil && flagValue(base.view, "livePreview") {
+		review := object{"width": after.data["width"], "height": after.data["height"], "nodeCount": len(list(p.graph["nodes"]))}
+		if before.pixels != nil {
+			review["beforeWidth"] = before.data["width"]
+			review["beforeHeight"] = before.data["height"]
+			review["original"] = before.pixels
+		}
+		if _, _, err := s.remote(ctx, "trial", base.revision, after.pixels, review); err != nil {
+			return nil, err
+		}
+		data["shownInEditor"] = true
 	}
 	return resultData(data, append(blocks, after.picture)...), nil
 }

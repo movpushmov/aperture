@@ -21,7 +21,7 @@ const maxProject = 8 << 20
 
 type engine struct{ cli, root string }
 type output struct {
-	raw           []byte
+	raw, pixels   []byte
 	data, picture object
 }
 
@@ -103,7 +103,7 @@ func decode(data []byte) (object, error) {
 	return obj, nil
 }
 
-func pngBlock(dir string, meta object) (object, error) {
+func pngBlock(dir string, meta object, pixels *[]byte) (object, error) {
 	w, h := number(meta, "width", 0), number(meta, "height", 0)
 	if w < 1 || h < 1 || w > 720 || h > 720 {
 		return nil, errors.New("invalid preview dimensions")
@@ -112,6 +112,7 @@ func pngBlock(dir string, meta object) (object, error) {
 	if err != nil || len(rgba) != w*h*4 {
 		return nil, errors.New("invalid RGBA preview")
 	}
+	*pixels = rgba
 	img := &image.RGBA{Pix: rgba, Stride: 4 * w, Rect: image.Rect(0, 0, w, h)}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
@@ -163,7 +164,7 @@ func (e engine) job(ctx context.Context, project []byte, req object) (output, er
 			out.data, err = decode(b)
 		}
 		if err == nil && action == "preview" {
-			out.picture, err = pngBlock(dir, out.data)
+			out.picture, err = pngBlock(dir, out.data, &out.pixels)
 		}
 	}
 	return out, err

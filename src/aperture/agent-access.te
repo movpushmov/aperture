@@ -1,12 +1,13 @@
 // This grant belongs to a single editor window. Never persist it in
 // Preferences or the project. There is no listening socket.
-import { readFileTextBounded, removeFile } from "std/fs";
+import { FileKind, metadata, readFileTextBounded, removeFile } from "std/fs";
 import { AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
 import { TempEntry, TempOptions, createDirectory } from "std/fs/temp";
 import { clone } from "std/memory";
 import { fileName, join } from "std/path";
 import { Store, store } from "std/reactivity";
-import { Future } from "std/tasks";
+import { monotonicNanos, unixMillis } from "std/time";
+import { Future, sleep } from "std/tasks";
 import { batchSubdirectory } from "../batch_cache";
 import { reportFailure } from "../diagnostics";
 import { dataRoot } from "./studio_state";
@@ -22,6 +23,26 @@ export struct AgentAccess {
     task: Store<Future<null> | null> = store<Future<null> | null>(null);
     message: Store<string> = store("");
     activity: Store<string> = store("");
+    recent: Store<string[]> = store<string[]>([]);
+    flash: Store<string> = store("");
+    last: Store<u64> = store(u64(0));
+    onCanvas: Store<bool> = store(true);
+    requested: Store<bool> = store(false);
+    indicator: Store<Future<null> | null> = store<Future<null> | null>(null);
+}
+
+// Keep only session-local, localized event labels. No paths, prompts,
+// image data or agent-supplied free text go into the activity list.
+export fn agentEvent(access: &AgentAccess, label: string) {
+    if label == "" || access.mailbox.peek() == null { return; }
+    access.last.value = monotonicNanos();
+    if access.flash.peek() != label { access.flash.value = label; }
+    if access.activity.peek() == label { return; }
+    access.activity.value = label;
+    let rows = access.recent.peek();
+    if rows.length >= 5 { rows.splice(0, 1); }
+    rows.pushMove(label);
+    access.recent.value = rows;
 }
 
 export fn ownsAccess(box: &AgentMailbox): bool => match readFileTextBounded(box.pointer, 80) {
@@ -55,6 +76,8 @@ export fn grantAccess(access: &AgentAccess): Result<AgentMailbox, string> {
         name: name
     };
 
+    access.requested.value = false;
+    const pending = consumeRequest(join(root, "access-request")?);
     access.activity.value = "";
     access.message.value = "";
     access.mailbox.value = clone(box);
@@ -80,4 +103,52 @@ export fn revokeAccess(access: &AgentAccess, completed: bool = false) {
 
     access.message.value = "";
     access.activity.value = "";
+    access.flash.value = "";
+    access.recent.value = [];
+}
+
+// Disabled editors only check for a fixed, expiring signal. It contains
+// no request. The user still has to enable access and the client must retry.
+fn consumeRequest(path: &string): bool {
+    const file = match metadata(path) {
+        Ok(info) => info,
+        Err(_) => { return false; },
+    };
+    if file == null || file.kind != FileKind.File || file.size != 16 { return false; }
+    const marker = match readFileTextBounded(path, 16) {
+        Ok(value) => value,
+        Err(_) => { return false; },
+    };
+    if marker != "aperture-live-v1" { return false; }
+    const age = unixMillis() / i64(1000) - file.modifiedSeconds;
+    return match removeFile(path) {
+        Ok(removed) => removed && age >= 0 && age <= 60,
+        Err(_) => false,
+    };
+}
+
+fn indicatorPath(): Result<string, string> => join(batchSubdirectory(dataRoot()?, "MCP")?, "access-request");
+
+async fn watchIndicator(access: AgentAccess, path: string): null {
+    let until = u64(0);
+    while true {
+        await sleep(1600);
+        if access.mailbox.peek() != null {
+            until = u64(0);
+            continue;
+        }
+        const now = monotonicNanos();
+        if !access.requested.peek() { until = u64(0); }
+        if consumeRequest(path) { until = now + u64(60000000000); }
+        const visible = until > now;
+        if visible != access.requested.peek() { access.requested.value = visible; }
+    }
+}
+
+export fn watchAgentAccess(access: &AgentAccess) {
+    if access.indicator.peek() != null { return; }
+    match indicatorPath() {
+        Ok(path) => { access.indicator.value = watchIndicator(clone(access), path); },
+        Err(_) => {},
+    }
 }

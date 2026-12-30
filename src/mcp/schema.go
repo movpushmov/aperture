@@ -202,10 +202,16 @@ func definitions() []tool {
 		return tool{"aperture_" + name, description, s, object{"readOnlyHint": true, "openWorldHint": false}}
 	}
 	write := func(name, description string, s object) tool {
-		return tool{"aperture_" + name, description, s, object{"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": name == "cli"}}
+		return tool{"aperture_" + name, description, s, object{"readOnlyHint": false, "destructiveHint": name != "create_project", "idempotentHint": false, "openWorldHint": name == "cli"}}
 	}
+	projectSources := array(text("Absolute path to the first image of a FITS or XISF file"), 126, "Optional source images. For a channel combination give the files in channel order.")
+	combine := options("Optional combination of 3 mono files (R,G,B) or 4 (L,R,G,B). Omit to leave separate.", "rgb lrgb")
 	return []tool{
-		read("state", "Start here. Inspect the open editor (including unsaved work) or headless project, revision, sources, selections, operations, results and external connections. Use id for parameters and history.", fields(object{
+		read("connection", "Check whether Aperture is connected to the visible editor, offline or headless, without reading a project. Follow the returned instructions if disconnected.", fields(object{})),
+		write("create_project", "Create and select a new Aperture project in the live window. Other projects, including unsaved ones, remain open. Provide a name for a blank project or include sources and optionally combine mono channels. This does not save a file.", fields(object{
+			"name": text("Project name, up to 120 characters"), "revision": rev, "sources": projectSources, "combine": combine,
+		}, "name")),
+		read("state", "Start here. Inspect the open editor (including unsaved work) or headless project, revision, sources, selections, operations, results and external connections. In live mode editor.projects lists open tabs and the active one. Use id for parameters and history.", fields(object{
 			"id": node, "draft": draft, "offset": integer(0, 512, ""), "limit": integer(1, 128, "Default 48 nodes"), "details": field("boolean", "Include settings and positions"),
 		})),
 		read("catalog", "Discover all graph tools, available inputs and outputs, templates, installed nodes and WASM plug-ins from this copy of Aperture. Filter by kind or name and use details for parameter defaults.", fields(object{"query": text("Substring, e.g. mask or builtin/"), "details": field("boolean", ""), "offset": integer(0, 4096, ""), "limit": integer(1, 128, "Default 64")})),
@@ -217,7 +223,7 @@ func definitions() []tool {
 		}, "revision", "steps")),
 		write("commit", "Apply the reviewed draft in one Undo step, if the original project is unchanged.", fields(object{"draft": text("Draft token")}, "draft")),
 		write("history", "Undo or redo a graph edit.", fields(object{"revision": rev, "action": options("", "undo redo")}, "revision", "action")),
-		write("project", "Open an .aproj or .aperture-project, start a new project, branch the active graph, add/switch graphs, save a new project copy or .agraph, or store the graph in the template library. Never overwrites files.", fields(object{"revision": rev, "action": options("", "new open branch new_graph switch save library"), "name": text("Title for new, branch, new_graph"), "path": text("Absolute path for open or save"), "graph": integer(0, 31, "Zero-based graph index for switch"), "history": field("boolean", "Keep history in .aproj, default true")}, "action", "revision")),
+		write("project", "Open an .aproj or .aperture-project, create a project, switch open projects with switch_project and tab, branch/add/switch graphs, save a new project copy or .agraph, or store a template. Never overwrites files.", fields(object{"revision": rev, "action": options("", "new open branch new_graph switch switch_project save library"), "tab": integer(0, 31, "Live only. Zero-based project tab from editor.projects.titles"), "sources": projectSources, "combine": combine, "name": text("Title for new, branch, new_graph"), "path": text("Absolute path for open or save"), "graph": integer(0, 31, "Zero-based graph index for switch"), "history": field("boolean", "Keep history in .aproj, default true")}, "action", "revision")),
 		write("export", "Export a new FITS, XISF, TIFF (Float32), PNG or JPEG file from a result. Display-only STF is excluded.", fields(object{"revision": rev, "id": node, "lane": lane, "path": text("New absolute output path with extension"), "depth": integer(8, 16, "PNG only, 8 or 16"), "space": text("sRGB, Display P3 or Adobe RGB (1998)")}, "revision", "path")),
 		write("view", "Control the live editor selection, frame the graph, set display STF, show a side by side or split comparison, or recalculate.", fields(object{"revision": rev, "action": options("", "select fit stf compare clear_compare recalculate"), "ids": array(node, 512, "Select one or more IDs, or two for compare"), "enabled": field("boolean", "Required for stf"), "split": field("boolean", "Split comparison")}, "revision", "action")),
 		read("help", "Read the exact syntax for all Aperture file-processing commands and their options. Optionally filter by command.", fields(object{"command": options("", cliCommands)})),

@@ -232,7 +232,12 @@ export fn agentCommand(directory: &string): Result<null, string> {
 
     const next = join(root, "next.aperture-project")?;
     if job.action == "new" {
-        return saveGraphProject(next, blankProject(job.name), AtomicWriteMode.CreateNew);
+        let project = blankProject(job.name);
+        if job.edits != null {
+            project.graphs[0] = editAgentGraph(project.graphs[0], clone(job.edits) ?? [])?;
+        }
+
+        return saveGraphProject(next, project, AtomicWriteMode.CreateNew);
     }
 
     if job.action == "open" {

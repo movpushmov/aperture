@@ -119,6 +119,41 @@ export fn englishCatalog(): Map<string, string> {
 }
 
 fn addAgent(messages: &mut Map<string, string>) {
+    messages.set("Агент изучает граф", "Agent is inspecting the graph");
+    messages.set("Каталог операций", "Operation catalog");
+    messages.set("Измерение кадра…", "Measuring the frame…");
+    messages.set("Кадр измерен", "Frame measured");
+    messages.set("Подготовка превью агента…", "Rendering the agent preview…");
+    messages.set("Превью передано", "Preview sent");
+    messages.set("Подбор обработки…", "Testing image adjustments…");
+    messages.set("Подготовка варианта…", "Rendering a trial…");
+    messages.set("Вариант готов к сравнению", "Trial ready to compare");
+    messages.set("Изменения графа применены", "Graph changes applied");
+    messages.set("Создание проекта…", "Creating a project…");
+    messages.set("Проект создан", "Project created");
+    messages.set("Проект переключён", "Project switched");
+    messages.set("Граф добавлен", "Graph added");
+    messages.set("Граф переключён", "Graph switched");
+    messages.set("Копия проекта сохранена", "Project copy saved");
+    messages.set("Шаблон добавлен", "Template added");
+    messages.set("Агент экспортирует кадр…", "Exporting the image…");
+    messages.set("Кадр экспортирован", "Image exported");
+    messages.set("Обработка файлов…", "Processing files…");
+    messages.set("Обработка файлов завершена", "File processing complete");
+    messages.set("Сравнение кадров", "Image comparison");
+    messages.set("Вид графа изменён", "Graph view updated");
+    messages.set("Изменение отменено", "Change undone");
+    messages.set("Изменение повторено", "Change redone");
+    messages.set("Команда не выполнена", "Command failed");
+    messages.set("Черновик агента", "Agent draft");
+    messages.set("Исходный кадр", "Original frame");
+    messages.set("Вариант агента", "Agent trial");
+    messages.set("Пробный вариант. Граф пока не изменён.", "Trial only. The graph is unchanged.");
+    messages.set("Нод в графе", "Nodes in graph");
+    messages.set("Последние действия агента", "Recent agent actions");
+    messages.set("Ожидание агента", "Waiting for an agent");
+    messages.set("Агент запрашивает доступ", "Agent requests access");
+    messages.set("На граф", "Show graph");
     messages.set("Агент подключён", "Agent connected");
     messages.set("Команда агента выполнена", "Agent command completed");
     messages.set("Доступ MCP перешёл к другому окну", "MCP access moved to another window");

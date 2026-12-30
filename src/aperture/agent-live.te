@@ -29,8 +29,12 @@ import { batchJson, parseBatchJson } from "../batch_manifest";
 import { reportFailure } from "../diagnostics";
 import { inputWait } from "../interaction";
 import { tr } from "../localization";
+import { loadPreviewRaster } from "./preview-raster";
+import { PreviewInfo } from "./worker";
+import { PreviewScale } from "./preview_scale";
 import {
     AgentMailbox,
+    agentEvent,
     grantAccess,
     ownsAccess,
     revokeAccess
@@ -44,9 +48,15 @@ import {
 } from "./graph";
 import {
     GraphWorkspace,
+    AgentReview,
+    dismissAgentReview,
+    GraphThumbnail,
     GraphCompare,
     GraphNavigation,
     ProjectTab,
+    ProjectLabels,
+    projectLabels,
+    switchProject,
     cancelGraphRun,
     chooseNodes,
     dismissGraphParameters,
@@ -70,14 +80,25 @@ struct Request {
     action: string;
     revision: string;
     expires: i64;
+    intent: string = "";
+    width: int = 0;
+    height: int = 0;
+    beforeWidth: int = 0;
+    beforeHeight: int = 0;
+    nodeCount: int = 0;
     view: string = "";
     ids: int[] | null = null;
     graph: int = -1;
+    tab: int = -1;
     split: bool = false;
     enabled: bool = false;
 }
 
 struct EditorInfo {
+    projects: ProjectLabels;
+    livePreview: bool = true;
+    showingTrial: bool;
+    page: string;
     selection: int[];
     stf: bool;
     compare: GraphCompare;
@@ -99,6 +120,9 @@ fn revision(s: &GraphWorkspace, box: &AgentMailbox): string => box.name + ":"
     + toString(s.book.revision.peek());
 
 fn editorInfo(s: &GraphWorkspace): EditorInfo => new EditorInfo {
+    projects: projectLabels(s),
+    showingTrial: s.agentReview.peek() != null,
+    page: !s.agent.onCanvas.peek() ? "frame" : s.studio.page.peek() == "" ? "graph" : s.studio.page.peek(),
     selection: selectedIds(s),
     stf: s.stf.peek(),
     compare: s.compare.peek(),
@@ -195,6 +219,10 @@ fn guard(
         return Err("Apply or cancel the user's pending parameters in Aperture first");
     }
 
+    if s.studio.page.peek() != "" && !(s.studio.page.peek() == "settings" && s.studio.section.peek() == 5) {
+        return Err("Return to the graph in Aperture before changing the project");
+    }
+
     if s.modal.peek() != "" || s.sourceTask.peek() != null || s.saveTask.peek() != null
         || s.importTask.peek() != null || s.pictureTask.peek() != null || s.placement.peek() != null
         || s.link.peek().start.id != 0 || read(s.drag, drag => drag.mode != "")
@@ -220,6 +248,18 @@ fn applyChange(
     if action == "undo" || action == "redo" {
         if !historyStep(s, action == "redo") {
             return Err("No history in that direction");
+        }
+
+        return Ok(null);
+    }
+
+    if action == "switch_project" {
+        const tab = req.tab;
+        if tab < 0 || !fromBook<bool>(s, book => tab < book.projects.length) {
+            return Err("Project tab out of range");
+        }
+        if fromBook<bool>(s, book => tab != book.active) {
+            switchProject(s, tab);
         }
 
         return Ok(null);
@@ -331,6 +371,89 @@ fn requestAt(path: &string): Result<Request, string> {
     return parseBatchJson<Request>(readFileTextBounded(path, 16384)?);
 }
 
+fn readFrame(path: &string, width: int, height: int): Result<GraphThumbnail, string> {
+    const file = metadata(path)?;
+    if width < 1 || height < 1 || width > 720 || height > 720 || file == null
+        || file.kind != FileKind.File || canonicalize(path)? != path {
+        return Err("Invalid trial image");
+    }
+
+    return Ok(new GraphThumbnail {
+        raster: loadPreviewRaster(path, width, height)?,
+        info: new PreviewInfo {
+            width: width, height: height,
+            sourceWidth: width, sourceHeight: height,
+            channels: 3, scale: new PreviewScale {}
+        }
+    });
+}
+
+fn presentTrial(s: &GraphWorkspace, root: &string, key: &string, req: &Request): Result<null, string> {
+    if req.nodeCount < 1 || req.nodeCount > 512 {
+        return Err("Invalid trial node count");
+    }
+
+    const after = readFrame(join(root, "data-" + key)?, req.width, req.height)?;
+    let before: GraphThumbnail | null = null;
+    if req.beforeWidth != 0 || req.beforeHeight != 0 {
+        before = match readFrame(join(root, "before-" + key)?, req.beforeWidth, req.beforeHeight) {
+            Ok(image) => image,
+            Err(reason) => {
+                reportFailure(after.raster.close());
+                return Err(reason);
+            },
+        };
+    }
+
+    dismissAgentReview(s);
+    s.historyVisible.value = false;
+    s.agentReview.value = new AgentReview {
+        revision: s.book.revision.peek(), count: req.nodeCount,
+        before: before, after: after
+    };
+    return Ok(null);
+}
+
+fn activityLabel(s: &GraphWorkspace, req: &Request): string {
+    if req.action == "snapshot" || req.action == "status" {
+        return match req.intent {
+            "catalog" => tr("Каталог операций"),
+            "measure" => tr("Измерение кадра…"),
+            "measure_done" => tr("Кадр измерен"),
+            "preview" => tr("Подготовка превью агента…"),
+            "preview_done" => tr("Превью передано"),
+            "improve" => tr("Подбор обработки…"),
+            "trial" => tr("Подготовка варианта…"),
+            "new" => tr("Создание проекта…"),
+            "save_done" => tr("Копия проекта сохранена"),
+            "library_done" => tr("Шаблон добавлен"),
+            "export" => tr("Агент экспортирует кадр…"),
+            "export_done" => tr("Кадр экспортирован"),
+            "cli" => tr("Обработка файлов…"),
+            "cli_done" => tr("Обработка файлов завершена"),
+            "failed" => tr("Команда не выполнена"),
+            // A follow-up state check must not wipe the visible result.
+            "state" => s.agent.flash.peek() == "" ? tr("Агент изучает граф") : "",
+            _ => s.agent.activity.peek() == "" ? tr("Агент подключён") : "",
+        };
+    }
+
+    return match req.action {
+        "trial" => tr("Вариант готов к сравнению"),
+        "edit" => tr("Изменения графа применены"),
+        "new" => tr("Проект создан"),
+        "open" => tr("Проект открыт"),
+        "switch_project" => tr("Проект переключён"),
+        "new_graph" => tr("Граф добавлен"),
+        "branch" => tr("Граф добавлен"),
+        "switch" => tr("Граф переключён"),
+        "undo" => tr("Изменение отменено"),
+        "redo" => tr("Изменение повторено"),
+        "view" => req.view == "compare" ? tr("Сравнение кадров") : tr("Вид графа изменён"),
+        _ => tr("Команда агента выполнена"),
+    };
+}
+
 async fn handle(
     s: GraphWorkspace,
     box: AgentMailbox,
@@ -350,15 +473,21 @@ async fn handle(
 
         guard(s, box, req, input)?;
     } else if req.action != "status" {
-        applyChange(s, box, req, join(root, "data-" + key)?, input)?;
+        if req.action == "trial" {
+            presentTrial(s, root, key, req)?;
+        } else {
+            applyChange(s, box, req, join(root, "data-" + key)?, input)?;
+            dismissAgentReview(s);
+        }
+        s.agent.onCanvas.value = true;
+        // A caller often starts right after the user grants access. The
+        // settings page otherwise hides the project that just became active.
+        if s.studio.page.peek() == "settings" && s.studio.section.peek() == 5 {
+            s.studio.page.value = "";
+        }
     }
 
-    const activity = req.action == "snapshot" || req.action == "status"
-        ? tr("Агент подключён")
-        : tr("Команда агента выполнена");
-    if s.agent.activity.peek() != activity {
-        s.agent.activity.value = activity;
-    }
+    agentEvent(s.agent, activityLabel(s, req));
 
     return Ok(new Reply {
         revision: revision(s, box),
@@ -395,7 +524,17 @@ async fn listen(s: GraphWorkspace, box: AgentMailbox): null {
             return null;
         }
 
+        if s.agent.flash.peek() != "" && monotonicNanos() - s.agent.last.peek() > u64(9000000000) {
+            s.agent.flash.value = "";
+        }
+
+        const trial = s.agentReview.peek();
+        if trial != null && trial.revision != s.book.revision.peek() {
+            dismissAgentReview(s);
+        }
+
         if !ownsAccess(box) {
+            dismissAgentReview(s);
             revokeAccess(s.agent, true);
             s.agent.message.value = tr("Доступ MCP перешёл к другому окну");
             return null;
@@ -412,6 +551,7 @@ async fn listen(s: GraphWorkspace, box: AgentMailbox): null {
         const entries = match readDirectory(box.folder.path()) {
             Ok(items) => items,
             Err(reason) => {
+                dismissAgentReview(s);
                 revokeAccess(s.agent, true);
                 s.agent.message.value = reason;
                 return null;
@@ -430,6 +570,7 @@ async fn listen(s: GraphWorkspace, box: AgentMailbox): null {
 
 export fn toggleAgent(s: &GraphWorkspace) {
     if s.agent.mailbox.peek() != null {
+        dismissAgentReview(s);
         revokeAccess(s.agent);
         return;
     }

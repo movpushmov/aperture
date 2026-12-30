@@ -9,9 +9,9 @@ Aperture provides the editing tools. Your MCP client provides the model and asks
 ## Connect to the editor
 
 1. Install the full application. The server and worker ship with it. Aperture needs no extra runtime, model key or SDK.
-2. In **Settings → Agents & MCP**, enable **Allow project access**. The **MCP** badge in the toolbar takes you back to this switch.
+2. Click **MCP** in the toolbar or open **Settings → Agents & MCP**. Enable **Allow project access** for this window. The badge turns green.
 3. For Codex, use **Copy command** and run it once in a terminal (PowerShell on Windows). For clients using `mcpServers`, choose **Copy JSON** and merge the `aperture` entry into the existing configuration. Keep the other entries.
-4. Start a new chat. Try “Use aperture_state to check the connection and show me the selected image with aperture_preview.”
+4. Start a new chat. Try “Use aperture_connection and aperture_state to check the live editor. Show me the selected image with aperture_preview.”
 
 The copied command uses the actual installation path. For a typical Mac installation it looks like this.
 
@@ -29,6 +29,24 @@ The client launches the server and uses [MCP over stdio](https://modelcontextpro
 
 **Only use a trusted client.** Access allows reading frames and projects available to your account, changing unsaved work and creating files. Previews, paths, parameters and measurements are returned to the MCP client. A cloud-based client may send them to its model provider. Use a local model for sensitive data. The editor switch controls the live bridge. It does not sandbox other programs running under your account.
 
+## Watch what the agent does
+
+Ask the agent to call `aperture_connection`. The visible editor reports `"mode":"live"` and `"connected":true`. If access is off, the MCP button turns amber when a client asks to connect. The request contains no project data. Grant access and retry the command. Missed commands are never replayed.
+
+When a project opens or a trial arrives, the MCP settings page returns to the canvas. The toolbar shows progress. Click **MCP** to see the last five activity labels for this window. The preview pane shows the current trial. Drag the divider to compare the two images. Closing a trial hides the comparison. Only committing the draft changes the graph.
+
+To create a new project, call `aperture_create_project` with `{"name":"Veil"}`. You can include source files and combine three mono channels in R, G, B order as follows.
+
+```json
+{
+  "name": "Veil",
+  "sources": ["/absolute/R.fits", "/absolute/G.fits", "/absolute/B.fits"],
+  "combine": "rgb"
+}
+```
+
+For `lrgb`, supply L, R, G, B in that order. Omit `combine` to import separate frames. Import validates the sources before opening the new tab. In live mode, existing projects stay open, including unsaved ones. Read `aperture_state.editor.projects` for the tab titles, dirty flags and zero-based active index. To go back, call `aperture_project` with `{"action":"switch_project","tab":0,"revision":"<revision>"}`. Saving a copy is a separate action.
+
 ## Work on a separate project
 
 Use `--headless` instead of `--live` to start empty. Use `--project /absolute/path/field.aproj` to start with an independent copy. A private project lives as long as that server process. Ask the agent to save it to a new file before ending the session. Files you export and changes to the extension or template library persist on disk. Headless sessions run with the file permissions of the local user.
@@ -39,6 +57,8 @@ For long integrations, allow enough time in your client's tool timeout. After a 
 
 | Tool | What it does |
 | --- | --- |
+| `aperture_connection` | Checks the connection mode and whether the live editor is reachable. |
+| `aperture_create_project` | Creates and selects a blank project or imports frames and optionally combines mono channels. |
 | `aperture_state` | Reads the active graph, selections, subgraphs and revision, including unsaved changes. Supply `id` for settings and node history. |
 | `aperture_catalog` | Lists operations, ports, output types, templates, installed nodes and plug-ins. Use `query` and `details: true` to find parameters, modes and defaults. |
 | `aperture_measure` | Measures the Float32 frame or region. Includes full statistics, per-channel sampled median, MAD, percentiles, a noise estimate and linked STF levels. |

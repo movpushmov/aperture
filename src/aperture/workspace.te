@@ -123,6 +123,14 @@ struct StatusCounts {complete: bool; total: int; finished: int; reused: int;}
 
 fn statusLabel(session: &GraphWorkspace, width: float): Node {
     const busy = session.currentTask.value != null;
+    const waiting = session.agent.requested.value;
+    const update = waiting ? tr("Агент запрашивает доступ") : session.agent.flash.value;
+    if update != "" && !busy {
+        return (new Row {fitWidth: true, maxWidth: width + 25.0, gap: 8.0, align: Align.Center, children: [
+            (new Text {value: update, size: 13.0, color: waiting || update == tr("Команда не выполнена") ? amber : secondary,
+                maxLines: 1, align: Align.Start}).render()
+        ]}).render();
+    }
     const report = match session.report.read<StatusCounts | null>(current => {
         if current == null { return null; }
         return new StatusCounts {complete: current.complete, total: current.total, finished: current.finished, reused: current.reused};
@@ -355,13 +363,16 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
     content.pushMove(menu);
     const title = !graph.empty && width > 790.0 ? graphLabel(graph.title) : "";
     const access = session.agent.mailbox.value != null;
-    const reserve = access ? 64.0 : 0.0;
+    const waiting = session.agent.requested.value;
+    const showAgent = access || waiting || width > 674.0;
+    const reserve = showAgent ? 64.0 : 0.0;
     content.pushMove(projectPicker(session, width - (branded ? 304.0 : 144.0) - reserve, height, allowMenu, title));
     content.pushMove(spacer());
     if width > 890.0 + reserve { content.pushMove(statusLabel(session, min(430.0, width - 795.0 - reserve))); }
-    if access {
+    if showAgent {
         content.pushMove((new Button {key: 619989, value: "MCP", width: 56.0, height: 26.0, padding: 3.0,
-            align: Align.Center, size: 12.0, radius: 8.0, color: green, background: field,
+            align: Align.Center, size: 12.0, radius: 8.0, color: access ? green : waiting ? amber : muted,
+            background: access ? u32(0xff20312e) : waiting ? u32(0xff3a3022) : u32(0),
             onClick: () => preferences(target, 5)}).render());
     }
     content.pushMove(iconButton(610017, tr("Настройки"), "settings", 36.0, () => {
@@ -989,7 +1000,7 @@ fn renderGraphWorkspace(session: &GraphWorkspace, host: &GraphHost, size: &Windo
     const modal = session.modal.value;
     const allowMenu = allowDialog && modal == "";
     const graph = workspaceHeading(session);
-    const inspector: Node[] = graph.empty ? [] : [inspectorPane(session, right, pageHeight, allowMenu)];
+    const inspector: Node[] = graph.empty && session.agentReview.value == null ? [] : [inspectorPane(session, right, pageHeight, allowMenu)];
     const side = host.decorate("inspector", inspector, right, pageHeight);
     const sideWidth = side.length == 0 ? 0.0 : right + 12.0;
     let page = [graphBody(session, host, graph, width - sideWidth, pageHeight, size.scale)];

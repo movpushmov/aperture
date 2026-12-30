@@ -58,7 +58,7 @@ func TestDiscoveryAndLegacy(t *testing.T) {
 	if len(r) != 7 || r["0"]["error"] == nil || props(r["1"]["result"])["protocolVersion"] != legacy {
 		t.Fatal("bad handshake")
 	}
-	if len(list(props(r["3"]["result"])["tools"])) != len(byName) || len(byName) < 13 {
+	if len(list(props(r["3"]["result"])["tools"])) != len(byName) || len(byName) < 15 {
 		t.Fatal("tool list")
 	}
 	if props(props(r["4"]["result"])["structuredContent"])["tool"] != "aperture_state" {
@@ -190,5 +190,53 @@ func TestMailboxDisabledByDefault(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "current"), []byte("../other"), 0600)
 	if _, err := editorDir(); !errors.Is(err, offline) {
 		t.Fatal(err)
+	}
+}
+
+func TestInactiveEditorOnlyReceivesAnAnonymousSignal(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("APERTURE_HOME", home)
+	d := filepath.Join(home, "MCP")
+	if err := os.Mkdir(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := session{}
+	if _, err := s.execute(context.Background(), "aperture_create_project", object{"name": "Private project"}); !errors.Is(err, offline) {
+		t.Fatal(err)
+	}
+	signal := filepath.Join(d, "access-request")
+	b, err := os.ReadFile(signal)
+	if err != nil || string(b) != "aperture-live-v1" {
+		t.Fatal(string(b), err)
+	}
+	if entries, err := os.ReadDir(d); err != nil || len(entries) != 1 {
+		t.Fatal(entries, err)
+	}
+	if err := os.WriteFile(signal, []byte("leave me"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := s.connection(context.Background())
+	if err != nil || flagValue(props(reply["structuredContent"]), "connected") {
+		t.Fatal(reply, err)
+	}
+	b, err = os.ReadFile(signal)
+	if err != nil || string(b) != "leave me" {
+		t.Fatal(string(b), err)
+	}
+}
+
+func TestCreateProjectValidatesChannelAndPathArguments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "R.fits")
+	for _, input := range []object{
+		{"combine": "rgb"}, {"sources": []any{path, path}, "combine": "rgb"},
+		{"sources": []any{"relative.fits"}},
+	} {
+		if _, err := sourceSteps(input); err == nil {
+			t.Fatal(input)
+		}
+	}
+	steps, err := sourceSteps(object{"combine": "lrgb", "sources": []any{path, path, path, path}})
+	if err != nil || len(steps) != 6 || steps[0]["alias"] != "l" || steps[3]["alias"] != "b" || steps[4]["kind"] != "lrgb-combine" || steps[5]["op"] != "arrange" {
+		t.Fatal(steps, err)
 	}
 }
