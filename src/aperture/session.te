@@ -1,3 +1,4 @@
+import {placeOperation} from "./graph";
 import {editPause, InteractionDelay, postpone, remainingMillis, InputActivity, inputWait, noteInput, waitForInputPause} from "../interaction";
 import {tr} from "../localization";
 import {GraphEdit, GraphHistory, capturePositions, rememberEdit, takeEdit, returnEdit,
@@ -1814,30 +1815,7 @@ fn insertGraphNode(session: &GraphWorkspace, node: GraphNode): Result<null, stri
     let addition = node;
     const id = addition.id;
     const selected = nodeIndex(graph, graph.selected);
-    let parent = 0;
-    if selected >= 0 {
-        const previous = &graph.nodes[selected];
-        if isImage(previous) { parent = previous.id; }
-        addition.x = previous.x + (parent == 0 ? 0.0 : 226.0);
-        addition.y = previous.y;
-    }
-    // Reserve room for the entire operation and its one or two results.
-    // Never move or reroute the other branches of the selected image.
-    for (let pass = 0; pass < graph.nodes.length; pass += 1) {
-        let free = true;
-        for (let i = 0; i < graph.nodes.length; i += 1) {
-            const neighbor = &graph.nodes[i];
-            const dx = neighbor.x - addition.x;
-            if dx <= -190.0 || dx >= 416.0 { continue; }
-            const h = dx > 36.0 ? 99.0 + float(outputCount(addition) - 1) * 112.0 : 0.5 * cardHeightFor(addition);
-            const gap = 0.5 * cardHeightFor(neighbor) + h + 26.0;
-            if absFloat(addition.y - neighbor.y) < gap {
-                addition.y = neighbor.y + gap;
-                free = false;
-            }
-        }
-        if free { break; }
-    }
+    const parent = placeOperation(graph,addition,graph.selected);
     const ports = imagePorts(addition.kind, addition.slots);
     const composite = multiInput(addition.kind);
     const kind = addition.kind;

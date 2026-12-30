@@ -1,0 +1,215 @@
+import { expect } from "std/testing";
+import {
+    ProcessingGraph,
+    GraphNode,
+    NodeSettings,
+    graphInput,
+    resultImage,
+    nodeIndex,
+    blankGraph,
+    validateGraph,
+    graphTool,
+    multiInput
+} from "../src/aperture/graph";
+import {
+    AgentEdit,
+    AgentLink,
+    AgentPatch,
+    editAgentGraph
+} from "../src/aperture/agent-edit";
+import { agentCatalog, agentOperation } from "../src/aperture/agent-catalog";
+import { parseBatchJson } from "../src/batch_manifest";
+import { builtInProcesses } from "../src/processes";
+import { signalTools } from "../src/aperture/signal_tools";
+
+@cfg(os == "windows") {
+    const file = "C:/test.fits";
+} else {
+    const file = "/test.fits";
+}
+
+fn start(): ProcessingGraph {
+    let graph = blankGraph("Agent");
+    graph.nodes.pushMove(
+        new GraphNode {
+            kind: "source",
+            id: 1,
+            path: file,
+            title: "Light",
+            settings: new NodeSettings {}
+        }
+    );
+    graph.selected = 1;
+    return graph;
+}
+
+test "The agent can inspect the same tools and fixed output shapes as the editor" {
+    const catalog = agentCatalog()?;
+    expect(catalog.operations.length >= 17 + builtInProcesses().length + signalTools.length)
+        .toBe(true);
+    for (let i = 0; i < catalog.operations.length; i += 1) {
+        const op = &catalog.operations[i];
+        if !op.enabled {
+            continue;
+        }
+
+        const node = agentOperation(op.kind, 4)?;
+        expect(
+            graphTool(node.kind) || multiInput(node.kind) || node.kind == "builtin"
+                || node.kind == "plugin" || node.kind == "custom"
+        ).toBe(true);
+        expect(op.outputs.length).toBe(node.kind == "remove-stars" ? 2 : 1);
+    }
+}
+
+test "A reversible agent branch targets the correct mask and background by alias" {
+    const before = start();
+    const graph = editAgentGraph(
+        before,
+        [
+            new AgentEdit {
+                op: "add",
+                kind: "remove-stars",
+                alias: "stars",
+                source: "1"
+            },
+            new AgentEdit {
+                op: "add",
+                kind: "denoise",
+                alias: "den",
+                source: "stars.background",
+                links: [new AgentLink {
+                    port: "mask",
+                    source: "stars.star_mask"
+                }],
+                settings: new AgentPatch {
+                    radius: 3.25
+                }
+            },
+            new AgentEdit {
+                op: "set",
+                id: "den",
+                settings: new AgentPatch {
+                    value: 0.25
+                }
+            },
+            new AgentEdit {
+                op: "group",
+                ids: ["stars", "den"],
+                name: "Clean background"
+            },
+            new AgentEdit {
+                op: "select",
+                id: "den.result"
+            }
+        ]
+    )?;
+    validateGraph(graph)?;
+    expect(before.nodes.length).toBe(1);
+    expect(graph.nodes.length).toBe(6);
+    expect(graphInput(graph, 5, "image")).toBe(resultImage(graph, 2, 1));
+    expect(graphInput(graph, 5, "mask")).toBe(resultImage(graph, 2, 0));
+    expect(graph.selected).toBe(6);
+    expect(graph.nodes[nodeIndex(graph, 5)].settings.radius).toBe(3.25);
+    expect(graph.nodes[nodeIndex(graph, 5)].settings.value).toBe(0.25);
+    expect((graph.subgraphs ?? []).length).toBe(1);
+}
+
+test "Agent transactions reject cycles and mixed identifiers without a partial edit" {
+    const graph = start();
+    const failure = editAgentGraph(
+        graph,
+        [
+            new AgentEdit {
+                op: "add",
+                kind: "denoise",
+                source: "1",
+                alias: "noise"
+            },
+            new AgentEdit {
+                op: "connect",
+                id: "noise",
+                source: "noise.result",
+                reassign: true
+            }
+        ]
+    );
+    expect(match failure {
+        Ok(_) => false,
+        Err(_) => true
+    }).toBe(true);
+    expect(graph.nodes.length).toBe(1);
+    expect(graph.edges.length).toBe(0);
+}
+
+test "Wire patches preserve unspecified fields, check built-in arguments and reject unknown ports" {
+    const edits = parseBatchJson<AgentEdit[]>(
+        "[{\"op\":\"add\",\"kind\":\"builtin/crop\",\"source\":\"1\","
+            + "\"arguments\":[\"0\",\"0\",\"12\",\"18\"]},"
+            + "{\"op\":\"add\",\"kind\":\"ghs\",\"source\":\"3\","
+            + "\"settings\":{\"ghs\":{\"strength\":1.7}}}]"
+    )?;
+    const graph = editAgentGraph(start(), edits)?;
+    expect(graph.nodes.length).toBe(5);
+    expect((graph.nodes[3].settings.ghs?.strength ?? 0.0)).toBe(1.7);
+    const invalid = editAgentGraph(
+        graph,
+        [new AgentEdit {
+            op: "connect",
+            id: "4",
+            source: "1",
+            port: "bogus"
+        }]
+    );
+    expect(match invalid {
+        Ok(_) => false,
+        Err(_) => true
+    }).toBe(true);
+    expect(graphInput(graph, 4, "image")).toBe(3);
+}
+
+test "Agents cannot change structural output edges or overwrite a bound input by accident" {
+    const graph = editAgentGraph(
+        start(),
+        [
+            new AgentEdit {
+                op: "add",
+                kind: "denoise",
+                source: "1"
+            },
+            new AgentEdit {
+                op: "add",
+                kind: "stretch",
+                source: "1"
+            }
+        ]
+    )?;
+    const remove = editAgentGraph(graph, [new AgentEdit {
+        op: "disconnect",
+        id: "3"
+    }]);
+    expect(match remove {
+        Ok(_) => false,
+        Err(_) => true
+    }).toBe(true);
+    const replace = editAgentGraph(graph, [new AgentEdit {
+        op: "connect",
+        source: "3",
+        id: "4"
+    }]);
+    expect(match replace {
+        Ok(_) => false,
+        Err(_) => true
+    }).toBe(true);
+    const edited = editAgentGraph(
+        graph,
+        [new AgentEdit {
+            op: "connect",
+            source: "3",
+            id: "4",
+            reassign: true
+        }]
+    )?;
+    expect(graphInput(edited, 4, "image")).toBe(3);
+    expect(graphInput(graph, 4, "image")).toBe(1);
+}

@@ -1,0 +1,278 @@
+// Operations are resolved again at insertion time. Neither clients nor saved
+// plans supply a plug-in digest, executable path or an operation's shape.
+import { clone } from "std/memory";
+import { slice, startsWith } from "std/text";
+import { tr } from "../localization";
+import { supportsImage } from "../plugins/admission";
+import { listPlugins, PluginInfo } from "../plugins/catalog";
+import { builtInProcesses, parametersFor, processByCommand } from "../processes";
+import {
+    GraphNode,
+    NodeSettings,
+    ExternalParameter,
+    toolDefaults,
+    toolName,
+    transformTitle,
+    stepLabel,
+    inputPorts,
+    outputName,
+    outputCount,
+    maskAt,
+    graphTool,
+    multiInput,
+    combinationTools,
+    coreTools
+} from "./graph";
+import { toneChannels, toneTool } from "./tone-map";
+import { GhsSettings } from "./ghs";
+import { SnrOptions } from "./snr";
+import { signalIndex, signalTools } from "./signal_tools";
+import { listLibrary, useLibraryNode, useWasmNode } from "./library";
+import { readShelf } from "./documents";
+
+struct AgentArgument {
+    name: string;
+    initial: string;
+    choices: string[];
+}
+
+export struct AgentOperation {
+    kind: string;
+    title: string;
+    ports: string[];
+    outputs: string[];
+    masks: bool[];
+    control: string = "";
+    defaults: NodeSettings;
+    arguments: AgentArgument[];
+    parameters: ExternalParameter[];
+    channels: string[];
+    hint: string = "";
+    enabled: bool = true;
+}
+
+export struct AgentCatalog {
+    operations: AgentOperation[];
+    templates: string[];
+    plugins: string[];
+    warnings: string[];
+}
+
+fn suffix(key: &string, prefix: &string): string => slice(key, prefix.length, key.length);
+
+fn available(plugins: &PluginInfo[], id: &string): bool {
+    if id == "" {
+        return true;
+    }
+
+    for (let i = 0; i < plugins.length; i += 1) {
+        if plugins[i].manifest.id == id {
+            return plugins[i].enabled;
+        }
+    }
+
+    return false;
+}
+
+export fn agentOperation(kind: &string, id: int): Result<GraphNode, string> {
+    if startsWith(kind, "wasm/") {
+        return useWasmNode(suffix(kind, "wasm/"), id);
+    }
+
+    if startsWith(kind, "node/") {
+        const key = suffix(kind, "node/");
+        const entries = listLibrary()?;
+        for (let i = 0; i < entries.length; i += 1) {
+            const entry = &entries[i];
+            if entry.definition.id != key {
+                continue;
+            }
+
+            if entry.pluginId != "" && !available(listPlugins()?, entry.pluginId) {
+                return Err("Enable the installed WASM plug-in first");
+            }
+
+            return Ok(useLibraryNode(entry, id));
+        }
+
+        return Err("No installed node " + key);
+    }
+
+    if startsWith(kind, "builtin/") {
+        const command = suffix(kind, "builtin/");
+        const choice = processByCommand(command);
+        if choice == null {
+            return Err("Unknown image process " + command);
+        }
+
+        const fields = parametersFor(choice.id, 0, 0);
+        let args: string[] = [];
+        for (let i = 0; i < fields.length; i += 1) {
+            args.push(fields[i].initial);
+        }
+
+        return Ok(new GraphNode {
+            id: id,
+            kind: "builtin",
+            title: choice.name,
+            command: command,
+            arguments: args,
+            settings: new NodeSettings {}
+        });
+    }
+
+    if !graphTool(kind) && !multiInput(kind) {
+        return Err("Unknown operation " + kind + ". Use aperture_catalog.");
+    }
+
+    return Ok(new GraphNode {
+        id: id,
+        kind: kind,
+        title: toolName(kind),
+        settings: toolDefaults(kind)
+    });
+}
+
+fn describe(kind: &string, node: &GraphNode): AgentOperation {
+    const full = transformTitle(node.kind);
+    let item = new AgentOperation {
+        kind: kind,
+        title: full == "" ? tr(node.title) : full,
+        ports: inputPorts(node),
+        outputs: [],
+        masks: [],
+        arguments: [],
+        parameters: [],
+        channels: [],
+        defaults: clone(node.settings),
+        control: stepLabel(node.kind)
+    };
+
+    for (let i = 0; i < outputCount(node); i += 1) {
+        item.masks.push(maskAt(node, i));
+        item.outputs.push(outputCount(node) == 1 ? "result" : outputName(node, i));
+    }
+
+    if toneTool(node.kind) {
+        item.channels = toneChannels(node.kind);
+    }
+
+    const index = signalIndex(node.kind);
+    if index >= 0 {
+        item.hint = tr(signalTools[index].note);
+    }
+
+    if node.kind == "ghs" {
+        item.defaults.ghs = new GhsSettings {};
+    }
+
+    if node.kind == "snr" {
+        item.defaults.snr = new SnrOptions {};
+    }
+
+    const def = clone(node.definition);
+    if def != null {
+        item.control = def.parameter;
+        item.parameters = clone(def.parameters) ?? [];
+    }
+
+    return item;
+}
+
+fn addTools(result: &mut AgentCatalog, tools: &string[]): Result<null, string> {
+    for (let i = 0; i < tools.length; i += 1) {
+        result.operations.pushMove(describe(tools[i], agentOperation(tools[i], 1)?));
+    }
+
+    return Ok(null);
+}
+
+export fn agentCatalog(): Result<AgentCatalog, string> {
+    let result = new AgentCatalog {
+        operations: [],
+        templates: [],
+        plugins: [],
+        warnings: []
+    };
+
+    addTools(result, combinationTools)?;
+    addTools(result, coreTools)?;
+    const signals = signalTools;
+    for (let i = 0; i < signals.length; i += 1) {
+        const kind = signals[i].kind;
+        result.operations.pushMove(describe(kind, agentOperation(kind, 1)?));
+    }
+
+    const processes = builtInProcesses();
+    for (let i = 0; i < processes.length; i += 1) {
+        const kind = "builtin/" + processes[i].command;
+        let item = describe(kind, agentOperation(kind, 1)?);
+        const fields = parametersFor(processes[i].id, 0, 0);
+        for (let j = 0; j < fields.length; j += 1) {
+            const arg = &fields[j];
+            item.arguments.pushMove(
+                new AgentArgument {
+                    name: arg.name,
+                    initial: arg.initial,
+                    choices: clone(arg.choices)
+                }
+            );
+        }
+
+        item.control = "";
+        result.operations.pushMove(item);
+    }
+
+    const plugins: PluginInfo[] = match listPlugins() {
+        Ok(items) => items,
+        Err(reason) => {
+            result.warnings.push(reason);
+            []
+        },
+    };
+
+    for (let i = 0; i < plugins.length; i += 1) {
+        const plugin = &plugins[i];
+        const id = &plugin.manifest.id;
+        result.plugins.push(id + (plugin.enabled ? " (enabled)" : " (disabled)"));
+        if !plugin.enabled || !supportsImage(plugin.manifest.profile) {
+            continue;
+        }
+
+        match useWasmNode(id, 1) {
+            Ok(node) => {
+                result.operations.pushMove(describe("wasm/" + id, node));
+            },
+            Err(reason) => {
+                result.warnings.push(reason);
+            },
+        }
+    }
+
+    match listLibrary() {
+        Ok(entries) => {
+            for (let i = 0; i < entries.length; i += 1) {
+                const entry = &entries[i];
+                let item = describe("node/" + entry.definition.id, useLibraryNode(entry, 1));
+                item.enabled = available(plugins, entry.pluginId);
+                result.operations.pushMove(item);
+            }
+        },
+        Err(reason) => {
+            result.warnings.push(reason);
+        },
+    }
+
+    match readShelf() {
+        Ok(graphs) => {
+            for (let i = 0; i < graphs.length; i += 1) {
+                result.templates.push(graphs[i].title);
+            }
+        },
+        Err(reason) => {
+            result.warnings.push(reason);
+        },
+    }
+
+    return Ok(result);
+}

@@ -1,0 +1,526 @@
+import { clone } from "std/memory";
+import { Instant, unixMillis } from "std/time";
+import { parse } from "std/schema";
+import { toString, trim } from "std/text";
+import { isFullyQualified } from "std/path";
+import { parseImageProcess, processByCommand } from "../processes";
+import {
+    GraphNode,
+    NodeRevision,
+    ProcessingGraph,
+    graphInput,
+    nodeIndex,
+    isImage,
+    resultImage,
+    outputCount,
+    nextNodeId,
+    appendOperation,
+    connectGraph,
+    disconnectGraph,
+    updateResult,
+    arrangeGraph,
+    placeOperation,
+    maximumGraphNodes,
+    removeGraphNodes,
+    validateGraph,
+    validNodeTitle
+} from "./graph";
+import {
+    selectionIndices,
+    translation,
+    translate,
+    copyFragment,
+    pasteFragment,
+    containsId
+} from "./graph-selection";
+import { editSubgraphs, SubgraphAction } from "./subgraphs";
+import { agentOperation } from "./agent-catalog";
+import { ToneLayer, toneTool } from "./tone-map";
+import { GhsSettings } from "./ghs";
+import { SnrOptions } from "./snr";
+import { SourceInput, scanSources, withSources } from "./sources";
+import { readTemplate, readShelf } from "./documents";
+
+// A patch preserves every omitted control. Passing an explicit scalar to
+// Hist or Curves switches from channel maps back to the scalar transfer.
+export struct AgentPatch {
+    value: float | null = null;
+    radius: float | null = null;
+    iterations: int | null = null;
+    regularization: float | null = null;
+    mode: string | null = null;
+    extra: float[] | null = null;
+    tones: ToneLayer[] | null = null;
+    ghs: GhsSettings | null = null;
+    snr: SnrOptions | null = null;
+}
+
+export struct AgentLink {
+    port: string;
+    source: string;
+}
+
+export struct AgentEdit {
+    op: string;
+    kind: string = "";
+    alias: string = "";
+    id: string = "";
+    ids: string[] | null = null;
+    source: string = "";
+    port: string = "image";
+    links: AgentLink[] | null = null;
+    reassign: bool = false;
+    name: string = "";
+    path: string = "";
+    frame: int | null = null;
+    group: int = 0;
+    dx: float = 0.0;
+    dy: float = 0.0;
+    settings: AgentPatch | null = null;
+    arguments: string[] | null = null;
+}
+
+export struct AgentReceipt {
+    alias: string;
+    id: int;
+    outputs: int[] = [];
+}
+
+fn resolve(
+    graph: &ProcessingGraph,
+    records: &AgentReceipt[],
+    key: &string,
+    image: bool
+): Result<int, string> {
+    let id = match parse<int>(key) {
+        Ok(value) => value,
+        Err(_) => 0
+    };
+
+    if id < 1 {
+        for (let i = 0; i < records.length; i += 1) {
+            const r = &records[i];
+            if r.alias == "" {
+                continue;
+            }
+
+            if key == r.alias {
+                id = image && r.outputs.length > 0 ? r.outputs[0] : r.id;
+            }
+
+            if key == r.alias + ".op" {
+                id = r.id;
+            }
+
+            if key == r.alias + ".result" && r.outputs.length == 1 {
+                id = r.outputs[0];
+            }
+
+            if r.outputs.length == 2 {
+                if key == r.alias + ".star_mask" {
+                    id = r.outputs[0];
+                }
+
+                if key == r.alias + ".background" {
+                    id = r.outputs[1];
+                }
+            }
+        }
+    }
+
+    const at = nodeIndex(graph, id);
+    if at < 0 {
+        return Err("Unknown node ID or alias " + key);
+    }
+
+    if image && !isImage(graph.nodes[at]) {
+        return Err("An input must refer to a source or a result image");
+    }
+
+    return Ok(id);
+}
+
+fn patchNode(node: &mut GraphNode, edit: &AgentEdit, remember: bool): Result<null, string> {
+    if isImage(node) {
+        return Err("Edit the operation which produced this image");
+    }
+
+    if remember {
+        let history = clone(node.history) ?? [];
+        if history.length >= 32 {
+            history.splice(0, 1);
+        }
+
+        const stamp = Instant.fromEpochMilliseconds(unixMillis())?;
+        history.pushMove(
+            new NodeRevision {
+                date: stamp.toString(),
+                description: "MCP",
+                settings: clone(node.settings),
+                arguments: clone(node.arguments)
+            }
+        );
+        node.history = history;
+    }
+
+    const patch = clone(edit.settings);
+    if patch != null {
+        if node.kind == "builtin" {
+            return Err("Use arguments for builtin/ operations");
+        }
+
+        const s = &mut node.settings;
+        if patch.value != null && toneTool(node.kind) && patch.tones == null {
+            s.tones = null;
+        }
+
+        s.value = patch.value ?? s.value;
+        s.radius = patch.radius ?? s.radius;
+        s.iterations = patch.iterations ?? s.iterations;
+        s.regularization = patch.regularization ?? s.regularization;
+        s.mode = clone(patch.mode) ?? s.mode;
+        if patch.extra != null {
+            s.extra = clone(patch.extra);
+        }
+
+        if patch.tones != null {
+            s.tones = clone(patch.tones);
+        }
+
+        if patch.ghs != null {
+            s.ghs = clone(patch.ghs);
+        }
+
+        if patch.snr != null {
+            s.snr = clone(patch.snr);
+        }
+    }
+
+    if edit.arguments != null {
+        if node.kind != "builtin" {
+            return Err("Use settings for graph operations");
+        }
+
+        node.arguments = clone(edit.arguments);
+    }
+
+    if node.kind == "builtin" {
+        const process = processByCommand(node.command);
+        if process == null {
+            return Err("Unknown image process");
+        }
+
+        parseImageProcess(process.id, clone(node.arguments) ?? [], 0)?;
+    }
+
+    if edit.name != "" {
+        node.title = trim(edit.name);
+    }
+
+    return Ok(null);
+}
+
+fn addOperation(
+    graph: &mut ProcessingGraph,
+    edit: &AgentEdit,
+    records: &AgentReceipt[]
+): Result<int, string> {
+    const id = nextNodeId(graph);
+    let node = agentOperation(edit.kind, id)?;
+    patchNode(node, edit, false)?;
+    if graph.nodes.length + 1 + outputCount(node) > maximumGraphNodes {
+        return Err("Graph is full");
+    }
+
+    let links = clone(edit.links) ?? [];
+    if edit.source != "" {
+        links.pushMove(new AgentLink {
+            source: edit.source,
+            port: edit.port
+        });
+    }
+
+    if links.length > maximumGraphNodes {
+        return Err("Too many input links");
+    }
+
+    let sources: int[] = [];
+    for (let i = 0; i < links.length; i += 1) {
+        sources.push(resolve(graph, records, links[i].source, true)?);
+    }
+
+    if node.kind == "snr" && links.length > 1 && links.length < maximumGraphNodes {
+        node.slots = links.length + 1;
+    }
+
+    placeOperation(graph, node, sources.length > 0 ? sources[0] : graph.selected);
+    node.x += edit.dx;
+    node.y += edit.dy;
+    graph.selected = appendOperation(graph, node);
+    for (let i = 0; i < links.length; i += 1) {
+        connectGraph(graph, sources[i], id, links[i].port)?;
+    }
+
+    return Ok(id);
+}
+
+fn readSource(edit: &AgentEdit): Result<SourceInput, string> {
+    if !isFullyQualified(edit.path)? {
+        return Err("Provide an absolute FITS or XISF path");
+    }
+
+    const scan = scanSources([edit.path])?;
+    const frame = clone(edit.frame);
+    if scan.inputs.length == 1 {
+        if frame == null || frame == scan.inputs[0].frame.index {
+            return Ok(clone(scan.inputs[0]));
+        }
+    }
+
+    if frame == null {
+        return Err("Multiple images. Use aperture_cli images and set frame to its index.");
+    }
+
+    for (let i = 0; i < scan.choices.length; i += 1) {
+        if scan.choices[i].index == frame {
+            return Ok(new SourceInput {
+                path: scan.path,
+                frame: clone(scan.choices[i])
+            });
+        }
+    }
+
+    return Err("Image index is not present in this file");
+}
+
+fn template(edit: &AgentEdit): Result<ProcessingGraph, string> {
+    if edit.path != "" {
+        return readTemplate(edit.path);
+    }
+
+    const graphs = readShelf()?;
+    for (let i = 0; i < graphs.length; i += 1) {
+        if graphs[i].title == edit.name {
+            return Ok(clone(graphs[i]));
+        }
+    }
+
+    return Err("Choose a template from aperture_catalog");
+}
+
+fn applyTemplate(graph: &mut ProcessingGraph, edit: &AgentEdit, source: int): Result<int, string> {
+    const original = template(edit)?;
+    let ids: int[] = [];
+    for (let i = 0; i < original.nodes.length; i += 1) {
+        if original.nodes[i].kind != "source" {
+            ids.push(original.nodes[i].id);
+        }
+    }
+
+    let part = copyFragment(original, ids)?;
+    for (let i = 0; i < part.incoming.length; i += 1) {
+        part.incoming[i].from = source;
+    }
+
+    graph = pasteFragment(graph, part, edit.dx, edit.dy, true)?.graph;
+    arrangeGraph(graph)?;
+    return Ok(graph.selected);
+}
+
+fn grouped(op: &string): SubgraphAction | null => match op {
+    "group" => SubgraphAction.Group,
+    "collapse" => SubgraphAction.Collapse,
+    "expand" => SubgraphAction.Expand,
+    "ungroup" => SubgraphAction.Ungroup,
+    "rename_group" => SubgraphAction.Rename,
+    _ => null,
+};
+
+fn applyEdit(
+    graph: &mut ProcessingGraph,
+    edit: &AgentEdit,
+    records: &AgentReceipt[]
+): Result<int, string> {
+    const op = &edit.op;
+    if op == "add" {
+        return addOperation(graph, edit, records);
+    }
+
+    if op == "template" {
+        const parent = resolve(graph, records, edit.source, true)?;
+        return applyTemplate(graph, edit, parent);
+    }
+
+    if op == "arrange" {
+        arrangeGraph(graph)?;
+        return Ok(0);
+    }
+
+    if op == "rename_graph" {
+        if !validNodeTitle(trim(edit.name)) {
+            return Err("Invalid graph name");
+        }
+
+        graph.title = trim(edit.name);
+        return Ok(0);
+    }
+
+    const id = edit.id == "" ? 0 : resolve(graph, records, edit.id, false)?;
+    if op == "source" || op == "replace_source" {
+        if (op == "source") != (id == 0) {
+            return Err("Only replace_source requires a target ID");
+        }
+
+        graph = withSources(graph, [readSource(edit)?], false, id)?;
+        if edit.name != "" {
+            const row = nodeIndex(graph, graph.selected);
+            graph.nodes[row].title = trim(edit.name);
+        }
+
+        return Ok(graph.selected);
+    }
+
+    let ids: int[] = [];
+    if id > 0 {
+        ids.push(id);
+    }
+
+    const targets = clone(edit.ids) ?? [];
+    if targets.length > maximumGraphNodes {
+        return Err("Selection exceeds graph limit");
+    }
+
+    for (let i = 0; i < targets.length; i += 1) {
+        const item = resolve(graph, records, targets[i], false)?;
+        if !containsId(ids, item) {
+            ids.push(item);
+        }
+    }
+
+    const action = grouped(op);
+    if action != null {
+        if (op == "group" && (edit.group != 0 || ids.length == 0))
+            || (op != "group" && edit.group <= 0) {
+            return Err("Use ids for group, group for an existing subgraph");
+        }
+
+        const result = editSubgraphs(graph, ids, action, edit.group, edit.name)?;
+        graph.subgraphs = result.groups.length == 0 ? null : clone(result.groups);
+        return Ok(0);
+    }
+
+    if ids.length == 0 {
+        return Err("Select a node ID");
+    }
+
+    if op == "remove" {
+        if !removeGraphNodes(graph, ids) {
+            return Err("No nodes removed");
+        }
+
+        return Ok(0);
+    }
+
+    if op == "move" {
+        const rows = selectionIndices(graph, ids);
+        const shift = translation(graph, rows, edit.dx, edit.dy);
+        translate(graph, rows, shift);
+        return Ok(0);
+    }
+
+    if op == "duplicate" {
+        const fragment = copyFragment(graph, ids)?;
+        const dy = edit.dx == 0.0 && edit.dy == 0.0 ? 224.0 : edit.dy;
+        graph = pasteFragment(graph, fragment, edit.dx, dy, true)?.graph;
+        return Ok(graph.selected);
+    }
+
+    if id == 0 || ids.length != 1 {
+        return Err("Choose one target id");
+    }
+
+    const at = nodeIndex(graph, id);
+    if op == "select" {
+        graph.selected = id;
+    } else if op == "set" {
+        patchNode(graph.nodes[at], edit, true)?;
+        updateResult(graph, id);
+    } else if op == "rename" {
+        graph.nodes[at].title = trim(edit.name);
+        updateResult(graph, id);
+    } else if op == "connect" {
+        const origin = resolve(graph, records, edit.source, true)?;
+        connectGraph(graph, origin, id, edit.port, 0, 0, edit.reassign)?;
+    } else if op == "disconnect" {
+        if isImage(graph.nodes[at]) || graphInput(graph, id, edit.port) == 0 {
+            return Err("No removable cable at this port");
+        }
+
+        disconnectGraph(graph, id, edit.port);
+    } else {
+        return Err("Unknown edit " + op);
+    }
+
+    return Ok(id);
+}
+
+// The single private copy is discarded on any error. Only a complete,
+// validated graph crosses back to the editor as one undoable change.
+export fn editAgentGraph(
+    before: &ProcessingGraph,
+    edits: &AgentEdit[]
+): Result<ProcessingGraph, string> {
+    if edits.length < 1 || edits.length > 128 {
+        return Err("Use 1 to 128 edits per transaction");
+    }
+
+    let graph = clone(before);
+    let records: AgentReceipt[] = [];
+    for (let i = 0; i < edits.length; i += 1) {
+        const edit = &edits[i];
+        const prefix = "Edit " + toString(i + 1) + " (" + edit.op + "): ";
+        if edit.alias != "" {
+            for (let j = 0; j < records.length; j += 1) {
+                if records[j].alias == edit.alias {
+                    return Err(prefix + "Duplicate alias");
+                }
+            }
+        }
+
+        const id = match applyEdit(graph, edit, records) {
+            Ok(value) => value,
+            Err(reason) => {
+                return Err(prefix + reason);
+            },
+        };
+
+        match validateGraph(graph) {
+            Ok(_) => {},
+            Err(reason) => {
+                return Err(prefix + reason);
+            }
+        }
+
+        if edit.alias != "" {
+            const at = nodeIndex(graph, id);
+            if at < 0 {
+                return Err(prefix + "This edit cannot be aliased");
+            }
+
+            let record = new AgentReceipt {
+                alias: edit.alias,
+                id: id
+            };
+
+            if !isImage(graph.nodes[at]) {
+                for (let j = 0; j < outputCount(graph.nodes[at]); j += 1) {
+                    record.outputs.push(resultImage(graph, id, j));
+                }
+            }
+
+            records.pushMove(record);
+        }
+    }
+
+    return Ok(graph);
+}

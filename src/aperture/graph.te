@@ -311,6 +311,11 @@ export fn missingInputs(graph: &ProcessingGraph, node: &GraphNode, lane: int): s
     return node.kind == "lrgb-combine" ? tr("L, R, G или B (хотя бы один)") : text;
 }
 
+// The editor and the agent catalogue use the same operation IDs and order.
+export const coreTools = ["remove-stars", "background", "stretch", "curves", "star-mask", "detail",
+        "deconvolution", "denoise", "soften-mask", "range-mask", "ghs", "apply-mask"];
+export const combinationTools = ["rgb-combine", "lrgb-combine", "mix", "align", "snr"];
+
 export fn graphTool(kind: &string): bool =>
     kind == "remove-stars" || kind == "background" || kind == "ghs" || kind == "stretch" || kind == "curves" || kind == "star-mask" || kind == "detail" ||
     kind == "deconvolution" || kind == "denoise" || kind == "soften-mask" || kind == "range-mask" || requiresMask(kind) || signalIndex(kind) >= 0;
@@ -1070,6 +1075,35 @@ export fn cardHeightFor(node: &GraphNode): float {
     if isImage(node) { return 198.0; }
     if node.kind == "snr" { return 50.0 + float(node.slots) * 26.0; }
     return namedInputs(node.kind) ? 50.0 + float(inputPorts(node).length) * 26.0 : cardHeight;
+}
+
+export fn placeOperation(graph: &ProcessingGraph, addition: &mut GraphNode, anchor: int): int {
+    const selected = nodeIndex(graph, anchor);
+    let parent = 0;
+    if selected >= 0 {
+        const previous = &graph.nodes[selected];
+        if isImage(previous) { parent = previous.id; }
+        addition.x = previous.x + (parent == 0 ? 0.0 : 226.0);
+        addition.y = previous.y;
+    }
+    // Reserve room for the entire operation and its one or two results.
+    // Never move or reroute the other branches of the selected image.
+    for (let pass = 0; pass < graph.nodes.length; pass += 1) {
+        let free = true;
+        for (let i = 0; i < graph.nodes.length; i += 1) {
+            const neighbor = &graph.nodes[i];
+            const dx = neighbor.x - addition.x;
+            if dx <= -190.0 || dx >= 416.0 { continue; }
+            const h = dx > 36.0 ? 99.0 + float(outputCount(addition) - 1) * 112.0 : 0.5 * cardHeightFor(addition);
+            const gap = 0.5 * cardHeightFor(neighbor) + h + 26.0;
+            if absFloat(addition.y - neighbor.y) < gap {
+                addition.y = neighbor.y + gap;
+                free = false;
+            }
+        }
+        if free { break; }
+    }
+    return parent;
 }
 
 export fn arrangeGraph(graph: &mut ProcessingGraph): Result<null, string> {

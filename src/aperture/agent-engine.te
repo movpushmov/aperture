@@ -1,0 +1,277 @@
+// Private worker entry for the local MCP adapter. The adapter owns the job
+// directory. All pixel work, graph validation and file formats stay in Aperture.
+import { sort } from "std/collections";
+import { canonicalize, readFileTextBounded } from "std/fs";
+import { AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
+import { absFloat } from "std/math";
+import { clone } from "std/memory";
+import { join } from "std/path";
+import { endsWith, toString } from "std/text";
+import { batchJson, parseBatchJson } from "../batch_manifest";
+import {
+    BatchCache,
+    ensureBatchDirectory,
+    openBatchCache,
+    loadBatchArtifact
+} from "../batch_cache";
+import { Image, ImageStats, imageStats } from "../image";
+import { sortedMedian, finiteSample } from "../processing";
+import { setLanguage } from "../localization";
+import { agentCatalog } from "./agent-catalog";
+import { AgentEdit, editAgentGraph } from "./agent-edit";
+import { configureWorker, finishWorker } from "./compute";
+import {
+    readProject,
+    exportProject,
+    saveTemplate,
+    addTemplate
+} from "./documents";
+import { evaluateGraph, graphResult } from "./evaluate";
+import {
+    GraphProject,
+    ProcessingGraph,
+    blankProject,
+    blankGraph,
+    nodeIndex,
+    shownLane,
+    maskAt,
+    outputCount,
+    saveGraphProject,
+    loadGraphProject
+} from "./graph";
+import { exportFrame } from "./image_export";
+import { displayScale, autoStf, PreviewScale } from "./preview_scale";
+import { diskCache } from "./storage";
+import { loadPreferences, dataRoot } from "./studio_state";
+import { ThumbnailRequest, agentPreview } from "./worker";
+
+export struct AgentJob {
+    action: string;
+    name: string = "";
+    path: string = "";
+    edits: AgentEdit[] | null = null;
+    graph: int = -1;
+    id: int = 0;
+    lane: int = -1;
+    stf: bool = false;
+    scale: PreviewScale | null = null;
+    cache: string = "";
+    format: string = "";
+    depth: int = 8;
+    space: string = "sRGB";
+    history: bool = true;
+}
+
+struct ChannelSample {
+    count: int;
+    median: float;
+    mad: float;
+    p01: float;
+    p99: float;
+    belowZero: int;
+    aboveOne: int;
+}
+
+struct AgentMeasurement {
+    width: int;
+    height: int;
+    channels: int;
+    full: ImageStats;
+    samples: ChannelSample[];
+    stf: PreviewScale;
+}
+
+fn measure(image: &Image, mask: bool): Result<AgentMeasurement, string> {
+    let result = new AgentMeasurement {
+        samples: [],
+        width: image.width,
+        height: image.height,
+        channels: image.channels,
+        full: imageStats(image)?,
+        stf: mask ? displayScale(image, true) : autoStf(image)
+    };
+
+    const count = image.width * image.height;
+    for (let c = 0; c < image.channels; c += 1) {
+        let sample = finiteSample(image.samples, c * count, count);
+        const n = sample.length;
+        if n == 0 {
+            return Err("No finite samples on channel " + toString(c));
+        }
+
+        sort(sample);
+        const median = sortedMedian(sample);
+        const p01 = sample[(n - 1) / 100];
+        const p99 = sample[(n - 1) * 99 / 100];
+        let below = 0;
+        let above = 0;
+        for (let i = 0; i < n; i += 1) {
+            if sample[i] < 0.0 {
+                below += 1;
+            }
+
+            if sample[i] > 1.0 {
+                above += 1;
+            }
+
+            sample[i] = absFloat(sample[i] - median);
+        }
+
+        sort(sample);
+        result.samples.pushMove(
+            new ChannelSample {
+                count: n,
+                median: median,
+                mad: sortedMedian(sample),
+                p01: p01,
+                p99: p99,
+                belowZero: below,
+                aboveOne: above
+            }
+        );
+    }
+
+    return Ok(result);
+}
+
+fn reply(folder: &string, text: &string): Result<null, string> {
+    writeTextAtomic(join(folder, "reply.json")?, text, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+fn render(folder: &string, graph: &ProcessingGraph, job: &AgentJob): Result<null, string> {
+    const id = job.id == 0 ? graph.selected : job.id;
+    const row = nodeIndex(graph, id);
+    if row < 0 {
+        return Err("Select a source or a result image first");
+    }
+
+    const node = &graph.nodes[row];
+    const lane = job.lane < 0 ? shownLane(node) : job.lane;
+    if lane >= outputCount(node) {
+        return Err("Output index out of range");
+    }
+
+    const mask = maskAt(node, lane);
+    const prefs = loadPreferences()?;
+    const mode = configureWorker(prefs.backend, prefs.threads, prefs.memoryGB)?;
+    defer {
+        finishWorker();
+    }
+
+    const local = openBatchCache(ensureBatchDirectory(job.cache)?)?;
+    const shared: BatchCache | null = prefs.reuse && prefs.disk ? diskCache(dataRoot()?)? : null;
+    const report = evaluateGraph(graph, id, local, _ => Ok(null), shared, mode, prefs.reuse, lane)?;
+    const item = graphResult(report, id, lane);
+    if item == null {
+        return Err("No result for node " + toString(id));
+    }
+
+    const frame = clone(item.artifact);
+    if frame == null {
+        for (let i = 0; i < report.results.length; i += 1) {
+            const failed = &report.results[i];
+            if failed.artifact == null && failed.detail != "" {
+                return Err("Node " + toString(failed.id) + " · " + failed.detail);
+            }
+        }
+
+        return Err("This output needs more inputs");
+    }
+
+    if job.action == "preview" {
+        return agentPreview(
+            new ThumbnailRequest {
+                item: frame,
+                mask: mask,
+                stf: job.stf,
+                scale: clone(job.scale)
+            },
+            join(folder, "reply.json")?,
+            join(folder, "preview.rgba")?
+        );
+    }
+
+    const image = loadBatchArtifact(frame)?;
+    if job.action == "measure" {
+        return reply(folder, batchJson(measure(image, mask)?)?);
+    }
+
+    return exportFrame(job.path, image, job.format, job.depth, job.space, folder);
+}
+
+fn saveCopy(project: &GraphProject, job: &AgentJob): Result<null, string> {
+    const path = &job.path;
+    if endsWith(path, ".agraph") {
+        return saveTemplate(path, project.graphs[project.active], true);
+    }
+
+    if endsWith(path, ".aproj") {
+        return exportProject(path, project, job.history);
+    }
+
+    if !endsWith(path, ".aperture-project") {
+        return Err("Choose .aperture-project, .aproj or .agraph");
+    }
+
+    return saveGraphProject(path, project, AtomicWriteMode.CreateNew);
+}
+
+fn nextProject(project: &mut GraphProject, job: &AgentJob): Result<null, string> {
+    const i = project.active;
+    if job.action == "edit" {
+        const changed = editAgentGraph(project.graphs[i], clone(job.edits) ?? [])?;
+        project.graphs[i] = changed;
+    } else if job.action == "switch" {
+        if job.graph < 0 || job.graph >= project.graphs.length {
+            return Err("Graph index out of range");
+        }
+
+        project.active = job.graph;
+    } else if job.action == "branch" || job.action == "new_graph" {
+        let graph = job.action == "branch" ? clone(project.graphs[i]) : blankGraph(job.name);
+        graph.title = job.name;
+        project.active = project.graphs.length;
+        project.graphs.pushMove(graph);
+    } else {
+        return Err("Unknown agent action");
+    }
+
+    return Ok(null);
+}
+
+export fn agentCommand(directory: &string): Result<null, string> {
+    setLanguage("en");
+    const root = canonicalize(directory)?;
+    const job = parseBatchJson<AgentJob>(
+        readFileTextBounded(join(root, "request.json")?, 1048576)?
+    )?;
+    if job.action == "catalog" {
+        return reply(root, batchJson(agentCatalog()?)?);
+    }
+
+    const next = join(root, "next.aperture-project")?;
+    if job.action == "new" {
+        return saveGraphProject(next, blankProject(job.name), AtomicWriteMode.CreateNew);
+    }
+
+    if job.action == "open" {
+        return saveGraphProject(next, readProject(job.path)?, AtomicWriteMode.CreateNew);
+    }
+
+    let project = loadGraphProject(join(root, "current.aperture-project")?)?;
+    if job.action == "save" {
+        return saveCopy(project, job);
+    }
+
+    if job.action == "library" {
+        return addTemplate(project.graphs[project.active]);
+    }
+
+    if job.action == "preview" || job.action == "measure" || job.action == "export" {
+        return render(root, project.graphs[project.active], job);
+    }
+
+    nextProject(project, job)?;
+    return saveGraphProject(next, project, AtomicWriteMode.CreateNew);
+}

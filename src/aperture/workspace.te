@@ -29,7 +29,7 @@ import {trackGraphSockets, grid, dropFeedback, canvasMenu, changeGraphZoom, navi
 import {ToolDemo, toolDemoHeight, toolDemoView} from "./demo";
 import {openNameSheet, shownResult} from "./session";
 import {inputChoices, socketName} from "./wiring";
-import {graphInput, GraphNode, imagePorts, portLabel, nodeIndex, toolName, toolMatches, transformTitle} from "./graph";
+import {coreTools, combinationTools, graphInput, GraphNode, imagePorts, portLabel, nodeIndex, toolName, toolMatches, transformTitle} from "./graph";
 import {suggestedComposition, sourceLabelText, sourceName, sourceDisplay} from "./sources";
 import {inspectorPane, parameterWindow} from "./inspector";
 import {panelMotion} from "./motion";
@@ -586,7 +586,7 @@ fn libraryList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[
             chooseGraphSource(target, false, 0);
         })]));
     }
-    const multi = ["rgb-combine", "lrgb-combine", "mix", "align", "snr"];
+    const multi = combinationTools;
     for (let i = 0; i < multi.length; i += 1) {
         const kind = multi[i];
         if indexOf(toLowerCase(tr(toolName(kind)) + " " + kind + (kind == "snr" ? tr(" сложение стек stack интеграция шум") : kind == "align" ? tr(" опорный кадр регистрация звезды staralignment") : tr(" каналы объединение ") + (kind == "lrgb-combine" ? "lrgbcombination" : "rgbcombination"))), query, 0) < 0 { continue; }
@@ -617,8 +617,7 @@ fn libraryList(session: &GraphWorkspace, size: &WindowSize, width: float): Node[
         if first { rows.pushMove(caption(tr("Мои ноды"))); first = false; }
         rows.pushMove(bar([glyph("custom", 17.0), menuItem(u64(666000) + u64(i), extensionLabel(entry.definition.id, entry.definition.name), width - 30.0, () => addLibraryNode(target, entry))]));
     }
-    const tools = ["remove-stars", "background", "stretch", "curves", "star-mask", "detail",
-        "deconvolution", "denoise", "soften-mask", "range-mask", "ghs", "apply-mask"];
+    const tools = coreTools;
     first = true;
     for (let i = 0; i < tools.length; i += 1) {
         const kind = tools[i];

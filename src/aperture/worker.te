@@ -205,6 +205,11 @@ export fn scaleMaskDraft(node: &mut GraphNode, plan: &FitsReadPlan, width: int, 
     return Ok(null);
 }
 
+// Render an agent view with the very same display pipeline as the inspector.
+export fn agentPreview(request: &ThumbnailRequest, info: &string, data: &string): Result<null,string> =>
+    makePreview(new PreviewRequest {item: clone(request.item), mask: request.mask, stf: request.stf,
+        detail: request.detail, scale: clone(request.scale)}, info, data);
+
 fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Result<null, string> {
     const prefs = clone(request.prefs);
     if prefs != null { configureWorker(prefs.backend, prefs.threads, prefs.memoryGB)?; }

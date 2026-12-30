@@ -1,3 +1,4 @@
+import {agentCommand} from "./aperture/agent-engine";
 import {computeDevice} from "./aperture/compute";
 import {configureRuntime} from "./aperture/resources";
 import {AtomicWriteMode} from "std/fs/atomic";
@@ -149,6 +150,7 @@ fn run(arguments: &string[]): Result<null, string> {
         return Ok(null);
     }
     const command = arguments[0];
+    if command == "--aperture-agent" && arguments.length == 2 { return agentCommand(arguments[1]); }
     if command == "project" && arguments.length > 1 && arguments[1] == "export" { return exportProject(arguments); }
     if command == "project" { return projectCommand(arguments); }
     if command == "gpu" && arguments.length == 1 {
