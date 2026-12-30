@@ -1,4 +1,6 @@
 import { expect } from "std/testing";
+import { Image } from "../src/image";
+import { measure, suggest } from "../src/aperture/agent-suggestion";
 import {
     ProcessingGraph,
     GraphNode,
@@ -212,4 +214,99 @@ test "Agents cannot change structural output edges or overwrite a bound input by
     )?;
     expect(graphInput(edited, 4, "image")).toBe(3);
     expect(graphInput(graph, 4, "image")).toBe(1);
+}
+
+test "Agent rejects unused settings and never recycles an alias for a later operation" {
+    const bad = editAgentGraph(
+        start(),
+        [
+            new AgentEdit {
+                op: "add",
+                kind: "deconvolution",
+                source: "1",
+                settings: new AgentPatch {
+                    value: 0.1
+                }
+            }
+        ]
+    );
+    expect(match bad {
+        Ok(_) => false,
+        Err(_) => true
+    }).toBe(true);
+    const missing = editAgentGraph(
+        start(),
+        [
+            new AgentEdit {
+                op: "add",
+                kind: "denoise",
+                source: "1",
+                alias: "gone"
+            },
+            new AgentEdit {
+                op: "remove",
+                id: "gone"
+            },
+            new AgentEdit {
+                op: "add",
+                kind: "stretch",
+                source: "1",
+                alias: "replacement"
+            },
+            new AgentEdit {
+                op: "add",
+                kind: "denoise",
+                source: "gone"
+            }
+        ]
+    );
+    expect(match missing {
+        Ok(_) => false,
+        Err(_) => true
+    }).toBe(true);
+}
+
+test "Automatic trial measures linear mono data, protects shadows and never changes the source" {
+    let frame = new Image {
+        width: 16,
+        height: 16,
+        channels: 1,
+        samples: []
+    };
+
+    for (let i = 0; i < 256; i += 1) {
+        frame.samples.push(f32(0.021 + float(i) / 10000.0));
+    }
+
+    const stats = measure(frame, false)?;
+    const proposal = suggest(stats, 1, "detailed")?;
+    expect(proposal.samples[0].noise < 0.00001).toBe(true);
+    expect(proposal.steps[0].kind).toBe("stretch");
+    const graph = editAgentGraph(start(), proposal.steps)?;
+    expect(graph.nodes[0].kind).toBe("source");
+    expect(graph.nodes[graph.nodes.length - 2].kind).toBe("detail");
+    const layers = graph.nodes[1].settings.tones ?? [];
+    expect(layers.length).toBe(1);
+    expect(layers[0].shadows < stats.samples[0].p01).toBe(true);
+    expect(layers[0].midtones < 0.5).toBe(true);
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+        expect(graph.nodes[i].kind != "saturation").toBe(true);
+    }
+
+    expect(frame.samples[0]).toBe(f32(0.021));
+}
+
+test "Automatic trial declines an empty signal instead of inventing an improvement" {
+    const frame = new Image {
+        width: 2,
+        height: 1,
+        channels: 1,
+        samples: [f32(0.2), f32(0.2)]
+    };
+
+    const stats = measure(frame, false)?;
+    expect(match suggest(stats, 1, "natural") {
+        Ok(_) => false,
+        Err(_) => true
+    }).toBe(true);
 }

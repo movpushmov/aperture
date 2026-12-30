@@ -1,0 +1,291 @@
+// Estimate an editable starting point. All operations use the public graph
+// model and the exact same renderer as a manual adjustment.
+import { sort } from "std/collections";
+import {
+    absFloat,
+    isFinite,
+    max,
+    min
+} from "std/math";
+import { clone } from "std/memory";
+import { toString } from "std/text";
+import { Image, ImageStats, imageStats } from "../image";
+import { sortedMedian, finiteSample } from "../processing";
+import { midtonesTransfer } from "../tone";
+import { displayScale, autoStf, PreviewScale } from "./preview_scale";
+import { AgentEdit, AgentLink, AgentPatch } from "./agent-edit";
+import { ToneLayer } from "./tone-map";
+
+export struct ChannelSample {
+    count: int;
+    median: float;
+    mad: float;
+    noise: float;
+    p01: float;
+    p99: float;
+    belowZero: int;
+    aboveOne: int;
+}
+
+export struct AgentMeasurement {
+    width: int;
+    height: int;
+    channels: int;
+    full: ImageStats;
+    samples: ChannelSample[];
+    stf: PreviewScale;
+}
+
+export fn measure(image: &Image, mask: bool): Result<AgentMeasurement, string> {
+    let result = new AgentMeasurement {
+        samples: [],
+        width: image.width,
+        height: image.height,
+        channels: image.channels,
+        full: imageStats(image)?,
+        stf: mask ? displayScale(image, true) : autoStf(image)
+    };
+
+    const count = image.width * image.height;
+    for (let c = 0; c < image.channels; c += 1) {
+        let sample = finiteSample(image.samples, c * count, count);
+        const n = sample.length;
+        if n == 0 {
+            return Err("No finite samples on channel " + toString(c));
+        }
+
+        sort(sample);
+        const median = sortedMedian(sample);
+        const p01 = sample[(n - 1) / 100];
+        const p99 = sample[(n - 1) * 99 / 100];
+        let below = 0;
+        let above = 0;
+        for (let i = 0; i < n; i += 1) {
+            if sample[i] < 0.0 {
+                below += 1;
+            }
+
+            if sample[i] > 1.0 {
+                above += 1;
+            }
+
+            sample[i] = absFloat(sample[i] - median);
+        }
+
+        sort(sample);
+        result.samples.pushMove(
+            new ChannelSample {
+                count: n,
+                median: median,
+                mad: sortedMedian(sample),
+                noise: noiseEstimate(image, c),
+                p01: p01,
+                p99: p99,
+                belowZero: below,
+                aboveOne: above
+            }
+        );
+    }
+
+    return Ok(result);
+}
+
+// A 2x2 diagonal difference cancels offsets and linear gradients. For
+// independent Gaussian noise its standard deviation is 2 sigma. Bound the
+// sample count even on mosaics. This is a hint, not a calibration constant.
+fn noiseEstimate(image: &Image, channel: int): float {
+    if image.width < 2 || image.height < 2 {
+        return 0.0;
+    }
+
+    const w = image.width;
+    const count = (w - 1) * (image.height - 1);
+    const n = min(count, 16384);
+    const base = w * image.height * channel;
+    let samples: float[] = [];
+    samples.reserve(n);
+    for (let i = 0; i < n; i += 1) {
+        const left = int(i64(i) * i64(count) / i64(n));
+        const right = int(i64(i + 1) * i64(count) / i64(n));
+        const idx = left + (i * 67 + 13) % (right - left);
+        const at = base + idx + idx / (w - 1);
+        const a = float(image.samples[at]) - float(image.samples[at + 1]);
+        const b = float(image.samples[at + w]) - float(image.samples[at + w + 1]);
+        const value = absFloat(a - b);
+        if isFinite(value) {
+            samples.push(value);
+        }
+    }
+
+    if samples.length < 32 {
+        return 0.0;
+    }
+
+    sort(samples);
+    return sortedMedian(samples) / 1.3489795004;
+}
+
+export struct AgentSuggestion {
+    id: int;
+    style: string;
+    samples: ChannelSample[];
+    notes: string[];
+    steps: AgentEdit[];
+}
+
+fn operation(kind: string, source: string, alias: string, settings: AgentPatch): AgentEdit =>
+    new AgentEdit {
+        op: "add",
+        kind: kind,
+        alias: alias,
+        source: source,
+        settings: settings
+    };
+
+export fn suggest(
+    info: &AgentMeasurement,
+    id: int,
+    style: &string
+): Result<AgentSuggestion, string> {
+    const gentle = style == "gentle";
+    const detail = style == "detailed";
+    if !gentle && !detail && style != "natural" {
+        return Err("Unknown processing style");
+    }
+
+    if info.full.maximum <= info.full.minimum || info.samples.length == 0 {
+        return Err("This image is flat. Select a non-flat, calibrated frame.");
+    }
+
+    let suggestion = new AgentSuggestion {
+        id: id,
+        style: style,
+        samples: clone(info.samples),
+        notes: [],
+        steps: []
+    };
+
+    let center = 0.0;
+    let floor = 1.0;
+    let bright = 0.0;
+    let noise = 0.0;
+    let spread = 0.0;
+    for (let i = 0; i < info.samples.length; i += 1) {
+        const sample = &info.samples[i];
+        center += sample.median;
+        noise += sample.noise;
+        spread += sample.mad;
+        floor = min(floor, sample.p01 - sample.noise);
+        bright = max(bright, sample.p99);
+    }
+
+    center /= float(info.samples.length);
+    noise /= float(info.samples.length);
+    spread /= float(info.samples.length);
+    let source = toString(id);
+    const raw = bright > 1.05 || center < 0.0 || info.stf.white > 1.25;
+    const target = gentle ? 0.11 : detail ? 0.15 : 0.135;
+    const ratio = noise / max(0.000000001, spread * 1.4826);
+    if ratio >= 0.08 && noise > 0.0000001 {
+        const strength = min(1.0, ratio) * (gentle ? 0.18 : 0.28);
+        suggestion.steps.pushMove(
+            operation("denoise", source, "clean", new AgentPatch {
+                value: strength,
+                radius: 1.0
+            })
+        );
+        suggestion.notes.push("Reduce measured high-frequency noise before changing contrast.");
+        source = "clean";
+    }
+
+    if raw || center <= 0.0 || bright <= 0.0 {
+        suggestion.steps.pushMove(
+            operation("stretch", source, "levels", new AgentPatch {
+                value: gentle ? 0.32 : 0.46
+            })
+        );
+        suggestion.notes.push(
+            "Use automatic levels for the original data range. Check both extremes of the histogram."
+        );
+        source = "levels";
+    } else if center < target * 0.94 {
+        // One transfer for every channel. Keep black below the faintest
+        // measured 1st percentile and do not lower the white point.
+        const shadow = max(info.stf.black, center - (gentle ? 2.8 : 2.5) * spread);
+        const black = max(0.0, min(min(floor * 0.9, shadow), center * 0.85));
+        const mid = min(
+            0.5,
+            max(0.000001, midtonesTransfer((center - black) / (1.0 - black), target))
+        );
+        const layer = new ToneLayer {
+            channel: "rgb",
+            points: [],
+            shadows: black,
+            midtones: mid
+        };
+
+        suggestion.steps.pushMove(
+            operation("stretch", source, "levels", new AgentPatch {
+                tones: [layer]
+            })
+        );
+        suggestion.notes.push(
+            "Lift faint structure with a linked histogram transfer. Check background and cores."
+        );
+        source = "levels";
+    }
+
+    if detail && ratio < 0.9 {
+        suggestion.steps.pushMove(
+            operation("midtones-mask", source, "midtoneMask", new AgentPatch {
+                value: 0.4
+            })
+        );
+        suggestion.steps.pushMove(
+            new AgentEdit {
+                op: "add",
+                kind: "detail",
+                alias: "localDetail",
+                links: [
+                    new AgentLink {
+                        port: "image",
+                        source: source
+                    },
+                    new AgentLink {
+                        port: "mask",
+                        source: "midtoneMask"
+                    }
+                ],
+                settings: new AgentPatch {
+                    radius: 1.4,
+                    value: 0.08
+                }
+            }
+        );
+        suggestion.notes.push(
+            "Add masked local contrast in the midtones. Inspect star edges at full scale."
+        );
+        source = "localDetail";
+    }
+
+    if info.channels == 3 && !gentle && (source != toString(id) || bright < 0.99) {
+        suggestion.steps.pushMove(
+            operation(
+                "saturation",
+                source,
+                "color",
+                new AgentPatch {
+                    value: detail ? 0.55 : 0.535
+                }
+            )
+        );
+        suggestion.notes.push("Give the RGB channels a small saturation boost.");
+    }
+
+    if suggestion.steps.length == 0 {
+        return
+            Err("No conservative improvement suggested. Inspect the preview and try targeted edits with aperture_edit.");
+    }
+
+    return Ok(suggestion);
+}

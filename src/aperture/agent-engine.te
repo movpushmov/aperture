@@ -1,9 +1,7 @@
 // Private worker entry for the local MCP adapter. The adapter owns the job
 // directory. All pixel work, graph validation and file formats stay in Aperture.
-import { sort } from "std/collections";
 import { canonicalize, readFileTextBounded } from "std/fs";
 import { AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
-import { absFloat } from "std/math";
 import { clone } from "std/memory";
 import { join } from "std/path";
 import { endsWith, toString } from "std/text";
@@ -14,8 +12,6 @@ import {
     openBatchCache,
     loadBatchArtifact
 } from "../batch_cache";
-import { Image, ImageStats, imageStats } from "../image";
-import { sortedMedian, finiteSample } from "../processing";
 import { setLanguage } from "../localization";
 import { agentCatalog } from "./agent-catalog";
 import { AgentEdit, editAgentGraph } from "./agent-edit";
@@ -35,18 +31,22 @@ import {
     nodeIndex,
     shownLane,
     maskAt,
+    isImage,
+    resultImage,
     outputCount,
     saveGraphProject,
     loadGraphProject
 } from "./graph";
 import { exportFrame } from "./image_export";
-import { displayScale, autoStf, PreviewScale } from "./preview_scale";
+import { measure, suggest } from "./agent-suggestion";
+import { PreviewScale } from "./preview_scale";
 import { diskCache } from "./storage";
 import { loadPreferences, dataRoot } from "./studio_state";
 import { ThumbnailRequest, agentPreview } from "./worker";
 
 export struct AgentJob {
     action: string;
+    style: string = "natural";
     name: string = "";
     path: string = "";
     edits: AgentEdit[] | null = null;
@@ -62,78 +62,6 @@ export struct AgentJob {
     history: bool = true;
 }
 
-struct ChannelSample {
-    count: int;
-    median: float;
-    mad: float;
-    p01: float;
-    p99: float;
-    belowZero: int;
-    aboveOne: int;
-}
-
-struct AgentMeasurement {
-    width: int;
-    height: int;
-    channels: int;
-    full: ImageStats;
-    samples: ChannelSample[];
-    stf: PreviewScale;
-}
-
-fn measure(image: &Image, mask: bool): Result<AgentMeasurement, string> {
-    let result = new AgentMeasurement {
-        samples: [],
-        width: image.width,
-        height: image.height,
-        channels: image.channels,
-        full: imageStats(image)?,
-        stf: mask ? displayScale(image, true) : autoStf(image)
-    };
-
-    const count = image.width * image.height;
-    for (let c = 0; c < image.channels; c += 1) {
-        let sample = finiteSample(image.samples, c * count, count);
-        const n = sample.length;
-        if n == 0 {
-            return Err("No finite samples on channel " + toString(c));
-        }
-
-        sort(sample);
-        const median = sortedMedian(sample);
-        const p01 = sample[(n - 1) / 100];
-        const p99 = sample[(n - 1) * 99 / 100];
-        let below = 0;
-        let above = 0;
-        for (let i = 0; i < n; i += 1) {
-            if sample[i] < 0.0 {
-                below += 1;
-            }
-
-            if sample[i] > 1.0 {
-                above += 1;
-            }
-
-            sample[i] = absFloat(sample[i] - median);
-        }
-
-        sort(sample);
-        result.samples.pushMove(
-            new ChannelSample {
-                count: n,
-                median: median,
-                mad: sortedMedian(sample),
-                p01: p01,
-                p99: p99,
-                belowZero: below,
-                aboveOne: above
-            }
-        );
-    }
-
-    return Ok(result);
-}
-
 fn reply(folder: &string, text: &string): Result<null, string> {
     writeTextAtomic(join(folder, "reply.json")?, text, AtomicWriteMode.CreateNew)?;
     return Ok(null);
@@ -147,12 +75,18 @@ fn render(folder: &string, graph: &ProcessingGraph, job: &AgentJob): Result<null
     }
 
     const node = &graph.nodes[row];
-    const lane = job.lane < 0 ? shownLane(node) : job.lane;
+    const lane = job.action == "suggest" && node.kind == "remove-stars"
+        ? 1
+        : job.lane < 0 ? shownLane(node) : job.lane;
     if lane >= outputCount(node) {
         return Err("Output index out of range");
     }
 
     const mask = maskAt(node, lane);
+    if mask && job.action == "suggest" {
+        return Err("Select an image instead of a mask, or pass its image ID");
+    }
+
     const prefs = loadPreferences()?;
     const mode = configureWorker(prefs.backend, prefs.threads, prefs.memoryGB)?;
     defer {
@@ -195,6 +129,15 @@ fn render(folder: &string, graph: &ProcessingGraph, job: &AgentJob): Result<null
     const image = loadBatchArtifact(frame)?;
     if job.action == "measure" {
         return reply(folder, batchJson(measure(image, mask)?)?);
+    }
+
+    if job.action == "suggest" {
+        const target = isImage(node) ? id : resultImage(graph, id, lane);
+        if target <= 0 {
+            return Err("This operation has no result image");
+        }
+
+        return reply(folder, batchJson(suggest(measure(image, false)?, target, job.style)?)?);
     }
 
     return exportFrame(job.path, image, job.format, job.depth, job.space, folder);
@@ -268,7 +211,8 @@ export fn agentCommand(directory: &string): Result<null, string> {
         return addTemplate(project.graphs[project.active]);
     }
 
-    if job.action == "preview" || job.action == "measure" || job.action == "export" {
+    if job.action == "preview" || job.action == "measure" || job.action == "export"
+        || job.action == "suggest" {
         return render(root, project.graphs[project.active], job);
     }
 

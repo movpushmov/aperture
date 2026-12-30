@@ -34,7 +34,7 @@ import {
     containsId
 } from "./graph-selection";
 import { editSubgraphs, SubgraphAction } from "./subgraphs";
-import { agentOperation } from "./agent-catalog";
+import { agentOperation, editableSettings, settingModes } from "./agent-catalog";
 import { ToneLayer, toneTool } from "./tone-map";
 import { GhsSettings } from "./ghs";
 import { SnrOptions } from "./snr";
@@ -140,6 +140,53 @@ fn resolve(
     return Ok(id);
 }
 
+fn includes(values: &string[], name: &string): bool {
+    for (let i = 0; i < values.length; i += 1) {
+        if values[i] == name {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+fn validatePatch(node: &GraphNode, patch: &AgentPatch): Result<null, string> {
+    const keys = editableSettings(node);
+    if (patch.value != null && !includes(keys, "value"))
+        || (patch.radius != null && !includes(keys, "radius"))
+        || (patch.iterations != null && !includes(keys, "iterations"))
+        || (patch.regularization != null && !includes(keys, "regularization"))
+        || (patch.mode != null && !includes(keys, "mode"))
+        || (patch.extra != null && !includes(keys, "extra"))
+        || (patch.tones != null && !includes(keys, "tones"))
+        || (patch.ghs != null && !includes(keys, "ghs"))
+        || (patch.snr != null && !includes(keys, "snr")) {
+        return Err("Unsupported setting for " + node.kind
+            + ". Check aperture_catalog with details.");
+    }
+
+    if patch.value != null && patch.tones != null {
+        return Err("Use either value or tones");
+    }
+
+    const value = patch.value ?? 0.0;
+    if node.kind != "custom" && node.kind != "plugin" && (value < 0.0 || value > 1.0) {
+        return Err("Expected a value in 0..1");
+    }
+
+    const mode = clone(patch.mode);
+    if mode != null && !includes(settingModes(node.kind), mode) {
+        return Err("Unknown mode for " + node.kind);
+    }
+
+    const def = clone(node.definition);
+    if def != null && (clone(patch.extra) ?? []).length > (clone(def.parameters) ?? []).length {
+        return Err("Too many node parameters");
+    }
+
+    return Ok(null);
+}
+
 fn patchNode(node: &mut GraphNode, edit: &AgentEdit, remember: bool): Result<null, string> {
     if isImage(node) {
         return Err("Edit the operation which produced this image");
@@ -169,6 +216,7 @@ fn patchNode(node: &mut GraphNode, edit: &AgentEdit, remember: bool): Result<nul
             return Err("Use arguments for builtin/ operations");
         }
 
+        validatePatch(node, patch)?;
         const s = &mut node.settings;
         if patch.value != null && toneTool(node.kind) && patch.tones == null {
             s.tones = null;
@@ -493,6 +541,17 @@ export fn editAgentGraph(
                 return Err(prefix + reason);
             },
         };
+
+        if edit.op == "remove" {
+            // Graph IDs may be reused by a later add. A deleted alias must
+            // never start resolving to a different operation or result.
+            for (let j = 0; j < records.length; j += 1) {
+                if nodeIndex(graph, records[j].id) < 0 {
+                    records[j].id = 0;
+                    records[j].outputs = [];
+                }
+            }
+        }
 
         match validateGraph(graph) {
             Ok(_) => {},

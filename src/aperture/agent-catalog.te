@@ -44,6 +44,8 @@ export struct AgentOperation {
     masks: bool[];
     control: string = "";
     defaults: NodeSettings;
+    settings: string[];
+    modes: string[];
     arguments: AgentArgument[];
     parameters: ExternalParameter[];
     channels: string[];
@@ -133,6 +135,69 @@ export fn agentOperation(kind: &string, id: int): Result<GraphNode, string> {
     });
 }
 
+export fn settingModes(kind: &string): string[] => match kind {
+    "background" => ["", "plane", "quadratic", "cubic"],
+    "deconvolution" => ["", "manual", "stars"],
+    "align" => ["", "nearest"],
+    "rgb-combine" => ["", "r", "g", "b"],
+    "lrgb-combine" => ["", "l", "r", "g", "b"],
+    _ => [],
+};
+
+// Supply exactly the controls the inspector can edit. Rejecting an ignored
+// scalar is important for tools driven by a curve, a radius or a PSF.
+export fn editableSettings(node: &GraphNode): string[] {
+    const kind = &node.kind;
+    if kind == "builtin" || kind == "apply-mask" {
+        return [];
+    }
+
+    if kind == "ghs" {
+        return ["ghs"];
+    }
+
+    if kind == "snr" {
+        return ["snr"];
+    }
+
+    if kind == "align" || kind == "rgb-combine" {
+        return ["mode"];
+    }
+
+    if kind == "deconvolution" {
+        return ["mode", "radius", "regularization", "iterations"];
+    }
+
+    if kind == "soften-mask" {
+        return ["radius"];
+    }
+
+    if toneTool(kind) {
+        return ["value", "tones"];
+    }
+
+    if kind == "plugin" || kind == "custom" {
+        const def = clone(node.definition);
+        if def != null && def.parameters != null {
+            return ["value", "extra"];
+        }
+
+        return ["value"];
+    }
+
+    if kind == "background" || kind == "lrgb-combine" {
+        return ["value", "mode"];
+    }
+
+    const signal = signalIndex(kind);
+    if (signal >= 0 && signalTools[signal].radius) || kind == "detail" || kind == "denoise"
+        || kind == "star-mask" || kind == "remove-stars" || kind == "range-mask" {
+        return ["value", "radius"];
+    }
+
+    return ["value"];
+}
+
 fn describe(kind: &string, node: &GraphNode): AgentOperation {
     const full = transformTitle(node.kind);
     let item = new AgentOperation {
@@ -145,6 +210,8 @@ fn describe(kind: &string, node: &GraphNode): AgentOperation {
         parameters: [],
         channels: [],
         defaults: clone(node.settings),
+        settings: editableSettings(node),
+        modes: settingModes(node.kind),
         control: stepLabel(node.kind)
     };
 
