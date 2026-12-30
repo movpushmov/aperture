@@ -1,4 +1,4 @@
-Апертура 0.3.15 для Windows x64
+Апертура 0.3.16 для Windows x64
 
 Распакуйте весь ZIP в обычную папку и запустите Aperture.exe.
 Храните Resources и teyra_ui_native.dll рядом с приложением.
