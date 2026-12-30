@@ -1,0 +1,49 @@
+import { FileKind, metadata } from "std/fs";
+import { join, parent } from "std/path";
+import { executablePath } from "std/platform";
+import { replaceAll } from "std/text";
+import { clipboardWrite } from "std/ui";
+import { batchJson } from "../batch_manifest";
+import { tr } from "../localization";
+import { AgentAccess } from "./agent-access";
+
+@cfg(os == "windows") {
+    const helper = "aperture-mcp.exe";
+
+    fn shellArgument(path: &string): string => "'" + replaceAll(path, "'", "''") + "'";
+} else {
+    const helper = "aperture-mcp";
+
+    fn shellArgument(path: &string): string => "'" + replaceAll(path, "'", "'\\''") + "'";
+}
+
+export fn clientSetup(server: &string, codex: bool): Result<string, string> {
+    if codex {
+        return Ok("codex mcp add aperture -- " + shellArgument(server) + " --live");
+    }
+
+    return Ok("{\n  \"mcpServers\": {\n    \"aperture\": {\n      \"command\": "
+        + batchJson(server)? + ",\n      \"args\": [\"--live\"]\n    }\n  }\n}");
+}
+
+fn copy(codex: bool): Result<string, string> {
+    const directory = parent(executablePath()?)? ?? "";
+    const path = join(directory, helper)?;
+    const info = metadata(path)?;
+    if info == null || info.kind != FileKind.File {
+        return Err(tr("Сервер MCP не найден в сборке"));
+    }
+
+    if !clipboardWrite(clientSetup(path, codex)?) {
+        return Err(tr("Не удалось скопировать настройки MCP"));
+    }
+
+    return Ok(codex ? tr("Команда Codex скопирована") : tr("Настройки MCP скопированы"));
+}
+
+export fn copyAgentSetup(access: &AgentAccess, codex: bool) {
+    access.message.value = match copy(codex) {
+        Ok(message) => message,
+        Err(reason) => reason,
+    };
+}

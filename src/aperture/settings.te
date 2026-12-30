@@ -1,3 +1,5 @@
+import {toggleAgent} from "./agent-live";
+import {copyAgentSetup} from "./agent-connect";
 import {frameSlider} from "./slider";
 import {FrameLayout, fitRow, framedToolbar} from "../window_frame";
 import {extensionLabel, extensionParameter, tr, languageOption, languageSetting, languageLabel} from "../localization";
@@ -25,8 +27,8 @@ import {packageLabel} from "./packages";
 import {GraphWorkspace, toolDemoFor, chooseLocalNode, clearGraphCache, queuePreferences, savePreferences, status} from "./session";
 import {applicationBrand, action, bar, caption, endCaption, checkOption, choiceButton, gap, glyph, iconButton, menuItem, rule, spacer, tabButton} from "./widgets";
 
-const names = ["Основные", "Вычисления", "Кэш", "Интерфейс", "Плагины"];
-const symbols = ["settings", "layout", "cache", "focus", "plugin"];
+const names = ["Основные", "Вычисления", "Кэш", "Интерфейс", "Плагины", "Агенты и MCP"];
+const symbols = ["settings", "layout", "cache", "focus", "plugin", "code"];
 
 fn switchButton(key: u64, title: &string, on: bool, press: fn(): void): Node =>
     (new Button {key: key, value: title, width: 32.0, height: 18.0, padding: 0.0, radius: 9.0, background: on ? blue : u32(0xff41434b),
@@ -521,6 +523,32 @@ fn pluginList(s: &GraphWorkspace, w: float, manage: fn(): void, examples: &Bundl
     return rows;
 }
 
+fn agentOptions(s: &GraphWorkspace, width: float): Node[] {
+    const target = clone(s);
+    const active = s.agent.mailbox.value != null;
+    const activity = s.agent.activity.value;
+    const note = active ? (activity == "" ? tr("До закрытия окна") : activity + " · " + tr("До закрытия окна")) : tr("Доступ выключен");
+    const title = tr("Разрешить доступ к проекту");
+    let rows = [
+        caption(tr("Агенты и MCP"), 22.0, ink), gap(16.0),
+        entry(width, title, note, switchButton(650091, title, active, () => toggleAgent(target))),
+        gap(12.0),
+        caption(tr("Подключайте только доверенный клиент. Он сможет читать кадры, менять граф и создавать файлы. Если агент облачный, он может отправлять превью и пути к файлам своему провайдеру."),13.0,muted,false,5),
+        gap(26.0), caption(tr("Подключение"),16.0,ink), gap(4.0),
+        entry(width, "Codex", tr("Выполните команду в терминале и начните новый чат."),
+            action(650092,tr("Копировать команду"),174.0,() => copyAgentSetup(target.agent,true))),
+        entry(width, tr("Другой клиент MCP"), tr("Добавьте сервер в настройки клиента и перезапустите его."),
+            action(650093,tr("Копировать JSON"),174.0,() => copyAgentSetup(target.agent,false))),
+        gap(8.0), (new Row {height:20.0, children:[caption(s.agent.message.value,13.0,accent)]}).render(),
+        gap(10.0), caption(tr("С чего начать"),16.0,ink), gap(10.0),
+        caption(tr("Выберите кадр в графе и напишите агенту"),14.0,secondary,false,2), gap(8.0),
+        (new Column {width:width, padding:14.0,radius:10.0,background:surface,children:[
+            caption(tr("«Прояви слабую туманность, сохрани цвет звёзд и сравни результат с исходником. Примени лучший вариант»."),14.0,ink,false,4)
+        ]}).render(),gap(8.0),caption(tr("Изменения графа можно отменить одним действием."),13.0,muted,false,2),
+    ];
+    return rows;
+}
+
 fn settingsSidebar(s: &GraphWorkspace, sidebar: float, section: int, installed: &PluginInfo[], nodes: &LibraryNode[]): Node {
     const target = clone(s);
     let total = nodes.length;
@@ -576,10 +604,12 @@ export fn settingsView(s: &GraphWorkspace, width: float, height: float, manage: 
         rows = focus >= 0 && focus < examples.length
             ? details(s, body, installed, examples[focus], focus, compact)
             : pluginList(s, body, manage, examples, installed, nodes);
+    } else if section == 5 {
+        rows = agentOptions(s, body);
     } else {
         rows = options(s, body, section);
     }
-    if s.notice.value != "" && s.modal.value == "" { rows.pushMove(caption(s.notice.value, 13.0, accent, false, 4)); }
+    if section != 5 && s.notice.value != "" && s.modal.value == "" { rows.pushMove(caption(s.notice.value, 13.0, accent, false, 4)); }
     rows.pushMove(gap(28.0));
     const panel = (new Column {width: body, gap: section == 4 ? 8.0 : 1.5, children: rows}).render();
     const rev = toString(section) + "/" + toString(s.studio.detail.value) + (s.studio.catalog.value ? "c" : "");

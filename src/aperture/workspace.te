@@ -354,9 +354,16 @@ fn toolbar(session: &GraphWorkspace, host: &GraphHost, graph: &WorkspaceHeading,
     let content: Node[] = branded ? applicationBrand() : [];
     content.pushMove(menu);
     const title = !graph.empty && width > 790.0 ? graphLabel(graph.title) : "";
-    content.pushMove(projectPicker(session, width - (branded ? 304.0 : 144.0), height, allowMenu, title));
+    const access = session.agent.mailbox.value != null;
+    const reserve = access ? 64.0 : 0.0;
+    content.pushMove(projectPicker(session, width - (branded ? 304.0 : 144.0) - reserve, height, allowMenu, title));
     content.pushMove(spacer());
-    if width > 890.0 { content.pushMove(statusLabel(session, min(430.0, width - 795.0))); }
+    if width > 890.0 + reserve { content.pushMove(statusLabel(session, min(430.0, width - 795.0 - reserve))); }
+    if access {
+        content.pushMove((new Button {key: 619989, value: "MCP", width: 56.0, height: 26.0, padding: 3.0,
+            align: Align.Center, size: 12.0, radius: 8.0, color: green, background: field,
+            onClick: () => preferences(target, 5)}).render());
+    }
     content.pushMove(iconButton(610017, tr("Настройки"), "settings", 36.0, () => {
         preferences(target, 0);
     }, 21.0));

@@ -1,3 +1,4 @@
+import {AgentAccess, revokeAccess} from "./agent-access";
 import {placeOperation} from "./graph";
 import {editPause, InteractionDelay, postpone, remainingMillis, InputActivity, inputWait, noteInput, waitForInputPause} from "../interaction";
 import {tr} from "../localization";
@@ -176,6 +177,7 @@ export struct GraphPlacement {
 }
 
 export struct GraphWorkspace {
+    agent: AgentAccess = new AgentAccess {};
     transport: Shared<GraphTransport> = share(new GraphTransport {});
     backdrop: Shared<SheetLayer> = share(new SheetLayer {});
     backdropRevision: Signal<u64>;
@@ -492,6 +494,7 @@ fn stopPreviewQueue(session: &GraphWorkspace) {
 
 import {discardSlider, flushSlider} from "./slider";
 export fn stopGraphWorkspace(session: &GraphWorkspace) {
+    revokeAccess(session.agent);
     cancelTask(session.usageTask);
     cancelTask(session.deviceTask);
     if session.preferenceTask.peek() != null { savePreferences(session); }
@@ -2034,7 +2037,7 @@ export fn setCompareMode(session: &GraphWorkspace, mode: &string) {
     refreshGraphPreview(session);
 }
 
-fn showActiveProject(session: &GraphWorkspace) {
+export fn showActiveProject(session: &GraphWorkspace) {
     session.modal.value = "";
     resetGraph(session);
     runGraph(session);

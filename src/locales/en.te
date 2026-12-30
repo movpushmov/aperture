@@ -4,7 +4,8 @@ import {Map} from "std/maps";
 // Each key has one translation, shared across screens.
 export fn englishCatalog(): Map<string, string> {
     let messages = Map<string, string>.make();
-    messages.reserve(1579);
+    messages.reserve(1601);
+    addAgent(messages);
     addArchives(messages);
     addAuthor(messages);
     addAuthorView(messages);
@@ -115,6 +116,31 @@ export fn englishCatalog(): Map<string, string> {
     addLanguage(messages);
     addBundledExtensions(messages);
     return messages;
+}
+
+fn addAgent(messages: &mut Map<string, string>) {
+    messages.set("Агент подключён", "Agent connected");
+    messages.set("Команда агента выполнена", "Agent command completed");
+    messages.set("Доступ MCP перешёл к другому окну", "MCP access moved to another window");
+    messages.set("Сервер MCP не найден в сборке", "MCP server missing from this build");
+    messages.set("Не удалось скопировать настройки MCP", "Could not copy MCP settings");
+    messages.set("Команда Codex скопирована", "Codex command copied");
+    messages.set("Настройки MCP скопированы", "MCP settings copied");
+    messages.set("Агенты и MCP", "Agents & MCP");
+    messages.set("До закрытия окна", "Until this window closes");
+    messages.set("Доступ выключен", "Access is off");
+    messages.set("Разрешить доступ к проекту", "Allow project access");
+    messages.set("Подключайте только доверенный клиент. Он сможет читать кадры, менять граф и создавать файлы. Если агент облачный, он может отправлять превью и пути к файлам своему провайдеру.", "Connect only a trusted client. It can read images, change the graph and create files. A cloud agent may send previews and file paths to its provider.");
+    messages.set("Подключение", "Connect a client");
+    messages.set("Выполните команду в терминале и начните новый чат.", "Run the command in a terminal and start a new chat.");
+    messages.set("Другой клиент MCP", "Other MCP client");
+    messages.set("Добавьте сервер в настройки клиента и перезапустите его.", "Add the server to your client settings and restart it.");
+    messages.set("Копировать команду", "Copy command");
+    messages.set("Копировать JSON", "Copy JSON");
+    messages.set("С чего начать", "Try this");
+    messages.set("Выберите кадр в графе и напишите агенту", "Select a frame in the graph and ask the agent");
+    messages.set("«Прояви слабую туманность, сохрани цвет звёзд и сравни результат с исходником. Примени лучший вариант».", "“Bring out the faint nebula, preserve the star colors and compare with the original. Apply the best version.”");
+    messages.set("Изменения графа можно отменить одним действием.", "Undo a batch of graph changes in one step.");
 }
 
 fn addArchives(messages: &mut Map<string, string>) {

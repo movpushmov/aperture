@@ -212,7 +212,15 @@ func (s *protocol) dispatch(ctx context.Context, line []byte) {
 		fail(-32002, "Initialize the MCP connection first")
 		return
 	}
-	answer := func(result object) { s.reply(q.ID, result, current) }
+	answer := func(result object) {
+		// The 2026 discovery and list schemas require explicit cache metadata.
+		// Never cache a tool result or any editor contents.
+		if current && (q.Method == "server/discover" || q.Method == "prompts/list" || q.Method == "tools/list") {
+			result["ttlMs"] = 60000
+			result["cacheScope"] = "private"
+		}
+		s.reply(q.ID, result, current)
+	}
 	switch q.Method {
 	case "initialize":
 		if current {

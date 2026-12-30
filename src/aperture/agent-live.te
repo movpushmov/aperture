@@ -1,0 +1,445 @@
+// A small editor-side bridge. Only snapshots and native UI transactions
+// run here. Pixel work, file conversions and previews run in the CLI worker.
+import {
+    canonicalize,
+    FileKind,
+    metadata,
+    readDirectory,
+    readFileTextBounded,
+    removeFile
+} from "std/fs";
+import { AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
+import {
+    clone,
+    read,
+    replace,
+    share,
+    write
+} from "std/memory";
+import { join } from "std/path";
+import { ownFuture, sleep } from "std/tasks";
+import {
+    indexOf,
+    slice,
+    startsWith,
+    toString
+} from "std/text";
+import { monotonicNanos, unixMillis } from "std/time";
+import { batchJson, parseBatchJson } from "../batch_manifest";
+import { reportFailure } from "../diagnostics";
+import { inputWait } from "../interaction";
+import { tr } from "../localization";
+import {
+    AgentMailbox,
+    grantAccess,
+    ownsAccess,
+    revokeAccess
+} from "./agent-access";
+import {
+    blankProject,
+    isImage,
+    loadGraphProject,
+    maximumProjectBytes,
+    nodeIndex
+} from "./graph";
+import {
+    GraphWorkspace,
+    GraphCompare,
+    GraphNavigation,
+    ProjectTab,
+    cancelGraphRun,
+    chooseNodes,
+    dismissGraphParameters,
+    fromBook,
+    fromGraph,
+    historyStep,
+    pendingParameters,
+    publishGraph,
+    refreshGraphPreview,
+    runGraph,
+    selectedIds,
+    showActiveProject,
+    switchGraph,
+    syncParameters,
+    toggleStf,
+    writeProjectRequest
+} from "./session";
+
+struct Request {
+    wire: int;
+    action: string;
+    revision: string;
+    expires: i64;
+    view: string = "";
+    ids: int[] | null = null;
+    graph: int = -1;
+    split: bool = false;
+    enabled: bool = false;
+}
+
+struct EditorInfo {
+    selection: int[];
+    stf: bool;
+    compare: GraphCompare;
+    pendingParameters: bool;
+    processing: bool;
+    dirty: bool;
+    canUndo: bool;
+    canRedo: bool;
+}
+
+struct Reply {
+    wire: int = 1;
+    revision: string = "";
+    error: string = "";
+    editor: EditorInfo | null = null;
+}
+
+fn revision(s: &GraphWorkspace, box: &AgentMailbox): string => box.name + ":"
+    + toString(s.book.revision.peek());
+
+fn editorInfo(s: &GraphWorkspace): EditorInfo => new EditorInfo {
+    selection: selectedIds(s),
+    stf: s.stf.peek(),
+    compare: s.compare.peek(),
+    pendingParameters: pendingParameters(s),
+    processing: s.processing.peek(),
+    dirty: fromBook<bool>(s, book => book.projects[book.active].dirty),
+    canUndo: read(s.edits, edits => edits.past.length > 0),
+    canRedo: read(s.edits, edits => edits.future.length > 0)
+};
+
+fn updateView(s: &GraphWorkspace, req: &Request): Result<null, string> {
+    const mode = clone(req.view);
+    const ids = clone(req.ids) ?? [];
+    if mode == "select" || mode == "compare" {
+        if ids.length < 1 || ids.length > 512
+            || (mode == "compare" && (ids.length != 2 || ids[0] == ids[1])) {
+            return Err("Invalid node selection");
+        }
+
+        const valid = fromGraph<bool>(
+            s,
+            graph => {
+                for (let i = 0; i < ids.length; i += 1) {
+                    const row = nodeIndex(graph, ids[i]);
+                    if row < 0 || (mode == "compare" && !isImage(graph.nodes[row])) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+        );
+        if !valid {
+            return Err("Unknown node or invalid comparison");
+        }
+
+        if mode == "select" {
+            chooseNodes(s, ids);
+        } else {
+            s.compareDrag.value = false;
+            s.compare.value = new GraphCompare {
+                a: ids[0],
+                b: ids[1],
+                mode: req.split ? "split" : "pair"
+            };
+
+            s.historyVisible.value = false;
+            refreshGraphPreview(s);
+        }
+    } else if mode == "clear_compare" {
+        s.compareDrag.value = false;
+        s.compare.value = new GraphCompare {};
+
+        refreshGraphPreview(s);
+    } else if mode == "stf" {
+        if s.stf.peek() != req.enabled {
+            toggleStf(s);
+        }
+    } else if mode == "fit" {
+        s.nav.value = new GraphNavigation {};
+    } else if mode == "recalculate" {
+        runGraph(s);
+    } else {
+        return Err("Unknown editor action");
+    }
+
+    return Ok(null);
+}
+
+fn guard(
+    s: &GraphWorkspace,
+    box: &AgentMailbox,
+    req: &Request,
+    input: &string
+): Result<null, string> {
+    if req.wire != 1 {
+        return Err("Update aperture-mcp to the version bundled with this application");
+    }
+
+    if req.expires <= unixMillis() || req.expires > unixMillis() + 30000 || !ownsAccess(box)
+        || s.agent.mailbox.peek() == null || metadata(input)? == null {
+        return Err("Cancelled or expired request");
+    }
+
+    if req.action == "snapshot" || req.action == "status" {
+        return Ok(null);
+    }
+
+    if req.revision != revision(s, box) {
+        return Err("Project changed. Read aperture_state and review the new revision");
+    }
+
+    if pendingParameters(s) {
+        return Err("Apply or cancel the user's pending parameters in Aperture first");
+    }
+
+    if s.modal.peek() != "" || s.sourceTask.peek() != null || s.saveTask.peek() != null
+        || s.importTask.peek() != null || s.pictureTask.peek() != null || s.placement.peek() != null
+        || s.link.peek().start.id != 0 || read(s.drag, drag => drag.mode != "")
+        || s.compareDrag.peek() {
+        return Err("The user is busy editing. Wait for the gesture or dialog to finish");
+    }
+
+    return Ok(null);
+}
+
+fn applyChange(
+    s: &GraphWorkspace,
+    box: &AgentMailbox,
+    req: &Request,
+    data: &string,
+    input: &string
+): Result<null, string> {
+    const action = &req.action;
+    if action == "view" {
+        return updateView(s, req);
+    }
+
+    if action == "undo" || action == "redo" {
+        if !historyStep(s, action == "redo") {
+            return Err("No history in that direction");
+        }
+
+        return Ok(null);
+    }
+
+    if action == "switch" {
+        const index = req.graph;
+        if index < 0
+            || !fromBook<bool>(
+                s,
+                book => index < book.projects[book.active].project.graphs.length
+            ) {
+            return Err("Graph index out of range");
+        }
+
+        switchGraph(s, index);
+        return Ok(null);
+    }
+
+    const info = metadata(data)?;
+    if info == null || info.kind != FileKind.File || canonicalize(data)? != data {
+        return Err("Missing project payload");
+    }
+
+    const next = loadGraphProject(data)?;
+    const index = next.active;
+    guard(s, box, req, input)?;
+    if action == "edit" {
+        if !fromBook<bool>(s, book => book.projects[book.active].project.active == index) {
+            return Err("Active graph changed");
+        }
+        // Structural history owns the old graph, including its selection and
+        // collapsed groups. A whole accepted plan is exactly one undo step.
+        dismissGraphParameters(s);
+        cancelGraphRun(s);
+        s.report.value = null;
+        s.compare.value = new GraphCompare {};
+
+        s.historyVisible.value = false;
+        publishGraph(s, clone(next.graphs[next.active]), true, true);
+        s.nav.value = new GraphNavigation {};
+
+        syncParameters(s);
+        runGraph(s);
+        return Ok(null);
+    }
+
+    if action == "open" || action == "new" {
+        if fromBook<bool>(s, book => book.projects.length >= 32) {
+            return Err("Too many open projects");
+        }
+
+        const payload = share(next);
+        s.book.mutate(
+            book => {
+                book.projects.pushMove(
+                    new ProjectTab {
+                        project: write(payload, p => replace(p, blankProject(""))),
+                        dirty: true
+                    }
+                );
+                book.active = book.projects.length - 1;
+            }
+        );
+    } else if action == "branch" || action == "new_graph" {
+        if !fromBook<bool>(
+            s,
+            book => book.projects[book.active].project.graphs.length == index
+        ) {
+            return Err("The graph list changed");
+        }
+
+        s.book.mutate(
+            book => {
+                const tab = &mut book.projects[book.active];
+                tab.project.graphs.pushMove(clone(next.graphs[next.active]));
+                tab.project.active = next.active;
+                tab.dirty = true;
+            }
+        );
+    } else {
+        return Err("Unknown editor request");
+    }
+
+    showActiveProject(s);
+    return Ok(null);
+}
+
+fn ticket(name: &string): bool {
+    if name.length != 35 || !startsWith(name, "in-") {
+        return false;
+    }
+
+    for (let i = 3; i < name.length; i += 1) {
+        if indexOf("0123456789abcdef", slice(name, i, i + 1), 0) < 0 {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+fn requestAt(path: &string): Result<Request, string> {
+    const stamp = metadata(path)?;
+    if stamp == null || stamp.kind != FileKind.File || canonicalize(path)? != path {
+        return Err("Missing editor request");
+    }
+
+    return parseBatchJson<Request>(readFileTextBounded(path, 16384)?);
+}
+
+async fn handle(
+    s: GraphWorkspace,
+    box: AgentMailbox,
+    input: string,
+    key: string
+): Result<Reply, string> {
+    const req = requestAt(input)?;
+    guard(s, box, req, input)?;
+    const root = box.folder.path();
+    if req.action == "snapshot" {
+        const version = s.book.revision.peek();
+        const path = join(root, "snapshot-" + key)?;
+        (await ownFuture(writeProjectRequest(clone(s), path, version, "", maximumProjectBytes)))?;
+        if version != s.book.revision.peek() {
+            return Err("Project changed. Read aperture_state again");
+        }
+
+        guard(s, box, req, input)?;
+    } else if req.action != "status" {
+        applyChange(s, box, req, join(root, "data-" + key)?, input)?;
+    }
+
+    const activity = req.action == "snapshot" || req.action == "status"
+        ? tr("Агент подключён")
+        : tr("Команда агента выполнена");
+    if s.agent.activity.peek() != activity {
+        s.agent.activity.value = activity;
+    }
+
+    return Ok(new Reply {
+        revision: revision(s, box),
+        editor: editorInfo(s)
+    });
+}
+
+async fn dispatch(s: GraphWorkspace, box: AgentMailbox, name: string): Result<null, string> {
+    const key = slice(name, 3, name.length);
+    const input = join(box.folder.path(), name)?;
+    const output = join(box.folder.path(), "out-" + key)?;
+    const response = match await ownFuture(handle(clone(s), clone(box), input, key)) {
+        Ok(value) => value,
+        Err(reason) => new Reply {
+            error: reason
+        },
+    };
+
+    if metadata(input)? != null && ownsAccess(box) {
+        // Claim the input before publishing so another tick cannot replay it.
+        if removeFile(input)? {
+            writeTextAtomic(output, batchJson(response)?, AtomicWriteMode.CreateNew)?;
+        }
+    }
+
+    return Ok(null);
+}
+
+async fn listen(s: GraphWorkspace, box: AgentMailbox): null {
+    let cooldown = 0;
+    while true {
+        await sleep(cooldown > 0 ? 90 : 420);
+        if box.folder.cleaned() {
+            return null;
+        }
+
+        if !ownsAccess(box) {
+            revokeAccess(s.agent, true);
+            s.agent.message.value = tr("Доступ MCP перешёл к другому окну");
+            return null;
+        }
+
+        if inputWait(s.inputActivity, monotonicNanos()) > 0 {
+            continue;
+        }
+
+        if cooldown > 0 {
+            cooldown -= 1;
+        }
+
+        const entries = match readDirectory(box.folder.path()) {
+            Ok(items) => items,
+            Err(reason) => {
+                revokeAccess(s.agent, true);
+                s.agent.message.value = reason;
+                return null;
+            },
+        };
+
+        for (let i = 0; i < entries.length; i += 1) {
+            if ticket(entries[i]) {
+                cooldown = 30;
+                reportFailure(await ownFuture(dispatch(clone(s), clone(box), entries[i])));
+                break;
+            }
+        }
+    }
+}
+
+export fn toggleAgent(s: &GraphWorkspace) {
+    if s.agent.mailbox.peek() != null {
+        revokeAccess(s.agent);
+        return;
+    }
+
+    match grantAccess(s.agent) {
+        Ok(box) => {
+            s.agent.task.value = listen(clone(s), box);
+        },
+        Err(reason) => {
+            s.agent.message.value = reason;
+        },
+    };
+}

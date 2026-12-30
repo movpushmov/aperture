@@ -1,0 +1,83 @@
+// This grant belongs to a single editor window. Never persist it in
+// Preferences or the project. There is no listening socket.
+import { readFileTextBounded, removeFile } from "std/fs";
+import { AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
+import { TempEntry, TempOptions, createDirectory } from "std/fs/temp";
+import { clone } from "std/memory";
+import { fileName, join } from "std/path";
+import { Store, store } from "std/reactivity";
+import { Future } from "std/tasks";
+import { batchSubdirectory } from "../batch_cache";
+import { reportFailure } from "../diagnostics";
+import { dataRoot } from "./studio_state";
+
+export struct AgentMailbox {
+    folder: TempEntry;
+    pointer: string;
+    name: string;
+}
+
+export struct AgentAccess {
+    mailbox: Store<AgentMailbox | null> = store<AgentMailbox | null>(null);
+    task: Store<Future<null> | null> = store<Future<null> | null>(null);
+    message: Store<string> = store("");
+    activity: Store<string> = store("");
+}
+
+export fn ownsAccess(box: &AgentMailbox): bool => match readFileTextBounded(box.pointer, 80) {
+    Ok(name) => name == box.name,
+    Err(_) => false,
+};
+
+export fn grantAccess(access: &AgentAccess): Result<AgentMailbox, string> {
+    if access.mailbox.peek() != null {
+        return Err("MCP is already active");
+    }
+
+    const root = batchSubdirectory(dataRoot()?, "MCP")?;
+    const pointer = join(root, "current")?;
+    const folder = createDirectory(new TempOptions {
+        directory: root,
+        prefix: "mcp-"
+    })?;
+    const name = fileName(folder.path())? ?? "";
+    match writeTextAtomic(pointer, name, AtomicWriteMode.Replace) {
+        Ok(_) => {},
+        Err(reason) => {
+            reportFailure(folder.cleanup());
+            return Err(reason);
+        },
+    }
+
+    const box = new AgentMailbox {
+        folder: folder,
+        pointer: pointer,
+        name: name
+    };
+
+    access.activity.value = "";
+    access.message.value = "";
+    access.mailbox.value = clone(box);
+    return Ok(box);
+}
+
+export fn revokeAccess(access: &AgentAccess, completed: bool = false) {
+    const box = access.mailbox.peek();
+    access.mailbox.value = null;
+    const task = access.task.peek();
+    access.task.value = null;
+    if task != null && !completed {
+        task.cancel();
+    }
+
+    if box != null {
+        if ownsAccess(box) {
+            reportFailure(removeFile(box.pointer));
+        }
+
+        reportFailure(box.folder.cleanup());
+    }
+
+    access.message.value = "";
+    access.activity.value = "";
+}

@@ -125,7 +125,49 @@ static void branches(NSView *view, NSString *folder) {
     }];
 }
 
+// Process-local controls for the opt-in MCP integration test. The two pipes
+// are separate: synthetic input goes through AppKit, edits through real MCP.
+static void agentControls(NSView *view, NSString *folder) {
+    NSString *path = [folder stringByAppendingPathComponent:@"control.json"];
+    __block NSUInteger ticks = 0;
+    [NSTimer scheduledTimerWithTimeInterval:0.08 repeats:YES block:^(NSTimer *timer) {
+        NSWindow *window = view.window;
+        if (!window) { [timer invalidate]; return; }
+        NSData *contents = [NSData dataWithContentsOfFile:path];
+        if (!contents) {
+            if (++ticks > 1800) { [timer invalidate]; [window performClose:nil]; }
+            return;
+        }
+        ticks = 0;
+        NSDictionary *req = [NSJSONSerialization JSONObjectWithData:contents options:0 error:nil];
+        if (!req) return;
+        NSString *name = req[@"action"];
+        CGFloat x = [req[@"x"] doubleValue], y = [req[@"y"] doubleValue];
+        if ([name isEqual:@"click"]) {
+            if (!view.isFlipped) y = NSHeight(view.bounds) - y;
+            mouse(view,NSEventTypeLeftMouseDown,x,y,0);
+            mouse(view,NSEventTypeLeftMouseUp,x,y,0);
+        } else if ([name isEqual:@"size"]) {
+            [window setContentSize:NSMakeSize(x,y)];
+        } else if ([name isEqual:@"snapshot"]) {
+            snapshot(view,folder,[req[@"step"] integerValue]);
+        } else if ([name isEqual:@"undo"]) {
+            key(window,@"z",6,NSEventModifierFlagCommand);
+        } else if ([name isEqual:@"escape"]) {
+            key(window,@"\033",53,0);
+        }
+        fprintf(stderr,"MCP PROBE %s %.0f %.0f in %.0fx%.0f\n",
+            name.UTF8String,x,y,NSWidth(view.bounds),NSHeight(view.bounds));
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        if ([name isEqual:@"close"]) {
+            [timer invalidate];
+            [window performClose:nil];
+        }
+    }];
+}
+
 static void drive(NSView *view, NSString *folder) {
+    if (getenv("APERTURE_TEST_MCP")) { agentControls(view,folder); return; }
     if (getenv("APERTURE_TEST_GROUPS")) { branches(view,folder); return; }
     NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
     SEL begin = @selector(beginDraggingSessionWithItems:event:source:);

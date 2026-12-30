@@ -67,7 +67,16 @@ func TestDiscoveryAndLegacy(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(r["5"]), "Хочу деталей") || !flagValue(props(r["6"]["result"]), "isError") {
 		t.Fatal("prompt or tool failure")
 	}
-	modernReply := transact(t, requestLine("server/discover", 1, object{"_meta": meta}), requestLine("tools/call", 2, object{"_meta": meta, "name": "aperture_state"}))
+	modernReply := transact(t, requestLine("server/discover", 1, object{"_meta": meta}), requestLine("tools/call", 2, object{"_meta": meta, "name": "aperture_state"}), requestLine("tools/list", 3, object{"_meta": meta}), requestLine("prompts/list", 4, object{"_meta": meta}))
+	for _, id := range []string{"1", "3", "4"} {
+		v := props(modernReply[id]["result"])
+		if number(v, "ttlMs", -1) < 0 || v["cacheScope"] != "private" {
+			t.Fatal("missing cache fields for modern discovery or list")
+		}
+	}
+	if props(modernReply["2"]["result"])["ttlMs"] != nil {
+		t.Fatal("must not cache editor data")
+	}
 	for _, m := range modernReply {
 		if props(m["result"])["resultType"] != "complete" {
 			t.Fatal(m)
