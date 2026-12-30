@@ -49,6 +49,6 @@ def extract(root, name, file):
 
 
 if __name__ == '__main__':
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=int(os.getenv('APERTURE_BUILD_JOBS', '6'))) as pool:
         for pkg, file in zip(packages, pool.map(fetch, packages)):
             extract(Path(sys.argv[1]), pkg, file)

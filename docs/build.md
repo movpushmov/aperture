@@ -25,7 +25,7 @@ The script builds CFITSIO from a pinned source archive. It validates the example
 
 ## Build all three targets
 
-For local builds, use an Apple Silicon Mac. Choose one SDK source.
+For local builds, use an Apple Silicon Mac. Set `APERTURE_BUILD_JOBS=1` in the environment to serialize dependency downloads and the CFITSIO compilation on a busy host. Choose one SDK source.
 
 - **Public release**. Use the matching macOS application, Windows and Linux ZIPs, and `SHA256SUMS` from the same trusted release. Set `APERTURE_SDK_APP` as above and point `APERTURE_SDK_ARCHIVES` at the directory containing the two ZIPs and the checksum file. Each cross-build verifies its archive, reuses the Teyra UI library, compiler and matching standard modules, then rebuilds Aperture itself. This path works for changes to the editor and the processing code. To change the native Teyra UI adapter, use the source SDK.
 - **Source SDK**. For a first release or an SDK upgrade, unset `APERTURE_SDK_APP` and point `TEYRA_ROOT` at a matching **Teyra 0.106.0 Release Preview** source checkout with `bin/teyra`, `bin/std` and `bin/libteyra_ui_native.dylib`. The Teyra source repository is currently private. Keep it outside this checkout.

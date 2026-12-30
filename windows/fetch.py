@@ -23,7 +23,7 @@ def fetch(item):
 if __name__ == '__main__':
     lock = json.loads(Path('msys.json').read_text())
     cache.mkdir(parents=True,exist_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.getenv('APERTURE_BUILD_JOBS', '6'))) as pool:
         errors = [name for name in pool.map(fetch, lock.items()) if name]
     if errors:
         sys.exit('Missing or invalid packages ' + str(errors))
