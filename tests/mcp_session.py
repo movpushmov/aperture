@@ -101,6 +101,19 @@ def check_trial(client, base):
     assert measure["width"] == 250 and measure["height"] == 224
     client.call("preview", stf=True)
     assert len(client.images) == 1
+    region = dict(x=23, y=14, width=120, height=90)
+    small = client.call("preview", region=region)["preview"]
+    assert small["width"] == 120 and small["height"] == 90 and small["sourceWidth"] == 250
+    assert client.call("measure", region=region)["full"]["valid"] == 120 * 90 * 3
+    client.call("preview", fail=True, region={**region, "x": 225})
+    custom = client.call("edit", revision=rev, trial=True, steps=[
+        {"op": "add", "kind": "expression", "from": 5, "name": "Gain",
+         "expression": "$T * amount", "settings": {"value": 0.8}}
+    ])
+    altered = client.call("measure", draft=custom["draft"])["full"]["mean"]
+    assert abs(altered - measure["full"]["mean"] * 0.8) < 1e-5
+    client.call("preview", draft=custom["draft"], region=region, compareTo=5)
+    assert len(client.images) == 2 and client.images[0] != client.images[1]
     client.call("edit", fail=True, revision=rev, steps=[
         {"op": "add", "kind": "denoise", "from": 5, "alias": "clean"},
         {"op": "connect", "id": "clean", "from": "clean.result", "reassign": True},
@@ -147,6 +160,12 @@ def headless(server):
             client.call("cli", fail=True, command="--aperture-agent")
             assert "allow-install" in client.call("cli", fail=True, command="node", args=["install", "demo.anode"])
             assert "align-stack" in client.call("help", command="stack")["usage"]
+            code = (ROOT / "examples/teyra-gain/gain.te").read_text(encoding="utf8")
+            node = folder / "Gain.anode"
+            client.call("cli", command="node", inputText=code,
+                        args=["compile", "@input", "mcp.gain", "Gain", str(node), "1.25"])
+            assert node.is_file()
+            client.call("cli", command="node", args=["validate", str(node)])
             for ext in ["fits", "xisf", "tiff", "png", "jpg"]:
                 path = folder / ("Результат • 50%." + ext)
                 report = client.call("export", revision=rev, path=str(path))
@@ -179,6 +198,16 @@ def headless(server):
             assert client.call("state")["nodesTotal"] == current["nodesTotal"]
             client.call("preview")
             assert client.images
+        with Client(server, env, "--project", str(SAMPLE), "--allow-install") as client:
+            client.call("cli", command="node", args=["install", str(node)])
+            op = client.call("catalog", query="node/mcp.gain", details=True)["operations"][0]
+            assert op["enabled"]
+            start = client.call("state")
+            result = client.call("edit", revision=start["revision"], trial=True,
+                                 steps=[{"op": "add", "kind": op["kind"], "from": 5}])
+            assert len(client.images) == 1
+            mean = client.call("measure", draft=result["draft"])["full"]["mean"]
+            assert abs(client.call("measure", id=5)["full"]["mean"] * 1.25 - mean) < 1e-5
     print("Aperture MCP headless integration passed")
 
 

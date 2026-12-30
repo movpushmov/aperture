@@ -203,7 +203,7 @@ func (s *session) execute(ctx context.Context, name string, args object) (object
 	case "improve":
 		return s.improve(ctx, p, args)
 	case "measure":
-		req := subset(args, "id", "lane")
+		req := subset(args, "id", "lane", "region")
 		req["action"] = "measure"
 		out, err := s.job(ctx, p.raw, req)
 		if err != nil {
@@ -211,6 +211,9 @@ func (s *session) execute(ctx context.Context, name string, args object) (object
 		}
 		out.data["revision"] = p.revision
 		out.data["id"] = number(args, "id", p.selected())
+		if args["region"] != nil {
+			out.data["region"] = args["region"]
+		}
 		return resultData(out.data), nil
 	case "preview":
 		return s.preview(ctx, base, p, args, nil)

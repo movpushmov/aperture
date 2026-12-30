@@ -16,8 +16,8 @@ var refPattern = regexp.MustCompile(`^([1-9][0-9]{0,6}|[a-zA-Z][a-zA-Z0-9_]{0,39
 
 var editFields = map[string]string{
 	"source": "path frame name alias", "replace_source": "id path frame name",
-	"add": "kind alias from port inputs name settings arguments dx dy",
-	"set": "id name settings arguments", "select": "id", "rename": "id name",
+	"add": "kind alias from port inputs name settings arguments expression dx dy",
+	"set": "id name settings arguments expression", "select": "id", "rename": "id name",
 	"connect": "id from port reassign", "disconnect": "id port",
 	"group": "id ids name", "collapse": "group", "expand": "group", "ungroup": "group",
 	"rename_group": "group name", "rename_graph": "name", "move": "id ids dx dy",
@@ -90,6 +90,9 @@ func prepareStep(input object) (object, error) {
 		return nil, errors.New("use an absolute path")
 	}
 	if op == "add" {
+		if (str(input, "kind") == "expression") != (input["expression"] != nil) {
+			return nil, errors.New("kind expression requires an inline expression")
+		}
 		if str(input, "kind") == "" {
 			return nil, errors.New("add requires kind")
 		}
@@ -97,7 +100,7 @@ func prepareStep(input object) (object, error) {
 			return nil, errors.New("port requires from")
 		}
 	}
-	if op == "set" && len(props(input["settings"])) == 0 && input["arguments"] == nil && input["name"] == nil {
+	if op == "set" && len(props(input["settings"])) == 0 && input["arguments"] == nil && input["name"] == nil && input["expression"] == nil {
 		return nil, errors.New("set requires settings or arguments")
 	}
 	if op == "template" && (input["from"] == nil || (input["name"] == nil) == (input["path"] == nil)) {

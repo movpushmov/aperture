@@ -1,7 +1,7 @@
 // Operations are resolved again at insertion time. Neither clients nor saved
 // plans supply a plug-in digest, executable path or an operation's shape.
 import { clone } from "std/memory";
-import { slice, startsWith } from "std/text";
+import { slice, startsWith, toString } from "std/text";
 import { tr } from "../localization";
 import { supportsImage } from "../plugins/admission";
 import { listPlugins, PluginInfo } from "../plugins/catalog";
@@ -9,6 +9,7 @@ import { builtInProcesses, parametersFor, processByCommand } from "../processes"
 import {
     GraphNode,
     NodeSettings,
+    NodeDefinition,
     ExternalParameter,
     toolDefaults,
     toolName,
@@ -77,6 +78,27 @@ fn available(plugins: &PluginInfo[], id: &string): bool {
 }
 
 export fn agentOperation(kind: &string, id: int): Result<GraphNode, string> {
+    if kind == "expression" {
+        const def = new NodeDefinition {
+            kind: "expression",
+            id: "mcp.expression." + toString(id),
+            name: "Expression",
+            expression: "$T * amount",
+            initial: 1.0,
+            parameter: "amount"
+        };
+
+        return Ok(new GraphNode {
+            kind: "custom",
+            id: id,
+            title: def.name,
+            definition: def,
+            settings: new NodeSettings {
+                value: 1.0
+            }
+        });
+    }
+
     if startsWith(kind, "wasm/") {
         return useWasmNode(suffix(kind, "wasm/"), id);
     }
@@ -270,6 +292,10 @@ export fn agentCatalog(): Result<AgentCatalog, string> {
         result.operations.pushMove(describe(kind, agentOperation(kind, 1)?));
     }
 
+    let expression = describe("expression", agentOperation("expression", 1)?);
+    expression.hint =
+        "Set expression to a PixelMath formula using $T, amount and optionally a connected Mask. This node is local to the project.";
+    result.operations.pushMove(expression);
     const processes = builtInProcesses();
     for (let i = 0; i < processes.length; i += 1) {
         const kind = "builtin/" + processes[i].command;

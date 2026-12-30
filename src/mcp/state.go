@@ -51,6 +51,9 @@ func kindOf(node object) string {
 		return k + "/" + str(node, "command")
 	case "plugin", "custom":
 		id := str(props(node["definition"]), "id")
+		if str(props(node["definition"]), "kind") == "expression" && strings.HasPrefix(id, "mcp.expression.") {
+			return "expression"
+		}
 		if k == "plugin" && str(node, "command") == id {
 			return "wasm/" + id
 		}
@@ -92,6 +95,9 @@ func (p snapshot) state(args object) (object, error) {
 		used[key] = true
 		item := subset(node, "id", "title", "path", "frame", "channels", "view")
 		item["kind"] = kindOf(node)
+		if str(node, "kind") == "image" && str(node, "command") == "mask" {
+			item["mask"] = true
+		}
 		if str(node, "kind") == "snr" {
 			item["slots"] = node["slots"]
 		}
@@ -107,7 +113,7 @@ func (p snapshot) state(args object) (object, error) {
 					item["history"] = node["history"]
 				}
 				if node["definition"] != nil {
-					item["definition"] = subset(props(node["definition"]), "id", "name", "kind", "parameter", "parameters")
+					item["definition"] = subset(props(node["definition"]), "id", "name", "kind", "parameter", "parameters", "expression", "mask")
 				}
 			}
 		}
@@ -152,7 +158,17 @@ func catalog(data, args object) object {
 			continue
 		}
 		if !flagValue(args, "details") {
-			op = subset(op, "kind", "title", "ports", "outputs", "enabled")
+			op = subset(op, "kind", "title", "ports", "outputs", "masks", "enabled")
+		} else {
+			defaults := props(op["defaults"])
+			values := object{}
+			for _, field := range list(op["settings"]) {
+				k, _ := field.(string)
+				if defaults[k] != nil {
+					values[k] = defaults[k]
+				}
+			}
+			op["defaults"] = values
 		}
 		items = append(items, op)
 	}

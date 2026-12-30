@@ -171,10 +171,11 @@ func settingsSchema() object {
 func editSchema() object {
 	ref := nodeRef("Node ID or earlier alias. In id and ids an alias means its operation.")
 	return fields(object{
-		"op":    options("", "source replace_source add set connect disconnect remove select rename move duplicate arrange group expand collapse ungroup rename_group rename_graph template"),
-		"kind":  text("Exact aperture_catalog kind for add, e.g. denoise, builtin/pixelmath or node/my.id"),
-		"alias": text("Optional local name for add, source, template or duplicate. Use letters, digits and underscores."),
-		"id":    ref, "ids": array(ref, 512, "Selection for group, move, duplicate, remove"),
+		"op":         options("", "source replace_source add set connect disconnect remove select rename move duplicate arrange group expand collapse ungroup rename_group rename_graph template"),
+		"kind":       text("Exact aperture_catalog kind for add, e.g. denoise, builtin/pixelmath or node/my.id"),
+		"expression": text("Project-local PixelMath for kind expression. Use $T, amount (=settings.value), and optionally Mask. Example: $T * amount."),
+		"alias":      text("Optional local name for add, source, template or duplicate. Use letters, digits and underscores."),
+		"id":         ref, "ids": array(ref, 512, "Selection for group, move, duplicate, remove"),
 		"from":     nodeRef("Image ID for add/connect/template. Alias means its result. For remove-stars use alias.star_mask or alias.background."),
 		"port":     text("Input for from or disconnect, default image"),
 		"inputs":   object{"type": "object", "description": "Map named ports to image IDs/aliases. E.g. {\"r\":1,\"g\":2,\"b\":3} or {\"image\":5,\"mask\":\"m\"}. SNR uses F1, F2, ...", "additionalProperties": nodeRef("Image")},
@@ -192,6 +193,11 @@ func definitions() []tool {
 	node := integer(1, 1000000, "Node ID, defaults to the selected result")
 	lane := integer(0, 1, "Zero-based output on an operation. Prefer an image ID.")
 	draft := text("Optional trial token returned by aperture_edit or aperture_improve")
+	region := fields(object{
+		"x": integer(0, 100000000, ""), "y": integer(0, 100000000, ""),
+		"width": integer(1, 720, ""), "height": integer(1, 720, ""),
+	}, "x", "y", "width", "height")
+	region["description"] = "Optional full-resolution crop in display pixels. The origin is the top left of the full image."
 	read := func(name, description string, s object) tool {
 		return tool{"aperture_" + name, description, s, object{"readOnlyHint": true, "openWorldHint": false}}
 	}
@@ -203,8 +209,8 @@ func definitions() []tool {
 			"id": node, "draft": draft, "offset": integer(0, 512, ""), "limit": integer(1, 128, "Default 48 nodes"), "details": field("boolean", "Include settings and positions"),
 		})),
 		read("catalog", "Discover all graph tools, available inputs and outputs, templates, installed nodes and WASM plug-ins from this copy of Aperture. Filter by kind or name and use details for parameter defaults.", fields(object{"query": text("Substring, e.g. mask or builtin/"), "details": field("boolean", ""), "offset": integer(0, 4096, ""), "limit": integer(1, 128, "Default 64")})),
-		read("measure", "Full Float32 statistics and bounded per-channel median, MAD, 1st/99th percentiles and estimated STF. Use before and after an edit. Counts below zero and above one refer to samples.", fields(object{"id": node, "lane": lane, "draft": draft})),
-		read("preview", "See the rendered PNG and histogram. Optionally compare an original image to a draft on the same scale. STF stretches only the display. To compare with export set stf=false.", fields(object{"id": node, "lane": lane, "draft": draft, "stf": field("boolean", "Default false"), "compareTo": integer(1, 1000000, "Original image ID to show first and use as the display reference")})),
+		read("measure", "Full Float32 statistics and bounded per-channel median, MAD, 1st/99th percentiles and estimated STF. Use before and after an edit. Counts below zero and above one refer to samples.", fields(object{"id": node, "lane": lane, "draft": draft, "region": region})),
+		read("preview", "See the rendered PNG and histogram. Optionally compare an original image to a draft on the same scale. STF stretches only the display. To compare with export set stf=false.", fields(object{"id": node, "lane": lane, "draft": draft, "region": region, "stf": field("boolean", "Default false"), "compareTo": integer(1, 1000000, "Original image ID to show first and use as the display reference")})),
 		read("improve", "Build a conservative first draft from the actual image statistics. Returns before and after previews without changing the project. Review the result before committing, or adjust the suggested steps in aperture_edit.", fields(object{"revision": rev, "id": node, "style": options("Default natural", "gentle natural detailed")}, "revision")),
 		write("edit", "Apply atomic edits to the active graph. Set trial=true for a preview and a draft token, leaving the original untouched. Example steps [{\"op\":\"add\",\"kind\":\"denoise\",\"from\":5,\"alias\":\"clean\",\"settings\":{\"value\":0.15}},{\"op\":\"add\",\"kind\":\"stretch\",\"from\":\"clean\"}]. An operation creates its output images automatically.", fields(object{
 			"revision": rev, "draft": text("Optional prior draft to refine in another trial"), "steps": array(editSchema(), 128, "Ordered graph operations"), "trial": field("boolean", "Do not commit. Return a preview of the selected output."), "compareTo": integer(1, 1000000, "Original image for a trial comparison"),
@@ -215,7 +221,7 @@ func definitions() []tool {
 		write("export", "Export a new FITS, XISF, TIFF (Float32), PNG or JPEG file from a result. Display-only STF is excluded.", fields(object{"revision": rev, "id": node, "lane": lane, "path": text("New absolute output path with extension"), "depth": integer(8, 16, "PNG only, 8 or 16"), "space": text("sRGB, Display P3 or Adobe RGB (1998)")}, "revision", "path")),
 		write("view", "Control the live editor selection, frame the graph, set display STF, show a side by side or split comparison, or recalculate.", fields(object{"revision": rev, "action": options("", "select fit stf compare clear_compare recalculate"), "ids": array(node, 512, "Select one or more IDs, or two for compare"), "enabled": field("boolean", "Required for stf"), "split": field("boolean", "Split comparison")}, "revision", "action")),
 		read("help", "Read the exact syntax for all Aperture file-processing commands and their options. Optionally filter by command.", fields(object{"command": options("", cliCommands)})),
-		write("cli", "Run one public Aperture command with literal arguments. Use aperture_help, absolute paths, and new outputs. Includes FITS/XISF tools, calibration, alignment, integration, PSF, drizzle, batch jobs, projects, recipes, PixelMath, Teyra/WASM nodes and packs. No shell. Managing plug-ins and Git installs requires --allow-install.", fields(object{"command": options("", cliCommands), "args": array(text("One argument"), 8192, "Exclude the command name. Each item is a single argument, including paths with spaces.")}, "command")),
+		write("cli", "Run one public Aperture command with literal arguments. Use aperture_help, absolute paths, and new outputs. Includes FITS/XISF tools, calibration, alignment, integration, PSF, drizzle, batch jobs, projects, recipes, PixelMath, Teyra/WASM nodes and packs. No shell. Managing plug-ins and Git installs requires --allow-install.", fields(object{"command": options("", cliCommands), "inputText": text("Optional inline Teyra (node compile) or JSON (batch plan or recipe). Put @input in args instead of the source file. Example args: [\"compile\",\"@input\",\"studio.gain\",\"Gain\",\"/absolute/gain.anode\",\"1.2\"]."), "args": array(text("One argument"), 8192, "Exclude the command name. Each item is a single argument, including paths with spaces.")}, "command")),
 	}
 }
 

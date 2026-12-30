@@ -39,10 +39,12 @@ import {
 } from "./graph";
 import { exportFrame } from "./image_export";
 import { measure, suggest } from "./agent-suggestion";
-import { PreviewScale } from "./preview_scale";
-import { diskCache } from "./storage";
+import { PreviewRect, extractPreview } from "../image_view_state";
+import { reportFailure } from "../diagnostics";
+import { PreviewScale, autoStf, displayScale } from "./preview_scale";
+import { diskCache, pruneCache } from "./storage";
 import { loadPreferences, dataRoot } from "./studio_state";
-import { ThumbnailRequest, agentPreview } from "./worker";
+import { ThumbnailRequest, agentPreview, writeDisplay } from "./worker";
 
 export struct AgentJob {
     action: string;
@@ -55,6 +57,7 @@ export struct AgentJob {
     lane: int = -1;
     stf: bool = false;
     scale: PreviewScale | null = null;
+    region: PreviewRect | null = null;
     cache: string = "";
     format: string = "";
     depth: int = 8;
@@ -94,6 +97,12 @@ fn render(folder: &string, graph: &ProcessingGraph, job: &AgentJob): Result<null
     }
 
     const local = openBatchCache(ensureBatchDirectory(job.cache)?)?;
+    // Keep only a bounded, disposable working set for this MCP process.
+    // The editor's own shared cache is governed by its normal preferences.
+    defer {
+        reportFailure(pruneCache(local, prefs.reuse ? i64(2147483648) : i64(0), 1));
+    }
+
     const shared: BatchCache | null = prefs.reuse && prefs.disk ? diskCache(dataRoot()?)? : null;
     const report = evaluateGraph(graph, id, local, _ => Ok(null), shared, mode, prefs.reuse, lane)?;
     const item = graphResult(report, id, lane);
@@ -111,6 +120,34 @@ fn render(folder: &string, graph: &ProcessingGraph, job: &AgentJob): Result<null
         }
 
         return Err("This output needs more inputs");
+    }
+
+    const region = clone(job.region);
+    if region != null {
+        if region.width > 720 || region.height > 720 {
+            return Err("Select a region no larger than 720 x 720");
+        }
+
+        const full = loadBatchArtifact(frame)?;
+        let crop = extractPreview(full, region)?;
+        if job.action == "measure" {
+            return reply(folder, batchJson(measure(crop, mask)?)?);
+        }
+
+        if job.action != "preview" {
+            return Err("Regions apply to preview and measure only");
+        }
+        // Use full-frame levels even in a dark, starless corner.
+        const scale = clone(job.scale)
+            ?? (job.stf && !mask ? autoStf(full) : displayScale(full, mask));
+        return writeDisplay(
+            crop,
+            full.width,
+            full.height,
+            scale,
+            join(folder, "reply.json")?,
+            join(folder, "preview.rgba")?
+        );
     }
 
     if job.action == "preview" {

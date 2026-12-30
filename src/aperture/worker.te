@@ -254,16 +254,21 @@ fn makePreview(request: &PreviewRequest, metadata: &string, data: &string): Resu
     }
     const mask = request.mask || maskResult(request.tool);
     const scale = clone(request.scale) ?? (request.stf && !mask ? autoStf(small) : displayScale(small, mask));
+    return writeDisplay(small, frame.sourceWidth, frame.sourceHeight, scale, metadata, data, request.detail, request.clipboard);
+}
+
+export fn writeDisplay(small: &mut Image, sourceWidth: int, sourceHeight: int, scale: &PreviewScale,
+    metadata: &string, data: &string, detail: bool = true, clipboard: bool = false): Result<null,string> {
     const levels = displayLevels(scale);
-    if request.clipboard {
+    if clipboard {
         const product = renderPreview(small, levels, scale.midtone)?;
         sharePreview(data, small.width, small.height, product.rgba)?;
     } else if !writePackedPreview(data, small, levels, scale.midtone)? {
         const product = renderPreview(small, levels, scale.midtone)?;
         writeBytesAtomic(data, product.rgba, AtomicWriteMode.CreateNew)?;
     }
-    const info = new PreviewInfo {snr: snrSummary(small.cards), detail: request.detail, bins: sampleBins(small), width: small.width, height: small.height, sourceWidth: frame.sourceWidth,
-        sourceHeight: frame.sourceHeight, channels: small.channels, scale: scale};
+    const info = new PreviewInfo {snr: snrSummary(small.cards), detail: detail, bins: sampleBins(small), width: small.width, height: small.height, sourceWidth: sourceWidth,
+        sourceHeight: sourceHeight, channels: small.channels, scale: clone(scale)};
     writeTextAtomic(metadata, batchJson(info)?, AtomicWriteMode.CreateNew)?;
     return Ok(null);
 }

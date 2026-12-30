@@ -3,6 +3,7 @@ import { Instant, unixMillis } from "std/time";
 import { parse } from "std/schema";
 import { toString, trim } from "std/text";
 import { isFullyQualified } from "std/path";
+import { validateNodeCode } from "./operations";
 import { parseImageProcess, processByCommand } from "../processes";
 import {
     GraphNode,
@@ -63,6 +64,7 @@ export struct AgentLink {
 export struct AgentEdit {
     op: string;
     kind: string = "";
+    expression: string | null = null;
     alias: string = "";
     id: string = "";
     ids: string[] | null = null;
@@ -263,6 +265,22 @@ fn patchNode(node: &mut GraphNode, edit: &AgentEdit, remember: bool): Result<nul
 
     if edit.name != "" {
         node.title = trim(edit.name);
+    }
+
+    const formula = clone(edit.expression);
+    if formula != null {
+        let def = clone(node.definition);
+        if node.kind != "custom" || def == null || def.kind != "expression" {
+            return Err("Choose kind expression for an inline formula");
+        }
+
+        def.expression = formula;
+        def.initial = node.settings.value;
+        def.name = node.title;
+        validateNodeCode(def)?;
+        node.definition = def;
+        node.origin = "";
+        node.revision = "";
     }
 
     return Ok(null);

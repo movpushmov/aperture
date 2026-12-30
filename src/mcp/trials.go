@@ -27,9 +27,12 @@ func summarizePreview(meta object) {
 }
 
 func (s *session) preview(ctx context.Context, base, p snapshot, args, extra object) (object, error) {
-	req := subset(args, "id", "lane", "stf")
+	req := subset(args, "id", "lane", "stf", "region")
 	req["action"] = "preview"
 	data := object{"revision": base.revision}
+	if args["region"] != nil {
+		data["region"] = args["region"]
+	}
 	for k, v := range extra {
 		data[k] = v
 	}
@@ -38,7 +41,9 @@ func (s *session) preview(ctx context.Context, base, p snapshot, args, extra obj
 	}
 	blocks := []object{}
 	if id := number(args, "compareTo", 0); id != 0 {
-		prev, err := s.job(ctx, base.raw, object{"action": "preview", "id": id, "stf": flagValue(args, "stf")})
+		original := subset(req, "action", "stf", "region")
+		original["id"] = id
+		prev, err := s.job(ctx, base.raw, original)
 		if err != nil {
 			return nil, fmt.Errorf("original: %w", err)
 		}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -57,6 +59,34 @@ func (s *session) command(ctx context.Context, params object) (object, error) {
 	if len(argv) > 1 && !s.allowInstall && slices.Contains([]string{"plugin", "node", "pack"}, command) &&
 		slices.Contains([]string{"git", "install", "enable", "disable", "remove"}, argv[1]) {
 		return nil, fmt.Errorf("%s %s changes installed code. This requires explicit permission and starting aperture-mcp with --allow-install", command, argv[1])
+	}
+	if _, ok := params["inputText"]; ok {
+		suffix := ".json"
+		at := len(argv) - 1
+		switch {
+		case command == "node" && len(argv) >= 6 && argv[1] == "compile":
+			at = 2
+			suffix = ".te"
+			if !filepath.IsAbs(argv[5]) {
+				return nil, errors.New("choose an absolute .anode output path")
+			}
+		case command == "recipe" && len(argv) >= 4:
+		case command == "batch" && len(argv) == 4 && argv[1] == "plan":
+		default:
+			return nil, errors.New("inputText is available for node compile, batch plan and recipe only")
+		}
+		if argv[at] != "@input" {
+			return nil, errors.New("put @input at the input file position")
+		}
+		tmp, err := os.MkdirTemp(s.root, "input-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(tmp)
+		argv[at] = filepath.Join(tmp, "input"+suffix)
+		if err = os.WriteFile(argv[at], []byte(str(params, "inputText")), 0600); err != nil {
+			return nil, err
+		}
 	}
 	out, err := s.run(ctx, argv...)
 	if err != nil {
