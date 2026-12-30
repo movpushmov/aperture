@@ -22,7 +22,10 @@ static void key(NSWindow *window, NSString *text, unsigned short code, NSEventMo
         NSEvent *event = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:modifiers
             timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
             context:nil characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
-        [window sendEvent:event];
+        if (getenv("APERTURE_TEST_MCP")) {
+            if (type == NSEventTypeKeyDown) [window.contentView keyDown:event];
+            else [window.contentView keyUp:event];
+        } else [window sendEvent:event];
     }
 }
 
@@ -145,8 +148,17 @@ static void agentControls(NSView *view, NSString *folder) {
         CGFloat x = [req[@"x"] doubleValue], y = [req[@"y"] doubleValue];
         if ([name isEqual:@"click"]) {
             if (!view.isFlipped) y = NSHeight(view.bounds) - y;
-            mouse(view,NSEventTypeLeftMouseDown,x,y,0);
-            mouse(view,NSEventTypeLeftMouseUp,x,y,0);
+            // A background window may drop title bar clicks or route shortcuts
+            // to the active responder. Dispatch to this test view exclusively.
+            for (NSUInteger type = NSEventTypeLeftMouseDown; type <= NSEventTypeLeftMouseUp; type++) {
+                NSEvent *event = [NSEvent mouseEventWithType:type
+                    location:[view convertPoint:NSMakePoint(x,y) toView:nil] modifierFlags:0
+                    timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                    context:nil eventNumber:0 clickCount:1 pressure:1.0];
+                if (type == NSEventTypeLeftMouseDown) [view mouseDown:event];
+                else [view mouseUp:event];
+            }
+            mouse(view,NSEventTypeMouseMoved,x,y,0);
         } else if ([name isEqual:@"size"]) {
             [window setContentSize:NSMakeSize(x,y)];
         } else if ([name isEqual:@"snapshot"]) {

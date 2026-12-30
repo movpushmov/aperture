@@ -60,7 +60,7 @@ def exercise(mac, folder, language, screenshots):
         with Client(mac / "aperture-mcp", env, "--live") as c:
             assert "MCP" in c.call("state", fail=True)
             shot(50)
-            ui("click", 1401, 26)
+            ui("click", 1405, 26, pause=.8)
             shot(51)
             ui("click", 295, 396)
             shot(52)
