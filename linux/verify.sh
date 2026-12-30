@@ -11,6 +11,7 @@ mkdir -p "$APERTURE_HOME" "$APERTURE_NODE_DIR" "$YASIP_PLUGIN_DIR"
 unzip -q "$archive"
 cli="$PWD/Aperture/aperture-cli"
 ./Aperture/aperture-update --version
+python3 -B "$project/tests/mcp_session.py" "$PWD/Aperture/Resources/aperture-mcp"
 ./Aperture/Resources/NodeSDK/bin/teyra --version
 "$cli" graph run "$project/examples/Aperture-Branches.aproj" rgb.fits > graph.json
 test -s rgb.fits

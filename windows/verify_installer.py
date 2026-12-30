@@ -65,6 +65,7 @@ def check(archive, fixtures):
                     with item.open('rb') as f, z.open(info) as entry:
                         if hashlib.file_digest(f, 'sha256').digest() != hashlib.file_digest(entry, 'sha256').digest():
                             raise RuntimeError('Unexpected installed bytes in ' + info.filename)
+            subprocess.run([location / 'Resources/aperture-mcp.exe', '--version'], check=True, cwd=tmp, env=env, timeout=30)
             subprocess.run([location / 'aperture-cli.exe', 'gpu'], check=True, cwd=tmp, env=env, timeout=45)
             subprocess.run([location / 'Resources/NodeSDK/bin/teyra.exe', '--version'],
                            check=True, cwd=tmp, env=env, timeout=45)

@@ -22,8 +22,12 @@ def verify(zip_path):
         app = root/"Aperture"
         cli = app/"aperture-cli.exe"
         exe = app/"Aperture.exe"
-        if not cli.is_file() or not exe.is_file():
+        mcp = app/"Resources"/"aperture-mcp.exe"
+        if not cli.is_file() or not exe.is_file() or not mcp.is_file():
             raise RuntimeError("Missing application")
+        if not wine:
+            test = Path(__file__).resolve().parents[1] / "tests/mcp_session.py"
+            subprocess.run([sys.executable, "-B", test, mcp], check=True, timeout=240)
         env = os.environ.copy()
         for key in ["APERTURE_HOME", "APERTURE_NODE_DIR", "YASIP_PLUGIN_DIR"]:
             d = root/key

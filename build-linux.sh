@@ -56,6 +56,7 @@ glslangValidator -D -V -S comp -e main --vn blur_spirv -o "$work/blur-spirv.h" s
 clang windows/profiles.c -I"$cms/include" -L"$cms/lib" -llcms2 -o "$work/profiles"
 (cd "$out/Resources/Profiles" && "$work/profiles")
 scripts/build-updater.sh Linux-x64 "$out/aperture-update"
+scripts/build-mcp.sh Linux-x64 "$out/Resources/aperture-mcp"
 cp LICENSE "$out/"
 cp examples/*/*.yasip-plugin examples/*/*.aplugin "$out/Resources/Examples/"
 cp src/aperture/assets/LICENSE-M42.txt "$out/Resources/"

@@ -44,6 +44,7 @@ jobs:
           python3 scripts/release.py --check-source
           python3 -m unittest discover -s scripts
           (cd updater && go vet ./... && go test ./...)
+          (cd src/mcp && go vet ./... && go test -race ./...)
       - name: Select a new release version
         id: plan
         if: github.event_name == 'workflow_dispatch'
@@ -112,6 +113,8 @@ jobs:
         run: |
           python3 scripts/release_version.py apply "$RELEASE_VERSION"
           scripts/hosted-build.sh "$TARGET"
+      - name: Check the bundled MCP server and project transactions
+        run: python3 -B tests/mcp_session.py "$PWD/dist/Aperture.app/Contents/MacOS/aperture-mcp"
       - name: Verify mask previews and Float32 exports with the packaged application
         run: python3 -B tests/mask_graph_check.py "$PWD/dist/Aperture.app/Contents/MacOS/Aperture"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -201,7 +204,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src -e DEBIAN_FRONTEND=noninteractive debian:trixie-slim bash -ec '
             apt-get update -qq
-            apt-get install -y --no-install-recommends unzip xvfb xauth x11-utils fonts-dejavu-core \
+            apt-get install -y --no-install-recommends unzip python3 xvfb xauth x11-utils fonts-dejavu-core \
               ./dist/release/Aperture-*-Linux-x64.deb
             bash linux/verify.sh dist/release/Aperture-*-Linux-x64.zip
             bash linux/verify-installer.sh

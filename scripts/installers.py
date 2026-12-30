@@ -92,7 +92,8 @@ Description: Graph-based astrophotography editor
  create custom WebAssembly processing nodes with the included Teyra SDK.
 """, encoding='utf-8')
     app.rename(package / 'opt/aperture')
-    for link, binary in [('aperture', 'Aperture'), ('aperture-cli', 'aperture-cli')]:
+    for link, binary in [('aperture', 'Aperture'), ('aperture-cli', 'aperture-cli'),
+                         ('aperture-mcp', 'Resources/aperture-mcp')]:
         (package / 'usr/bin' / link).symlink_to('../../opt/aperture/' + binary)
     shutil.copyfile(root / '.github/assets/aperture.svg',
                     package / 'usr/share/icons/hicolor/scalable/apps/aperture.svg')

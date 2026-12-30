@@ -54,12 +54,19 @@ func serve(cfg config) error {
 	if err != nil {
 		return err
 	}
-	cli := filepath.Join(filepath.Dir(exe), "aperture-cli")
+	// Existing portable updaters atomically replace Resources and a
+	// fixed set of executables. Bundle the new server under Resources so
+	// that an upgrade from an older release installs it, too.
+	bin := filepath.Dir(exe)
+	if filepath.Base(bin) == "Resources" {
+		bin = filepath.Dir(bin)
+	}
+	cli := filepath.Join(bin, "aperture-cli")
 	if runtime.GOOS == "windows" {
 		cli += ".exe"
 	}
 	if stat, err := os.Stat(cli); err != nil || !stat.Mode().IsRegular() {
-		return errors.New("aperture-cli is missing next to aperture-mcp. Reinstall the complete Aperture package.")
+		return errors.New("aperture-cli is missing from this installation. Reinstall the complete Aperture package.")
 	}
 	temp, err := os.MkdirTemp("", "aperture-mcp-")
 	if err != nil {

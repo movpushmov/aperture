@@ -16,8 +16,10 @@ test -s "$temp/result.fits"
 aperture-cli convert "$temp/result.fits.fz" "$temp/result.fits"
 aperture-cli inspect "$temp/result.fits.fz"
 /opt/aperture/Resources/NodeSDK/bin/teyra --version
+aperture-mcp --version
 dpkg --remove aperture
 test ! -e /usr/bin/aperture
+test ! -L /usr/bin/aperture-mcp
 test ! -e /usr/share/applications/aperture.desktop
 test ! -e /opt/aperture/Aperture
 test -s "$temp/result.fits"

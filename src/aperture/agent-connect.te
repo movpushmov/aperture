@@ -17,6 +17,12 @@ import { AgentAccess } from "./agent-access";
     fn shellArgument(path: &string): string => "'" + replaceAll(path, "'", "'\\''") + "'";
 }
 
+@cfg(os == "macos") {
+    fn serverDirectory(directory: string): Result<string, string> => Ok(directory);
+} else {
+    fn serverDirectory(directory: string): Result<string, string> => join(directory, "Resources");
+}
+
 export fn clientSetup(server: &string, codex: bool): Result<string, string> {
     if codex {
         return Ok("codex mcp add aperture -- " + shellArgument(server) + " --live");
@@ -28,7 +34,7 @@ export fn clientSetup(server: &string, codex: bool): Result<string, string> {
 
 fn copy(codex: bool): Result<string, string> {
     const directory = parent(executablePath()?)? ?? "";
-    const path = join(directory, helper)?;
+    const path = join(serverDirectory(directory)?, helper)?;
     const info = metadata(path)?;
     if info == null || info.kind != FileKind.File {
         return Err(tr("Сервер MCP не найден в сборке"));

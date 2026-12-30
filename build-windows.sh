@@ -32,6 +32,7 @@ cp "$project/project.json" source/
 cp "$project/LICENSE" out/
 printf '%s\n' "$version" > out/Resources/Aperture.version
 "$project/scripts/build-updater.sh" Windows-x64 "$work/out/aperture-update.exe"
+"$project/scripts/build-mcp.sh" Windows-x64 "$work/out/Resources/aperture-mcp.exe"
 chmod +x cross-clang
 python3 "$scripts/fetch.py"
 rsync -a --exclude .teyra --exclude .DS_Store "$project"/{src,examples,macos,windows} source/

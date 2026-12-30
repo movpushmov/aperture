@@ -115,7 +115,8 @@ def check_build(target, archive):
     exe = '.exe' if target.startswith('Windows') else ''
     with zipfile.ZipFile(archive) as package:
         verify_zip(package, prefix)
-        for name in ['Aperture', 'aperture-update']:
+        helper = 'aperture-mcp' if mac else 'Resources/aperture-mcp'
+        for name in ['Aperture', 'aperture-update', 'aperture-cli', helper]:
             item = package.getinfo(binary+name+exe)
             if not item.file_size or (not exe and not (item.external_attr >> 16) & 0o111):
                 raise ValueError(f'Invalid executable {item.filename}')
